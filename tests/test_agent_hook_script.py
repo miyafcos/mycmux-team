@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import select
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -44,7 +46,7 @@ def run_hook(
         env=env,
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=5,
         check=False,
     )
 
@@ -92,17 +94,19 @@ def test_malformed_input_is_a_silent_noop(tmp_path: Path) -> None:
     assert_silent_success(run_hook(tmp_path, "not json", cap="secret-cap"), "secret-cap")
 
 
-def test_refused_connection_is_fast_and_silent(tmp_path: Path) -> None:
+# A refused connection can take the whole wait on Windows, and the end of a reply is tried twice.
+@pytest.mark.parametrize(("event_kind", "limit"), [("turn_active", 1.0), ("turn_ended", 3.8)])
+def test_refused_connection_is_fast_and_silent(tmp_path: Path, event_kind: str, limit: float) -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]
     listener.close()
     (tmp_path / "mycmux.port").write_text(str(port), encoding="utf-8")
     started = time.monotonic()
-    result = run_hook(tmp_path, '{"session_id":"session-a"}', cap="secret-cap")
+    result = run_hook(tmp_path, '{"session_id":"session-a"}', cap="secret-cap", event_kind=event_kind)
     elapsed = time.monotonic() - started
     assert_silent_success(result, "secret-cap")
-    assert elapsed < 1.0
+    assert elapsed < limit
 
 
 @pytest.mark.parametrize(("provider", "event_kind", "extra", "wire_kind"), [
@@ -112,6 +116,8 @@ def test_refused_connection_is_fast_and_silent(tmp_path: Path) -> None:
       for agent_id in ("agent-1_A", "a" * 128, None, "", " ", "a" * 129, "agent/1", "agent.1", "\u00e9", 42, [], {})],
     *[("claude", "attention_required", {"notification_type": kind}, "attention_required") for kind in (
         "permission_prompt", "elicitation_dialog", "elicitation_url_dialog",
+    )],
+    *[("claude", "attention_required", {"notification_type": kind}, "notice") for kind in (
         "agent_needs_input", "future_notification", None,
     )],
     ("claude", "attention_required", {"hook_event_name": "PermissionRequest"}, "attention_required"),
@@ -123,7 +129,7 @@ def test_refused_connection_is_fast_and_silent(tmp_path: Path) -> None:
     ("claude", "turn_active", {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion"}, "turn_active"),
     ("claude", "turn_ended", {"notification_type": "idle_prompt"}, "turn_ended"),
 ])
-def test_health_then_observe_reaches_the_socket(
+def test_observe_reaches_the_socket(
     tmp_path: Path, provider: str, event_kind: str, extra: dict[str, object], wire_kind: str,
 ) -> None:
     listener = socket.socket()
@@ -140,22 +146,9 @@ def test_health_then_observe_reaches_the_socket(
         try:
             connection, _ = listener.accept()
             with connection, connection.makefile("rwb") as stream:
-                for index in (1, 2):
-                    request = json.loads(stream.readline())
-                    requests.append(request)
-                    result = (
-                        {"protocol_major": 1, "protocol_minor": 0}
-                        if index == 1
-                        else {"accepted": True}
-                    )
-                    stream.write(
-                        json.dumps(
-                            {"id": index, "ok": True, "result": result},
-                            separators=(",", ":"),
-                        ).encode("utf-8")
-                        + b"\n"
-                    )
-                    stream.flush()
+                requests.append(json.loads(stream.readline()))
+                stream.write(b'{"id":1,"ok":true,"result":{"accepted":true}}\n')
+                stream.flush()
         except BaseException as exc:
             error.append(exc)
 
@@ -173,16 +166,17 @@ def test_health_then_observe_reaches_the_socket(
     assert not error
     assert not thread.is_alive()
     assert_silent_success(result, "secret-cap")
-    assert [request["cmd"] for request in requests] == ["hook.health", "hook.observe"]
+    assert [request["cmd"] for request in requests] == ["hook.observe"]
     assert requests[0]["hook_cap"] == "secret-cap"
-    sender_pid = requests[1]["body"].pop("sender_pid")
+    sender_pid = requests[0]["body"].pop("sender_pid")
     assert isinstance(sender_pid, int) and sender_pid > 0
+    assert isinstance(requests[0]["body"].pop("fired_at"), int)
     expected_agent = extra.get("agent_id")
     agent_body = {"agent_id": expected_agent} if expected_agent in ("agent-1_A", "a" * 128) else {}
     asks_permission = event_kind != "session_start" and wire_kind == "attention_required" and (
         extra.get("hook_event_name") == "PermissionRequest" or extra.get("notification_type") == "permission_prompt"
     )
-    assert requests[1]["body"] == {
+    assert requests[0]["body"] == {
         "event_kind": wire_kind,
         "provider_session_id": "session-a",
         "provider_turn_id": "turn-a",
@@ -191,6 +185,9 @@ def test_health_then_observe_reaches_the_socket(
         **agent_body,
         **({"source": extra["source"]} if event_kind == "session_start" else {}),
         **({"permission": True} if asks_permission else {}),
+        **({"hook": extra["hook_event_name"]} if "hook_event_name" in extra else {}),
+        **({"tool_name": extra["tool_name"]} if "tool_name" in extra else {}),
+        **({"notification_type": extra["notification_type"]} if extra.get("notification_type") else {}),
     }
 
 
@@ -241,11 +238,9 @@ def observed_body(tmp_path: Path, provider: str, event_kind: str, payload: dict[
                     continue
                 connection, _ = listener.accept()
                 with connection, connection.makefile("rwb") as stream:
-                    for index in (1, 2):
-                        requests.append(json.loads(stream.readline()))
-                        result = {"protocol_major": 1} if index == 1 else {"accepted": True}
-                        stream.write(json.dumps({"id": index, "ok": True, "result": result}).encode("utf-8") + b"\n")
-                        stream.flush()
+                    requests.append(json.loads(stream.readline()))
+                    stream.write(b'{"id":1,"ok":true,"result":{"accepted":true}}\n')
+                    stream.flush()
                 return
 
         thread = threading.Thread(target=serve, daemon=True)
@@ -254,7 +249,7 @@ def observed_body(tmp_path: Path, provider: str, event_kind: str, payload: dict[
         done.set()
         thread.join(timeout=5)
     assert_silent_success(result, "secret-cap")
-    return requests[1]["body"] if len(requests) == 2 else None
+    return requests[0]["body"] if requests else None
 
 
 @pytest.mark.parametrize(("event_kind", "extra"), [
@@ -298,6 +293,119 @@ def test_grok_bodies_name_the_turn_and_mark_a_subagent(tmp_path: Path) -> None:
             "turn_active", "grok-subagent", True,
         )
         assert "prompt_id" not in answered
+
+
+def test_the_end_of_a_reply_carries_counts_and_times_only(tmp_path: Path) -> None:
+    body = observed_body(tmp_path, "claude", "turn_ended", {
+        "session_id": "session-a", "hook_event_name": "Stop", "last_assistant_message": "private",
+        "background_tasks": [{"id": "a", "type": "subagent", "status": "running", "description": "private"}],
+        "session_crons": [{"id": "b", "schedule": "0 * * * *", "prompt": "private"}],
+    })
+    assert body is not None
+    assert body["background_tasks"] == [{"type": "subagent", "running": True}]
+    assert 0 < body["resume_at"] - body["fired_at"] <= 3_600_000
+    assert "private" not in json.dumps(body) and "0 * * * *" not in json.dumps(body)
+
+
+@pytest.mark.parametrize(("schedule", "expected"), [
+    # Friday 2026-12-25 10:30 is "now".
+    ("*/15 * * * *", (2026, 12, 25, 10, 45)),
+    ("30 10 * * *", (2026, 12, 26, 10, 30)),
+    ("0 9-11 * * *", (2026, 12, 25, 11, 0)),
+    ("0 9 * * 1,3", (2026, 12, 28, 9, 0)),
+    ("0 9 * * 7", (2026, 12, 27, 9, 0)),
+    ("0 9 28 * 6", (2026, 12, 26, 9, 0)),
+    ("5 4 1 2 *", (2027, 2, 1, 4, 5)),
+    ("0 0 30 2 *", None),
+    ("61 * * * *", None),
+    ("soon", None),
+])
+def test_the_next_run_of_a_schedule(schedule: str, expected: tuple[int, ...] | None) -> None:
+    spec = importlib.util.spec_from_file_location("mycmux_hook_under_test", HOOK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    found = helper._next_run({"schedule": schedule}, datetime(2026, 12, 25, 10, 30))
+    assert found == (None if expected is None else int(datetime(*expected).timestamp() * 1000))
+
+
+def next_run(cron: dict[str, object], now: datetime) -> int | None:
+    spec = importlib.util.spec_from_file_location("mycmux_hook_under_test", HOOK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper._next_run(cron, now)
+
+
+@pytest.mark.parametrize(("schedule", "expected"), [
+    # Friday 2026-12-25 10:31 is "now": the reply outlasted the time asked for.
+    ("30 10 25 12 *", (2026, 12, 25, 10, 30)),
+    ("40 10 25 12 *", (2026, 12, 25, 10, 40)),
+    ("30 10 23 12 *", (2027, 12, 23, 10, 30)),
+    # Without a date it can be meant for tomorrow.
+    ("30 10 * * *", (2026, 12, 26, 10, 30)),
+])
+def test_a_one_time_prompt_whose_minute_passed_is_still_due(schedule: str, expected: tuple[int, ...]) -> None:
+    now = datetime(2026, 12, 25, 10, 31)
+    found = next_run({"schedule": schedule, "recurring": False}, now)
+    assert found == int(datetime(*expected).timestamp() * 1000)
+
+
+def test_a_recurring_prompt_never_names_a_passed_time() -> None:
+    found = next_run({"schedule": "30 10 25 12 *", "recurring": True}, datetime(2026, 12, 25, 10, 31))
+    assert found == int(datetime(2027, 12, 25, 10, 30).timestamp() * 1000)
+
+
+@pytest.mark.parametrize(("status", "running"), [
+    ("running", True), ("pending", True), ("a_status_not_known_yet", True),
+    ("completed", False), ("failed", False), ("killed", False), ("stopped", False),
+])
+def test_only_ended_background_work_stops_counting(tmp_path: Path, status: str, running: bool) -> None:
+    body = observed_body(tmp_path, "claude", "turn_ended", {
+        "session_id": "session-a", "hook_event_name": "Stop",
+        "background_tasks": [{"id": "a", "type": "shell", "status": status}],
+    })
+    assert body is not None
+    assert body["background_tasks"] == [{"type": "shell", "running": running}]
+
+
+def test_a_quick_refusal_is_not_retried_at_once(tmp_path: Path) -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    listener.settimeout(4)
+    (tmp_path / "mycmux.port").write_text(str(listener.getsockname()[1]), encoding="utf-8")
+    arrived: list[float] = []
+
+    def serve() -> None:
+        for _ in range(2):
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rwb") as stream:
+                stream.readline()
+                arrived.append(time.monotonic())
+                stream.write(b'{"id":1,"ok":false,"reason":"queue_dropped","retryable":true}\n')
+                stream.flush()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    started = time.monotonic()
+    result = run_hook(tmp_path, '{"session_id":"session-a"}', cap="secret-cap")
+    elapsed = time.monotonic() - started
+    server.join(timeout=4)
+    listener.close()
+    assert_silent_success(result, "secret-cap")
+    assert len(arrived) == 2
+    assert arrived[1] - arrived[0] >= 0.3
+    assert elapsed < 3.0
+
+
+def test_the_approval_and_the_tool_call_share_a_key(tmp_path: Path) -> None:
+    tool = {"session_id": "session-a", "tool_name": "Bash", "tool_input": {"command": "private"}}
+    call = observed_body(tmp_path / "call", "claude", "pre_tool_use", {"hook_event_name": "PreToolUse", **tool})
+    ask = observed_body(tmp_path / "ask", "claude", "attention_required", {"hook_event_name": "PermissionRequest", **tool})
+    assert call is not None and ask is not None
+    assert len(call["tool_key"]) == 16 and call["tool_key"] == ask["tool_key"]
+    assert "private" not in json.dumps([call, ask])
 
 
 @pytest.mark.parametrize(("provider", "extra", "marked"), [
@@ -345,11 +453,11 @@ def test_cursor_hooks_never_observe_as_claude(tmp_path: Path, monkeypatch, event
 def test_claude_code_nested_in_cursor_still_observes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CURSOR_VERSION", "2026.10.14-test")
     monkeypatch.setenv("CURSOR_PROJECT_DIR", str(tmp_path))
-    test_health_then_observe_reaches_the_socket(tmp_path, "claude", "pre_tool_use", {
+    test_observe_reaches_the_socket(tmp_path, "claude", "pre_tool_use", {
         "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
     }, "attention_required")
 
 
 def test_cursor_environment_alone_does_not_filter_legacy_claude_payload(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CURSOR_VERSION", "2026.10.14-test")
-    test_health_then_observe_reaches_the_socket(tmp_path, "claude", "turn_ended", {}, "turn_ended")
+    test_observe_reaches_the_socket(tmp_path, "claude", "turn_ended", {}, "turn_ended")

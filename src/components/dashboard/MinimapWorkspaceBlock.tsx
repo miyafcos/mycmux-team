@@ -9,6 +9,7 @@ import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { useThemeStore } from "../../stores/themeStore";
 import { resolveWorkspaceColor } from "../../lib/workspaceColors";
+import { shownName } from "../../lib/autoNameOwnership";
 
 const MINIMAP_MAP_PADDING_Y = 8;
 const MINIMAP_CELL_PADDING_COLLAPSED = 10;
@@ -85,7 +86,11 @@ export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds
   const liveMarks = usePaneMetadataStore(useShallow(state => workspace.panes.flatMap(pane =>
     pane.tabs.map(tab => JSON.stringify([tab.sessionId,
       state.volatileMetadata[tab.sessionId]?.liveAgentKind,
-      state.volatileMetadata[tab.sessionId]?.ptyAlive])))));
+      state.volatileMetadata[tab.sessionId]?.ptyAlive,
+      state.volatileMetadata[tab.sessionId]?.liveAgentObservationKnown,
+      state.volatileMetadata[tab.sessionId]?.processTitle,
+      state.metadata[tab.sessionId]?.agentKind,
+      state.metadata[tab.sessionId]?.cwd])))));
   const volatileMetadata = usePaneMetadataStore.getState().volatileMetadata;
   // CTX% is snapshotted on the panel clock (same 30s tick as elapsed age) so
   // livebrief updates do not re-render the whole minimap every second.
@@ -115,13 +120,13 @@ export function MinimapWorkspaceBlock({ workspace, selectedTabId, selectedTabIds
   // 実画面のサイドバー (ワークスペース一覧)と同じ解決 (TabItem 参照): 未設定の WS には色を発明しない。
   const workspaceColor = resolveWorkspaceColor(workspace.color)?.value;
   return <section className={`cmux-minimap-workspace${expanded ? " is-expanded" : ""}`} data-minimap-workspace={workspace.id} style={workspaceColor ? { "--minimap-ws": workspaceColor } as CSSProperties : undefined}>
-    <button type="button" className="cmux-minimap-workspace-header" aria-expanded={expanded} onClick={onToggle} title={workspace.name} aria-label={`${workspace.name} — タブ ${strip.tabCount}${strip.waitingCount > 0 ? `、返答待ち ${strip.waitingCount}件` : ""}`}>
+    <button type="button" className="cmux-minimap-workspace-header" aria-expanded={expanded} onClick={onToggle} title={shownName(workspace.name)} aria-label={`${shownName(workspace.name)} — タブ ${strip.tabCount}${strip.waitingCount > 0 ? `、返答待ち ${strip.waitingCount}件` : ""}`}>
       <span className="cmux-minimap-workspace-swatch" aria-hidden="true" />
-      <span className="cmux-minimap-workspace-name" title={workspace.name}>{workspace.name}</span>
+      <span className="cmux-minimap-workspace-name" title={shownName(workspace.name)}>{shownName(workspace.name)}</span>
       <span className="cmux-minimap-workspace-summary"><span className="cmux-minimap-workspace-count">タブ {strip.tabCount}</span><span className="cmux-minimap-workspace-collapse" aria-hidden="true">{expanded ? "▾" : "▸"}</span></span>
     </button>
     {onAddTab ? <button type="button" className="cmux-minimap-add-tab" data-minimap-add-tab={workspace.id}
-      aria-label={workspace.name + " にタブを追加"} title="＋タブ" onClick={onAddTab} disabled={!workspace.panes.length}>
+      aria-label={shownName(workspace.name) + " にタブを追加"} title="＋タブ" onClick={onAddTab} disabled={!workspace.panes.length}>
       <Plus aria-hidden="true" />タブ
     </button> : null}
     <div className={`cmux-minimap-map${expanded ? " is-expanded" : ""}`} data-minimap-expanded={expanded || undefined} data-minimap-row-count={rowCount} data-minimap-column-count={model.columns.length} data-minimap-density={uiDensity} data-minimap-tight-columns={unevenColumns || model.columns.length >= 5 || (uiDensity === "relaxed" && model.columns.length === 4) || undefined} style={mapStyle}>

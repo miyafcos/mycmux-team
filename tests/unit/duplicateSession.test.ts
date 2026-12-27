@@ -29,7 +29,7 @@ describe("buildGrokForkPaneOptions", () => {
       label: "Source task",
       cwd: "C:\\source",
       agentKind: "grok",
-      commandArgv: ["grok", "--no-alt-screen", "--resume", "source-session", "--fork-session", "--session-id", "copy-session"],
+      commandArgv: ["grok", "--no-alt-screen", "--permission-mode", "auto", "--resume", "source-session", "--fork-session", "--session-id", "copy-session"],
     });
   });
 });

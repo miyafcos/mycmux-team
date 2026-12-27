@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { performance as wallClock } from "node:perf_hooks";
 // @ts-expect-error Published headless ESM does not ship adjacent declarations.
 import { Terminal } from "@xterm/headless/lib-headless/xterm-headless.mjs";
@@ -23,6 +23,7 @@ import type { Workspace } from "../../src/types";
 // This is the only module mock: binary frames pass through the production IPC
 // decoder, parser/cache, reader, target loader, controller and Zustand store.
 const core = vi.hoisted(() => ({ invoke: vi.fn(), nextContext: 0 }));
+import { sidebarSample } from "../helpers/attentionSeats";
 vi.mock("@tauri-apps/api/core", async original => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke: async (command: string, ...parameters: any[]) => {
     const args = parameters[0] ?? {};
@@ -73,9 +74,12 @@ let failDiscovery: boolean, failFetch: boolean, rendererVisible: boolean;
 let rendererParsedText: string | undefined;
 let settledReadFailures: number;
 let heldOutputs: Array<{ task: ReturnType<typeof deferred<Record<string, number>>>; output: Record<string, number> }>;
-function attention(uiState: "working" | "idle" | "waiting" = "working", epoch = backend.epoch) {
-  useSessionAttentionStore.setState({ attentionBySession: { [sid]: { sessionId: sid, sessionEpoch: epoch,
-    attentionId: null, kind: "none", detail: null, sessionRevision: epoch, uiState, stateSince: Date.now(), occurrenceOrder: 1 } } });
+function attention(state: "working" | "idle" | "needs_answer" = "working", epoch = backend.epoch) {
+  const { seat, kind, uiState } = sidebarSample(state);
+  useSessionAttentionStore.setState({ seatBySession: { [sid]: seat }, attentionBySession: { [sid]: {
+    sessionId: sid, sessionEpoch: epoch, attentionId: null, kind, detail: null,
+    sessionRevision: epoch, uiState, stateSince: Date.now(), occurrenceOrder: 1,
+  } } });
 }
 async function step(ms = 20) { await act(async () => vi.advanceTimersByTimeAsync(ms)); }
 async function api() { const task = controller.getForApi(); await step(30); return task; }
@@ -88,7 +92,8 @@ async function renderList() {
 beforeEach(async () => {
   core.invoke.mockReset(); __resetHeadlessBufferCacheForTests(); __resetPtyReadGenerationsForTests(); terminalSizeCache.clear();
   termCache.clear(); liveTerms.clear(); useSessionAttentionStore.getState().resetForTests();
-  usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
+  // A send waits until the monitor has seen the CLI.
+  usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: { [sid]: { ptyAlive: true, liveAgentKind: "claude" } } });
   useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: "another-workspace" });
   backend = { text: `Current work\r\n${working}\r\n`, epoch: 17, outputAt: startTime };
   nextFetch = undefined; discoveryDelay = 0; outputMode = "fresh"; fetches = 0; writes = [];
@@ -162,8 +167,8 @@ const generated = sequences();
 const metrics = { sequences: 0, steps: 0, invariantChecks: 0, pairCount: events.length ** 2, lengths: {} as Record<number, number>,
   parseDelays: 0, ordinaryReads: 0, confirmedSends: 0, elapsedMs: 0 };
 afterAll(() => {
-  if (!metrics.sequences) return;
-  mkdirSync(".dispatch", { recursive: true });
+  // The counts are for whoever made the folder. A run on a clean checkout must leave it clean.
+  if (!metrics.sequences || !existsSync(".dispatch")) return;
   writeFileSync(".dispatch/stage-B3-B2-continuity-counts.json", JSON.stringify(metrics, null, 2) + "\n");
 });
 
@@ -342,9 +347,22 @@ describe("B2 regressions through real live-tail paths", () => {
   it("reads a recreated PTY even while the previous producer's idle attention is retained", async () => {
     attention("idle"); await api();
     expect(controller.snapshot().tabs).toEqual([expect.objectContaining({ sessionId: sid, readable: false, fact: expect.objectContaining({ kind: "idle" }) })]);
+    expect(fetches).toBe(0);
     await killSession(sid); backend.epoch++; backend.text = "RESUMED NEW\r\n" + working;
     await createSession(sid, "synthetic", [], 80, 24, () => {}, undefined, undefined, false, { backgroundOnly: true });
     vi.setSystemTime(Date.now() + 2_001); await api(); expect(screen()).toContain("RESUMED NEW");
+    expect(ptyReadGeneration(sid).epoch).toBe(backend.epoch);
+    expect(controller.snapshot().tabs[0]).toMatchObject({ readable: true, fact: { kind: "idle" } });
+    vi.setSystemTime(Date.now() + 2_001); await api();
+    expect(fetches).toBe(1);
+  });
+  it("skips the first read when the recreated PTY has already reported idle", async () => {
+    await killSession(sid); backend.epoch++;
+    await createSession(sid, "synthetic", [], 80, 24, () => {}, undefined, undefined, false, { backgroundOnly: true });
+    attention("idle"); await api();
+    expect(ptyReadGeneration(sid).epoch).toBe(backend.epoch);
+    expect(controller.snapshot().tabs[0]).toMatchObject({ readable: false, fact: { kind: "idle" } });
+    expect(fetches).toBe(0);
   });
   it("keeps a newer parser geometry when an older observer response arrives", async () => {
     const warm = readPaneTail(sid, 40); await step(); await warm;
@@ -398,26 +416,26 @@ describe("B2 regressions through real live-tail paths", () => {
     expect(entry().history).toEqual(before.history); expect(entry().evidence.observation.observedAt).toBe(observedAt);
   });
   it("R5 gives an unmarked screen neutral tooltip wording", async () => {
-    useSessionAttentionStore.setState({ attentionBySession: {} }); backend.text = "Unmarked answer\r\n"; await api();
+    useSessionAttentionStore.setState({ attentionBySession: {}, seatBySession: {} }); backend.text = "Unmarked answer\r\n"; await api();
     await renderList(); const row = host!.querySelector<HTMLButtonElement>(".live-tail-row")!;
     await act(async () => row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     expect(document.querySelector('[role="tooltip"]')!.textContent).not.toContain("作業中");
   });
   it("R5 keeps unknown quiet screens neutral and reconciles trusted idle", async () => {
-    useSessionAttentionStore.setState({ attentionBySession: {} }); backend.text = "Unmarked answer\r\n"; await api();
+    useSessionAttentionStore.setState({ attentionBySession: {}, seatBySession: {} }); backend.text = "Unmarked answer\r\n"; await api();
     vi.setSystemTime(startTime + 21_001); await api(); expect(controller.snapshot().tabs[0].fact.kind).toBe("alive");
     attention("idle"); vi.setSystemTime(Date.now() + 2_001); await api(); await renderList();
     expect(host!.textContent).toContain("ほか 入力待ち 1"); expect(host!.querySelector(".live-tail-row")).toBeNull();
-    await act(async () => attention("waiting"));
+    await act(async () => attention("needs_answer"));
     expect(host!.querySelector(".live-tail-idle")).toBeNull();
     const row = host!.querySelector<HTMLButtonElement>(".live-tail-row")!;
     await act(async () => row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     expect(document.querySelector('[role="tooltip"] .live-tail-popup-rows--previous')).not.toBeNull();
-    expect(document.querySelector('[role="tooltip"] .live-tail-fact')?.textContent).toBe("回答待ち");
+    expect(document.querySelector('[role="tooltip"] .live-tail-fact')?.textContent).toBe("要回答");
     vi.setSystemTime(Date.now() + 2_001); await api(); await renderList();
     await act(async () => row.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     await act(async () => row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
-    expect(document.querySelector('[role="tooltip"]')!.textContent).toContain("回答待ち");
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toContain("要回答");
   });
   it("R6 invalidates a read across demand release and immediate reacquisition", async () => {
     const held = nextFetch = deferred<ArrayBuffer>(); const release = controller.acquireConsumer("sidebar"); await step(1_500);

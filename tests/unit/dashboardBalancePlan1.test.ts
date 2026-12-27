@@ -31,6 +31,7 @@ const one = (selector: string) => {
   return found[0]!.body;
 };
 const V = ".cmux-dashboard-view ";
+const fullCard = ".cmux-your-turn-overlay .cmux-dashboard-qcard:not(.is-compact)";
 
 // Resolve the shipped spacing expressions against the same rounded density ladder as AppShell.
 const globalCss = readFileSync(join(__dirname, "../../src/global.css"), "utf8");
@@ -74,18 +75,18 @@ describe("N9 plan 1 shipped CSS", () => {
 
   it("scales every 24/28/40px control with density while preserving standard dimensions (DB-R-010)", () => {
     const controls = [
-      [".cmux-dashboard-chat-header", ["min-height"], 40],
-      [".cmux-dashboard-chat-actions .cmux-dashboard-chat-header-btn", ["min-height", "height", "min-width", "width"], 24],
-      [".cmux-dashboard-next-actions.is-balanced", ["min-height"], 24],
-      ['.cmux-dashboard-next-actions.is-balanced[data-next-action-status="ready"]', ["min-height"], 28],
-      [".cmux-dashboard-next-actions.is-balanced button", ["min-height", "height"], 24],
-      [".cmux-dashboard-next-actions.is-balanced .cmux-dashboard-next-actions-list", ["min-height"], 28],
-      [".cmux-dashboard-next-actions-more-panel button", ["min-height", "height"], 24],
-      [".cmux-dashboard-next-actions-more-panel .cmux-dashboard-next-actions-retry", ["min-height", "height"], 24],
-      [".cmux-dashboard-qcard:not(.is-compact) .cmux-dashboard-qcard-option", ["min-height"], 28],
+      [V + ".cmux-dashboard-chat-header", ["min-height"], 40],
+      [V + ".cmux-dashboard-chat-actions .cmux-dashboard-chat-header-btn", ["min-height", "height", "min-width", "width"], 24],
+      [V + ".cmux-dashboard-next-actions.is-balanced", ["min-height"], 24],
+      [V + '.cmux-dashboard-next-actions.is-balanced[data-next-action-status="ready"]', ["min-height"], 28],
+      [V + ".cmux-dashboard-next-actions.is-balanced button", ["min-height", "height"], 24],
+      [V + ".cmux-dashboard-next-actions.is-balanced .cmux-dashboard-next-actions-list", ["min-height"], 28],
+      [V + ".cmux-dashboard-next-actions-more-panel button", ["min-height", "height"], 24],
+      [V + ".cmux-dashboard-next-actions-more-panel .cmux-dashboard-next-actions-retry", ["min-height", "height"], 24],
+      [`${fullCard} .cmux-dashboard-qcard-option`, ["min-height"], 28],
     ] as const;
     for (const [selector, properties, standard] of controls) {
-      const body = one(V + selector);
+      const body = one(selector);
       for (const property of properties) {
         expect(metric(body, property), `${selector}: ${property}`).toBe(standard);
         expect(metric(body, property, "relaxed"), `${selector}: ${property}`).toBeGreaterThan(standard);
@@ -129,12 +130,13 @@ describe("N9 plan 1 shipped CSS", () => {
   });
 
   it("keeps the composer's own scroll container (and its scrollbar gutter) as before", () => {
-    const surface = rules(dashboard("DashboardChatSurface.css"));
-    const composer = surface.filter(rule => rule.selector.endsWith("> .cmux-dashboard-composer") && rule.selector.includes('data-visible-columns="1"'));
-    expect(composer).toHaveLength(1);
-    expect(composer[0]!.body).toMatch(/overflow-y:\s*auto/);
-    expect(composer[0]!.body).toMatch(/scrollbar-gutter:\s*stable both-edges/);
-    expect(composer[0]!.body).not.toMatch(/overflow:\s*visible/);
+    const composer = rules(dashboard("Conversation.css"))
+      .filter(rule => rule.selector === ".cmux-conversation > div.cmux-dashboard-composer")
+      .map(rule => rule.body).join("\n");
+    expect(composer.match(/\boverflow:\s*hidden auto;/g)).toHaveLength(1);
+    expect(composer).toMatch(/overscroll-behavior:\s*contain;/);
+    expect(composer).toMatch(/scrollbar-gutter:\s*stable both-edges;/);
+    expect(composer).not.toMatch(/overflow(?:-y)?:[^;]*visible/);
   });
 
   it("loads the CSS in the order View, ChatSurface, A so the plan 1 block wins", () => {
@@ -154,8 +156,8 @@ describe("N9 plan 1 shipped CSS", () => {
   it("tightens only the full question card, never the compact one", () => {
     const selectors = plan.map(rule => rule.selector).filter(selector => selector.includes("qcard"));
     expect(selectors.length).toBeGreaterThanOrEqual(4);
-    for (const selector of selectors) expect(selector).toContain(":not(.is-compact)");
-    expect(metric(one(`${V}.cmux-dashboard-qcard:not(.is-compact) .cmux-dashboard-qcard-option`), "min-height")).toBe(28);
+    for (const selector of selectors) expect(selector.startsWith(fullCard)).toBe(true);
+    expect(metric(one(`${fullCard} .cmux-dashboard-qcard-option`), "min-height")).toBe(28);
   });
 
   it("uses only existing tokens: no colour literals, and every font size is a token", () => {

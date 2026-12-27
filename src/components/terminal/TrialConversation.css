@@ -236,6 +236,7 @@
   font-size: var(--cmux-chat-meta-size);
 }
 [data-trial-conversation] .trial-fold__failed { color: var(--cmux-red); white-space: nowrap; }
+[data-trial-conversation] .trial-turn > .trial-fold__failed { font-size: var(--cmux-chat-meta-size); }
 [data-trial-conversation] .trial-fold__declined { color: var(--cmux-text-secondary); white-space: nowrap; }
 [data-trial-conversation] .trial-fold__rows > * { padding-inline-start: .75rem; }
 /* C3f1 step 6: T3's chat column, user turn and Markdown values (index.css:94-151, 1114-1229,
@@ -281,10 +282,11 @@
    they follow the reader's scale and density through --cmux-font-size-md (13px x scale at standard, set once at
    the themed root and not overridden by the dashboard or the terminal), so both entrances read alike: the body
    is that x 14 / 13 (14px at standard), h1 is 1.4286em of it (T3's 1.25rem / .875rem) and the table is as big
-   as the body. Neither entrance's own size (the terminal's font, the dashboard's reading size) reaches the text. */
+   as the body. Neither entrance's own size (the terminal's font, the dashboard's reading size) reaches the text.
+   A conversation size chosen in the settings (--cmux-chat-text-size) replaces all of the above. */
 [data-trial-conversation] .cmux-dashboard-markdown[data-trial-markdown] {
   gap: .65rem;
-  font-size: calc(var(--cmux-font-size-md) * 14 / 13);
+  font-size: var(--cmux-chat-text-size, calc(var(--cmux-font-size-md) * 14 / 13));
   line-height: 1.625;
   overflow-wrap: anywhere;
   word-break: break-word;

@@ -39,8 +39,8 @@ function keepOneEnabled(disabled: string[], pets: readonly { id: string }[]): st
   return unique;
 }
 
-function knownCandidates(state: PetSettingsState, bag = state.petRandomBag): { id: string }[] {
-  return state.petCatalogLoaded ? state.pets : [...state.pets, ...(bag?.candidates ?? []).map((id) => ({ id }))];
+function knownCandidates(state: PetSettingsState): { id: string }[] {
+  return state.petCatalogLoaded ? state.pets : [...state.pets, ...(state.petRandomBag?.candidates ?? []).map((id) => ({ id }))];
 }
 
 export const usePetSettingsStore = create<PetSettingsState>((set, get) => ({
@@ -53,13 +53,14 @@ export const usePetSettingsStore = create<PetSettingsState>((set, get) => ({
   petCatalogRequest: 0,
   petRandomBag: undefined,
   hydratePetSettings: (settings) => set((state) => {
-    const bag = readPetAssignmentBag(settings.petRandomBag);
+    const disabled = settings.petDisabled ?? [];
     return {
       petDisplayMode: settings.petDisplayMode ?? "none",
       petNewWorkspaceMode: settings.petNewWorkspaceMode ?? "random",
-      petDisabled: keepOneEnabled(settings.petDisabled ?? [], knownCandidates(state, bag)),
+      // Only a complete catalog can tell whether every candidate was excluded.
+      petDisabled: state.petCatalogLoaded ? keepOneEnabled(disabled, state.pets) : uniqueIds(disabled),
       petFixedId: settings.petFixedId,
-      petRandomBag: bag,
+      petRandomBag: readPetAssignmentBag(settings.petRandomBag),
     };
   }),
   setPetDisplayMode: (petDisplayMode) => set({ petDisplayMode }),

@@ -17,6 +17,7 @@ from dispatch_send import load_bridge, load_agent_cli, build_expectations
 from guard_classify import (classify, current_input_line, input_body, pending_matches,
                            screen_fingerprint, scan_ask_question)
 
+SEND_TIMEOUT_SECONDS = 10.0
 DEFAULT_ROOT = Path.home() / ".claude" / "dispatch" / "guard"
 #: Escalations the ops entry gate refused. Written so a rejected card is
 #: visible instead of silently gone; read by ~/.claude/scripts/ask-inject.py.
@@ -121,10 +122,12 @@ def json_rows(path):
         return
 
 def register_pending(session_id, text, *, slug=None, input_revision_after=None,
-                     session_epoch=None, origin="dispatch_send", root=None, **extra):
+                     session_epoch=None, origin="dispatch_send", root=None, expected_conversation=None, **extra):
     row = dict(id=uuid.uuid4().hex, session_id=session_id, slug=slug, text=text,
                ts=stamp(), created_at=time.time(), input_revision_after=input_revision_after,
                session_epoch=session_epoch, origin=origin, **extra)
+    if expected_conversation is not None:
+        row["expected_conversation"] = expected_conversation
     append_json((root or root_path()) / "pending_sends.jsonl", row)
     return row
 
@@ -148,16 +151,20 @@ def resolve_pending(root, pending, reason):
 
 def observe_delivery(bridge, session, baseline, *, transcript_mtime=None,
                      before_mtime=None, timeout=20, sleep=time.sleep, clock=time.monotonic):
-    start = clock()
+    deadline = clock() + timeout
+    interval = 0.2
+    # The session was already resolved before writing. Poll only that PTY.
+    status = getattr(bridge, "_status_entry", bridge.status)
+    read = getattr(bridge, "_read_screen", bridge.read)
     initial = load_bridge().state_transition_signature(baseline)
     epoch = baseline.get("view", {}).get("session_epoch")
     last = {"delivered_confirmed": False, "reason": "No empty composer and transition observed"}
     while True:
         try:
-            state = bridge.status(session)
+            state = status(session)
             if state["view"].get("session_epoch") != epoch:
                 return {"delivered_confirmed": False, "reason": "Session epoch changed"}
-            lines = bridge.read(session, lines=40)["lines"]
+            lines = read(session, lines=40)["lines"]
             empty = input_body(current_input_line(lines)) == ""
             transition = load_bridge().state_transition_signature(state) != initial
             mtime = transcript_mtime() if transcript_mtime else None
@@ -170,14 +177,20 @@ def observe_delivery(bridge, session, baseline, *, transcript_mtime=None,
                 return last
         except (RuntimeError, OSError, KeyError):
             pass
-        if clock() - start >= timeout:
+        remaining = deadline - clock()
+        if remaining <= 0:
             return last
-        sleep(min(0.5, max(0, timeout - (clock() - start))))
+        sleep(min(interval, remaining))
+        if clock() >= deadline:
+            return last
+        interval = min(1.0, interval * 2)
 
 def hidden_kwargs():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
-def toast(cls):
+def toast(cls, timeout=5):
+    if timeout <= 0:
+        return False
     # Text is XML escaped by using a fixed safe class identifier only.
     safe = "".join(c for c in cls if c.isalnum() or c in "_-")
     code = r"""
@@ -190,7 +203,7 @@ $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>Dispatch gua
     try:
         return subprocess.run(["powershell", "-NoProfile", "-EncodedCommand",
             base64.b64encode(code.encode("utf-16-le")).decode("ascii")],
-            capture_output=True, timeout=5, **hidden_kwargs()).returncode == 0
+            capture_output=True, timeout=timeout, **hidden_kwargs()).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -210,6 +223,21 @@ class Actions:
         self.expected_observation = None
         self.lease_check = lambda: True
         self.alert_queue = []
+        self.cycle_deadline = None
+        self.send_deadline = None
+
+    @property
+    def deadline(self):
+        if self.send_deadline is None:
+            return self.cycle_deadline
+        if self.cycle_deadline is None:
+            return self.send_deadline
+        return min(self.cycle_deadline, self.send_deadline)
+
+    def remaining(self, limit):
+        if self.deadline is None:
+            return limit
+        return min(limit, max(0.0, self.deadline - time.monotonic()))
 
     def begin_cycle(self):
         self.alert_queue = []
@@ -248,7 +276,16 @@ class Actions:
                 raise RuntimeError("Screen, epoch or input changed before action")
         return state, lines
 
-    def guarded_write(self, session, *, key=None, text="", expected_state=None):
+    def bound_write(self, args):
+        # A socket timeout alone cannot cancel a paste already waiting in the app.
+        wall = time.time()
+        remaining = self.remaining(SEND_TIMEOUT_SECONDS)
+        if not remaining:
+            raise TimeoutError("Guard send expired before write")
+        if self.send_deadline is not None:
+            args["guardDeadlineMs"] = int((wall + remaining) * 1000)
+
+    def guarded_write(self, session, *, key=None, text="", expected_state=None, expected_conversation=None):
         if not self.allowed():
             raise RuntimeError("Input disabled outside acceptance canaries")
         state = self.bridge.status(session)
@@ -266,10 +303,13 @@ class Actions:
                 "expectedAttentionId": exp["expect_attention_id"],
                 "expectedSessionRevision": exp["expect_revision"],
                 "expectedInputRevision": exp["expect_input_revision"]}
+        if expected_conversation is not None:
+            args["expectedAgentSessionId"] = expected_conversation
         if key:
             args["key"] = key
         self.audit("guard:input-request", kind="key" if key else "text",
-                   key=key, text=text, expectations=exp)
+                   key=key, text_length=len(text), expectations=exp)
+        self.bound_write(args)
         result = self.bridge.request("pane.send_text", args)
         self.audit("guard:input-result", result=result)
         return result
@@ -295,15 +335,26 @@ class Actions:
                 assert all(k in args for k in ("expectedSessionEpoch", "expectedAttentionId",
                            "expectedSessionRevision", "expectedInputRevision"))
                 self.audit("guard:input-request", kind="key" if args.get("key") else "text",
-                           key=args.get("key"), text=args.get("text"), expectations=args)
+                           key=args.get("key"), text_length=len(args.get("text") or ""),
+                           expectations={k: v for k, v in args.items() if k.startswith("expected")})
+                self.bound_write(args)
                 attempt = {"payload": dict(args)}
                 writes.append(attempt)
                 result = original(cmd, args)
                 attempt["response"] = result
                 self.audit("guard:input-result", result=result)
                 return result
-            return original(cmd, args)
-        bridge = load_bridge().Bridge(request)
+            # The guard transport reads the deadline from Actions for each request.
+            read_deadline = bridge.request_deadline
+            if read_deadline is None:
+                return original(cmd, args)
+            previous = self.send_deadline
+            try:
+                self.send_deadline = read_deadline
+                return original(cmd, args)
+            finally:
+                self.send_deadline = previous
+        bridge = load_bridge().Bridge(request, sleep=time.sleep, clock=time.monotonic)
         bridge.guard_writes = writes
         return bridge
 
@@ -388,23 +439,25 @@ class Actions:
                 return {"observed": True, "result": "advanced"}
             raise
 
-    def send_text(self, session, text):
+    def send_text(self, session, text, *, expected_conversation=None):
+        deadline = time.monotonic() + self.remaining(SEND_TIMEOUT_SECONDS)
         state, lines = self.validate_screen(session)
         if input_body(current_input_line(lines)) != "":
             raise RuntimeError("No empty, identifiable input area")
         bridge = self.audited_bridge()
         result = bridge.send(text, session_id=session, expected_state=state,
-            expected_attention=state["view"]["attention"]["kind"])
-        owned = [w for w in bridge.guard_writes if w["payload"].get("text") and
-                 w.get("response", {}).get("sent") is not False and
-                 w.get("response", {}).get("ok") is not False]
-        if owned and result.get("result") != "observed_delivered":
+            expected_conversation=expected_conversation,
+            expected_attention=state["view"]["attention"]["kind"], deadline=deadline)
+        if (result.get("text_written") is True and result.get("result") not in {"observed_delivered", "queued", "stale_target"}
+                and bridge.guard_writes and load_bridge().accepted_write(bridge.guard_writes[0].get("response"))):
             last = bridge.guard_writes[-1]
-            revision = last["payload"]["expectedInputRevision"] + (
-                0 if last.get("response", {}).get("sent") is False else 1)
+            response = last.get("response")
+            refused = isinstance(response, dict) and response.get("sent") is False
+            revision = last["payload"]["expectedInputRevision"] + (0 if refused else 1)
             register_pending(session, text, slug=self.dispatch.slug if self.dispatch else None,
                 origin="guard", root=self.root, input_revision_after=revision,
-                session_epoch=state["view"]["session_epoch"], baseline=state)
+                session_epoch=state["view"]["session_epoch"], baseline=state,
+                expected_conversation=expected_conversation)
             result["guard_pending"] = True
         return result
 
@@ -484,15 +537,18 @@ class Actions:
             path = self.root / ("card-" + uuid.uuid4().hex + ".json")
             atomic_json(path, card)
             try:
+                timeout = self.remaining(10)
+                if not timeout:
+                    raise TimeoutError("No time left to enqueue alert")
                 proc = subprocess.run([sys.executable, "-X", "utf8", str(OPS), "enqueue",
                     "--kind", "ask", "--source", "guard:" + cls, "--session-id", first["session_id"],
                      "--dispatch-slug", first["slug"] if first["dispatch"] else "-", "--card-file", str(path)],
-                    capture_output=True, text=True, encoding="utf-8", timeout=10, **hidden_kwargs())
+                    capture_output=True, text=True, encoding="utf-8", timeout=timeout, **hidden_kwargs())
                 result = {"enqueue_exit": proc.returncode, "output": (proc.stdout + proc.stderr)[-1000:],
-                          "toast": toast(cls)}
+                          "toast": toast(cls, self.remaining(5))}
             except (OSError, subprocess.TimeoutExpired):
                 result = {"enqueue_exit": None, "error": "Local alert invocation unavailable",
-                          "toast": toast(cls)}
+                          "toast": toast(cls, self.remaining(5))}
         if result.get("enqueue_exit") == 0:
             if path is not None:
                 path.unlink(missing_ok=True)
@@ -542,6 +598,8 @@ class Actions:
         if action in input_actions and not self.allowed():
             return {"action": action, "suppressed": "acceptance_canaries_only"}
         self.audit("guard:action", verdict=asdict(verdict))
+        if action in input_actions and action != "answer_ask":
+            self.send_deadline = time.monotonic() + SEND_TIMEOUT_SECONDS
         try:
             if action == "press_key":
                 result = self.press_key(session, verdict.params["key"])
@@ -557,17 +615,27 @@ class Actions:
                     self.audit("guard:ask-unverified", reason=type(exc).__name__)
                     result = self.escalate(session, "ask_dialog", "Ask needs human verification")
             elif action == "deny_permission":
-                result = self.answer_digit(session, verdict.params["digit"])
+                denial = self.answer_digit(session, verdict.params["digit"])
                 self.expected_observation = None
                 # Only send the instruction after observing the denial's empty input area.
-                for _ in range(10):
-                    lines = self.bridge.read(session, lines=40)["lines"]
-                    if input_body(current_input_line(lines)) == "" and "Do you want to proceed?" not in "\n".join(lines[-8:]):
-                        result = {"denial": result, "instruction": self.send_text(session, DENY_TEXT)}
+                read = getattr(self.bridge, "_read_screen", self.bridge.read)
+                interval = 0.2
+                result = {"denial": denial, "instruction": "Input not observed; no text sent",
+                          "instruction_pending": True}
+                while self.remaining(interval):
+                    try:
+                        lines = read(session, lines=40)["lines"]
+                    except (RuntimeError, OSError):
+                        if self.remaining(interval):
+                            raise
                         break
-                    time.sleep(0.2)
-                else:
-                    result = {"denial": result, "instruction": "Input not observed; no text sent", "instruction_pending": True}
+                    if not self.remaining(interval):
+                        break
+                    if input_body(current_input_line(lines)) == "" and "Do you want to proceed?" not in "\n".join(lines[-8:]):
+                        result = {"denial": denial, "instruction": self.send_text(session, DENY_TEXT)}
+                        break
+                    time.sleep(self.remaining(interval))
+                    interval = min(1.0, interval * 2)
             elif action == "deliver_pending":
                 state, lines = self.validate_screen(session)
                 pending = obs.pending_send
@@ -579,10 +647,40 @@ class Actions:
                 if not pending_matches(input_body(current_input_line(lines)), pending,
                                        state.get("input_revision"), state["view"].get("session_epoch")):
                     raise RuntimeError("Machine draft provenance changed")
+
+                def stop_if_refused(reason):
+                    if reason in ("target_changed", "still_pasting"):
+                        if reason == "target_changed" and pending.get("expected_conversation") is not None:
+                            resolve_pending(self.root, pending, reason)
+                        raise RuntimeError(reason)
+
+                def write_pending(before, **payload):
+                    response = self.guarded_write(session, expected_state=before,
+                                                  expected_conversation=pending.get("expected_conversation"), **payload)
+                    if isinstance(response, dict):
+                        stop_if_refused(response.get("reason"))
+                    module = load_bridge()
+                    if "key" in payload:
+                        written = isinstance(response, dict) and (
+                            response.get("enterWritten") is True or
+                            ("enterWritten" not in response and module.accepted_write(response)
+                             and (response.get("sent") is True or module.confirmed_key_write(response))))
+                    else:
+                        receipt = {"sent": True, **response} if module.confirmed_key_write(response) else response
+                        written = module.text_write_status(receipt) is True
+                    if written:
+                        # Save only our own revision before another read can time out or see a human edit.
+                        append_json(self.root / "pending_sends.jsonl", dict(pending,
+                            input_revision_after=before["input_revision"] + 1,
+                            session_epoch=before["view"]["session_epoch"]))
+                    if "text" in payload and (not written or not module.accepted_write(response)):
+                        raise RuntimeError("Draft write was not acknowledged")
+                    return response
+
                 if verdict.params["corrupted"]:
-                    result = self.guarded_write(session, text="\x15", expected_state=state)
+                    write_pending(state, text="\x15")
                     self.expected_observation = None
-                    time.sleep(0.2)
+                    time.sleep(self.remaining(0.2))
                     after_clear = self.bridge.status(session)
                     if (after_clear.get("input_revision") != state["input_revision"] + 1 or
                             after_clear["view"].get("session_epoch") != state["view"].get("session_epoch")):
@@ -591,9 +689,8 @@ class Actions:
                     if input_body(current_input_line(cleared)) != "":
                         raise RuntimeError("Ctrl-U did not clear the known machine draft")
                     if obs.agent_kind == "claude":
-                        result = self.guarded_write(session,
-                            text="\x1b[200~" + pending["text"] + "\x1b[201~", expected_state=after_clear)
-                        time.sleep(0.2)
+                        write_pending(after_clear, text="\x1b[200~" + pending["text"] + "\x1b[201~")
+                        time.sleep(self.remaining(0.2))
                         pasted = self.bridge.status(session)
                         pasted_lines = self.bridge.read(session, lines=40)["lines"]
                         if (pasted.get("input_revision") != after_clear["input_revision"] + 1 or
@@ -602,19 +699,20 @@ class Actions:
                                                     dict(pending, input_revision_after=None))):
                             raise RuntimeError("Re-paste did not stabilize as the owned draft")
                         state = pasted
-                        result = self.guarded_write(session, key="enter", expected_state=state)
+                        result = write_pending(state, key="enter")
                     else:
-                        result = self.send_text(session, pending["text"])
+                        result = self.send_text(session, pending["text"],
+                                                expected_conversation=pending.get("expected_conversation"))
+                        stop_if_refused(result.get("write_reason"))
                 else:
-                    result = self.guarded_write(session, key="enter", expected_state=state)
-                observed = observe_delivery(self.bridge, session, state,
-                    transcript_mtime=transcript_mtime, before_mtime=before_mtime)
-                if observed["delivered_confirmed"]:
-                    resolve_pending(self.root, pending, "delivered_confirmed")
-                else:
-                    updated = dict(pending, **{k: observed[k] for k in
-                        ("input_revision_after", "session_epoch") if k in observed})
-                    append_json(self.root / "pending_sends.jsonl", updated)
+                    result = write_pending(state, key="enter")
+                queued = isinstance(result, dict) and result.get("queued") is True
+                remaining = self.remaining(SEND_TIMEOUT_SECONDS)
+                observed = observe_delivery(self.bridge, session, state, timeout=remaining,
+                    transcript_mtime=transcript_mtime, before_mtime=before_mtime,
+                    sleep=time.sleep, clock=time.monotonic) if remaining and not queued else {"delivered_confirmed": False}
+                if queued or observed["delivered_confirmed"]:
+                    resolve_pending(self.root, pending, "queued" if queued else "delivered_confirmed")
                 result = {"write": result, **observed}
             elif action == "permission_instruction":
                 result = self.send_text(session, DENY_TEXT)
@@ -635,5 +733,7 @@ class Actions:
                       "detail": str(exc)[:200]}
         except (RuntimeError, OSError, ValueError, KeyError, StopIteration) as exc:
             result = {"observed": False, "error": type(exc).__name__ + ": " + str(exc)[:200]}
+        finally:
+            self.send_deadline = None
         self.audit("guard:action-result", action=action, result=result)
         return result

@@ -1,52 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Workspace } from "../../src/types";
+import { describe, expect, it, vi } from "vitest";
+import { mocks, read, snapshot, withBlockedScreenPoll, workspace } from "../helpers/paneScreenCommand";
 import type { WindowFragment, ScrollbackSnapshot } from "../../src/lib/ipc";
 import { handleSocketCommand } from "../../src/components/layout/socketCommands";
-import { __resetHeadlessBufferCacheForTests, __headlessBufferStateForTests } from "../../src/components/terminal/headlessBuffer";
-import { terminalSizeCache, liveTerms, termCache } from "../../src/components/terminal/terminalCache";
+import { __headlessBufferStateForTests } from "../../src/components/terminal/headlessBuffer";
 import { terminalScreenTheme } from "../../src/components/terminal/terminalScreenSnapshot";
 import { webPaneCommandContext } from "../../src/components/workspace/webPaneCommandQueue";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useThemeStore } from "../../src/stores/themeStore";
-import { useSettingsStore } from "../../src/stores/settingsStore";
-
-const mocks = vi.hoisted(() => ({
-  parsed: vi.fn(), screen: vi.fn(), lines: vi.fn(), scrollback: vi.fn(), fragments: vi.fn(),
-  create: vi.fn(), write: vi.fn(), kill: vi.fn(),
-}));
-vi.mock("../../src/lib/ipc", async original => ({
-  ...await original<typeof import("../../src/lib/ipc")>(),
-  getSessionScrollback: mocks.scrollback, getWindowFragments: mocks.fragments,
-  createSession: mocks.create, writeToSession: mocks.write, killSession: mocks.kill,
-  getPtyMetadataSnapshot: async () => ({}), getSessionOutputSnapshot: async () => ({}),
-}));
-vi.mock("../../src/components/terminal/XTermWrapper", () => ({
-  isTerminalParsingCurrentOutput: mocks.parsed, getTerminalBufferScreen: mocks.screen,
-  getTerminalBufferLines: mocks.lines,
-}));
-const encoder = new TextEncoder();
-function snapshot(text = "  screen\r\n\r\nlast"): ScrollbackSnapshot {
-  const data = encoder.encode(text);
-  return { data, startOffset: 0, endOffset: data.length, sessionEpoch: 1, sizeRevision: 1, cols: 20, rows: 5 };
-}
-function workspace(id = "workspace"): Workspace {
-  return { id, name: "Sample workspace", createdAt: 1, status: "running", gridTemplateId: "1x1",
-    panes: [{ id: `pane-${id}`, sessionId: `pty-${id}`, agentId: "shell", activeTabId: `tab-${id}`,
-      tabs: [{ id: `tab-${id}`, sessionId: `pty-${id}`, agentId: "shell", type: "terminal" }] }],
-    splitColumns: [[`pane-${id}`]],
-  };
-}
-beforeEach(() => {
-  vi.resetAllMocks(); __resetHeadlessBufferCacheForTests(); terminalSizeCache.clear(); liveTerms.clear(); termCache.clear();
-  useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "workspace" });
-  useUiStore.setState({ activePaneId: "pty-workspace", zoomedPaneId: null, focusRevision: 1 });
-  useThemeStore.getState().hydrateSettings({ themeId: "mayonaka", themeTweaks: undefined });
-  useSettingsStore.setState({ colorAdaptCommands: [] });
-  mocks.fragments.mockResolvedValue([]); mocks.scrollback.mockResolvedValue(snapshot()); mocks.parsed.mockReturnValue(false);
-});
-afterEach(() => { __resetHeadlessBufferCacheForTests(); vi.restoreAllMocks(); });
-const read = (scrollback?: unknown) => handleSocketCommand("pane.screen", { sessionId: "pty-workspace", scrollback });
 
 describe("pane.screen socket command", () => {
   it("uses a current live parser and leaves foreground, focus and input untouched", async () => {
@@ -115,19 +76,12 @@ describe("pane.screen socket command", () => {
   });
 
   it("does not queue an interactive read behind a screen poll's slow IPC or rewind its newer parser", async () => {
-    await read();
-    const old = snapshot(); let release!: (value: ScrollbackSnapshot) => void;
-    mocks.scrollback.mockImplementationOnce(() => new Promise<ScrollbackSnapshot>(resolve => { release = resolve; }));
-    const screenPoll = read(); await vi.waitFor(() => expect(release).toBeTypeOf("function"));
-    expect(__headlessBufferStateForTests().queued).toEqual([]);
-    mocks.scrollback.mockResolvedValue(snapshot("  screen\r\n\r\nlast\r\nNEW"));
-    const before = performance.now();
-    expect(await handleSocketCommand("pane.read", { sessionId: "pty-workspace" }))
-      .toEqual({ sessionId: "pty-workspace", lines: ["screen", "last", "NEW"] });
-    expect(performance.now() - before).toBeLessThan(250);
-    await read();
-    release(old);
-    expect((await screenPoll as { lines: unknown }).lines).toEqual((await read() as { lines: unknown }).lines);
+    const screen = await withBlockedScreenPoll(async readLines => {
+      expect(__headlessBufferStateForTests().queued).toEqual([]);
+      expect(await readLines()).toEqual({ sessionId: "pty-workspace", lines: ["screen", "last", "NEW"] });
+      await read();
+    });
+    expect((screen as { lines: unknown }).lines).toEqual((await read() as { lines: unknown }).lines);
     expect(await handleSocketCommand("pane.read", { sessionId: "pty-workspace" }))
       .toEqual({ sessionId: "pty-workspace", lines: ["screen", "last", "NEW"] });
   });

@@ -38,7 +38,7 @@ fn environment_excludes_billing_keys_and_mycmux_even_with_mixed_case() {
 
 #[test]
 fn claude_uses_the_warm_non_persistent_tool_free_subscription_route() {
-    let args = Provider::Claude.args();
+    let args = Provider::Claude.args(&Provider::Claude.initial_set());
     for arg in [
         "--no-session-persistence",
         "--strict-mcp-config",
@@ -63,7 +63,7 @@ fn claude_uses_the_warm_non_persistent_tool_free_subscription_route() {
 
 #[test]
 fn codex_is_ephemeral_and_does_not_change_existing_ai_args() {
-    let args = Provider::Codex.args();
+    let args = Provider::Codex.args(&Provider::Codex.initial_set());
     assert!(args.iter().any(|value| value == "--ephemeral"));
     assert!(args
         .windows(2)
@@ -229,7 +229,7 @@ fn fake(
     let stats = Arc::new(Stats::default());
     let factory_stats = stats.clone();
     let service = PresendService::new(
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             let child_index = factory_stats.spawned.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeSession {
                 child_index,
@@ -564,7 +564,12 @@ fn real_command_builder_applies_env_cwd_and_arguments_without_spawn() {
             .into_iter()
             .chain(["KEEP"])
             .map(|key| (key.to_string(), "synthetic".to_string()));
-        let cmd = command(provider, values).unwrap();
+        let set = super::super::AiConfig {
+            model: "chosen-model".into(),
+            effort: "medium".into(),
+            ..provider.initial_set()
+        };
+        let cmd = command(provider, &set, values).unwrap();
         let keys: Vec<_> = cmd
             .as_std()
             .get_envs()
@@ -586,10 +591,11 @@ fn real_command_builder_applies_env_cwd_and_arguments_without_spawn() {
             .map(|v| v.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ");
+        assert!(args.contains("--model chosen-model"));
         assert!(args.contains(if provider == Provider::Claude {
-            super::super::PRESEND_CLAUDE_MODEL
+            "--effort medium"
         } else {
-            super::super::PRESEND_CODEX_MODEL
+            "model_reasoning_effort=medium"
         }));
         assert!(args.contains(if provider == Provider::Claude {
             "--no-session-persistence"
@@ -2116,7 +2122,7 @@ async fn cancellation_inside_spawn_writes_nothing_keeps_child_and_starts_next_im
     let factory_slot = slot.clone();
     let factory_stats = stats.clone();
     let service = PresendService::new(
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             factory_stats.spawned.fetch_add(1, Ordering::SeqCst);
             let inner = factory_slot
                 .lock()
@@ -2253,7 +2259,7 @@ fn gated_write_service(
     let factory_stats = stats.clone();
     let factory_wire = wire.clone();
     let service = PresendService::new(
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             let first = factory_stats.spawned.fetch_add(1, Ordering::SeqCst) == 0;
             let cancel_slot = factory_slot.clone();
             let cancel = move || {
@@ -2610,4 +2616,43 @@ async fn l5_fix3_shared_wire_example_reaches_the_product_command() {
         let line = tokio::time::timeout(Duration::from_secs(2), receiver).await.unwrap().unwrap();
         assert!(line.starts_with("presend_foreground_check result=no_agent elapsed_ms="), "foreground flag {flag:?}");
     }
+}
+
+#[tokio::test]
+async fn another_model_or_effort_starts_a_new_reader() {
+    let (service, stats) = fake(Ok(valid_output()), Duration::ZERO, None);
+    service.configure(true, Provider::Claude).await;
+    let read = |id: &str| {
+        service.read(
+            id.into(),
+            Provider::Claude,
+            tab_owner("toy-window", "toy-tab"),
+            || Some("toy".into()),
+            || true,
+            async { true },
+            None,
+        )
+    };
+    assert!(read("one").await.is_some());
+    let mut set = Provider::Claude.initial_set();
+    assert!(service.take_set(Provider::Claude, Some(set.clone())));
+    assert!(read("two").await.is_some());
+    // The same set keeps the warm reader.
+    assert_eq!(count(&stats.spawned), 1);
+    set.effort = "high".into();
+    assert!(service.take_set(Provider::Claude, Some(set.clone())));
+    assert!(read("three").await.is_some());
+    set.model = "sonnet".into();
+    assert!(service.take_set(Provider::Claude, Some(set.clone())));
+    assert!(read("four").await.is_some());
+    assert_eq!(count(&stats.spawned), 3);
+    // A set for another service is not taken, and neither is "AI off".
+    assert!(!service.take_set(Provider::Codex, Some(set)));
+    assert!(!service.take_set(Provider::Claude, None));
+}
+
+#[test]
+fn masking_is_open_to_the_other_senders() {
+    let ordinary = "an ordinary line of a toy conversation";
+    assert_eq!(crate::ai::presend::scrub_for_reading(ordinary).as_deref(), Some(ordinary));
 }

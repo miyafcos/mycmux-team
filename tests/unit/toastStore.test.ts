@@ -59,6 +59,20 @@ describe("toastStore", () => {
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
+  it("keeps a persistent failure visible without displacing undo actions", () => {
+    const push = useToastStore.getState().pushToast;
+    const actions = ["First", "Second", "Third"].map(message =>
+      push(message, "info", { label: "Undo", run: vi.fn() }));
+    const failure = push("Saving", "error", undefined, undefined, Infinity);
+    push("Another notice", "info");
+    expect(useToastStore.getState().toasts.map(toast => toast.id)).toEqual([...actions, failure]);
+    vi.advanceTimersByTime(90_000);
+    expect(useToastStore.getState().toasts.map(toast => toast.id)).toEqual([failure]);
+    expect(vi.getTimerCount()).toBe(0);
+    useToastStore.getState().dismissToast(failure);
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
   it("keeps only the newest three toasts", () => {
     const first = useToastStore.getState().pushToast("first");
     const second = useToastStore.getState().pushToast("second");

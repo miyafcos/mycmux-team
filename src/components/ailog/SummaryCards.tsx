@@ -62,7 +62,7 @@ export function SummaryCards({ overview, preset, showCost = true }: { overview: 
       {cards.filter((card) => showCost || card.kind !== "cost").map((card) => (
         <div key={card.label} style={{ ...cardStyle, padding: "10px 12px 11px" }}>
           <div style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>{card.label}</div>
-          <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.01em", marginTop: 2 }}>{card.value}</div>
+          <div style={{ fontSize: "var(--cmux-text-18)", fontWeight: 700, letterSpacing: "-0.01em", marginTop: 2 }}>{card.value}</div>
           <div style={{ marginTop: 3, fontSize: "var(--cmux-font-size-xs)", minHeight: 14 }}>
             {card.comparable && card.delta !== null && showCompare ? (
               <span style={{ color: deltaColor(card.kind, card.delta) }}>

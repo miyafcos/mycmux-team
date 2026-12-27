@@ -3,6 +3,8 @@ import { windowLabel } from "./windowContext";
 import { resolveTabMark, tabMarkSource } from "./tabMark";
 import { listenForPeerSocketCommandEvent, requestPeerSocketCommand } from "./socketCommandWindows";
 import { webPaneCommandContext } from "../components/workspace/webPaneCommandQueue";
+import { seatForControl } from "./seat";
+import { useSessionAttentionStore } from "../stores/sessionAttentionStore";
 
 const START_TAB_EVENTS = { request: "mycmux://socket-start-tab", response: "mycmux://socket-start-tab-result" };
 
@@ -47,12 +49,15 @@ export function serializeOtherWindowPanes(entries: ReturnType<typeof otherWindow
       const mark = resolveTabMark(markTab, process?.live_agent_kind, ptyAlive);
       return {
       id: tab.tab_id ?? undefined, sessionId: tab.session_id!, type: tab.type ?? undefined,
-      label: tab.label ?? undefined, cwd: tab.cwd ?? undefined, agentId: tab.agent_id,
+      label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined, display_name: tab.display_name ?? null,
+      cwd: tab.cwd ?? undefined, agentId: tab.agent_id,
       agentKind: tab.agent_kind ?? undefined, agentSessionId: tab.agent_session_id ?? undefined,
       displayKind: mark?.kind ?? null,
       liveAgentKind: ptyAlive ? process?.live_agent_kind ?? null : null,
       markSource: tabMarkSource(markTab, ptyAlive),
       claudeSessionId: tab.claude_session_id ?? undefined, lifecycle: tab.lifecycle ?? undefined,
+      // The backend tells every window every seat, so these do not wait for the owner.
+      ...seatForControl(useSessionAttentionStore.getState().seatBySession[tab.session_id!]),
     }; }),
   })));
 }

@@ -6,7 +6,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CSSProperties } from "react";
-import { presentSessionState, SESSION_STATE_LABELS } from "../../src/lib/sessionStatePresentation";
 import type { SessionStatusSignals } from "../../src/lib/sessionStatusSignals";
 import type { SessionAttention } from "../../src/stores/sessionAttentionStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
@@ -21,6 +20,7 @@ import { getTheme } from "../../src/components/theme/themeDefinitions";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import { stateLabels } from "../../src/components/dashboard/stateLabels";
 import { buildDashboardCards, resolveDisplayState } from "../../src/components/dashboard/dashboardModel";
+import { sampleSeat } from "../helpers/sampleSeat";
 import type { Workspace } from "../../src/types";
 
 const now = 100_000;
@@ -49,47 +49,32 @@ describe("shared canonical state presentation", () => {
   it("uses canonical evidence on the actual dashboard model path, including an unavailable feed", () => {
     const input = { metadataBySession: {}, volatileMetadataBySession: {}, lastLogBySession: {}, lastLogAtBySession: {},
       attentionBySession: { session: attention("done", "done") }, seenAttentionByTab: new Map<string, string>(),
-      doneMarkByTab: new Map<string, number>(), stallsBySession: {}, now, hasTerminalBuffer: () => true };
-    const [ended] = buildDashboardCards([workspace], { ...input, statusSignalsBySession: { session: { ...signals, activity: "streaming" } } });
+      stallsBySession: {}, now, hasTerminalBuffer: () => true };
+    const [ended] = buildDashboardCards([workspace], { ...input, seatBySession: { session: sampleSeat("ended", { review: true }) },
+      statusSignalsBySession: { session: { ...signals, activity: "streaming" } } });
     expect(resolveDisplayState(ended)).toBe("done");
-    const [working] = buildDashboardCards([workspace], { ...input, attentionBySession: { session: attention() }, statusSignalsBySession: { session: signals } });
+    const [working] = buildDashboardCards([workspace], { ...input, seatBySession: { session: sampleSeat("working", { turn_active: true }) },
+      attentionBySession: { session: attention() }, statusSignalsBySession: { session: signals } });
     expect(resolveDisplayState({ ...working, noUpdateMinutes: 120 })).toBe("running");
     const [unknown] = buildDashboardCards([workspace], { ...input, statusSignalsBySession: {} });
     expect(resolveDisplayState(unknown)).toBe("unknown");
-  });
-  it("keeps fresh silent work working", () => {
-    expect(presentSessionState({ attention: attention(), signals, now })).toBe("running");
-  });
-  it.each(["streaming", "running_silent"] as const)("keeps canonical done and idle above %s output", (activity) => {
-    expect(presentSessionState({ attention: attention("done", "done"), signals: { ...signals, activity }, now })).toBe("done");
-    expect(presentSessionState({ attention: attention("none", "idle"), signals: { ...signals, activity }, now })).toBe("idle");
-  });
-  it.each(["stale", "unknown", "degraded"] as const)("does not certify %s evidence", (health) => {
-    expect(presentSessionState({ attention: attention(), signals: { ...signals, health }, now })).toBe("unknown");
-  });
-  it("ages out a formerly fresh observation without equating it to idle", () => {
-    expect(presentSessionState({ attention: attention(), signals, now: now + 31_000 })).toBe("unknown");
-  });
-  it.each(["input", "approval"] as const)("gives %s priority over process activity", (kind) => {
-    expect(presentSessionState({ attention: attention(kind, "waiting"), signals, now })).toBe("needsHuman");
   });
   it("keeps AI turn end, human completion, errors and unavailable states distinct", () => {
     expect(stateLabels("done").primary).toBe("返答終了");
     expect(stateLabels("acknowledged").primary).toBe("完了");
     expect(stateLabels("error").primary).toBe("エラー");
     expect(stateLabels("unknown").primary).toBe("状態確認不能");
-    expect(SESSION_STATE_LABELS.done).toBe(stateLabels("done").primary);
   });
 });
 
 describe("Your Turn mouse entry", () => {
   it("counts unresolved questions after they are seen and excludes ordinary turn end", () => {
-    const pending = attention("approval", "waiting");
-    const ended = { ...attention("done", "done"), sessionId: "finished" };
-    expect(yourTurnTargets([workspace], { session: pending, finished: ended }, {}, { session: signals, finished: signals }, {}, now).map((tab) => tab.id)).toEqual(["tab"]);
+    const pending = sampleSeat("needs_answer");
+    const seats = { session: pending, finished: sampleSeat("ended", { review: true }) };
+    expect(yourTurnTargets([workspace], seats).map((tab) => tab.id)).toEqual(["tab"]);
     const legacy = structuredClone(workspace); delete legacy.panes[0].tabs[0].type;
-    expect(yourTurnTargets([legacy], { session: pending }, {}, { session: signals }, {}, now)).toHaveLength(1);
-    expect(yourTurnTargets([workspace], { session: pending }, {}, { session: { ...signals, health: "stale" } }, {}, now)).toHaveLength(0);
+    expect(yourTurnTargets([legacy], { session: pending })).toHaveLength(1);
+    expect(yourTurnTargets([workspace], { session: sampleSeat("unknown") })).toHaveLength(0);
   });
   it("keeps only the dashboard toggle when a question is pending", async () => {
     useSessionAttentionStore.setState({ attentionBySession: { session: attention("input", "waiting") },
@@ -109,12 +94,13 @@ describe("Your Turn mouse entry", () => {
     expect(useDashboardViewStore.getState().open).toBe(false);
     await act(async () => root.unmount()); host.remove();
   });
-  it("does not count stale questions after a fresh canonical turn end or epoch change", () => {
-    const old = { ptySessionId: "session", ptyGeneration: 2, telemetryHealth: "live", operationalState: "needsHuman",
-      lastSuccessfulReadAt: now, pendingInputKind: "choice", promptEventId: "old", promptHash: "old" } as LiveSessionBrief;
-    expect(yourTurnTargets([workspace], { session: attention("done", "done") }, { session: old }, { session: signals }, {}, now)).toHaveLength(0);
-    expect(yourTurnTargets([workspace], { session: { ...attention("input", "waiting"), sessionEpoch: 1 } },
-      { session: { ...old, lastSuccessfulReadAt: 1 } }, { session: signals }, {}, now)).toHaveLength(0);
+  it("counts only what the backend still calls a question, the longest wait first", () => {
+    for (const seat of [sampleSeat("ended"), sampleSeat("needs_answer", { dormant: true }),
+      sampleSeat("needs_answer", { done_marked: true })]) {
+      expect(yourTurnTargets([workspace], { session: seat })).toHaveLength(0);
+    }
+    const seats = { session: sampleSeat("needs_answer", { since: now }), finished: sampleSeat("needs_answer", { since: now - 1_000 }) };
+    expect(yourTurnTargets([workspace], seats).map((tab) => tab.id)).toEqual(["finished", "tab"]);
   });
   it("opens an existing question view without changing a fully pinned saved layout", () => {
     const columns = ["saved-1", "saved-2", "saved-3", "saved-4", "saved-5"];
@@ -143,27 +129,5 @@ describe("Your Turn mouse entry", () => {
       const css = readFileSync("src/global.css", "utf8");
       writeFileSync(join(evidenceDir, `${themeId}-${width}.html`), `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style><body>${html}</body></html>`);
     }
-  });
-});
-
-describe("review fix 2: stale canonical fallback", () => {
-  const identity = { sessionId: "session", agentKind: "codex", agentSessionId: "current-conversation" };
-  const brief = (operationalState: string): LiveSessionBrief => ({ ptySessionId: "session", ptyGeneration: 3,
-    ptyInstanceId: "instance", agentKind: "codex", agentSessionId: "current-conversation", serviceEpoch: "service",
-    telemetryHealth: "live", operationalState, lastSuccessfulReadAt: now, lastEventAt: now,
-    updatedAt: now, sourceRevision: 1, ptyInputRevision: 1 } as LiveSessionBrief);
-  it.each([["needsHuman", "needsHuman"], ["running", "idle"]] as const)("uses a fresh bound %s brief", (state, expected) => {
-    expect(presentSessionState({ attention: attention(), signals: { ...signals, health: "stale" },
-      brief: brief(state), identity, now })).toBe(expected);
-  });
-  it.each(["both-stale", "session", "epoch", "conversation", "agent"] as const)("rejects %s evidence", (change) => {
-    const candidate = brief("needsHuman");
-    if (change === "both-stale") candidate.lastSuccessfulReadAt = now - 31_000;
-    if (change === "session") candidate.ptySessionId = "other";
-    if (change === "epoch") candidate.ptyGeneration = 2;
-    if (change === "conversation") candidate.agentSessionId = "old-conversation";
-    if (change === "agent") candidate.agentKind = "claude";
-    expect(presentSessionState({ attention: attention(), signals: { ...signals, health: "stale" },
-      brief: candidate, identity, now })).toBe("unknown");
   });
 });

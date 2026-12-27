@@ -1,7 +1,7 @@
 //! Record-local archive presentation. No reducer, clock, telemetry, PTY or DB.
 use std::collections::HashMap;
 use serde_json::Value;
-use super::adapter::{claude_human_queued_command, collect_codex_user_text, collect_text, extract_target, is_codex_injected_block, is_injected_user_text, is_machine_user_record, parse_question, parse_timestamp};
+use super::adapter::{claude_human_queued_command, claude_result_failed, codex_item_failed, codex_output_failed, collect_codex_user_text, collect_text, extract_target, codex_event_user_text, is_injected_user_text, is_machine_user_record, parse_question, parse_timestamp};
 use super::archive_scan::STRUCTURED_BYTES;
 use super::sha256_hex;
 
@@ -17,6 +17,8 @@ pub struct Draft {
     pub aliases: Vec<String>,
     pub user_form: Option<bool>,
     pub legacy_index: Option<u32>,
+    pub failed: bool,
+    pub turn_end: Option<bool>,
 }
 
 /// A lexical admission pass runs BEFORE serde allocates a Value. Conservative
@@ -61,6 +63,43 @@ pub fn check_identity(kind: &str, id: &str, value: &Value) -> Result<(), String>
 }
 
 pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
+    let mut out = project_rows(kind, value);
+    for draft in out.iter_mut().filter(|draft| draft.kind == "assistant") {
+        draft.turn_end = turn_end(kind, value);
+    }
+    for draft in out.iter_mut().filter(|draft| draft.kind == "toolResult") {
+        let payload = value.get("payload").unwrap_or(value);
+        draft.failed = if kind != "codex" {
+            // A result's slot is its block's place in the message; a top-level result has none.
+            let block = draft.slot.checked_sub(1)
+                .and_then(|index| value.get("message").unwrap_or(value)["content"].get(index as usize));
+            claude_result_failed(value, block.unwrap_or(value))
+        } else if payload["type"] == "item_completed" {
+            codex_item_failed(&payload["item"])
+        } else {
+            codex_output_failed(&collect_text(payload.get("output")).unwrap_or_default())
+        };
+    }
+    out
+}
+
+/// Whether the AI handed back to the person with this text. A record that does not say stays unknown.
+fn turn_end(kind: &str, value: &Value) -> Option<bool> {
+    if kind == "codex" {
+        return match value.get("payload").unwrap_or(value)["phase"].as_str()? {
+            "commentary" => Some(false),
+            "final_answer" => Some(true),
+            _ => None,
+        };
+    }
+    match value.get("message").unwrap_or(value)["stop_reason"].as_str()? {
+        "tool_use" | "pause_turn" => Some(false),
+        "end_turn" | "stop_sequence" | "max_tokens" | "refusal" | "model_context_window_exceeded" => Some(true),
+        _ => None,
+    }
+}
+
+fn project_rows(kind: &str, value: &Value) -> Vec<Draft> {
     let mut out = Vec::new();
     let mut legacy_index = Some(0u32);
     if kind != "codex" && value["isSidechain"] == true { return out; }
@@ -74,7 +113,7 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
         let mut aliases = native.filter(|id| id.len() <= 256).map(|id| vec![id.to_string()]).unwrap_or_default();
         if let (Some(id), Some(index)) = (native.filter(|id| id.len() <= 240), index) { aliases.push(format!("{id}:{index}")); }
         if operational { legacy_index = if kind == "toolResult" { None } else { legacy_index.map(|n| n+1) }; }
-        out.push(Draft { slot, kind, text, timestamp, call_id: call, tool, target, aliases, user_form: form, legacy_index: if native.is_none() { index } else { None } });
+        out.push(Draft { slot, kind, text, timestamp, call_id: call, tool, target, aliases, user_form: form, legacy_index: if native.is_none() { index } else { None }, failed: false, turn_end: None });
     };
     let outer = value["type"].as_str().unwrap_or_default();
     let payload = value.get("payload").unwrap_or(value);
@@ -82,7 +121,7 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
         let inner = payload["type"].as_str().unwrap_or_default();
         match (outer, inner) {
             ("event_msg", "user_message") => {
-                if let Some(text) = payload["message"].as_str().filter(|s| !s.trim().is_empty() && !is_codex_injected_block(s)) {
+                if let Some(text) = codex_event_user_text(payload) {
                     push(0, "user", text.to_string(), None, None, None, Some(true));
                 }
             }
@@ -109,7 +148,8 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
                 let raw = payload[if inner == "custom_tool_call" { "input" } else { "arguments" }].as_str().unwrap_or_default();
                 let question = matches!(tool, "request_user_input" | "request_permissions");
                 let text = if question { question_text(raw) } else { raw.to_string() };
-                push(0, if question { "question" } else { "toolCall" }, text, string(payload, "call_id"), Some(tool.into()), bounded_target(raw), None);
+                let target = if question { question_ids(raw) } else { bounded_target(raw) };
+                push(0, if question { "question" } else { "toolCall" }, text, string(payload, "call_id"), Some(tool.into()), target, None);
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 push(0, "toolResult", collect_text(payload.get("output")).unwrap_or_default(), string(payload, "call_id"), None, None, None);
@@ -125,6 +165,19 @@ pub fn project(kind: &str, value: &Value) -> Vec<Draft> {
             }
             ("compacted", _) => push(0, "boundary", COMPACTED.into(), None, None, None, None),
             ("event_msg", "thread_rolled_back") => push(0, "boundary", "直前のやり取りは取り消されました".into(), None, None, None, None),
+            // A command inside a script fails only here; the other finished items repeat rows above.
+            ("event_msg", "item_completed") if codex_item_failed(&payload["item"]) => {
+                let item = &payload["item"];
+                let command = item["command"].as_str().map(str::to_string).unwrap_or_else(|| item["command"].as_array()
+                    .into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+                let text = item["aggregated_output"].as_str().filter(|text| !text.trim().is_empty())
+                    .map_or_else(|| command.clone(), str::to_string);
+                let target = (!command.is_empty()).then(|| command.chars().take(512).collect());
+                push(0, "toolResult", text, string(item, "id"), string(item, "type"), target, None);
+            }
+            ("event_msg", "turn_aborted") if payload["reason"] == "interrupted" => {
+                push(0, "boundary", "中断しました".into(), None, None, None, None);
+            }
             ("session_meta" | "turn_context" | "world_state", _) | ("response_item", "reasoning") | ("event_msg", "task_started" | "task_complete" | "turn_aborted" | "token_count" | "agent_message" | "agent_reasoning") => {}
             // Each repeats a record shown above.
             ("event_msg", "context_compacted" | "exec_command_end" | "mcp_tool_call_end" | "patch_apply_end" | "web_search_end" | "image_generation_end") => {}
@@ -210,20 +263,25 @@ fn question_text(raw: &str) -> String {
     // the existing pure helper can allocate a second Value.
     let Ok(value) = bounded_value(raw.as_bytes()) else { return raw.to_string(); };
     if let Some(text) = listed_questions(&value) { return text; }
-    let (mut prompt, _, options) = parse_question(raw);
-    // request_permissions states why it asks instead of asking a question.
-    if let (None, Some(reason)) = (value.get("question").or(value.get("prompt")).or(value.get("message")), value["reason"].as_str()) {
-        prompt = reason.to_string();
-    }
-    if options.is_empty() { prompt } else { format!("{}\n{}", prompt, options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join("\n")) }
+    let (prompt, _, options) = parse_question(raw);
+    std::iter::once(prompt.as_str()).chain(options.iter().map(|o| o.label.as_str()))
+        .map(on_one_line).collect::<Vec<_>>().join("\n")
 }
+/// What Codex files the answers under, one line for each question: they come back in no particular order.
+fn question_ids(raw: &str) -> Option<String> {
+    let value = bounded_value(raw.as_bytes()).ok()?;
+    let ids = value["questions"].as_array()?.iter().map(|question| question["id"].as_str()).collect::<Option<Vec<_>>>()?;
+    (ids.len() > 1).then(|| ids.join("\n"))
+}
+/// A question and its choices are each a line of the text, so a line break inside one has to look different.
+fn on_one_line(part: &str) -> String { part.replace('\n', "\u{2028}") }
 /// AskUserQuestion and request_user_input carry a list of questions.
 fn listed_questions(value: &Value) -> Option<String> {
     let blocks = value["questions"].as_array()?.iter().filter_map(|question| {
         let mut lines = vec![question["question"].as_str()?];
         lines.extend(question["options"].as_array().into_iter().flatten()
             .filter_map(|option| option["label"].as_str().or(option.as_str())));
-        Some(lines.join("\n"))
+        Some(lines.into_iter().map(on_one_line).collect::<Vec<_>>().join("\n"))
     }).collect::<Vec<_>>();
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
@@ -440,7 +498,12 @@ mod tests {
         let two = json!({"questions":[{"id":"a","question":"First?","options":[{"label":"Yes"}]},
             {"id":"b","question":"Second?"}]});
         let old = json!({"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]});
-        for (input, expected) in [(one, "Which color?\nRed\nBlue"), (two, "First?\nYes\n\nSecond?"), (old, "Proceed?\nYes\nNo")] {
+        let lines = json!({"questions":[{"question":"Which order?\n\nIt is by name now.","options":[{"label":"By\ndate"}]},
+            {"question":"When?"}]});
+        let old_lines = json!({"question":"Proceed?\nIt takes an hour.","options":[{"label":"Yes"}]});
+        for (input, expected) in [(one, "Which color?\nRed\nBlue"), (two, "First?\nYes\n\nSecond?"), (old, "Proceed?\nYes\nNo"),
+            (lines, "Which order?\u{2028}\u{2028}It is by name now.\nBy\u{2028}date\n\nWhen?"),
+            (old_lines, "Proceed?\u{2028}It takes an hour.\nYes")] {
             for provider in ["claude", "claude-codex"] {
                 let rows = project(provider, &json!({"type":"assistant","message":{"content":[
                     {"type":"tool_use","id":"ask","name":"AskUserQuestion","input":input}]}}));
@@ -453,6 +516,16 @@ mod tests {
         let rows = project("codex", &json!({"type":"response_item","payload":{"type":"function_call",
             "name":"request_permissions","arguments":r#"{"reason":"Write outside the folder"}"#}}));
         assert_eq!(rows[0].text, "Write outside the folder");
+    }
+
+    #[test]
+    fn several_codex_questions_carry_the_names_their_answers_come_under() {
+        let target = |questions: Value| project("codex", &json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"request_user_input","call_id":"ask","arguments":json!({"questions":questions}).to_string()}}))[0].target.clone();
+        assert_eq!(target(json!([{"id":"order","question":"First?"},{"id":"digits","question":"Second?"}])).as_deref(), Some("order\ndigits"));
+        // One needs no order, and names that are not all there would give an answer to the wrong question.
+        assert_eq!(target(json!([{"id":"order","question":"First?"}])), None);
+        assert_eq!(target(json!([{"id":"order","question":"First?"},{"question":"Second?"}])), None);
     }
 
     #[test]
@@ -483,7 +556,29 @@ mod tests {
         let rows = response(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"look"}, image, image]}));
         assert_eq!(rows.iter().map(|row| (row.kind, row.slot)).collect::<Vec<_>>(), vec![("user", 0), ("attachment", 2), ("attachment", 3)]);
         let rows = response(json!({"type":"message","role":"user","content":[image]}));
-        assert_eq!((rows.len(), rows[0].kind), (1, "attachment"));
+        assert_eq!(rows.iter().map(|row| (row.kind, row.slot, row.text.as_str())).collect::<Vec<_>>(),
+            [("user", 0, ""), ("attachment", 1, RECORDED_IMAGE)]);
+    }
+
+    #[test]
+    fn codex_image_envelopes_hide_only_generated_labels() {
+        let open = json!({"type":"input_text","text":"<image name=[Image #1] path=/tmp/sample.png>"});
+        let close = json!({"type":"input_text","text":"</image>"});
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+        let record = |content: Value| json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}});
+        let literal = r#"show <image name="x"> and </image> [Image #2]"#;
+        for prefix in ["", "[Image #1] "] {
+            let rows = project("codex", &record(json!([open, image, close, {"type":"input_text","text":format!("{prefix}{literal}")}])));
+            assert_eq!(rows.len(), 2);
+            assert_eq!((rows[0].kind, rows[0].text.as_str()), ("user", literal));
+            assert_eq!((rows[1].kind, rows[1].text.as_str()), ("attachment", RECORDED_IMAGE));
+        }
+        let rows = project("codex", &record(json!([open, close, {"type":"input_text","text":"[Image #1] typed"}])));
+        assert_eq!(rows[0].text, "<image name=[Image #1] path=/tmp/sample.png>\n</image>\n[Image #1] typed");
+        let rows = project("codex", &record(json!([open, image, close, open, image, close, open, image, close,
+            {"type":"input_text","text":"[Image #1] [Image #2] [Image #3]\nlook"}])));
+        assert_eq!(rows[0].text, "look");
+        assert_eq!(rows.len(), 4);
     }
 
     #[test]
@@ -561,4 +656,95 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn only_a_call_known_to_have_run_and_failed_is_marked_failed() {
+        let failed = |kind: &str, value: Value| project(kind, &value).iter().filter(|d| d.failed).count();
+        let claude = |content: &str, denial: Option<&str>| {
+            let mut record = json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"t1","is_error":true,"content":content}]}});
+            if let Some(kind) = denial { record["toolDenialKind"] = json!(kind); }
+            record
+        };
+        assert_eq!(failed("claude", claude("Exit code 1", None)), 1);
+        assert_eq!(failed("claude-codex", claude("<tool_use_error>File has not been read yet</tool_use_error>", None)), 1);
+        assert_eq!(failed("claude", claude("Exit code 1", Some("permission-rule"))), 0);
+        for refused in ["The user doesn't want to proceed with this tool use. The tool use was rejected",
+            "[Request interrupted by user for tool use]", "Permission for this action has been denied.",
+            "PreToolUse:Bash hook error: not allowed", "<tool_use_error>Sibling tool call errored</tool_use_error>"] {
+            assert_eq!(failed("claude", claude(refused, None)), 0, "{refused}");
+        }
+        assert_eq!(failed("claude", json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t1","content":"ok"}]}})), 0);
+
+        let output = |text: &str| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":text}});
+        for ran in ["Exit code: 1\nWall time: 0.2 seconds\nOutput:\nboom",
+            "Chunk ID: a1\nWall time: 1.0 seconds\nProcess exited with code 2\nOutput:\nboom",
+            "apply_patch verification failed: no match", "Script failed\nWall time 0.1 seconds\nOutput:\nboom",
+            r#"{"output":"boom","metadata":{"exit_code":1}}"#] {
+            assert_eq!(failed("codex", output(ran)), 1, "{ran}");
+        }
+        for other in ["Exit code: 0\nOutput:\nExit code: 1", "Script completed\nOutput:\nok", "exec command rejected by user",
+            "aborted by user after 3.0s", "exec_command failed: rejected by user", "Script failed\nOutput:\nrejected by user", ""] {
+            assert_eq!(failed("codex", output(other)), 0, "{other}");
+        }
+
+        let item = |status: &str, code: i64| json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"CommandExecution","id":"exec-1","status":status,"exit_code":code,"command":["cargo","test"],"aggregated_output":""}}});
+        let rows = project("codex", &item("failed", 1));
+        assert_eq!((rows.len(), rows[0].kind, rows[0].failed, rows[0].call_id.as_deref(), rows[0].text.as_str()),
+            (1, "toolResult", true, Some("exec-1"), "cargo test"));
+        assert_eq!(failed("codex", item("declined", 1)), 0);
+        assert_eq!(failed("codex", item("completed", 0)), 0);
+    }
+
+    #[test]
+    fn a_codex_interruption_is_one_row_and_its_injected_note_is_no_message() {
+        let aborted = |reason: &str| json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t","reason":reason}});
+        let rows = project("codex", &aborted("interrupted"));
+        assert_eq!((rows.len(), rows[0].kind, rows[0].text.as_str()), (1, "boundary", "中断しました"));
+        assert!(project("codex", &aborted("replaced")).is_empty());
+        let note = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<turn_aborted>\nThe previous turn was interrupted on purpose.\n</turn_aborted>"}]}});
+        assert!(project("codex", &note).is_empty());
+    }
+
+    #[test]
+    fn claude_stop_reason_marks_only_the_ai_text() {
+        let record = |stop: Value| json!({"type":"assistant","message":{"stop_reason":stop,"content":[
+            {"type":"text","text":"Checking."},{"type":"tool_use","id":"t1","name":"Read","input":{}}]}});
+        for provider in ["claude", "claude-codex"] {
+            let marks = |stop: Value| project(provider, &record(stop)).iter()
+                .map(|row| (row.kind, row.turn_end)).collect::<Vec<_>>();
+            for stop in ["tool_use", "pause_turn"] {
+                assert_eq!(marks(json!(stop)), vec![("assistant", Some(false)), ("toolCall", None)], "{stop}");
+            }
+            for stop in ["end_turn", "stop_sequence", "max_tokens", "refusal", "model_context_window_exceeded"] {
+                assert_eq!(marks(json!(stop)), vec![("assistant", Some(true)), ("toolCall", None)], "{stop}");
+            }
+            for stop in [Value::Null, json!("something_new")] {
+                assert_eq!(marks(stop), vec![("assistant", None), ("toolCall", None)]);
+            }
+            let bare = project(provider, &json!({"type":"assistant","message":{"content":"Done."}}));
+            assert_eq!((bare[0].kind, bare[0].turn_end), ("assistant", None));
+            let person = project(provider, &json!({"type":"user","message":{"stop_reason":"end_turn","content":"Go on."}}));
+            assert_eq!((person[0].kind, person[0].turn_end), ("user", None));
+        }
+    }
+
+    #[test]
+    fn codex_phase_marks_only_the_ai_text() {
+        let message = |role: &str, phase: Option<&str>| {
+            let mut value = json!({"type":"response_item","payload":{"type":"message","role":role,
+                "content":[{"type":"output_text","text":"Checking."}]}});
+            if let Some(phase) = phase { value["payload"]["phase"] = json!(phase); }
+            let rows = project("codex", &value);
+            (rows[0].kind, rows[0].turn_end)
+        };
+        assert_eq!(message("assistant", Some("commentary")), ("assistant", Some(false)));
+        assert_eq!(message("assistant", Some("final_answer")), ("assistant", Some(true)));
+        assert_eq!(message("assistant", Some("something_new")), ("assistant", None));
+        assert_eq!(message("assistant", None), ("assistant", None));
+        assert_eq!(message("user", Some("final_answer")), ("user", None));
+    }
 }

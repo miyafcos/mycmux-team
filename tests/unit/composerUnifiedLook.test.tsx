@@ -9,9 +9,13 @@ const mocks = vi.hoisted(() => ({
   handleSocketCommand: vi.fn(),
   focusSessionSoon: vi.fn(),
   pushToast: vi.fn(),
+  invoke: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/core", async importOriginal => ({
+  ...await importOriginal<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke,
 }));
 vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: mocks.handleSocketCommand }));
-vi.mock("../../src/lib/focusController", () => ({ focusController: { focusSessionSoon: mocks.focusSessionSoon } }));
+vi.mock("../../src/lib/focusController", () => ({ focusController: { focusSessionSoon: mocks.focusSessionSoon, request: vi.fn() } }));
 vi.mock("../../src/stores/toastStore", () => ({ useToastStore: { getState: () => ({ pushToast: mocks.pushToast }) } }));
 vi.mock("../../src/lib/skillsApi", () => ({ skillsApi: { peek: () => null, cached: async () => null } }));
 
@@ -24,6 +28,7 @@ import { observeRendererInput } from "../../src/lib/rendererInputDiagnostics";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useAskQuestionStore } from "../../src/stores/askQuestionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const TIMEOUT = 10_000;
 const SESSION = "unified-session";
@@ -68,31 +73,34 @@ function required<T extends Element>(selector: string): T {
   return element!;
 }
 function expectReplyStructure(surface: "tab" | "dashboard") {
-  expect(host.querySelectorAll(".cmux-composer-shell.cmux-dashboard-composer-row")).toHaveLength(1);
+  expect(host.querySelectorAll(".cmux-composer-shell.cmux-composer-box.cmux-dashboard-composer-row")).toHaveLength(1);
   const shell = required<HTMLElement>(".cmux-composer-shell");
-  const controls = [...shell.children];
-  if (surface === "dashboard") {
-    const picker = required<HTMLInputElement>(".cmux-composer-shell > input[type=file][hidden][multiple]");
-    const attach = required<HTMLButtonElement>(".cmux-composer-shell > button.cmux-dashboard-reply-attach");
-    expect(controls.shift()).toBe(picker);
-    expect(controls.shift()).toBe(attach);
-    expect(picker.accept.split(",").sort()).toEqual(["image/gif", "image/jpeg", "image/png", "image/webp"]);
-    expect(attach.type).toBe("button");
-    expect(attach.getAttribute("aria-label")).toBe("画像を添付");
-  }
-  expect(controls.map(child => child.tagName)).toEqual(["SPAN", "TEXTAREA", "BUTTON"]);
+  // Two rows: the text across the whole width, then the tools.
+  expect([...shell.children].map(child => child.tagName)).toEqual(["TEXTAREA", "DIV"]);
+  const controls = [...required(".cmux-composer-box > .cmux-composer-tools").children];
+  const picker = required<HTMLInputElement>(".cmux-composer-tools > input[type=file][hidden][multiple]");
+  const attach = required<HTMLButtonElement>(".cmux-composer-tools > button.cmux-dashboard-reply-attach");
+  expect(controls.shift()).toBe(picker);
+  expect(controls.shift()).toBe(attach);
+  expect(picker.accept.split(",").sort()).toEqual(["image/gif", "image/jpeg", "image/png", "image/webp"]);
+  expect(attach.type).toBe("button");
+  expect(attach.getAttribute("aria-label")).toBe("画像を添付");
+  // Alt+V is read only in the dashboard column.
+  expect(attach.title.includes("Alt+V")).toBe(surface === "dashboard");
+  expect(controls.map(child => child.tagName)).toEqual(["SPAN", "SPAN", "BUTTON"]);
   expect(controls[0].matches("span.cmux-composer-badge")).toBe(true);
   expect(controls[0].textContent).toBe("Codex");
+  expect(controls[1].matches("span.cmux-composer-hint")).toBe(true);
+  expect(controls[1].textContent).toBe("Shift+Enter で改行");
   const field = required<HTMLTextAreaElement>("textarea.cmux-composer-field.cmux-dashboard-composer-input");
-  expect(field.placeholder).toBe(PLACEHOLDER);
+  expect(field.placeholder).toBe("続きを書く");
   expect(field.rows).toBe(1);
   const send = required<HTMLButtonElement>("button.cmux-composer-send.cmux-dashboard-composer-send");
-  expect(send.textContent).toBe("↵");
+  expect(send.textContent).toBe("送る");
   expect(send.getAttribute("aria-label")).toBe("送信");
   expect(send.title).toBe("送信");
   expect(send.querySelector("svg")).toBeNull();
-  expect(shell.nextElementSibling?.classList.contains("cmux-composer-hint")).toBe(true);
-  expect(shell.nextElementSibling?.textContent).toBe("Shift+Enter で改行");
+  expect(shell.nextElementSibling?.classList.contains("cmux-composer-hint") ?? false).toBe(false);
 }
 
 beforeEach(() => {
@@ -143,13 +151,31 @@ describe("unified composer look", () => {
     const field = required<HTMLTextAreaElement>("textarea.cmux-composer-field");
     expect(field.placeholder).toBe(PLACEHOLDER);
     expect(field.getAttribute("aria-label")).toBe("Codex へ送るメッセージ");
-    expect(required<HTMLButtonElement>("button.cmux-composer-send").textContent?.trim()).toBe("↵");
+    expect(required<HTMLButtonElement>("button.cmux-composer-send").textContent?.trim()).toBe("送る");
     const hint = shell.nextElementSibling as HTMLElement;
     expect(hint.classList.contains("cmux-composer-hint")).toBe(true);
     expect(hint.textContent).toBe("Shift+Enter で改行・Esc で端末へ");
     for (const element of [composer, shell, shell.children[0], field, hint]) {
       expect(element.getAttribute("style") ?? "").not.toMatch(/background|padding|font|border|box-shadow|color/);
     }
+  }, TIMEOUT);
+
+  it("puts the path of a picked image into a conversation tab's draft, as a paste does", async () => {
+    vi.stubGlobal("FileReader", class {
+      result = "data:image/png;base64,aW1hZ2U=";
+      onload?: () => void;
+      readAsDataURL() { queueMicrotask(() => this.onload?.()); }
+    });
+    mocks.invoke.mockImplementation(async command => command === "save_dashboard_attachment" ? "D:/saved/a.png" : null);
+    await renderReply();
+    const picker = required<HTMLInputElement>("input[type=file]");
+    const open = vi.spyOn(picker, "click");
+    await act(async () => required<HTMLButtonElement>("button.cmux-dashboard-reply-attach").click());
+    expect(open).toHaveBeenCalledOnce();
+    Object.defineProperty(picker, "files", { value: [new File(["image"], "shot.png", { type: "image/png" })] });
+    await act(async () => picker.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(() => expect(useComposerStore.getState().draftBySession[SESSION]).toBe("D:/saved/a.png\n"));
+    expect(useComposerStore.getState().dashboardImagesBySession[SESSION] ?? []).toEqual([]);
   }, TIMEOUT);
 
   it.each(["mentions", "no card", "web"] as const)("U-4 omits a misleading agent badge with %s", async scenario => {
@@ -238,7 +264,48 @@ describe("unified composer look", () => {
     expect(document.activeElement).toBe(send);
     expect(shell.classList.contains("is-focused")).toBe(false);
     expect(hint.classList.contains("is-visible")).toBe(false);
-    expect(shell.nextElementSibling).toBe(hint);
+  }, TIMEOUT);
+
+  it("grows the conversation field to nine lines of the chat text size", () => {
+    const box = shared(".cmux-composer-box .cmux-composer-field");
+    expect(box).toContain("font-size: var(--cmux-chat-text-size, var(--cmux-font-size-md));");
+    expect(box).toContain("line-height: 1.6;");
+    expect(box).toContain("min-height: calc(1.6em + 11px);");
+    expect(box).toContain("max-height: calc(1.6em * 9 + 11px);");
+    for (const file of ["src/components/dashboard/DashboardA.css", "src/components/dashboard/DashboardChatSurface.css"]) {
+      expect(read(file), file).not.toMatch(/\.cmux-composer-(?:field|shell)\b/);
+    }
+  }, TIMEOUT);
+
+  it("folds an unused dashboard composer to one row without trapping the keyboard", async () => {
+    await renderReply(composerCard(), false);
+    const composer = required<HTMLElement>(".cmux-dashboard-composer");
+    const field = required<HTMLTextAreaElement>("textarea");
+    expect(composer.hasAttribute("data-compact")).toBe(true);
+    await act(async () => field.focus());
+    expect(composer.hasAttribute("data-compact")).toBe(false);
+    const hidden = rules(css).filter(rule => rule.body.includes("display: none") && rule.selector.includes("[data-compact]"));
+    expect(hidden.map(rule => rule.selector)).toEqual([
+      ".cmux-dashboard-composer[data-compact] .cmux-composer-box:not(:focus-within) .cmux-composer-tools > :not(.cmux-composer-send)",
+    ]);
+  }, TIMEOUT);
+
+  it.each([
+    { model: { name: "opus-5.6", effort: "max" }, expected: "Opus 5.6 max" },
+    { model: { name: "gpt-6.2-sol", effort: "high" }, expected: "gpt-6.2-sol high" },
+    { model: { name: "sonnet-5.6" }, expected: "Sonnet 5.6" },
+  ])("names the model as $expected under the text", async ({ model, expected }) => {
+    await renderReply({ ...composerCard(), telemetry: { model } });
+    expect(required(".cmux-composer-badge").textContent).toBe(expected);
+  }, TIMEOUT);
+
+  it.each([
+    { name: "a conversation that goes on", card: {}, expected: "続きを書く" },
+    { name: "a conversation not yet asked anything", card: { beforeFirstInstruction: true }, expected: "頼みたいことを書く" },
+    { name: "a question awaiting an answer", card: { seat: sampleSeat("needs_answer") }, expected: "ほかの答えを書く" },
+  ])("asks for the right text in $name", async ({ card, expected }) => {
+    await renderReply({ ...composerCard(), ...card });
+    expect(required<HTMLTextAreaElement>("textarea").placeholder).toBe(expected);
   }, TIMEOUT);
 
   it.each(["pane", "tab", "dashboard"] as const)("reports only the %s reply field as a composer in input diagnostics", async surface => {
@@ -248,7 +315,7 @@ describe("unified composer look", () => {
     const input = observeRendererInput()!;
     try {
       const field = required<HTMLTextAreaElement>(".cmux-composer-shell > textarea");
-      const send = required<HTMLButtonElement>(".cmux-composer-shell > button.cmux-composer-send");
+      const send = required<HTMLButtonElement>(".cmux-composer-shell button.cmux-composer-send");
       await act(async () => field.focus());
       const snapshot = input.take();
       expect(snapshot?.active).toBe("composer");
@@ -269,12 +336,12 @@ describe("unified composer look", () => {
 
   const declarations: Record<string, string> = {
     ".cmux-composer-root": "flex: 0 0 auto; display: grid; gap: 2px; padding: 4px 8px 6px; border-top: 1px solid var(--cmux-border); background: var(--cmux-bg);",
-    ".cmux-composer-shell": "display: flex; align-items: flex-end; gap: 6px; padding: 4px 6px; border-radius: var(--cmux-radius-lg); background: var(--cmux-surface); box-shadow: inset 0 0 0 1px var(--cmux-border-hairline); transition: background 120ms ease-out, box-shadow 120ms ease-out;",
-    ".cmux-composer-shell.is-focused": "background: var(--cmux-surface-raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cmux-accent) 40%, transparent), 0 2px 12px rgba(0, 0, 0, 0.18);",
+    ".cmux-composer-shell": "display: flex; align-items: flex-end; gap: 6px; padding: 4px 4px 4px 10px; border-radius: 10px; background: var(--cmux-surface); box-shadow: inset 0 0 0 1px var(--cmux-border); transition: background 120ms ease-out, box-shadow 120ms ease-out;",
+    ".cmux-composer-shell.is-focused": "background: var(--cmux-surface-raised); box-shadow: inset 0 0 0 1px var(--cmux-accent);",
     ".cmux-composer-badge": "flex: 0 0 auto; align-self: center; color: var(--cmux-text-dim); font-size: var(--cmux-font-size-xs); line-height: normal; white-space: nowrap;",
-    ".cmux-composer-field": "flex: 1; min-width: 0; resize: none; border: none; outline: none; background: transparent; color: var(--cmux-text); font-family: var(--cmux-font-mono); font-size: var(--cmux-font-size-sm); line-height: 20px; padding: 2px 0; min-height: 24px; max-height: 120px;",
-    ".cmux-composer-send": "flex: 0 0 auto; align-self: flex-end; border: none; background: transparent; color: var(--cmux-text-secondary); cursor: pointer; font-size: var(--cmux-font-size-sm); line-height: 20px; padding: 0 2px; animation: cmux-composer-send-in 90ms ease-out;",
-    ".cmux-composer-send:disabled": "opacity: 0.3; cursor: default;",
+    ".cmux-composer-field": "flex: 1; min-width: 0; resize: none; border: none; outline: none; background: transparent; color: var(--cmux-text); font-family: var(--cmux-font-ui); font-size: var(--cmux-font-size-sm); line-height: 20px; padding: 2px 0; min-height: 24px; max-height: 120px;",
+    ".cmux-composer-send": "flex: 0 0 auto; align-self: flex-end; min-width: 64px; height: 24px; border: 1px solid var(--cmux-accent); border-radius: 7px; background: var(--cmux-accent); color: var(--cmux-on-accent); cursor: pointer; font-size: var(--cmux-font-size-sm); font-weight: 700; animation: cmux-composer-send-in 90ms ease-out;",
+    ".cmux-composer-send:disabled": "border-color: var(--cmux-border); background: transparent; color: var(--cmux-text-secondary); font-weight: 400; cursor: default;",
     ".cmux-composer-hint": "display: flex; justify-content: flex-end; gap: 10px; padding: 0 8px; color: var(--cmux-text-dim); font-size: var(--cmux-font-size-xs); line-height: normal; visibility: hidden;",
     ".cmux-composer-hint.is-visible": "visibility: visible;",
   };
@@ -304,6 +371,25 @@ describe("unified composer look", () => {
     }
   }, TIMEOUT);
 
+  it("lets the field shrink and drops the service badge before send can leave a 228px pane", () => {
+    const pane = shared(".cmux-composer-root");
+    expect(pane).toContain("grid-template-columns: minmax(0, 1fr)");
+    expect(pane).toContain("container: pane-composer / inline-size");
+    const compact = css.match(/@container pane-composer \(max-width: (\d+)px\)[^{]*\{\s*\.cmux-composer-root \.cmux-composer-badge\s*\{([^}]+)\}/)!;
+    expect(Number(compact[1])).toBeGreaterThanOrEqual(228);
+    expect(compact[2]).toContain("display: none");
+  });
+
+  it("keeps the pane composer on one row: badge, one-line field and a send no taller than the field", async () => {
+    await renderPane();
+    const shell = required<HTMLElement>(".cmux-composer-shell");
+    expect([...shell.children].map(child => child.tagName)).toEqual(["SPAN", "TEXTAREA", "BUTTON"]);
+    expect(shell.classList.contains("cmux-composer-box")).toBe(false);
+    expect(required<HTMLTextAreaElement>("textarea").rows).toBe(1);
+    const height = (selector: string, name: string) => Number(shared(selector).match(new RegExp("(?:^|; )" + name + ": (\\d+)px;"))?.[1]);
+    expect(height(".cmux-composer-send", "height")).toBeLessThanOrEqual(height(".cmux-composer-field", "min-height"));
+  }, TIMEOUT);
+
   it("U-7d leaves only dynamic height in pane inline styles", () => {
     const source = read("src/components/composer/PaneComposer.tsx");
     expect(source).not.toMatch(/\w+Style:\s*CSSProperties/);
@@ -320,12 +406,11 @@ describe("unified composer look", () => {
     ]) {
       const source = read(file);
       const names = source.match(new RegExp('import\\s*\\{([^}]+)\\}\\s*from\\s*"' + prefix.replace(/[.*+?^$\{\}()|[\]\\]/g, "\\$&") + 'composerLook"'))?.[1] ?? "";
-      expect(names).toContain("COMPOSER_PLACEHOLDER");
+      expect(names).toContain(file.includes("PaneComposer") ? "COMPOSER_PLACEHOLDER" : "CONVERSATION_PLACEHOLDER");
+      expect(names).toContain("COMPOSER_SEND_LABEL");
       expect(names).toContain("TARGET_LABEL");
       expect(names).toContain(file.includes("PaneComposer") ? "COMPOSER_LINE_HEIGHT" : "COMPOSER_MIN_HEIGHT");
-      expect(source).toContain(file.includes("PaneComposer")
-        ? "placeholder={COMPOSER_PLACEHOLDER}"
-        : 'placeholder={inbox && !hasMentions ? "@で宛先を選択" : COMPOSER_PLACEHOLDER}');
+      expect(source).toContain(file.includes("PaneComposer") ? "placeholder={COMPOSER_PLACEHOLDER}" : "placeholder={placeholder}");
     }
   }, TIMEOUT);
 });

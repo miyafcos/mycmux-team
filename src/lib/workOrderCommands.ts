@@ -45,6 +45,13 @@ export interface WorkOrderGoResponse {
   coverage: WorkOrderCoverage;
 }
 
+export interface PausedWorkOrder {
+  workOrderId: string;
+  planVersion: number;
+  goal: string;
+  sealedAt: number;
+}
+
 export interface WorkOrderCancelResponse {
   deletedDraft: boolean;
   stopTargets: string[];
@@ -64,6 +71,14 @@ export function workorderRefreshSources(id: string): Promise<{ coverage: WorkOrd
 
 export function workorderPreview(id: string, cwd: string | null): Promise<WorkOrderPreview> {
   return invoke<WorkOrderPreview>("workorder_preview", { id, cwd });
+}
+
+export function workorderPausedPlans(): Promise<PausedWorkOrder[]> {
+  return invoke<PausedWorkOrder[]>("workorder_preview", { id: null, cwd: null });
+}
+
+export function workorderResume(id: string, resumeVersion: number): Promise<WorkOrderGoResponse> {
+  return invoke<WorkOrderGoResponse>("workorder_go", { id, resumeVersion });
 }
 
 export function workorderGo(

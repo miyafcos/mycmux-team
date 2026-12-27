@@ -51,6 +51,7 @@ export function persistentTabProjection(tab: PaneTab) {
     agentId: tab.agentId,
     label: tab.label,
     labelSource: tab.labelSource,
+    launchLabel: tab.launchLabel,
     displayName: tab.displayName,
     displayNameSource: tab.displayNameSource,
     type: tab.type,

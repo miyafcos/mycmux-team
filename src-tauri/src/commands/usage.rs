@@ -1050,11 +1050,16 @@ pub async fn get_account_usage(
         append_gemini_report(&mut report, snapshot, Utc::now(), isolated);
         return Ok(report);
     }
-    get_account_usage_command(UsageApp::Native(app), &state, refresh_metadata, api_command,
+    let started = std::time::Instant::now();
+    let report = get_account_usage_command(UsageApp::Native(app.clone()), &state, refresh_metadata, api_command,
         Some(GeminiRequest {
             source: &oauth_gemini::Antigravity,
             after_switch: after_switch == Some(true),
-        })).await
+        })).await?;
+    if report.inventory_error.is_none() {
+        crate::resume_state::usage::observe(app.state::<crate::AppState>().session_state_store.clone(), &report.accounts, started);
+    }
+    Ok(report)
 }
 
 struct GeminiRequest<'a, S> {
@@ -1142,6 +1147,106 @@ fn grok_row_notice<'a>(
     #[cfg(not(any(windows, test)))]
     let _ = (app, base);
     None
+}
+
+const SUMMARY_ACCOUNT_UNKNOWN: &str =
+    "要約に使うアカウントを確認できません。ログインを確認し、「要約を実行」を押してください。";
+const SUMMARY_USAGE_UNKNOWN: &str =
+    "利用枠の残りを確認できません。時間を置いて「要約を実行」を押してください。";
+const SUMMARY_USAGE_LOW: &str =
+    "5時間か1週間の利用枠の残りが20%未満です。枠が戻ったら「要約を実行」を押してください。";
+
+fn summary_row(
+    provider: CliProvider,
+    profiles: &[CliAccountProfile],
+    live: &[CliLiveLogin],
+) -> Result<PlannedRow, &'static str> {
+    let mut logins = live.iter().filter(|login| login.provider == provider);
+    let login = logins.next().ok_or(SUMMARY_ACCOUNT_UNKNOWN)?;
+    if logins.next().is_some() || !login.present || login.error.is_some()
+        || login.identity_key.as_deref().is_none_or(|key| key.trim().is_empty())
+    {
+        return Err(SUMMARY_ACCOUNT_UNKNOWN);
+    }
+    let mut rows = planned_rows(profiles, std::slice::from_ref(login))
+        .into_iter().filter(|row| row.provider == provider && row.is_active);
+    let row = rows.next().ok_or(SUMMARY_ACCOUNT_UNKNOWN)?;
+    if rows.next().is_some() || row.needs_relogin || row.foreign_owner.is_some()
+        || row.profile_id.trim().is_empty()
+        || login.matched_profile_id.as_deref() != row.registered.then_some(row.profile_id.as_str())
+    {
+        return Err(SUMMARY_ACCOUNT_UNKNOWN);
+    }
+    Ok(row)
+}
+
+fn summary_quota_decision(
+    row: &PlannedRow,
+    usage: &ProfileUsage,
+    live: LiveIdentityCheck,
+) -> Result<(), &'static str> {
+    if !matches!(live, LiveIdentityCheck::Active)
+        || usage.provider != UsageProvider::Cli(row.provider) || usage.profile_id != row.profile_id
+        || !usage.is_active || usage.needs_relogin
+    {
+        return Err(SUMMARY_ACCOUNT_UNKNOWN);
+    }
+    // Cooldown rows can carry the last successful numbers for display.
+    if usage.state != UsageRowState::Ok || usage.error_code.is_some() {
+        return Err(SUMMARY_USAGE_UNKNOWN);
+    }
+    let check_window = |window: &Option<crate::usage::WindowStat>| {
+        let used = window.as_ref().ok_or(SUMMARY_USAGE_UNKNOWN)?.pct;
+        if !(0.0..=100.0).contains(&used) {
+            return Err(SUMMARY_USAGE_UNKNOWN);
+        }
+        if used > 80.0 {
+            return Err(SUMMARY_USAGE_LOW);
+        }
+        Ok(())
+    };
+    // Some Codex plans report only a weekly limit.
+    if row.provider != CliProvider::Codex || usage.five_hour.is_some() {
+        check_window(&usage.five_hour)?;
+    }
+    check_window(&usage.seven_day)
+}
+
+pub(crate) async fn check_summary_quota(
+    app: &tauri::AppHandle,
+    provider: crate::ai::AiProvider,
+) -> Result<(), &'static str> {
+    let provider = match provider {
+        crate::ai::AiProvider::ClaudeCode => CliProvider::Claude,
+        crate::ai::AiProvider::Codex => CliProvider::Codex,
+    };
+    let state = app.try_state::<UsageState>().ok_or(SUMMARY_USAGE_UNKNOWN)?;
+    let app = UsageApp::Native(app.clone());
+    let base = app.data_dir().map_err(|_| SUMMARY_ACCOUNT_UNKNOWN)?;
+    let accounts = app.accounts(&base).map_err(|_| SUMMARY_ACCOUNT_UNKNOWN)?;
+    let row = summary_row(provider, &accounts.profiles, &accounts.live)?;
+    let cooldown = profile_cooldown_key(&row.profile_id);
+    let now = Utc::now().timestamp_millis();
+    if active_cooldown(&state, &provider_cooldown_key(provider), now).await.is_some()
+        || active_cooldown(&state, &cooldown, now).await.is_some()
+    {
+        return Err(SUMMARY_USAGE_UNKNOWN);
+    }
+    // A preceding summary can consume the remaining allowance within the UI cache TTL.
+    let source = app.source(&row, &base, || token_source(&row, &base))
+        .map_err(|_| SUMMARY_ACCOUNT_UNKNOWN)?;
+    let mut requests = 0;
+    let result = match provider {
+        CliProvider::Claude => {
+            fetch_claude_profile(&app, &state, &base, &row, &source, &cooldown, &mut requests, false).await
+        }
+        CliProvider::Codex => {
+            codex_reset_identity(&row, Some(&source)).map_err(|_| SUMMARY_ACCOUNT_UNKNOWN)?;
+            fetch_codex_profile(&app, &state, &base, &row, &source, &cooldown, &mut requests, false).await
+        }
+        CliProvider::Grok => return Err(SUMMARY_ACCOUNT_UNKNOWN),
+    };
+    summary_quota_decision(&row, &result.usage, app.live_check(&row))
 }
 
 async fn get_account_usage_inner(
@@ -3751,6 +3856,112 @@ mod tests {
             matched_profile_id: matched.map(str::to_string),
             error: None,
         }
+    }
+
+    #[test]
+    fn summary_quota_uses_only_the_selected_services_live_account() {
+        use CliProvider::{Claude, Codex};
+        let profiles = [
+            profile("other", Claude, "Other", "b"),
+            profile("current", Claude, "Current", "a"),
+        ];
+        let logins = [
+            live(Claude, Some("a"), Some("current")),
+            live(Codex, Some("a"), None),
+        ];
+        let registered = summary_row(Claude, &profiles, &logins).unwrap();
+        assert_eq!(registered.profile_id, "current");
+        let unregistered = summary_row(Codex, &profiles, &logins).unwrap();
+        assert_eq!(unregistered.profile_id, "live:codex");
+        assert_eq!(unregistered.identity_key.as_deref(), Some("a"));
+        assert!(summary_row(Claude, &profiles, &logins[1..]).is_err());
+    }
+
+    #[test]
+    fn summary_quota_never_guesses_an_account() {
+        use CliProvider::Codex;
+        let mut saved = profile("a", Codex, "Saved", "account");
+        let login = live(Codex, Some("account"), Some("a"));
+        assert!(summary_row(Codex, &[], &[live(Codex, None, None)]).is_err());
+        assert!(summary_row(Codex, &[], &[live(Codex, Some(" "), None)]).is_err());
+        assert!(summary_row(Codex, &[], &[login.clone()]).is_err());
+        let mut bad = login.clone();
+        bad.error = Some("unreadable".into());
+        assert!(summary_row(Codex, &[saved.clone()], &[bad]).is_err());
+        assert!(summary_row(Codex, &[saved.clone()], &[login.clone(), login.clone()]).is_err());
+        let other = profile("b", Codex, "Other", "account");
+        assert!(summary_row(Codex, &[saved.clone(), other], &[login.clone()]).is_err());
+        saved.needs_relogin = true;
+        assert!(summary_row(Codex, &[saved], &[login]).is_err());
+    }
+
+    #[test]
+    fn summary_quota_claude_requires_both_windows_and_accepts_exactly_twenty_percent_left() {
+        use LiveIdentityCheck::{Active, Inactive, Unknown};
+        let row = summary_row(CliProvider::Claude, &[], &[live(CliProvider::Claude, Some("a"), None)]).unwrap();
+        let mut usage = profile_usage(&row, UsageRowState::Ok, None, None);
+        let window = |pct| Some(crate::usage::WindowStat { pct, resets_at: String::new() });
+        usage.five_hour = window(80.0);
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        usage.seven_day = window(80.0);
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Ok(()));
+        assert_eq!(summary_quota_decision(&row, &usage, Inactive), Err(SUMMARY_ACCOUNT_UNKNOWN));
+        assert_eq!(summary_quota_decision(&row, &usage, Unknown), Err(SUMMARY_ACCOUNT_UNKNOWN));
+
+        for (short, week) in [(80.01, 2.0), (0.0, 80.01), (100.0, 100.0)] {
+            usage.five_hour = window(short);
+            usage.seven_day = window(week);
+            assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_LOW));
+        }
+        usage.seven_day = window(0.0);
+        for invalid in [None, window(f64::NAN), window(-1.0), window(101.0)] {
+            usage.five_hour = invalid;
+            assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        }
+        usage.five_hour = window(0.0);
+        usage.state = UsageRowState::Cooldown;
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        usage.state = UsageRowState::Error;
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        usage.state = UsageRowState::Ok;
+        usage.profile_id = "another".into();
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_ACCOUNT_UNKNOWN));
+    }
+
+    #[test]
+    fn summary_quota_codex_accepts_weekly_only_with_at_least_twenty_percent_left() {
+        use CliProvider::Codex;
+        use LiveIdentityCheck::Active;
+        let row = summary_row(Codex, &[], &[live(Codex, Some("a"), None)]).unwrap();
+        let mut usage = profile_usage(&row, UsageRowState::Ok, None, None);
+        let window = |pct| Some(crate::usage::WindowStat { pct, resets_at: String::new() });
+        for (weekly, expected) in [
+            (None, Err(SUMMARY_USAGE_UNKNOWN)),
+            (window(f64::NAN), Err(SUMMARY_USAGE_UNKNOWN)),
+            (window(-1.0), Err(SUMMARY_USAGE_UNKNOWN)),
+            (window(101.0), Err(SUMMARY_USAGE_UNKNOWN)),
+            (window(80.01), Err(SUMMARY_USAGE_LOW)),
+            (window(80.0), Ok(())),
+            (window(1.0), Ok(())),
+        ] {
+            usage.seven_day = weekly;
+            assert_eq!(summary_quota_decision(&row, &usage, Active), expected);
+        }
+
+        usage.seven_day = window(80.0);
+        for state in [UsageRowState::Error, UsageRowState::Cooldown] {
+            usage.state = state;
+            assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        }
+        usage.state = UsageRowState::Ok;
+        usage.error_code = Some("unavailable".into());
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
+        usage.error_code = None;
+        usage.five_hour = window(80.01);
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_LOW));
+        usage.five_hour = window(80.0);
+        usage.seven_day = None;
+        assert_eq!(summary_quota_decision(&row, &usage, Active), Err(SUMMARY_USAGE_UNKNOWN));
     }
 
     #[test]

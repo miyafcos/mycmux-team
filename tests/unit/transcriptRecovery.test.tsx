@@ -414,8 +414,9 @@ it.each(["rewritten", "other slot", "missing"])("returns to the latest page if t
 it.each(["最新へ", "もう一度開く"])("%s recovers every frozen reason and opens only the latest verified binding", async label => {
   const r = await start();
   await act(async () => root.render(<ArchiveTranscript compact prepared={r} descriptor={d} />));
-  const click = async () => {
-    const button = host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+  const click = async (name = label) => {
+    // In a compact view the reason and its button are one line of text, so the button has a name but no label.
+    const button = [...host.querySelectorAll("button")].find(node => (node.getAttribute("aria-label") ?? node.textContent) === name);
     expect(button).toBeTruthy();
     expect(button!.disabled).toBe(false);
     await act(async () => { button!.click(); });
@@ -437,7 +438,8 @@ it.each(["最新へ", "もう一度開く"])("%s recovers every frozen reason an
   }
   expect(r.snapshot.descriptor).toEqual(d);
   open = () => page(20);
-  await click();
+  // Another conversation took over, so one button both reopens the record and switches to it.
+  await click(label === "最新へ" ? label : "現在の会話を開く");
   expect(r.snapshot.descriptor.expectedAgentSessionId).toBe("third");
   expect(r.snapshot.items[0].text).toBe("回答20");
   expect(api.invoke.mock.calls.filter(([cmd]) => cmd === "open_transcript_history").at(-1)?.[1].request.expectedAgentSessionId).toBe("third");
@@ -465,7 +467,8 @@ it("marks previous rows while a new agent has no mapping, then switches on verif
   api.mappings.mockResolvedValue({});
   await advance(3100);
   expect(host.textContent).toContain("以前の会話");
-  expect(host.textContent).toContain("回答1");
+  // The first reply of an exchange folds away once a later one has come.
+  expect(host.textContent).toContain("回答2");
   current = "second";
   api.mappings.mockResolvedValue({ "demo-pty": {agent_kind:"codex",session_id:current} });
   await advance(3000);

@@ -1,6 +1,6 @@
 import { recoverNamesFromContent, undoRecoveredNames, type NameRecoveryFeedback } from "../../lib/nameRecoveryAction";
 import { useAutoNameRuntimeStore } from "../../stores/autoNameRuntimeStore";
-import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import type { CSSProperties, MutableRefObject, ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useWorkspaceListStore, usePaneMetadataStore } from "../../stores/workspaceStore";
@@ -9,14 +9,14 @@ import { useDetachedDockStore } from "../../stores/detachedDockStore";
 import { usePaneDragStore } from "../../stores/paneDragStore";
 import { useSavepointDragStore } from "../../stores/savepointDragStore";
 import { aggregatePetTier, classifyPetTier, petSpriteStateFor } from "../../lib/petState";
-import { useTerminalObservationStore } from "../../stores/terminalObservationStore";
 import { clampMenuPosition } from "../../lib/menuPosition";
 import { workspaceTabCount, workspaceTabPreview } from "../../lib/workspaceRow";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
+import { frontConversationNames } from "../../lib/autoWorkspaceNaming";
+import { useAiNamingOn } from "../../lib/tabNames";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
 import { sidebarStrings } from "../../lib/sidebarStrings";
 import {
-  isAttentionUnseen,
   summarizeUnseenAttention,
   useSessionAttentionStore,
   type SessionAttention,
@@ -30,8 +30,10 @@ import {
 import TabItem from "./TabItem";
 import { LiveTailSidebarConsumer, WorkspaceLiveTailList } from "./LiveTailList";
 import { useUiStore } from "../../stores/uiStore";
+import { paneContainsSession } from "../../stores/workspaceListStore";
+import { captureInputFocusReturn, focusController } from "../../lib/focusController";
+import { isRestorableTab } from "../../lib/tabLifecycle";
 import { useSettingsStore } from "../../stores/settingsStore";
-import { useStallStore } from "../../stores/stallStore";
 import { tearOutWorkspaceToNewWindow } from "../../lib/workspaceTearOut";
 import { beginNativeWorkspaceDrag, usesNativeWorkspaceDrag } from "../../lib/tearout/pointerDrag";
 import { LocalTearoutRefusal } from "../../lib/tearout/operation";
@@ -39,7 +41,7 @@ import { isOutsideWindowViewport } from "../../lib/windowEdge";
 import { TearOutBanner } from "../workspace/PaneDragOverlay";
 import { paneDndStrings } from "../workspace/paneDndStrings";
 import { useToastStore } from "../../stores/toastStore";
-import { formatShortcutLabel } from "../../lib/keybindings";
+import { formatShortcutLabel, withKey } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import type { Workspace } from "../../types";
 import { resolvePet } from "../../lib/pets";
@@ -53,6 +55,7 @@ import {
   type TearOutMeasurementSnapshot,
   type TearOutPointerSample,
 } from "../../lib/tearOutDiagnostics";
+import { shownName } from "../../lib/autoNameOwnership";
 
 const nameRecoveryFeedback: NameRecoveryFeedback = (result, undo) => {
   const messages = {
@@ -102,7 +105,7 @@ function TearOutDiagnosticsHud({ measurement }: { measurement: TearOutMeasuremen
         borderRadius: 8,
         background: "color-mix(in srgb, var(--cmux-surface) 94%, black)",
         color: "var(--cmux-text)",
-        font: "11px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace",
+        font: "var(--cmux-text-11)/1.45 ui-monospace, SFMono-Regular, Consolas, monospace",
         boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28)",
       }}
     >
@@ -139,7 +142,7 @@ const workspaceContextMenuStyle: CSSProperties = {
   padding: "4px 0",
   boxShadow: "var(--cmux-shadow-pane-menu)",
   minWidth: 176,
-  fontSize: 13,
+  fontSize: "var(--cmux-text-13)",
   fontFamily: "var(--cmux-font-ui)",
 };
 
@@ -226,29 +229,6 @@ interface WorkspaceTabEntryProps {
   onRename: (workspaceId: string, newName: string) => void;
 }
 
-// All workspace rows share one clock, with no timer left behind after unmount.
-const petClockListeners = new Set<() => void>();
-let petClockNow = Date.now();
-let petClockInterval: ReturnType<typeof setInterval> | undefined;
-function subscribePetClock(listener: () => void): () => void {
-  petClockListeners.add(listener);
-  if (petClockInterval === undefined) {
-    petClockNow = Date.now();
-    petClockInterval = setInterval(() => {
-      petClockNow = Date.now();
-      petClockListeners.forEach((notify) => notify());
-    }, 15_000);
-  }
-  return () => {
-    petClockListeners.delete(listener);
-    if (petClockListeners.size === 0) {
-      clearInterval(petClockInterval);
-      petClockInterval = undefined;
-    }
-  };
-}
-const getPetClockNow = () => petClockNow;
-
 const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
   uiVariant,
   ws,
@@ -273,9 +253,12 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
   onClose,
   onRename,
 }: WorkspaceTabEntryProps) {
-  const workspaceDescription = useAutoNameRuntimeStore(state => state.descriptions.get(ws.id));
+  const aiNaming = useAiNamingOn();
+  const ruleDescription = useAutoNameRuntimeStore(state => aiNaming ? undefined : state.descriptions.get(ws.id));
   const petDisplayMode = usePetSettingsStore((state) => state.petDisplayMode);
   const pets = usePetSettingsStore((state) => state.pets);
+  const renameInputReturn = useRef<ReturnType<typeof captureInputFocusReturn> | null>(null);
+  const suppressRowClick = useRef(false);
   const workspaceTabs = useMemo(
     () => ws.panes.flatMap((pane) => pane.tabs),
     [ws.panes],
@@ -293,14 +276,8 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
   const tabAttention = useSessionAttentionStore(useShallow((s) =>
     sessionIds.map((sessionId) => s.attentionBySession[sessionId]),
   ));
-  const tabStalls = useStallStore(useShallow((s) =>
-    sessionIds.map((sessionId) => s.entries[sessionId]),
-  ));
-  const tabSignals = useSessionAttentionStore(useShallow((s) =>
-    sessionIds.map((sessionId) => s.statusSignalsBySession[sessionId]),
-  ));
-  const tabObserved = useTerminalObservationStore(useShallow((s) =>
-    sessionIds.map((sessionId) => s.observed.has(sessionId)),
+  const tabSeats = useSessionAttentionStore(useShallow((s) =>
+    sessionIds.map((sessionId) => s.seatBySession[sessionId]),
   ));
   const tabSeenAttention = useSessionAttentionStore(useShallow((s) =>
     workspaceTabs.map((tab) => s.seenAttentionByTab.get(tab.id)),
@@ -309,7 +286,6 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
     const seen = tabSeenAttention[index];
     return seen === undefined ? [] : [[tab.id, seen] as const];
   }));
-  const now = useSyncExternalStore(subscribePetClock, getPetClockNow);
 
   let totalWsNotifications = 0;
   const attentionBySession: Record<string, SessionAttention | undefined> = {};
@@ -330,28 +306,10 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
     attentionBySession,
     seenAttentionByTab,
   );
-  const petState = petSpriteStateFor(aggregatePetTier(workspaceTabs.map((tab, index) => {
-    const meta = tabMetadata[index];
-    const volatile = tabVolatileMetadata[index];
-    const signals = tabSignals[index];
-    return classifyPetTier({
-      tabType: tab.type === "launcher" ? undefined : tab.type,
-      observed: tabObserved[index],
-      agentStatus: meta?.agentStatus,
-      attentionKind: tabAttention[index]?.kind,
-      attentionStateSince: tabAttention[index]?.stateSince,
-      attentionUnseen: isAttentionUnseen(tab.id, tabAttention[index], seenAttentionByTab),
-      activity: signals?.activity,
-      backendLastOutputAt: Math.max(
-        signals?.lastOutputAt ?? 0,
-        volatile?.backendLastOutputAt ?? meta?.backendLastOutputAt ?? 0,
-      ) || undefined,
-      outputActive: volatile?.outputActive ?? meta?.outputActive,
-      workingPatternVisible: volatile?.workingPatternVisible ?? meta?.workingPatternVisible,
-      stallReason: tabStalls[index]?.reason,
-      now,
-    });
-  })));
+  const petState = petSpriteStateFor(aggregatePetTier(workspaceTabs.map((tab, index) => classifyPetTier({
+    tabType: tab.type === "launcher" ? undefined : tab.type,
+    seat: tabSeats[index],
+  }))));
 
   const tabPreview = workspaceTabPreview(ws, (tab, isTabActive) =>
     getTabDisplayLabel(tab, isTabActive, metadataBySession, volatileMetadataBySession));
@@ -364,12 +322,33 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
     <div
       data-dnd-workspace-target-id={ws.id}
       ref={(el) => { itemRefs.current[wsIndex] = el; }}
-      onPointerDown={(e) => onPointerDown(e, wsIndex)}
+      onMouseDownCapture={(e) => {
+        if (e.detail < 2 && !(e.target instanceof HTMLInputElement)) renameInputReturn.current = captureInputFocusReturn();
+      }}
+      onDoubleClickCapture={() => { renameInputReturn.current ??= captureInputFocusReturn(); }}
+      onKeyDown={(e) => {
+        if (!(e.target instanceof HTMLInputElement) || e.target.ownerDocument.activeElement !== e.target
+          || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || (e.key !== "Enter" && e.key !== "Escape")) return;
+        // The terminal is focused before the keypress of this key and would receive it.
+        e.preventDefault();
+        renameInputReturn.current?.();
+        renameInputReturn.current = null;
+      }}
+      onPointerDown={(e) => {
+        suppressRowClick.current = e.button !== 0 || paneDragActive || !!e.currentTarget.querySelector("input");
+        onPointerDown(e, wsIndex);
+      }}
       onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
+      onPointerUp={(e) => {
+        if (draggingRef.current) suppressRowClick.current = true;
+        onPointerUp(e);
+      }}
       onPointerCancel={onPointerCancel}
       onLostPointerCapture={onLostPointerCapture}
-      onContextMenu={(e) => onContextMenu(e, ws.id)}
+      onContextMenu={(e) => {
+        renameInputReturn.current ??= captureInputFocusReturn();
+        onContextMenu(e, ws.id);
+      }}
       style={{
         touchAction: "none",
         opacity: isDragged ? 0.35 : 1,
@@ -381,10 +360,10 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
     >
       <TabItem
         uiVariant={uiVariant}
-        name={ws.name}
-        description={workspaceDescription}
+        name={shownName(ws.name)}
+        description={aiNaming ? frontConversationNames(ws).map(row => row.name).join("\n") : ruleDescription}
         tabCount={workspaceTabCount(ws)}
-        activeTabLabels={tabPreview.labels}
+        activeTabs={tabPreview.rows}
         remainingTabCount={tabPreview.remainingCount}
         notificationCount={totalWsNotifications || undefined}
         petState={petState}
@@ -395,9 +374,22 @@ const WorkspaceTabEntry = memo(function WorkspaceTabEntry({
         color={ws.color}
         active={active}
         renameSignal={renameSignal}
-        onClick={() => { if (!draggingRef.current) onClick(ws.id); }}
+        onClick={() => {
+          if (suppressRowClick.current || draggingRef.current || paneDragActive) return;
+          onClick(ws.id);
+          const sessionId = useUiStore.getState().activePaneId;
+          const pane = ws.panes.find(candidate => paneContainsSession(candidate, sessionId));
+          const tab = pane?.tabs.find(candidate => candidate.id === pane.activeTabId) ?? pane?.tabs[0];
+          if (tab && (tab.type === undefined || tab.type === "terminal") && isRestorableTab(tab)) {
+            focusController.request("tab-click", { sessionId: tab.sessionId });
+          }
+          if (!active) renameInputReturn.current = captureInputFocusReturn();
+        }}
         onClose={() => onClose(ws.id)}
-        onMenu={(x, y) => onMenu(ws.id, x, y)}
+        onMenu={(x, y) => {
+          renameInputReturn.current ??= captureInputFocusReturn();
+          onMenu(ws.id, x, y);
+        }}
         onRename={(newName) => onRename(ws.id, newName)}
       />
     </div>
@@ -713,7 +705,7 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
           justifyContent: "space-between",
           alignItems: "center",
           color: "var(--cmux-text-tertiary)",
-          fontSize: 11,
+          fontSize: "var(--cmux-text-11)",
           fontWeight: 600,
           letterSpacing: "0.02em",
         }}
@@ -757,8 +749,9 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
       <button
         type="button"
         data-dnd-new-workspace-target="true"
+        onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
         onClick={onNewWorkspace}
-        title={`${sidebarStrings.newWorkspace} (${newWorkspaceShortcut})`}
+        title={withKey(sidebarStrings.newWorkspace, newWorkspaceShortcut)}
         className={`tab-new-workspace-btn${uiVariant === "cmux" ? " cmux-title-btn" : ""}`}
         data-pane-drag-active={paneDragActive ? "true" : undefined}
         style={{
@@ -776,7 +769,7 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
           color: newWorkspaceDropActive ? "var(--cmux-text)" : "var(--cmux-text-tertiary)",
           cursor: "pointer",
           padding: "10px 16px",
-          fontSize: 12,
+          fontSize: "var(--cmux-text-12)",
           fontFamily: "var(--cmux-font-ui)",
           textAlign: "left",
           flexShrink: 0,
@@ -805,7 +798,7 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
           width: "100%", background: "none", border: "none",
           borderTop: "1px solid var(--cmux-border-hairline)",
           color: "var(--cmux-text-tertiary)", cursor: "pointer",
-          padding: "10px 16px", fontSize: 12, fontFamily: "var(--cmux-font-ui)",
+          padding: "10px 16px", fontSize: "var(--cmux-text-12)", fontFamily: "var(--cmux-font-ui)",
           textAlign: "left", flexShrink: 0,
         }}
       >
@@ -830,7 +823,7 @@ export default function TabBar({ uiVariant = "default", onNewWorkspace, onCloseW
             style={{
               padding: "4px 12px 2px",
               color: "var(--cmux-text-tertiary)",
-              fontSize: 11,
+              fontSize: "var(--cmux-text-11)",
               fontWeight: 600,
               userSelect: "none",
             }}

@@ -11,6 +11,8 @@ import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
 import clockCases from "../fixtures/livebrief_autonomy/autonomy-clock-cases.json";
 import notificationCases from "../fixtures/livebrief_autonomy/notification-delivery-cases.json";
+import { expectRecordingSeats } from "../helpers/evidenceSeat";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const BASE = 1_800_000_000_000;
@@ -31,15 +33,15 @@ const workspace: Workspace = {
   panes:[{id:"pane", sessionId:"s", agentId:"claude", activeTabId:"tab",
     tabs:[{id:"tab", sessionId:"s", agentId:"claude", type:"terminal", label:"Worker"}]}],
 };
-function card(value: LiveSessionBrief, now: number) {
+function card(value: LiveSessionBrief, now: number, seat = sampleSeat("ended", { review: true, unread: true })) {
   return buildDashboardCards([workspace], {
     metadataBySession:{}, volatileMetadataBySession:{}, lastLogBySession:{}, lastLogAtBySession:{},
-    attentionBySession:{}, seenAttentionByTab:new Map(), doneMarkByTab:new Map(), stallsBySession:{},
-    briefsBySession:{s:value}, now, hasTerminalBuffer:()=>true,
+    attentionBySession:{}, seenAttentionByTab:new Map(), stallsBySession:{},
+    seatBySession: { s: seat }, briefsBySession:{s:value}, now, hasTerminalBuffer:()=>true,
   })[0];
 }
 describe("FIX-4 clock and queue display reproductions", () => {
-  it.each(clockCases)("J2 H2 F4 Rust's corrected clock and the shared display expectation agree: $name", scenario => {
+  it.each(clockCases)("J2 H2 F4 a corrected record clock cannot override a seat: $name", scenario => {
     for (const step of scenario.steps) {
       const value = brief({
         lastEventAt:step.expectedLastEventAtOffsetMs === null ? null : BASE + step.expectedLastEventAtOffsetMs,
@@ -48,19 +50,14 @@ describe("FIX-4 clock and queue display reproductions", () => {
       // The Rust fixture test produces these exact fields from every record
       // and cached poll. Display classification has no clock state or mutation.
       const now = BASE + step.nowOffsetMs;
-      const item = card(value, now);
-      const display = step.display;
-      expect(resolveDisplayState(item)).toBe(display);
-      expect(groupCardsByAttentionSection([item]).needsReview).toEqual(display === "done" ? [item] : []);
+      expectRecordingSeats(seat => card(value, now, seat));
       if (value.lastEventAt === null) expect(isSelfDriving(value, now)).toBe(false);
     }
   });
   it.each(notificationCases.filter(scenario => scenario.name.startsWith("J3 ")))("J3 H4 G6 F6 shared overlap finishes with no pending notice: $name", scenario => {
     for (const step of scenario.steps) {
-      const item = card(brief({autonomy:step.expected as NonNullable<LiveSessionBrief["autonomy"]>}), BASE);
-      const display = step.display;
-      expect(resolveDisplayState(item)).toBe(display);
-      expect(groupCardsByAttentionSection([item]).needsReview).toEqual(display === "done" ? [item] : []);
+      const value = brief({ autonomy: step.expected as NonNullable<LiveSessionBrief["autonomy"]> });
+      expectRecordingSeats(seat => card(value, BASE, seat));
     }
     // ANSWER-FIX5-1 authorizes the anonymous case only; identified J3
     // and the reverse handoff still finish with zero and done.
@@ -81,20 +78,20 @@ describe("FIX-4 clock and queue display reproductions", () => {
     document.body.append(node);
     const root = createRoot(node);
     act(() => root.render(<DashboardCardRow card={early} selected={false} open={false} now={early.now!} hideWorkspaceBadge={false} onSelect={() => {}} onJump={() => {}} />));
-    expect(dashboardText(node)).toContain("返答終了");
+    expect(dashboardText(node)).toContain("要確認");
     act(() => root.render(<DashboardCardRow card={ended} selected={false} open={false} now={ended.now!} hideWorkspaceBadge={false} onSelect={() => {}} onJump={() => {}} />));
-    expect(dashboardText(node)).toContain("返答終了");
-    expect(node.querySelector('[aria-label="返答終了 · 要確認"]')).not.toBeNull();
+    expect(dashboardText(node)).toContain("要確認");
+    expect(node.querySelector('[aria-label="要確認"]')).not.toBeNull();
     act(() => root.unmount());
     node.remove();
   });
-  it.each(["active", "unknown", "idle"] as const)("J3 a %s turn needs active work in addition to a pending notice", turnState => {
+  it.each(["active", "unknown", "idle"] as const)("J3 a pending notice on a %s turn cannot override a seat", turnState => {
     const value = brief({autonomy:{...brief().autonomy!, turnState, pendingNotificationCount:1}});
-    expect(resolveDisplayState(card(value, BASE + 24 * 60 * 60_000))).toBe(turnState === "active" ? "running" : "idle");
+    expectRecordingSeats(seat => card(value, BASE + 24 * 60 * 60_000, seat));
   });
   it.each(["openToolCount", "armedBackgroundCount"] as const)("J3 known %s survives pending safety-net expiry after twenty-four hours", field => {
     const value = brief({autonomy:{...brief().autonomy!, pendingNotificationCount:1, [field]:1}});
-    expect(resolveDisplayState(card(value, BASE + 24 * 60 * 60_000))).toBe("running");
+    expect(resolveDisplayState(card(value, BASE + 24 * 60 * 60_000, sampleSeat("working", { turn_active: true })))).toBe("running");
   });
   it("J3 a new event alone leaves a completed turn done", () => {
     const old = brief({autonomy:{...brief().autonomy!, pendingNotificationCount:1}});

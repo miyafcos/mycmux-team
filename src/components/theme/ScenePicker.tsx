@@ -3,7 +3,8 @@ import { Check } from "lucide-react";
 import type { ThemeBackgroundSettings } from "../../types";
 import { HANABI_SCENES, normalizeHanabiSceneId } from "../../lib/hanabiScenes";
 import { SceneThumbnail } from "./SceneThumbnail";
-import { moveBackgroundChoice } from "./backgroundChoices";
+import { moveButtonChoice } from "./backgroundChoices";
+import { appearanceStrings } from "../../lib/appearanceStrings";
 
 interface ScenePickerProps {
   sceneId: ThemeBackgroundSettings["sceneId"] | null;
@@ -14,17 +15,16 @@ interface ScenePickerProps {
 export const ScenePicker = memo(function ScenePicker({ sceneId, onChange }: ScenePickerProps) {
   const selected = sceneId === null ? null : normalizeHanabiSceneId(sceneId);
   return (
-    <div className="bg-scenes" role="radiogroup" aria-label="場面" onKeyDown={moveBackgroundChoice}>
+    <div className="bg-scenes" role="group" aria-label={appearanceStrings.sourceScene} onKeyDown={moveButtonChoice}>
       {HANABI_SCENES.map((scene, index) => {
         const active = selected === scene.id;
         return (
           <button
             key={scene.id}
             type="button"
-            role="radio"
             className="bg-choice"
             data-scene-id={scene.id}
-            aria-checked={active}
+            aria-pressed={active}
             tabIndex={active || (!selected && index === 0) ? 0 : -1}
             onClick={() => onChange({ mode: "scene", sceneId: scene.id })}
           >

@@ -61,44 +61,83 @@ if ($env:LOCALAPPDATA -and -not (Get-Command agy -CommandType Application,Extern
 
 # BEGIN CODEX RESTORE HOOKS
 function global:Get-MycmuxHookCapability {
-  param([Parameter(Mandatory = $true)][string]$Provider)
+  param([Parameter(Mandatory = $true)][string]$Provider, [bool]$GrokPicker = $false)
   if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID)) {
     return $null
   }
   $runtimeDir = if ($env:MYCMUX_RUNTIME_DIR) { $env:MYCMUX_RUNTIME_DIR } else { Join-Path $HOME ".mycmux" }
-  try {
-    $port = [int]([System.IO.File]::ReadAllText((Join-Path $runtimeDir "mycmux.port"))).Trim()
-    $token = ([System.IO.File]::ReadAllText((Join-Path $runtimeDir "mycmux.token"))).Trim()
-    $request = @{
-      token = $token
-      cmd = "launch.issue_hook_cap"
-      args = @{
-        terminal_session_id = $env:MYCMUX_PANE_SESSION_ID
-        provider = $Provider
-      }
-    } | ConvertTo-Json -Compress -Depth 4
-    $client = [System.Net.Sockets.TcpClient]::new()
-    $client.SendTimeout = 400
-    $client.ReceiveTimeout = 400
-    $client.Connect("127.0.0.1", $port)
-    try {
-      $stream = $client.GetStream()
-      $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false), 1024, $true)
-      $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $false, 1024, $true)
-      $writer.WriteLine($request)
-      $writer.Flush()
-      $response = $reader.ReadLine() | ConvertFrom-Json -ErrorAction Stop
-      $capability = [string]$response.result.hook_cap
-      if ([string]::IsNullOrWhiteSpace($capability)) {
-        return $null
-      }
-      return $capability
-    } finally {
-      $client.Dispose()
-    }
-  } catch {
-    return $null
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  # Share one deadline across connect, write and both replies, including partial reads.
+  function Wait-MycmuxHookIO([System.Threading.Tasks.Task]$operation) {
+    $remaining = [int]($deadline - $clock.ElapsedMilliseconds)
+    if ($remaining -le 0 -or -not $operation.Wait($remaining)) { throw [TimeoutException]::new() }
   }
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    # The port file or terminal may not yet be ready at startup.
+    $wait = 300 - $clock.ElapsedMilliseconds
+    if ($attempt -eq 1 -and $wait -gt 0) { [Threading.Thread]::Sleep([int]$wait) }
+    $deadline = [Math]::Min([long]1900, $clock.ElapsedMilliseconds + 900)
+    $client = $null
+    $reason = 'unavailable'
+    try {
+      $port = [int]([IO.File]::ReadAllText((Join-Path $runtimeDir "mycmux.port"))).Trim()
+      $params = @{ terminal_session_id = $env:MYCMUX_PANE_SESSION_ID; provider = $Provider }
+      if ($GrokPicker) { $params.grok_picker = $true }
+      $request = @{
+        token = ([IO.File]::ReadAllText((Join-Path $runtimeDir "mycmux.token"))).Trim()
+        cmd = "launch.issue_hook_cap"
+        confirm_delivery = $true
+        args = $params
+      } | ConvertTo-Json -Compress -Depth 4
+      $client = [Net.Sockets.TcpClient]::new()
+      Wait-MycmuxHookIO ($client.ConnectAsync("127.0.0.1", $port))
+      $stream = $client.GetStream()
+      $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false), 1024, $true)
+      $writer.AutoFlush = $true
+      $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $false, 1024, $true)
+      Wait-MycmuxHookIO ($writer.WriteLineAsync($request))
+      $line = $reader.ReadLineAsync()
+      Wait-MycmuxHookIO $line
+      $reason = 'invalid'
+      $response = $line.Result | ConvertFrom-Json -ErrorAction Stop
+      if ($response.error) { $reason = 'rejected'; continue }
+      $capability = $response.result.hook_cap
+      if ($capability -isnot [string] -or [string]::IsNullOrWhiteSpace($capability) -or $capability.Length -gt 512) {
+        continue
+      }
+      if ($response.result.confirm_delivery -eq $true) {
+        Wait-MycmuxHookIO ($writer.WriteLineAsync("received"))
+        $line = $reader.ReadLineAsync()
+        Wait-MycmuxHookIO $line
+        $response = $line.Result | ConvertFrom-Json -ErrorAction Stop
+        if ($response.error) { $reason = 'rejected'; continue }
+        if ($response.result.ready -isnot [bool] -or -not $response.result.ready) { continue }
+      }
+      if ($clock.ElapsedMilliseconds -ge $deadline) { throw [TimeoutException]::new() }
+      return $capability
+    } catch [TimeoutException] {
+      $reason = 'timeout'
+    } catch {
+      # A failed request must never prevent the command from starting.
+    } finally {
+      if ($null -ne $client) { $client.Dispose() }
+    }
+  }
+  # The socket itself may be down. Only the app writes the diagnostic.
+  if ($env:MYCMUX_RUNTIME_DIR) {
+    try {
+      $tab = $env:MYCMUX_TAB_ID
+      $uuid = '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+      if ($tab -notmatch "^$uuid\z") {
+        $tab = if ($env:MYCMUX_PANE_SESSION_ID -match "-($uuid)\z") { $Matches[1] } else { 'unknown' }
+      }
+      $dir = Join-Path $runtimeDir "hook-failures"
+      [void][IO.Directory]::CreateDirectory($dir)
+      $name = "$tab.$reason.$([guid]::NewGuid().ToString('N'))"
+      [IO.File]::Open((Join-Path $dir $name), [IO.FileMode]::CreateNew).Dispose()
+    } catch {}
+  }
+  return $null
 }
 # END CODEX RESTORE HOOKS
 
@@ -136,7 +175,12 @@ function global:Invoke-MycmuxAgentWithHook {
   $previousLaunchKind = [Environment]::GetEnvironmentVariable("MYCMUX_LAUNCH_KIND", "Process")
   $launchKind = $script:MycmuxPendingLaunchKind
   $script:MycmuxPendingLaunchKind = $null
-  $capability = Get-MycmuxHookCapability $Provider
+  $picker = $Provider -eq "grok" -and $launchKind -eq "grok-picker"
+  if ($picker) { $launchKind = "resume" }
+  # Issuing another grant for this pane would invalidate the parent CLI's hooks.
+  $capability = if (-not $previous) {
+    Get-MycmuxHookCapability $Provider $picker
+  }
   try {
     if ([string]::IsNullOrWhiteSpace($capability)) {
       [Environment]::SetEnvironmentVariable("MYCMUX_HOOK_CAP", $null, "Process")
@@ -343,14 +387,12 @@ function global:Test-MycmuxGrokSessionIdTaken {
   if ([string]::IsNullOrWhiteSpace($SessionId)) {
     return $true
   }
-  $roots = @(Join-Path $HOME ".grok\sessions")
-  if ($env:GROK_HOME) { $roots += Join-Path $env:GROK_HOME "sessions" }
-  foreach ($root in $roots) {
-    if (-not (Test-Path -LiteralPath $root)) { continue }
-    foreach ($bucket in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
-      if (Test-Path -LiteralPath (Join-Path $bucket.FullName $SessionId)) {
-        return $true
-      }
+  $homeDir = if ($env:GROK_HOME) { $env:GROK_HOME } else { Join-Path $HOME ".grok" }
+  $root = Join-Path $homeDir "sessions"
+  if (-not (Test-Path -LiteralPath $root)) { return $false }
+  foreach ($bucket in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+    if (Test-Path -LiteralPath (Join-Path $bucket.FullName $SessionId)) {
+      return $true
     }
   }
   return $false
@@ -359,6 +401,10 @@ function global:Test-MycmuxGrokSessionIdTaken {
 # MYCMUX_TAB_ID stays the same for the life of a tab, so a second grok launch in
 # that tab would collide with the first one. Fall back to fresh UUIDs then.
 function global:Get-MycmuxGrokSessionId {
+  if ($env:MYCMUX_LAUNCH_TARGET -ceq "grok" -and $env:MYCMUX_SESSION_ID -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' -and
+      -not (Test-MycmuxGrokSessionIdTaken $env:MYCMUX_SESSION_ID)) {
+    return $env:MYCMUX_SESSION_ID
+  }
   if ($env:MYCMUX_TAB_ID -and -not (Test-MycmuxGrokSessionIdTaken $env:MYCMUX_TAB_ID)) {
     return $env:MYCMUX_TAB_ID
   }
@@ -375,6 +421,7 @@ function global:Get-MycmuxGrokSessionId {
 function global:Get-MycmuxGrokLaunchArgs {
   param([object[]]$AgentArgs)
   $launchArgs = @($AgentArgs)
+  if ($script:MycmuxPendingLaunchKind -eq "grok-picker") { return $launchArgs }
   $tabId = $env:MYCMUX_TAB_ID
   if ([string]::IsNullOrWhiteSpace($env:MYCMUX_PANE_SESSION_ID) -or $tabId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
     return $launchArgs
@@ -1212,6 +1259,7 @@ function Invoke-MycmuxCodexRestoreCommand {
 function Invoke-MycmuxCodexRestore {
   param([string[]]$ResumeCommand, [string[]]$FreshCommand)
   $requestedId = $env:MYCMUX_SESSION_ID
+  $fromList = $env:MYCMUX_LAUNCH_KIND -eq 'list-resume'
   $reason = $env:MYCMUX_CODEX_RESTORE_REASON
   $script:MycmuxCodexReportGeneration = $env:MYCMUX_CODEX_RESTORE_GENERATION
   foreach ($key in @('MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND', 'MYCMUX_RESUME_FORK', 'MYCMUX_CODEX_RESTORE_REASON', 'MYCMUX_CODEX_RESTORE_GENERATION', 'MYCMUX_LAUNCH_KIND', 'MYCMUX_LAUNCH_TARGET')) {
@@ -1230,10 +1278,10 @@ function Invoke-MycmuxCodexRestore {
       if ($script:MycmuxCodexExitCode -eq 0) { Write-MycmuxCodexRestoreReport 'completed' 'cli-exit' }
       else {
         Write-MycmuxCodexRestoreReport 'exited' 'cli-exit'
-        Write-Host "  Codex exited with status $script:MycmuxCodexExitCode; returning to the shell."
+        Write-Host "  Codex が終了しました（終了コード $($script:MycmuxCodexExitCode)）。シェルに戻ります。"
       }
       if (-not $script:MycmuxCodexReportWritten) {
-        Write-Host '  Codex restore outcome could not be recorded; returning to the shell.'
+        Write-Host '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
       }
       $script:MycmuxPendingLaunchKind = $null
       return
@@ -1241,18 +1289,24 @@ function Invoke-MycmuxCodexRestore {
     $reason = 'spawn-failed'
   }
   if ($env:MYCMUX_ACCOUNT_HOME_KIND -eq 'codex') {
-    Write-Host '  Codex could not start for the account chosen for this tab (the codex command was not found or could not run). Nothing was started with another account. Fix the codex command, then reopen this tab.'
+    Write-Host '  このタブのアカウントで Codex を起動できませんでした（codex コマンドが見つからないか、実行できません）。ほかのアカウントでは起動していません。codex コマンドを直してから、このタブを開き直してください。'
+    $script:MycmuxPendingLaunchKind = $null
+    return
+  }
+  if ($fromList) {
+    if ($reason -eq 'spawn-failed') { Write-Host '  Codex を起動できませんでした。設定を確認して、一覧からもう一度開いてください。' }
+    else { Write-Host '  この会話の記録が見つかりません。一覧を更新してください。' }
     $script:MycmuxPendingLaunchKind = $null
     return
   }
   Remove-MycmuxCodexRestoreMapping
   Write-MycmuxCodexRestoreReport 'downgrade' $reason
   if (-not $script:MycmuxCodexReportWritten) {
-    Write-Host '  Codex restore outcome could not be recorded; returning to the shell.'
+    Write-Host '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
     $script:MycmuxPendingLaunchKind = $null
     return
   }
-  Write-Host '  Previous conversation could not be restored; starting a new session.'
+  Write-Host '  前の会話を開けませんでした。新しい会話を始めます。'
   $script:MycmuxPendingLaunchKind = 'new'
   if (Get-Command Start-MycmuxSessionTracking -ErrorAction SilentlyContinue) {
     Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID 'codex' $null
@@ -1261,16 +1315,26 @@ function Invoke-MycmuxCodexRestore {
   Invoke-MycmuxCodexRestoreCommand -Command $FreshCommand
   if (-not $script:MycmuxCodexInvoked -or $script:MycmuxCodexExitCode -ne 0) {
     Write-MycmuxCodexRestoreReport 'fresh-failed' $reason
-    Write-Host "  Fresh Codex could not continue (status $script:MycmuxCodexExitCode); returning to the shell."
+    Write-Host "  新しい会話も続けられませんでした（終了コード $($script:MycmuxCodexExitCode)）。シェルに戻ります。"
   } else {
     Write-MycmuxCodexRestoreReport 'fresh-completed' $reason
   }
   if (-not $script:MycmuxCodexReportWritten) {
-    Write-Host '  Codex restore outcome could not be recorded; returning to the shell.'
+    Write-Host '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
   }
   $script:MycmuxPendingLaunchKind = $null
 }
 # END CODEX RESTORE HELPERS
+
+# Grok shows recent sessions at startup. --continue would open the newest one.
+function Invoke-MycmuxGrokPicker {
+  $script:MycmuxPendingLaunchKind = "grok-picker"
+  try {
+    Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--permission-mode", "auto"))
+  } finally {
+    $script:MycmuxPendingLaunchKind = $null
+  }
+}
 
 function Invoke-MycmuxResumeFromEnv {
   if ($env:MYCMUX_CODEX_RESTORE_REASON -and (-not $env:MYCMUX_RESUME -or $env:MYCMUX_RESUME -eq 'codex') -and (-not $env:MYCMUX_LAUNCH_TARGET -or $env:MYCMUX_LAUNCH_TARGET -eq 'codex')) {
@@ -1280,13 +1344,25 @@ function Invoke-MycmuxResumeFromEnv {
   if (-not $env:MYCMUX_RESUME) {
     return $false
   }
+  $fromList = $env:MYCMUX_LAUNCH_KIND -eq 'list-resume' -and $env:MYCMUX_RESUME -ne 'codex'
+  if ($fromList) {
+    $env:MYCMUX_LAUNCH_KIND = $null
+    if (-not $env:MYCMUX_SESSION_ID) {
+      Write-Host '  この会話の記録が見つかりません。一覧を更新してください。'
+      return $true
+    }
+  }
   $script:MycmuxPendingLaunchKind = "resume"
   switch -Wildcard ($env:MYCMUX_RESUME) {
     "claude-codex*" {
       if ($env:MYCMUX_SESSION_ID) {
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude-codex" $env:MYCMUX_SESSION_ID
         # Like claude, resume from the folder the conversation started in.
-        [void](Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID -ClaudeCodex)
+        if (-not (Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID -ClaudeCodex) -and $fromList) {
+          Write-Host '  この会話の記録が見つかりません。一覧を更新してください。'
+          $script:MycmuxPendingLaunchKind = $null
+          return $true
+        }
         $resume = @("claude-codex") + @(Get-MycmuxClaudeCodexBackendArgs $env:MYCMUX_SESSION_ID) + @("--resume", $env:MYCMUX_SESSION_ID)
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray $resume)
       } else {
@@ -1294,7 +1370,7 @@ function Invoke-MycmuxResumeFromEnv {
         if (-not (Test-MycmuxClaudeCodexRegistersId @())) {
           Start-MycmuxSessionTracking $env:MYCMUX_PANE_SESSION_ID "claude-codex" (Get-MycmuxClaudeCodexProjectDir)
         }
-        Write-Host "  Previous conversation could not be restored; starting a new session."
+        Write-Host "  前の会話を開けませんでした。新しい会話を始めます。"
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude-codex"))
       }
       return $true
@@ -1303,9 +1379,12 @@ function Invoke-MycmuxResumeFromEnv {
       if ($env:MYCMUX_SESSION_ID -and (Set-MycmuxClaudeResumeLocation $env:MYCMUX_SESSION_ID)) {
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $env:MYCMUX_SESSION_ID
         Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", $env:MYCMUX_SESSION_ID))
+      } elseif ($fromList) {
+        Write-Host '  この会話の記録が見つかりません。一覧を更新してください。'
+        $script:MycmuxPendingLaunchKind = $null
       } else {
         $script:MycmuxPendingLaunchKind = "new"
-        Write-Host "  Previous conversation could not be restored; starting a new session."
+        Write-Host "  前の会話を開けませんでした。新しい会話を始めます。"
         $sid = Get-MycmuxStableSessionId (Get-MycmuxClaudeProjectDir) -Fresh
         if (-not (Write-MycmuxClaudeLaunchRecord $sid -ResumeFallback)) { return $true }
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "claude" $sid
@@ -1320,9 +1399,9 @@ function Invoke-MycmuxResumeFromEnv {
     "grok*" {
       if ($env:MYCMUX_SESSION_ID) {
         Write-MycmuxSessionMapping $env:MYCMUX_PANE_SESSION_ID "grok" $env:MYCMUX_SESSION_ID
-        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--resume", $env:MYCMUX_SESSION_ID))
+        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--permission-mode", "auto", "--resume", $env:MYCMUX_SESSION_ID))
       } else {
-        Invoke-MycmuxCommandArray -Command (Add-MycmuxLaunchSpecToCommandArray @("grok", "--no-alt-screen", "--continue"))
+        Invoke-MycmuxGrokPicker
       }
       return $true
     }
@@ -1351,7 +1430,7 @@ $Options = @(
   New-MycmuxOption "Claude Code (resume)" @("claude", "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume") "claude"
   New-MycmuxOption "Codex (resume)" @("codex", "resume", "--no-alt-screen") "codex"
   New-MycmuxOption "claude-codex (resume)" @("claude-codex", "--resume") "claude-codex"
-  New-MycmuxOption "Grok (resume)" @("grok", "--no-alt-screen", "--resume") "grok"
+  New-MycmuxOption "Grok (resume)" @("__grok_picker__") "grok"
   New-MycmuxOption "Custom..." @("__custom__") $null
   # Append so every existing agent/resume shortcut keeps its index.
   New-MycmuxOption "ChatGPT dots (Web)" @("__web_dots__") $null
@@ -1768,6 +1847,10 @@ function Invoke-MycmuxOption {
 
   Write-Host "  Starting $($Option.Label)..."
   Write-Host ""
+  if ($Option.Command[0] -eq "__grok_picker__") {
+    Invoke-MycmuxGrokPicker
+    return
+  }
   if (($Option.Command -join " ") -like "*fugu*") {
     Import-MycmuxUserEnvIfMissing "FUGU_API_KEY"
   }

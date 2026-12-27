@@ -9,8 +9,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async (name: string, callback:
   return () => callbacks.delete(callback);
 }, emit: vi.fn(), emitTo: mocks.emitTo }));
 vi.mock("../../src/lib/windowContext", () => ({ windowLabel: () => "main", isMainWindow: () => true }));
-vi.mock("@tauri-apps/api/window", async original => ({ ...await original<typeof import("@tauri-apps/api/window")>(),
-  getAllWindows: async () => [{ label: "main" }, { label: "child" }] }));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: async () => ["main", "child"] }));
 vi.mock("../../src/lib/tearout/sessionAttachment", () => ({ expectTearoutAttachments: () => ({ ready: Promise.resolve(), dispose() {} }), rememberTearoutDormantSessions: vi.fn() }));
 import { installTearoutRuntime, regrabTearoutWindow, tearoutTab } from "../../src/lib/tearout/runtime";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";

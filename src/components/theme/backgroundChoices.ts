@@ -1,10 +1,10 @@
 import type { KeyboardEvent } from "react";
 
 /** Follow the visible catalog order even when the grid wraps. */
-export function moveBackgroundChoice(event: KeyboardEvent<HTMLDivElement>) {
+export function moveButtonChoice(event: KeyboardEvent<HTMLDivElement>) {
   if (event.altKey || event.metaKey || event.ctrlKey) return;
-  const choices = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button[role="radio"], input[type="radio"]'));
-  const index = choices.findIndex(choice => choice === document.activeElement);
+  const choices = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button[aria-pressed]:not(:disabled)"));
+  const index = choices.findIndex(choice => choice === event.target);
   if (index < 0) return;
   let next: number;
   switch (event.key) {

@@ -8,6 +8,9 @@ import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStri
 import { GroupingLiveChipBadge } from "../../src/components/layout/GroupingLiveChip";
 import { formatLastOutputAgeCompact } from "../../src/components/layout/tabSweep";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import type { SeatKind } from "../../src/lib/seat";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -16,7 +19,6 @@ let container: HTMLDivElement;
 let root: Root;
 
 function renderBadge(options: {
-  attentionCategory?: "waiting" | "error" | "done" | null;
   declared?: boolean;
 } = {}) {
   act(() => {
@@ -24,12 +26,15 @@ function renderBadge(options: {
       <GroupingLiveChipBadge
         sessionId="session-target"
         declared={options.declared ?? false}
-        attentionCategory={options.attentionCategory ?? null}
         tabAgentKind="codex"
         now={NOW}
       />,
     );
   });
+}
+
+function setSeat(kind: SeatKind | null) {
+  useSessionAttentionStore.setState({ seatBySession: kind ? { "session-target": sampleSeat(kind) } : {} });
 }
 
 function liveBadge(): HTMLElement {
@@ -42,6 +47,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
+  setSeat(null);
   container = document.createElement("div");
   document.body.replaceChildren(container);
   root = createRoot(container);
@@ -53,30 +59,38 @@ afterEach(() => {
 });
 
 describe("GroupingLiveChipBadge", () => {
-  it("uses the production display-status inputs and precedence", () => {
+  it("takes the status from the seat alone", () => {
     usePaneMetadataStore.setState({
       metadata: { "session-target": { processIsShell: false, agentStatus: "working" } },
       volatileMetadata: { "session-target": { outputActive: true } },
     });
+    setSeat("working");
     renderBadge();
     expect(liveBadge().dataset.status).toBe("working");
 
-    act(() => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+    // Output on screen no longer says anything about the conversation.
+    act(() => setSeat("ended"));
     expect(liveBadge().dataset.status).toBe("idle");
 
-    act(() => usePaneMetadataStore.setState({
-      volatileMetadata: { "session-target": { backendLastOutputAt: NOW - 15_001 } },
-    }));
-    expect(liveBadge().dataset.status).toBe("idle");
-
-    act(() => usePaneMetadataStore.setState({
-      metadata: { "session-target": { processIsShell: false, agentStatus: "waiting" } },
-      volatileMetadata: {},
-    }));
+    act(() => setSeat("needs_answer"));
     expect(liveBadge().dataset.status).toBe("waiting");
 
-    renderBadge({ attentionCategory: "error" });
+    act(() => setSeat("error"));
     expect(liveBadge().dataset.status).toBe("error");
+  });
+
+  it.each([
+    { seat: sampleSeat("cut", { since: NOW - 12 * 60_000 }), status: "error", label: "途中で停止 · 12分前" },
+    { seat: sampleSeat("ended", { review: true, turn_ended_at: NOW - 5 * 60_000 }), status: "done", label: "要確認 · 返答 5分前" },
+  ])("reads $label for an unopened tab", ({ seat, status, label }) => {
+    usePaneMetadataStore.setState({
+      metadata: { "session-target": { agentStatus: "idle", backendLastOutputAt: NOW - 60_000 } },
+    });
+    useSessionAttentionStore.setState({ seatBySession: { "session-target": seat } });
+    renderBadge({ declared: true });
+    expect(liveBadge().dataset.status).toBe(status);
+    expect(liveBadge().getAttribute("aria-label")).toBe(label);
+    expect(liveBadge().querySelector(".cmux-tab-grouping-live-age")).toBeNull();
   });
 
   it("does not treat metadata agentStatus working as production working", () => {
@@ -101,6 +115,7 @@ describe("GroupingLiveChipBadge", () => {
         "session-target": { outputActive: true, backendLastOutputAt: volatileTime },
       },
     });
+    setSeat("working");
     renderBadge();
 
     const expectedAge = formatLastOutputAgeCompact(volatileTime, NOW);
@@ -117,7 +132,7 @@ describe("GroupingLiveChipBadge", () => {
     })));
     expect(container.querySelector(".cmux-tab-grouping-live-age")?.textContent).toBe(expectedAge);
     expect(liveBadge().getAttribute("aria-label")).toBe(
-      tabGroupingStrings.liveChipAriaDescription(tabGroupingStrings.liveStatusWorking, expectedAge),
+      tabGroupingStrings.liveChipAriaDescription("作業中", expectedAge),
     );
   });
 });

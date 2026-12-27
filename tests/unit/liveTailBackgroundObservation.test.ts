@@ -1,96 +1,22 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { controller, fetchedBytes, mocks, prepareResumedScreen, recording, recordings, resumedSizes, workspace } from "../helpers/liveTailObservation";
 import { readPaneTail } from "../../src/components/layout/socketCommands";
 import { __resetHeadlessBufferCacheForTests } from "../../src/components/terminal/headlessBuffer";
-import { terminalSizeCache } from "../../src/components/terminal/terminalCache";
-import { loadLiveTailOutputs, loadLiveTailTargets } from "../../src/lib/liveTail/targets";
-import { createLiveTailController, LIVE_TAIL_READ_TIMEOUT_MS } from "../../src/stores/liveTailStore";
+import { loadLiveTailTargets } from "../../src/lib/liveTail/targets";
+import { LIVE_TAIL_INTERVAL_MS, LIVE_TAIL_READ_TIMEOUT_MS } from "../../src/stores/liveTailStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
-import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
-import { TERMINAL_IPC_TIMEOUT_MS } from "../../src/lib/terminalDeadline";
-import type { Workspace } from "../../src/types";
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), visible: vi.fn(), lines: vi.fn(), writeDelay: 0, fetchDelay: 0 }));
-vi.mock("@tauri-apps/api/core", async original => ({
-  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke,
-}));
-vi.mock("../../src/components/terminal/XTermWrapper", () => ({
-  hasTerminalBuffer: mocks.visible, isTerminalParsingCurrentOutput: (id: string) => mocks.visible(id, true), getTerminalBufferLines: mocks.lines,
-}));
-vi.mock("@xterm/headless/lib-headless/xterm-headless.mjs", async original => {
-  const source = await original<typeof import("@xterm/headless")>();
-  return { ...source, Terminal: class extends source.Terminal {
-    override write(data: string | Uint8Array, callback?: () => void): void {
-      super.write(data, () => {
-        if (mocks.writeDelay) setTimeout(() => callback?.(), mocks.writeDelay);
-        else callback?.();
-      });
-    }
-  } };
-});
-
-const encoder = new TextEncoder();
-let recordings: Map<string, Uint8Array>;
-let controller: ReturnType<typeof createLiveTailController>;
-let fetchedBytes: number[];
-function recording(bytes: number, finalLine: string): Uint8Array {
-  const data = new Uint8Array(bytes);
-  const line = encoder.encode("Synthetic resumed history 日本語 " + "x".repeat(70) + "\r\n");
-  const end = encoder.encode(`\r\n\x1b[3J\x1b[2J\x1b[HResume complete\r\n${finalLine}\r\n`);
-  for (let offset = 0; offset < bytes - end.length; offset += line.length) {
-    data.set(line.subarray(0, Math.min(line.length, bytes - end.length - offset)), offset);
-  }
-  data.set(end, bytes - end.length);
-  return data;
+async function readInitialScreen() {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  // Dynamic imports may still be pending when the observation deadline is scheduled.
+  // Let xterm queue its write before flushing zero-delay work at the same instant.
+  const queued = new Promise<void>(resolve => mocks.writeQueued.mockImplementationOnce(() => resolve()));
+  const response = controller.getForApi();
+  await Promise.race([queued, response]);
+  await vi.advanceTimersByTimeAsync(0);
+  return response;
 }
-function wire(data: Uint8Array, since?: { endOffset: number }): ArrayBuffer {
-  const start = since?.endOffset ?? 0;
-  const frame = new ArrayBuffer(48 + data.length - start), view = new DataView(frame);
-  new Uint8Array(frame).set([0x4d, 0x43, 0x53, 0x32]); view.setUint32(4, since ? 1 : 0, true);
-  view.setBigUint64(8, BigInt(start), true); view.setBigUint64(16, BigInt(data.length), true);
-  view.setBigUint64(24, 17n, true); view.setBigUint64(32, 0n, true);
-  view.setUint16(40, 120, true); view.setUint16(42, 40, true);
-  new Uint8Array(frame, 48).set(data.subarray(start)); fetchedBytes.push(data.length - start);
-  return frame;
-}
-function workspace(id: string, sessionId: string, kind = "claude"): Workspace {
-  return { id, name: "Synthetic workspace", gridTemplateId: "1x1", status: "running", createdAt: 1,
-    panes: [{ id: `pane-${id}`, agentId: kind, sessionId, activeTabId: `tab-${id}`,
-      tabs: [{ id: `tab-${id}`, sessionId, agentId: kind, agentKind: kind, type: "terminal", label: `Seat ${id}` }] }] };
-}
-beforeAll(async () => {
-  await Promise.all([import("../../src/lib/liveAgentMetadata"), import("../../src/lib/ipc"),
-    import("../../src/components/terminal/headlessBuffer"), import("../../src/components/terminal/terminalCache")]);
-});
-beforeEach(() => {
-  vi.clearAllMocks(); __resetHeadlessBufferCacheForTests(); terminalSizeCache.clear();
-  useSessionAttentionStore.getState().resetForTests();
-  recordings = new Map(); fetchedBytes = [];
-  mocks.writeDelay = 0; mocks.fetchDelay = 0;
-  mocks.visible.mockReturnValue(false);
-  usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
-  useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
-  mocks.invoke.mockImplementation(async (command: string, args: { sessionId: string; since?: { endOffset: number } }) => {
-    if (command === "get_pty_metadata_snapshot") return Object.fromEntries([...recordings.keys()].map(id => [id, { process_status: "working" }]));
-    if (command === "get_window_fragments") return [];
-    if (command === "get_session_output_snapshot") return Object.fromEntries([...recordings.keys()].map(id => [id, Date.now()]));
-    if (command === "get_session_scrollback") {
-      const data = recordings.get(args.sessionId); if (!data) throw new Error("session missing");
-      if (mocks.fetchDelay) await new Promise(resolve => setTimeout(resolve, mocks.fetchDelay));
-      return wire(data, args.since);
-    }
-    throw new Error(`Unexpected IPC: ${command}`);
-  });
-  controller = createLiveTailController({ listTargets: loadLiveTailTargets,
-    readTail: (sessionId, lines, isCurrent) => readPaneTail(sessionId, lines, false,
-      { headlessFetchTimeoutMs: TERMINAL_IPC_TIMEOUT_MS, purpose: "observation", isCurrent }),
-    loadOutputs: loadLiveTailOutputs });
-});
-afterEach(() => {
-  controller.dispose(); __resetHeadlessBufferCacheForTests(); terminalSizeCache.clear(); vi.restoreAllMocks(); vi.useRealTimers();
-  useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
-  usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
-});
 
 describe("live-tail observations through real background reads and mock binary IPC", () => {
   it("recovers after cold target discovery outlives the observation deadline", async () => {
@@ -105,9 +31,13 @@ describe("live-tail observations through real background reads and mock binary I
     });
     vi.useFakeTimers();
     const pending = controller.getForApi();
-    await vi.advanceTimersByTimeAsync(LIVE_TAIL_READ_TIMEOUT_MS);
-    expect((await pending).tabs).toEqual([]);
-    release(); await vi.advanceTimersByTimeAsync(600);
+    try {
+      await vi.advanceTimersByTimeAsync(LIVE_TAIL_READ_TIMEOUT_MS);
+      expect((await pending).tabs).toEqual([]);
+    } finally {
+      release();
+    }
+    await vi.advanceTimersByTimeAsync(600);
     expect(controller.snapshot().tabs[0]).toMatchObject({ readable: true, rows: ["Resume complete", "Cold discovery answer"] });
   });
   it("keeps Hybrid live identity and does not revive a saved orange icon after an explicit shell observation", async () => {
@@ -123,12 +53,9 @@ describe("live-tail observations through real background reads and mock binary I
     live = "claude";
     expect((await loadLiveTailTargets())[0].agentKind).toBe("claude");
   });
-  it.each([100 * 1024, 256 * 1024, 1024 * 1024, 5 * 1024 * 1024])("reads an unmarked resumed screen in another workspace at %i bytes within the observation bound", async bytes => {
-    recordings.set("resumed", recording(bytes, "Final answer from resumed conversation"));
-    const other = workspace("other", "resumed", "codex");
-    useWorkspaceListStore.setState({ workspaces: [workspace("front", "front-session"), other], activeWorkspaceId: "front" });
-    const start = performance.now(); const response = await controller.getForApi();
-    expect(performance.now() - start).toBeLessThan(LIVE_TAIL_READ_TIMEOUT_MS);
+  it.each(resumedSizes)("reads an unmarked resumed screen in another workspace at %i bytes", async bytes => {
+    prepareResumedScreen(bytes);
+    const response = await readInitialScreen();
     expect(response.tabs.find(tab => tab.sessionId === "resumed")).toMatchObject({
       workspaceId: "other", readable: true, rows: ["Resume complete", "Final answer from resumed conversation"], fact: { kind: "alive" },
     });
@@ -137,8 +64,10 @@ describe("live-tail observations through real background reads and mock binary I
   it("keeps a quiet resumed screen readable and fetches zero replay bytes on a later observation", async () => {
     recordings.set("resumed", recording(256 * 1024, "Final quiet answer"));
     useWorkspaceListStore.setState({ workspaces: [workspace("other", "resumed")], activeWorkspaceId: null });
-    const first = await controller.getForApi();
-    vi.spyOn(Date, "now").mockReturnValue(first.generatedAt + 2_001);
+    const first = await readInitialScreen();
+    expect(first.tabs[0].readable).toBe(true);
+    // Advance to the next scheduled poll, without also triggering a manual one.
+    await vi.advanceTimersByTimeAsync(LIVE_TAIL_INTERVAL_MS + 1);
     const second = await controller.getForApi();
     expect(second.tabs[0]).toMatchObject({ readable: true, rows: ["Resume complete", "Final quiet answer"] });
     expect(fetchedBytes).toEqual([256 * 1024, 0]);
@@ -152,7 +81,7 @@ describe("live-tail observations through real background reads and mock binary I
   it("accepts a background parser result past the shared deadline and keeps it on the next tick", async () => {
     // Warm dynamic module imports before fake time, while using the real parser.
     recordings.set("resumed", recording(256 * 1024, "Late resumed answer"));
-    await readPaneTail("resumed", 40); __resetHeadlessBufferCacheForTests(); fetchedBytes = [];
+    await readPaneTail("resumed", 40); __resetHeadlessBufferCacheForTests(); fetchedBytes.length = 0;
     useWorkspaceListStore.setState({ workspaces: [workspace("other", "resumed")], activeWorkspaceId: "front" });
     vi.useFakeTimers(); mocks.writeDelay = 1_600;
     const result = controller.getForApi();
@@ -166,7 +95,7 @@ describe("live-tail observations through real background reads and mock binary I
   });
   it("accepts a slow binary IPC fetch after the observation deadline and retains its screen on the next tick", async () => {
     recordings.set("resumed", recording(256 * 1024, "Late IPC answer"));
-    await readPaneTail("resumed", 40); __resetHeadlessBufferCacheForTests(); fetchedBytes = [];
+    await readPaneTail("resumed", 40); __resetHeadlessBufferCacheForTests(); fetchedBytes.length = 0;
     useWorkspaceListStore.setState({ workspaces: [workspace("other", "resumed")], activeWorkspaceId: "front" });
     vi.useFakeTimers(); mocks.fetchDelay = 1_600;
     const result = controller.getForApi();

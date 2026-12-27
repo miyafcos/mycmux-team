@@ -197,6 +197,43 @@ python "$HOME/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" answer-ask 
 空になったことを確認して本文と Enter を1回で送ります。他の入力があれば止めます。
 Enter の結果不明や受付未確認は再送の根拠にせず、人へ Enter を頼みません。
 
+### 会話の状態 (`seat`・v0.91.5 から)
+
+`panes` (`pane.list` / `pane.list_all`) の各タブと `session.state_view` の各会話に `seat` が付きます。
+状態は mycmux 本体 (`src-tauri/src/session_state/seat.rs`) が 1 か所で決めます。サイドバー・ダッシュボード・スマホは、同じ値を言葉に直して出すだけです。
+まだ決まっていないタブでは `null`、v0.91.4 までの本体では項目がありません。知らない `kind` は `unknown` として扱います。
+
+| `kind` | 画面の言葉 | 意味 |
+| --- | --- | --- |
+| `working` | 作業中 | 返答の途中 |
+| `background` | 実行中の処理 N 件 | 返答は終わり、サブエージェントやコマンドが動いている |
+| `needs_answer` | 要回答 | 質問か許可を待っている (`ask` に種類・時刻・件数) |
+| `error` | エラー | 返答の途中で失敗して止まっている (`error_reason`) |
+| `cut` | 途中で停止 | 返答の途中で CLI が終わった |
+| `limit` | 利用上限 | 戻る時刻は `reset_at`。戻った後は `limit_reset` が `true` |
+| `ended` | 返答終了 / 要確認 | 返答が終わった。まだ開いていない返答は `review` が `true` |
+| `idle` | 待機 | 何も頼んでいない |
+| `stopped` | 終了済み | CLI が終わっている |
+| `unknown` | 状態確認不能 | どの方法でも確かめられない |
+
+- 時刻は Unix ミリ秒です。`checked_at` は最後に確かめた時刻、`basis` は判定に使った材料 (`status_file`・`hook`・`transcript`・`screen`・`output`・`process`・`none`) です
+- `work` は動いている処理です。`count` は全部の件数、`shown` は画面に出す件数で、どちらも数が分からないときは `null` です
+- `ask.blocking` が `false` のときは、質問が出たまま返答が続いています。文を送れます
+- 人の対応を待っているかは、`kind` の組み合わせで決めずに `needs_you` を見ます
+- 「完了」は `done_marked`、「休止」は `dormant` です。`kind` より優先して出します
+
+以前からの `agentStatus`・`agentStatusAt`・`agentStatusStale` は、同じ `seat` から作って返します。
+
+ほかの画面から状態を変えるときは、次の 2 つの制御 API を使います。成功すると `result` は `{}` です。項目の不足・余分・型の違いは `invalid … arguments` で断ります。
+
+```
+{"cmd": "session.opened", "args": {"session_ids": ["<PTY の sessionId>"]}, "token": "<トークン>"}
+{"cmd": "session.set_done", "args": {"session_id": "<PTY の sessionId>", "done": true}, "token": "<トークン>"}
+```
+
+- `session.opened`: 返答を人が見た時に送ります。「要確認」が「返答終了」に変わります
+- `session.set_done`: 会話を「完了」にします。`done` を `false` にすると外します
+
 ### ソケット認証 (2026-08-09 追加・自作ツールを書くとき必読)
 
 ローカルソケットは**トークン必須**になった (ループバックは認可の境界ではないため)。CLI 経由なら意識不要 —
@@ -295,19 +332,21 @@ python scripts/mycmux_agent_cli.py spawn --target grok --prompt-file <spec.md>
 - **初期プロンプトを位置引数で受ける**ため、codex のような「send しても submit されない」問題が無い。
   spawn 時に確実に投入される
 - `--session-id <UUID>` を受けるので、launcher が起動前に採番して pane マッピングを直接書く
-  (codex のようなログ推測は行わない)。resume は `--resume <id>` / `--continue` / `--fork-session`
+  (codex のようなログ推測は行わない)。再開には `--resume <id>`、複製にはさらに `--fork-session` を使う。
 - ランチャーの手動起動項目は「Grok」と「Grok (resume)」の2つ。
   `MYCMUX_LAUNCH_TARGET` は `grok` / `grok-resume`
 - **(dangerous) 系のメニュー項目は 2026-08-15 に全廃**した (claude / codex / claude-codex / grok とも。
   実運用で使われていなかったうえ、メニューが 20 項目まで伸びて番号が押しづらくなっていた)。
   権限を開けた起動が要るときは Custom... から手で打つ。Grok の新規起動と spawn の
   handoff は、どちらも `--permission-mode auto` を使う。
-- セッションの実体は `~/.grok/sessions/<percent-encoded cwd>/<session-id>/` に1会話1ディレクトリ
+- v0.91.5 では、再開や複製でも `--permission-mode auto` を 1 回だけ渡す。端末で手入力した `grok` には追加しない。
+- `grok-resume` はフォルダとアカウントに合う直前の会話を `--resume <id>` で開く。ほかのタブの会話と非対話の実行は飛ばし、候補がなければ `--session-id <新しい id>` で始める。
+- 文字メニューの `Grok (resume)` と番号のない `MYCMUX_RESUME=grok` は `grok --no-alt-screen --permission-mode auto` で起動し、起動画面で最近の会話を選べる。最新の会話を自動で開く `--continue` は使わない。選んだ番号が分かるまで対応表は書き換えない。
+- セッションの実体は `~/.grok/sessions/<作業フォルダのキー>/<session-id>/` に1会話1ディレクトリ
   (`chat_history.jsonl` / `summary.json` / `events.jsonl` など。2026-08-15 実測)。
-  cwd キーは `C%3A%5CUsers%5C...` 形式なので、復元判定は cwd バケットを走査して
-  session-id のディレクトリを探す方式にしてある (`agent_restore.rs::grok_session_exists`)
+  作業フォルダのキーにはパーセント符号化したパスやその短縮形がある。直前の会話は各 `summary.json` の `info.cwd` を照合し、複製や復元の元を示す `parent_session_id` があっても対話の記録なら候補に含める。
 - ailog の使用量集計、livebrief の会話取り込み (ダッシュボードの介入・要約)、およびアカウント
-  切替と週間使用量表示は対応済み。CRSM パレットのフィルタは未対応で、grok タブはここでは見えない。
+  切替と週間使用量表示は対応済み。
 - 認証は SuperGrok / X Premium Plus のブラウザログイン (`grok login`)。未認証だと TUI が
   サインイン画面で止まる
 
@@ -367,10 +406,10 @@ fork・steer・履歴取得・native の一般質問は unsupported、使用量�
 会話 ID/cwd の保存参照と dsh 本人の会話・認証ファイルは保持します。通常の Claude/Codex/Grok の経路は従来どおりです。
 設計の下書きは [ADR 0016](adr/0016-dsh-acp-experiment.md)。
 
-### 会話の表示の申告 (試用・既定 OFF)
+### 会話を直接つなぐ試し (開発用・ふだんは動かない)
 
-設定の「会話の表示を試す」を ON にして起動し直した起動でだけ、`agent.capabilities` に会話の表示の口が加わります。
-OFF の起動では何も加えません。台帳を開けずに OFF として動いた起動も同じです。
+環境変数 `MYCMUX_AGENT_WIRE_TRIAL` を付けて起動したときだけ、`agent.capabilities` に会話を直接つなぐ手段が加わります。画面の設定はありません。
+付けない起動では何も加えません。台帳を開けずに OFF として動いた起動も同じです。
 今の口は、Codex の `appServer`、Gemini と Grok の `acp`、Claude の `streamJson` です。
 Gemini と Grok は ON の起動なら必ず載り、`enabled` はその起動でのそのエージェントのスイッチの値です。Claude は、Claude のスイッチも ON にして起動したときだけ載ります。
 8 操作のうち unsupported は、Codex が fork、Gemini と Grok が steer・usage・fork、Claude が usage・fork です。ほかは enforced で、Codex と Gemini・Grok は Rust の偽の子、Claude は合成の子と loopback の API につないだ隔離の CLI で確かめた範囲です。
@@ -449,7 +488,7 @@ spawn した子 (と手動の agent タブ) が「起動ダイアログ・入力
 
 ## 配布物: Claude Code スキルパック
 
-mycmux の「設定 → 連携とシステム → エージェント連携とスキル → Claude Code スキル → 導入」からも、4 スキルと agent CLI を導入できます (git・ZIP 不要)。パックはアプリに同梱され、アプリ更新後はカードから更新できます。コマンド導入と同じ manifest・導入マーカーで改変を保護し、置き換えるときは旧フォルダを退避します。
+mycmux の「設定 → 連携とシステム → スキル → Claude Code のスキル」からも、4 スキルと agent CLI (画面では「共通のツール」) を入れられます (git・ZIP 不要)。パックはアプリに同梱され、アプリ更新後は行ごとの「更新する」で更新できます。コマンド導入と同じ manifest・導入マーカーで改変を保護し、置き換えるときは旧フォルダを退避します。
 
 [skills/claude/README.md](../skills/claude/README.md) に 4 スキル (session-dispatch、mycmux-bridge、oracmux、mycmux-collab) の用途・前提・導入手順をまとめています。
 旧 `examples/claude-skills/session-dispatch/` はパックへ移動しました。

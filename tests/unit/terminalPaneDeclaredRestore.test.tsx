@@ -509,6 +509,16 @@ describe("detached docking preview rendering", () => {
   });
 });
 
+it("uses a themed pane button to start a stopped terminal after rearranging", async () => {
+  const tab: PaneTab = { id: "start", sessionId: "pty-start", agentId: "shell-starter", type: "terminal" };
+  rememberTearoutDormantSessions([tab.sessionId], []);
+  await renderPanes(workspaceWith([paneWith(tab)]));
+  const button = container.querySelector<HTMLButtonElement>("[data-dormant-transfer-placeholder] button")!;
+  expect(button.classList.contains("pane-action-btn")).toBe(true);
+  expect(button.style.fontSize).toBe("var(--cmux-font-size-sm)");
+  await act(async () => button.click());
+});
+
 it("does not mount or launch a transferred stopped terminal until explicitly started", async () => {
   const tab: PaneTab = { id: "stopped-move", sessionId: "pty-stopped-move", agentId: "shell-starter", type: "terminal" };
   rememberTearoutDormantSessions([tab.sessionId], []);

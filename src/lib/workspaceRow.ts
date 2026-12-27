@@ -14,38 +14,33 @@ type WorkspacePanes = Pick<Workspace, "panes">;
  */
 export type TabLabelResolver = (tab: PaneTab, isTabActive: boolean) => string | undefined;
 
-function tabLabel(pane: Pane, resolve?: TabLabelResolver): string | undefined {
+function previewRow(pane: Pane, resolve?: TabLabelResolver) {
   const active = pane.tabs.find((candidate) => candidate.id === pane.activeTabId);
   const tab = active ?? pane.tabs[0];
   if (!tab) return undefined;
   const resolved = resolve?.(tab, tab === active)?.trim();
-  return resolved || tab.label?.trim() || UNNAMED_TAB_LABEL;
+  return { tab, label: resolved || tab.label?.trim() || UNNAMED_TAB_LABEL };
 }
 
 export function workspaceTabCount(workspace: WorkspacePanes): number {
   return workspace.panes.reduce((count, pane) => count + pane.tabs.length, 0);
 }
 
-export function activeWorkspaceTabLabels(
-  workspace: WorkspacePanes,
-  resolve?: TabLabelResolver,
-): string[] {
-  return workspace.panes.flatMap((pane) => {
-    const label = tabLabel(pane, resolve);
-    return label === undefined ? [] : [label];
+function previewRows(workspace: WorkspacePanes, resolve?: TabLabelResolver) {
+  return workspace.panes.flatMap(pane => {
+    const row = previewRow(pane, resolve);
+    return row ? [row] : [];
   });
 }
 
-export function workspaceTabPreview(
-  workspace: WorkspacePanes,
-  resolve?: TabLabelResolver,
-): {
-  labels: string[];
-  remainingCount: number;
-} {
-  const labels = activeWorkspaceTabLabels(workspace, resolve);
+export function activeWorkspaceTabLabels(workspace: WorkspacePanes, resolve?: TabLabelResolver): string[] {
+  return previewRows(workspace, resolve).map(row => row.label);
+}
+
+export function workspaceTabPreview(workspace: WorkspacePanes, resolve?: TabLabelResolver) {
+  const rows = previewRows(workspace, resolve);
   return {
-    labels: labels.slice(0, TAB_PREVIEW_LIMIT),
-    remainingCount: Math.max(0, labels.length - TAB_PREVIEW_LIMIT),
+    rows: rows.slice(0, TAB_PREVIEW_LIMIT),
+    remainingCount: Math.max(0, rows.length - TAB_PREVIEW_LIMIT),
   };
 }

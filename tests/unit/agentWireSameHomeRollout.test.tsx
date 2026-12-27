@@ -29,7 +29,8 @@ const original = "まだ送っていない原稿";
 const edited = "確認を待つ間に書き足した原稿";
 const reason = "trial_codex_rollout_missing";
 type Mode = "old" | "pending" | "missing" | "saved" | "new" | "cut" | "refused";
-type Fault = "missing proof" | "wrong proof" | "same subscription" | "wrong tab" | "reallocated" | "different live" | "rejected send";
+type Fault = "missing proof" | "wrong proof" | "same subscription" | "wrong tab" | "reallocated" | "different live" | "rejected send" | "missing at start" | "recorded" | "read failed"
+  | "trial_conversation_not_found" | "trial_placement_unconfirmed";
 
 function gate() {
   let release!: () => void;
@@ -44,15 +45,18 @@ async function setup(initial: Mode = "pending", fault?: Fault) {
   const id = "draft-only-" + ++sequence;
   const tab = projectionOf("codex", id);
   const old = ref(id);
-  const next = { ...old, threadId: "replacement", ...(fault === "same subscription" ? {} :
+  const next = { ...old, threadId: fault === "recorded" ? old.threadId : "replacement", ...(fault === "same subscription" ? {} :
     { generation: "new-child", subscriptionId: old.subscriptionId + "-new" }) };
   const checks: (ReturnType<typeof gate> & { missing: boolean })[] = [];
   const reads: unknown[] = [];
   const starts: unknown[] = [];
+  const confirmations: (string | undefined)[] = [];
+  const startGate = gate();
   const sends: { conversation: ConversationRef; text: string }[] = [];
   const acknowledgement = gate();
   let listen!: (event: { payload: unknown }) => void;
   let mode = initial;
+  let revision = 1;
   let draft = original;
   let history = 0;
   const stopped = () => ({ tabId: id, activity: "stopped", hasHistory: true, draft,
@@ -61,11 +65,11 @@ async function setup(initial: Mode = "pending", fault?: Fault) {
   });
   native.listen.mockImplementation((async (_name: string, receive: typeof listen) => { listen = receive; return () => {}; }) as never);
   native.invoke.mockImplementation((async (name: string, { request }: { request: {
-    action?: string; tab?: string; draft?: string; checkRollout?: boolean; existingTab?: string;
+    action?: string; tab?: string; draft?: string; checkRollout?: boolean; existingTab?: string; replaceMissingThread?: string;
     send?: { conversation: ConversationRef; text: string };
   } }) => {
     if (name === "agent_wire_status") {
-      if (request.action === "placement") return { generation: "boot", revision: "1", tabs: [tab] };
+      if (request.action === "placement") return { generation: "boot", revision: String(revision), tabs: [tab] };
       if (request.action === "closedTab") return null;
       if (request.action === "draft") { draft = request.draft!; return; }
       if (request.action === "conversation") {
@@ -75,13 +79,18 @@ async function setup(initial: Mode = "pending", fault?: Fault) {
           const check = { ...gate(), missing: false };
           checks.push(check);
           await check.wait;
+          if (fault === "read failed") throw new Error("trial_connection_unconfirmed");
+          if (fault?.startsWith("trial_")) {
+            revision++;
+            throw new Error(fault);
+          }
           return check.missing ? { ...stale, reason } : stale;
         }
         if (mode === "pending" || mode === "cut" || mode === "refused") return { ...stopped(), rolloutPending: true };
         if (mode === "missing") return { ...stopped(), reason };
         if (mode === "saved") return stopped();
         const conversation = mode === "old" ? old : fault === "different live" ? { ...next, subscriptionId: "another" } : next;
-        return { ...acpStatus(id, { conversation, draft }), resumed: false };
+        return { ...acpStatus(id, { conversation, draft }), resumed: fault === "recorded" };
       }
     }
     if (name === "agent_wire_history") {
@@ -90,11 +99,16 @@ async function setup(initial: Mode = "pending", fault?: Fault) {
     }
     if (name === "agent_wire_start") {
       starts.push(request.existingTab);
+      confirmations.push(request.replaceMissingThread);
+      if (fault === "missing at start") await startGate.wait;
+      if ((mode === "missing" || fault === "missing at start") && request.replaceMissingThread !== old.threadId) {
+        return { tabId: id, reason, missingThreadId: old.threadId };
+      }
       mode = "new";
       if (fault === "reallocated") tab.allocation = "another-allocation";
       return {
         conversation: fault === "wrong tab" ? { ...next, tabId: "different" } : next,
-        ...(fault === "missing proof" ? {} : { replacedThreadId: fault === "wrong proof" ? "other" : old.threadId }),
+        ...(fault === "missing proof" || fault === "recorded" ? {} : { replacedThreadId: fault === "wrong proof" ? "other" : old.threadId }),
       };
     }
     if (name === "agent_wire_send") {
@@ -114,12 +128,14 @@ async function setup(initial: Mode = "pending", fault?: Fault) {
   await act(async () => { stop = retainTrialWindow(); });
   await act(async () => root.render(<TrialConversation tab={tab} />));
   return {
-    id, reads, starts, sends, next,
+    id, reads, starts, sends, next, confirmations, old,
+    finishStart: async () => act(async () => { startGate.release(); }),
     history: () => history,
     entry: () => useTrialConversationStore.getState().entries[id],
     field: () => element.querySelector<HTMLTextAreaElement>(".trial-conversation__reply textarea")!,
     send: () => element.querySelector<HTMLButtonElement>('button[type="submit"]')!,
     resume: () => Array.from(element.querySelectorAll("button")).find(node => node.textContent === "会話を続ける")!,
+    retry: () => Array.from(element.querySelectorAll("button")).find(node => node.textContent === "もう一度確認する"),
     text: () => element.textContent ?? "",
     check: async (missing: boolean, index = 0) => act(async () => {
       expect(checks[index]).toBeDefined();
@@ -219,13 +235,100 @@ it("does not let an older successful check undo a newer missing reply or start h
   expect(h.history()).toBe(0);
 });
 
+it.each(["trial_conversation_not_found", "trial_placement_unconfirmed"] as const)(
+  "reads the new layout when the old recording check is rejected just before the placement notice (%s)", async fault => {
+    const h = await setup("pending", fault);
+    await h.check(false);
+    expect(h.retry()).toBeUndefined();
+    expect(h.history()).toBe(0);
+    await h.refresh("saved");
+    expect(h.reads).toEqual([[h.id, undefined], [h.id, true], [h.id, undefined]]);
+    expect(h.entry()?.rollout).toBeUndefined();
+    expect(h.retry()).toBeUndefined();
+    expect(h.field().value).toBe(original);
+    expect(h.field().readOnly).toBe(false);
+    expect(h.send().disabled).toBe(false);
+    expect(h.starts).toEqual([]);
+    expect(h.sends).toEqual([]);
+  },
+);
+
+it("keeps the draft and waits for a click when the recording status cannot be read", async () => {
+  const h = await setup("pending", "read failed");
+  await h.check(false);
+  expect(h.retry()?.disabled).toBe(false);
+  expect(h.field().value).toBe(original);
+  expect(h.send().disabled).toBe(true);
+  await h.refresh("saved");
+  expect(h.reads).toHaveLength(2);
+  expect(h.history()).toBe(0);
+  await act(async () => h.retry()!.click());
+  expect(h.retry()).toBeUndefined();
+  expect(h.reads).toHaveLength(3);
+  expect(h.send().disabled).toBe(false);
+  expect(h.starts).toEqual([]);
+  expect(h.sends).toEqual([]);
+});
+
+async function warnBeforeSending(h: Awaited<ReturnType<typeof setup>>) {
+  await act(async () => h.send().click());
+  expect(h.starts).toEqual([h.id]);
+  expect(h.confirmations).toEqual([undefined]);
+  expect(h.sends).toEqual([]);
+  expect(h.text().split(missing)).toHaveLength(2);
+  expect(h.field().value).toBe(original);
+  expect(h.send().disabled).toBe(false);
+  expect(h.text()).toContain("新しい会話に送る");
+}
+
+it("lets the first send discover absence while the background check is pending and ignores its late result", async () => {
+  const h = await setup("pending", "missing at start");
+  await act(async () => h.send().click());
+  expect(h.starts).toEqual([h.id]);
+  expect(h.text()).toContain("会話の記録を確認しています");
+  expect(h.sends).toHaveLength(0);
+  await h.finishStart();
+  await h.check(false);
+  expect(h.text().split(missing)).toHaveLength(2);
+  expect(h.field().value).toBe(original);
+  expect(h.history()).toBe(0);
+  await act(async () => { h.send().click(); h.send().click(); });
+  expect(h.confirmations).toEqual([undefined, h.old.threadId]);
+  expect(h.sends).toMatchObject([{ conversation: h.next, text: original }]);
+  await h.finish();
+  expect(h.sends).toHaveLength(1);
+});
+
+it("starts a recorded conversation without waiting for the background check or asking for replacement", async () => {
+  const h = await setup("pending", "recorded");
+  await act(async () => h.send().click());
+  expect(h.confirmations).toEqual([undefined]);
+  expect(h.sends).toMatchObject([{ conversation: h.next, text: original }]);
+  await h.check(true);
+  expect(h.text()).not.toContain(missing);
+  await h.finish();
+  expect(h.field().value).toBe("");
+});
+
+it("asks again if the draft changes before the second send", async () => {
+  const h = await setup("missing");
+  await warnBeforeSending(h);
+  act(() => editTrialDraft(h.id, edited));
+  await act(async () => h.send().click());
+  expect(h.sends).toEqual([]);
+  expect(h.confirmations).toEqual([undefined, undefined]);
+  expect(h.field().value).toBe(edited);
+});
+
 it.each(["reopened", "account change"] as const)("sends once on the replacement writer after %s and retains the draft until accepted", async kind => {
   const h = await setup(kind === "reopened" ? "missing" : "old");
   if (kind === "account change") await h.switchAccount();
   expect(h.text()).toContain(missing);
   expect(h.send().disabled).toBe(false);
+  await warnBeforeSending(h);
   await act(async () => h.send().click());
-  expect(h.starts).toEqual([h.id]);
+  expect(h.starts).toEqual([h.id, h.id]);
+  expect(h.confirmations).toEqual([undefined, h.old.threadId]);
   expect(h.sends).toHaveLength(1);
   expect(h.sends[0]).toMatchObject({ conversation: h.next, text: original });
   expect(h.field().value).toBe(original);
@@ -241,6 +344,7 @@ it.each(["reopened", "account change"] as const)("sends once on the replacement 
 
 it("retains the draft when a replacement writer declines the first send", async () => {
   const h = await setup("missing", "rejected send");
+  await warnBeforeSending(h);
   await act(async () => h.send().click());
   await h.finish();
   expect(h.sends).toHaveLength(1);
@@ -252,8 +356,9 @@ it.each(["missing proof", "wrong proof", "same subscription", "wrong tab", "real
   "never sends a retained draft to an unrelated replacement (%s)", async fault => {
     const h = await setup("old", fault);
     await h.switchAccount();
+    await warnBeforeSending(h);
     await act(async () => h.send().click());
-    expect(h.starts).toEqual([h.id]);
+    expect(h.starts).toEqual([h.id, h.id]);
     expect(h.sends).toEqual([]);
     expect(h.field().value).toBe(original);
   },

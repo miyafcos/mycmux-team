@@ -19,19 +19,21 @@ import { LauncherCoveredContext } from "../../lib/tabAccounts";
 import PaneDragOverlay from "../workspace/PaneDragOverlay";
 import SavepointDragOverlay from "../online/SavepointDragOverlay";
 import WorkspaceSetup from "../setup/WorkspaceSetup";
+import { selectFirstWorkspaceTab, useNewWorkspace } from "../setup/useNewWorkspace";
 import EmptyWorkspaceState from "../setup/EmptyWorkspaceState";
 import type { WorkspaceSetupResult } from "../setup/WorkspaceSetup";
 import {
   activeWorkspaceCwd,
   createWorkspaceAtCwd,
   resolveEmptyWorkspaceState,
-  createWorkspaceFromActiveFolder,
 } from "../../lib/workspaceBootstrap";
 import SocketListener from "./SocketListener";
+import { ResumeSessionsPanel } from "./ResumeSessionsPanel";
 import KeybindingsModal from "./KeybindingsModal";
 import CrsmPalette, { preloadCrsmSessions } from "../CommandPalette/CrsmPalette";
 import { useKeybindingStore } from "../../stores/keybindingStore";
-import { isEditableTarget, isMacPlatform } from "../../lib/keybindings";
+import { canRunInComposer, isEditableTarget, isMacPlatform } from "../../lib/keybindings";
+import { TERMINAL_SEARCH_EVENT } from "../terminal/terminalSearchEvents";
 import { TAB_RESTORE_CLOSED_EVENT, openTabSweepInDashboard } from "./tabSweep";
 import { openDashboardForActiveSession } from "./openDashboardForTab";
 import { connectAppShellRequests, refusePendingAccountManagementRequests } from "../../lib/mainDashboardRequests";
@@ -56,7 +58,9 @@ import type { ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
 import { closeWorkspaceAfterConfirmation, prepareTrialWorkspaceClose } from "../../lib/workspaceClose";
 import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
-import { reopenClosedTrialWindow, restoreOrdinaryClosedPane } from "../../lib/trialClosedTab";
+import { reopenClosedTrialWindow } from "../../lib/trialClosedTab";
+import { reopenLatestClosedTab } from "../../lib/closedTabRestore";
+import { loadClosedPanes, noteCloseByKey, withCloseSource } from "../../stores/closedPaneStore";
 import { closeTrialConversation, selectedTrialPaneTab } from "../../stores/trialConversationStore";
 import { useOnlineSavepointStore } from "../../stores/onlineSavepointStore";
 import { paneContainsSession } from "../../stores/workspaceListStore";
@@ -66,6 +70,8 @@ import {
 } from "../../stores/sessionAttentionStore";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { useDashboardTerminalVisibility } from "../../lib/terminalVisibilityTracker";
+import { isScreenDocked } from "../../lib/settingsDock";
+import { frontDialog } from "../../lib/overlayIsolation";
 import { buildThemeVars } from "./themeVars";
 import { AppBackgroundLayer } from "../theme/AppBackgroundLayer";
 export { dashboardTypographyVars, buildThemeVars } from "./themeVars";
@@ -229,16 +235,12 @@ function closeKeySourcePaneId(event: KeyboardEvent, workspace: Workspace, lastFo
 
 function isPlainXtermInputEvent(event: KeyboardEvent): boolean {
   if (event.ctrlKey || event.altKey || event.metaKey) return false;
-  const target = event.target as HTMLElement | null;
+  const target = event.target instanceof Element ? event.target : null;
   if (!target?.closest(".xterm")) return false;
   return event.key.length === 1 || TERMINAL_PLAIN_INPUT_KEYS.has(event.key);
 }
 
-// xterm's hidden helper textarea lives inside the ".xterm" container —
-// global shortcuts must keep firing while it's focused
-// (that's how terminal-focused Ctrl+P/Ctrl+B/etc. work today), but every
-// other native editable control (dialog inputs, selects, contentEditable)
-// should NOT let global shortcuts fire while the user is typing into it.
+// The hidden helper textarea is terminal input, not an editor.
 function isXtermTarget(target: EventTarget | null): boolean {
   return Boolean((target as HTMLElement | null)?.closest(".xterm"));
 }
@@ -256,7 +258,7 @@ function chromeCrashFallback(label: string) {
         alignItems: "center",
         gap: 8,
         padding: "6px 10px",
-        fontSize: 11,
+        fontSize: "var(--cmux-text-11)",
         color: "var(--cmux-text-secondary, rgba(255,255,255,0.6))",
         background: "var(--cmux-surface, #161616)",
         border: "1px solid var(--cmux-border, rgba(255,255,255,0.1))",
@@ -274,7 +276,7 @@ function chromeCrashFallback(label: string) {
         style={{
           marginLeft: "auto",
           padding: "3px 10px",
-          fontSize: 11,
+          fontSize: "var(--cmux-text-11)",
           background: "var(--cmux-bg, #0a0a0a)",
           border: "1px solid var(--cmux-border, rgba(255,255,255,0.1))",
           borderRadius: 4,
@@ -429,10 +431,11 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   const themeBackground = useThemeStore(displayedBackground);
   const dashboardWallpaper = dashboardOpen && themeBackground.showOnDashboard === true;
   const fontFamily = useThemeStore((s) => s.fontFamily);
-  const fontSize = useThemeStore((s) => s.fontSize);
-  const lineHeight = useThemeStore((s) => s.lineHeight);
+  const fontSize = useThemeStore((s) => s.dragPreview?.fontSize ?? s.fontSize);
+  const lineHeight = useThemeStore((s) => s.dragPreview?.lineHeight ?? s.lineHeight);
   const uiDensity = useThemeStore((s) => s.uiDensity);
-  const uiFontScale = useThemeStore((s) => s.uiFontScale);
+  const uiFontScale = useThemeStore((s) => s.dragPreview?.uiFontScale ?? s.uiFontScale);
+  const chatFontSize = useThemeStore((s) => s.dragPreview?.chatFontSize ?? s.chatFontSize);
   const uiFontSource = useThemeStore((s) => s.uiFontSource);
 
   useEffect(() => connectAppShellRequests(windowLabel()), []);
@@ -503,6 +506,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
     lineHeight,
     uiFontScale,
     uiFontSource,
+    chatFontSize,
     isMac: isMacPlatform(),
     mediaActive,
   });
@@ -569,24 +573,27 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
     hasCreatedWorkspace,
   });
 
-  const handleNewWorkspace = createWorkspaceFromActiveFolder;
+  const { handleNewWorkspace, handleLauncherEscape } = useNewWorkspace();
 
   const handleOpenSetup = useCallback(() => {
+    // An open dashboard would cover it.
+    closeDashboard();
     // Resolved once, on open: the live cwd would otherwise move under the
     // dialog while it is on screen.
     setSetupDefaultCwd(cwd => cwd ?? activeWorkspaceCwd());
     setShowSetup(true);
-  }, [setShowSetup]);
+  }, [closeDashboard, setShowSetup]);
 
   const handleLaunch = useCallback(
     (result: WorkspaceSetupResult) => {
       if (isPreparingLayoutQuit()) return;
-      createWorkspaceAtCwd(result.cwd, {
+      const id = createWorkspaceAtCwd(result.cwd, {
         name: result.name,
         nameSource: result.nameSource,
         gridTemplateId: result.gridTemplateId,
         paneSpecs: result.paneSpecs,
       });
+      selectFirstWorkspaceTab(id);
       setShowSetup(false);
       setSetupDefaultCwd(null);
     },
@@ -637,7 +644,10 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
   const handleCancelSetup = useCallback(() => {
     setShowSetup(false);
     setSetupDefaultCwd(null);
-  }, [setShowSetup]);
+    // A closed tab can bring its workspace back behind this screen without opening it.
+    const { workspaces: list, activeWorkspaceId } = useWorkspaceListStore.getState();
+    if (list.length && !list.some((item) => item.id === activeWorkspaceId)) setActiveWorkspace(list[list.length - 1].id);
+  }, [setActiveWorkspace, setShowSetup]);
 
   // Keyboard shortcuts — use refs so the listener doesn't re-attach on every state change
   // isCrsmPaletteOpen and isKeybindingsOpen live here too: they flip on every
@@ -671,10 +681,12 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       void reopenClosedTrialWindow();
       return;
     }
-    restoreOrdinaryClosedPane(stateRef.current, setActiveWorkspace, addPaneToWorkspaceWithOptions);
-  }, [addPaneToWorkspaceWithOptions, setActiveWorkspace]);
+    void reopenLatestClosedTab();
+  }, []);
 
   useEffect(() => {
+    // Read the kept list early, so that the reopen menu knows of it after a restart.
+    void loadClosedPanes();
     window.addEventListener(TAB_RESTORE_CLOSED_EVENT, restoreClosedPane);
     return () => window.removeEventListener(TAB_RESTORE_CLOSED_EVENT, restoreClosedPane);
   }, [restoreClosedPane]);
@@ -690,60 +702,72 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       // Skip if modals are open
       if (
-        stateRef.current.isKeybindingsOpen
+        isScreenDocked()
+        || stateRef.current.isKeybindingsOpen
         || stateRef.current.isCrsmPaletteOpen
         || document.getElementById("tab-sweep-panel")
+        || document.getElementById("closed-tabs-panel")
       ) return;
-      // An open dashboard owns the keyboard; only its own toggle still gets
-      // through. Ask the bindings rather than spelling the default out here —
-      // on macOS the keys are ⇧⌘G, not Ctrl+Shift+G.
-      if (stateRef.current.dashboardOpen && !getActionsForEvent(e).includes("dashboard.open")) return;
       if (isPlainXtermInputEvent(e)) return;
-      // Skip if focus is on a native editable control (dialog inputs, selects,
-      // contentEditable) outside the terminal — e.g. typing into
-      // UsageAccountsDialog's OAuth-code field shouldn't pop CrsmPalette on
-      // Ctrl+P. xterm's own hidden helper textarea is exempted so terminal
-      // typing keeps triggering global shortcuts exactly as before.
       const trialEnabled = Boolean(globalThis.window?.__MYCMUX_AGENT_WIRE_BOOT__);
       const trialFocus = trialEnabled
         ? (e.target instanceof Element && e.target !== document.body ? e.target : document.activeElement)
         : null;
       const trialBody = trialFocus?.closest("[data-trial-conversation]");
       const editable = isEditableTarget(e.target) && !isXtermTarget(e.target);
-      if (editable && !trialBody) return;
+      const target = editable && e.target instanceof HTMLElement ? e.target : null;
+      const composer = target?.matches("textarea.cmux-composer-field") && !trialBody ? target : null;
+      const dashboard = stateRef.current.dashboardOpen;
+      const dashboardSearch = dashboard && target?.matches(".cmux-dash-list-search input");
+      if (editable && !trialBody) {
+        if ((!composer && !dashboardSearch) || target?.closest("[role=dialog],[aria-modal=true]")) return;
+        if (!e.ctrlKey && !e.metaKey) return;
+      }
 
-      // Get all actions that match this keyboard event (BridgeSpace pattern)
-      const actions = editable ? getActionsForEvent(e).filter(action => action === "pane.close") : getActionsForEvent(e);
-      
-      // No match → let event pass through to focused element (terminal, input, etc.)
-      if (actions.length === 0) return;
-      // Column shortcuts belong to DashboardView. AppShell already returns
-      // early while the dashboard is open; do not steal them when it is closed.
-      if (actions[0].startsWith("dashboard.column.")) return;
+      const actions = getActionsForEvent(e);
+      const action = editable && trialBody ? actions.find(id => id === "pane.close") : actions[0];
+      if (!action || action.startsWith("dashboard.column.")) return;
+      // An open dashboard covers the setup screen, so its keys still work.
+      if ((useUiStore.getState().workspaceSetupVisible && !dashboard) || frontDialog()) return;
+      // Opening the setup screen closes the dashboard by itself.
+      const leavesDashboard = action === "workspace.new.advanced" && !dashboardSearch;
+      if (dashboard && !composer && action !== "dashboard.open" && !leavesDashboard) return;
+      if ((composer || dashboardSearch) && !canRunInComposer(e, action)) return;
 
-      // Match found → prevent default behavior and execute action
       e.preventDefault();
       e.stopImmediatePropagation();
 
-      const action = actions[0]; // Execute first matching action
       // A child webview activates its source immediately before forwarding.
       // React may not have refreshed stateRef yet; route from the live stores.
       const {
         workspaces: ws,
         activeWorkspaceId: aid,
       } = useWorkspaceListStore.getState();
-      const {
-        activePaneId: apid,
-        lastActivePaneId: lpid,
-      } = useUiStore.getState();
+      const { activePaneId, lastActivePaneId: lpid } = useUiStore.getState();
+      const source = composer?.closest<HTMLElement>("[data-composer-session]")?.dataset.composerSession
+        ?? composer?.closest<HTMLElement>("[data-terminal-transcript-session]")?.dataset.terminalTranscriptSession
+        ?? composer?.dataset.dashboardComposerSession;
+      const apid = source ?? activePaneId;
+      // A dashboard column can belong to a tab that isn't on screen.
+      const replyWorkspace = dashboard && source ? ws.find(w => w.panes.some(p => paneMatchesSession(p, source))) : undefined;
+      const leaveComposer = () => {
+        // Focus retries deliberately leave a focused composer alone.
+        composer?.blur();
+        if (!composer || !dashboard) return;
+        toggleDashboard();
+        // The setup screen keeps its fields, but behind the dashboard it would stay in front of the tab.
+        useUiStore.getState().setWorkspaceSetupVisible(false);
+      };
 
       // Execute the action based on action ID
+      noteCloseByKey();
       switch (action) {
         case "settings.keybindings":
           setIsKeybindingsOpen(true);
           break;
 
         case "crsm.palette":
+          // The palette returns to the draft unless a conversation is opened.
           setIsCrsmPaletteOpen(true);
           break;
 
@@ -759,14 +783,25 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           }
           break;
 
-        case "composer.focus":
-          window.dispatchEvent(new CustomEvent("mycmux:composer-focus", {
-            detail: { sessionId: useUiStore.getState().activePaneId },
-          }));
+        case "terminal.search":
+        case "composer.focus": {
+          if (action === "terminal.search" && !composer) return;
+          const name = action === "terminal.search" ? TERMINAL_SEARCH_EVENT : "mycmux:composer-focus";
+          const focus = () => window.dispatchEvent(new CustomEvent(name, { detail: { sessionId: apid } }));
+          if (dashboard && composer) {
+            const pane = replyWorkspace?.panes.find(p => paneMatchesSession(p, source));
+            const tab = pane?.tabs.find(t => t.sessionId === source);
+            if (!replyWorkspace || !pane || !tab) return;
+            leaveComposer();
+            setActiveWorkspace(replyWorkspace.id);
+            setActivePaneTab(replyWorkspace.id, pane.id, tab.id);
+            requestAnimationFrame(focus);
+          } else focus();
           break;
+        }
 
         case "workspace.close":
-          if (aid) handleCloseWorkspace(aid);
+          if (aid) void withCloseSource([aid], { from: "key" }, async () => handleCloseWorkspace(aid));
           break;
 
         case "sidebar.toggle":
@@ -778,12 +813,14 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           break;
 
         case "workspace.new.advanced":
+          leaveComposer();
           handleOpenSetup();
           break;
 
         case "workspace.next":
         case "workspace.prev": {
           if (ws.length < 2) return;
+          leaveComposer();
           const idx = ws.findIndex((w) => w.id === aid);
           if (action === "workspace.prev") {
             const prev = (idx - 1 + ws.length) % ws.length;
@@ -804,12 +841,12 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         case "workspace.jump.7":
         case "workspace.jump.8": {
           const num = parseInt(action.split(".")[2], 10);
-          if (ws[num - 1]) setActiveWorkspace(ws[num - 1].id);
+          if (ws[num - 1]) { leaveComposer(); setActiveWorkspace(ws[num - 1].id); }
           break;
         }
 
         case "workspace.jump.9":
-          if (ws.length) setActiveWorkspace(ws[ws.length - 1].id);
+          if (ws.length) { leaveComposer(); setActiveWorkspace(ws[ws.length - 1].id); }
           break;
 
         case "pane.split.right": {
@@ -898,15 +935,17 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
 
         case "pane.tab.next":
         case "pane.tab.prev": {
-          const activeWs = ws.find((w) => w.id === aid);
+          const activeWs = replyWorkspace ?? ws.find((w) => w.id === aid);
           if (!activeWs) return;
           const activePane = activeWs.panes.find((p) => paneMatchesSession(p, apid))
             ?? activeWs.panes.find((p) => paneMatchesSession(p, lpid))
             ?? activeWs.panes[0];
           if (!activePane || activePane.tabs.length < 2) return;
-          const idx = activePane.tabs.findIndex((t) => t.id === activePane.activeTabId);
+          const idx = activePane.tabs.findIndex((t) => replyWorkspace ? t.sessionId === source : t.id === activePane.activeTabId);
           const delta = action === "pane.tab.next" ? 1 : -1;
           const nextTab = activePane.tabs[(idx + delta + activePane.tabs.length) % activePane.tabs.length];
+          leaveComposer();
+          if (activeWs.id !== aid) setActiveWorkspace(activeWs.id);
           setActivePaneTab(activeWs.id, activePane.id, nextTab.id);
           if (nextTab.type === undefined || nextTab.type === "terminal") {
             focusController.request("keyboard", { sessionId: nextTab.sessionId, focus: true });
@@ -915,11 +954,11 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         }
 
         case "pane.attention.next": {
-          const currentWorkspace = ws.find((workspace) => workspace.id === aid);
+          const currentWorkspace = replyWorkspace ?? ws.find((workspace) => workspace.id === aid);
           const currentPane = currentWorkspace?.panes.find((pane) => paneMatchesSession(pane, apid))
             ?? currentWorkspace?.panes.find((pane) => paneMatchesSession(pane, lpid))
             ?? currentWorkspace?.panes[0];
-          const currentTabId = currentPane?.activeTabId ?? null;
+          const currentTabId = currentPane?.tabs.find(t => t.sessionId === source)?.id ?? currentPane?.activeTabId ?? null;
           const attentionState = useSessionAttentionStore.getState();
           const target = resolveNextAttentionTarget(
             ws,
@@ -929,6 +968,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           );
           if (!target) return;
           const keepZoom = useUiStore.getState().zoomedPaneId !== null;
+          leaveComposer();
           setActiveWorkspace(target.workspaceId);
           setActivePaneTab(target.workspaceId, target.paneId, target.tab.id);
           if (keepZoom) setZoomedPaneId(target.paneId);
@@ -975,6 +1015,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           const targetSessionId = findPaneInDirection(originId, direction, activeWs.panes);
           if (!targetSessionId) return; // No pane in that direction
           
+          leaveComposer();
           focusController.request("keyboard", { sessionId: targetSessionId, focus: true });
           if (useUiStore.getState().zoomedPaneId) {
             const targetPane = activeWs.panes.find((p) => p.sessionId === targetSessionId);
@@ -988,8 +1029,18 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
       }
     };
 
+    // Suggestion menus use Tab and arrows. Modified navigation belongs to
+    // the app before those menus can accept a candidate or change the draft.
+    const onComposerNavigation = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && (event.key === "Tab" || event.key.startsWith("Arrow"))
+        && event.target instanceof HTMLTextAreaElement && event.target.matches(".cmux-composer-field")) onKeyDown(event);
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onComposerNavigation, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onComposerNavigation, true);
+    };
   }, [
     getActionsForEvent,
     setIsKeybindingsOpen,
@@ -1008,6 +1059,10 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
 
   // Ctrl+wheel resizes the terminal font anywhere in the window.
   useEffect(() => attachGlobalFontZoom(window), []);
+
+  // The dashboard is in front of the setup screen.
+  const dashboardCovered = accountsPanelVisible || settingsMounted || keybindingsMounted || isCrsmPaletteOpen;
+  const covered = showSetup || dashboardCovered;
 
   return (
     <div
@@ -1045,7 +1100,7 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         toneColor={backgroundComposition.wallpaperToneColor}
         sidebarWidth={sidebarCollapsed || (zoomedPaneId && !dashboardOpen) ? 0 : sidebarWidth}
       />
-      <div style={{ position: "relative", zIndex: 1, width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
+      <div data-cmux-app-screen="" style={{ position: "relative", zIndex: 1, width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
         <SocketListener />
         <div data-cmux-hide-during-pane-zoom={zoomedPaneId ? "true" : undefined}>
           <ErrorBoundary fallback={chromeCrashFallback("タイトルバー")} onError={refusePendingAccountManagementRequests}>
@@ -1112,15 +1167,23 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
           }}
         >
           <div data-dashboard-terminals="true" inert={showSetup || accountsPanelVisible || dashboardOpen} data-dashboard-underlay={dashboardWallpaper || undefined}
+            onKeyDownCapture={handleLauncherEscape}
             style={{ ...reading?.vars, position: "absolute", inset: 0, visibility: dashboardOpen ? "hidden" : "visible", pointerEvents: dashboardOpen ? "none" : "auto" }}>
-            <LauncherCoveredContext.Provider value={showSetup || accountsPanelVisible || settingsMounted || dashboardOpen}>
+            <LauncherCoveredContext.Provider value={covered || dashboardOpen}>
               <WorkspaceView />
             </LauncherCoveredContext.Provider>
           </div>
           {dashboardOpen && (
             <ErrorBoundary fallback={chromeCrashFallback("Dashboard")}>
-              <DashboardView onClose={closeDashboard} />
+              <LauncherCoveredContext.Provider value={dashboardCovered}>
+                <DashboardView onClose={closeDashboard} />
+              </LauncherCoveredContext.Provider>
             </ErrorBoundary>
+          )}
+          {isMainWindow() && (
+            <div data-dashboard-underlay={dashboardWallpaper || undefined}>
+              <ResumeSessionsPanel />
+            </div>
           )}
           <PaneDragOverlay />
           <SavepointDragOverlay />
@@ -1129,9 +1192,6 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
               <KeybindingsModal closing={keybindingsClosing} onClose={() => setIsKeybindingsOpen(false)} />
             </ErrorBoundary>
           )}
-          <ErrorBoundary fallback={chromeCrashFallback("コマンドパレット")}>
-            <CrsmPalette open={isCrsmPaletteOpen} onClose={() => setIsCrsmPaletteOpen(false)} />
-          </ErrorBoundary>
           {emptyStateVariant && (
             <div data-dashboard-underlay={dashboardWallpaper || undefined} data-cmux-native-webview-occluder="true" style={{ position: "absolute", inset: 0, zIndex: 45, background: "var(--cmux-bg)" }}>
               <ErrorBoundary fallback={chromeCrashFallback("ワークスペース未作成画面")}>
@@ -1140,13 +1200,13 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
             </div>
           )}
           {setupDefaultCwd !== null && (
-            <div hidden={!showSetup} inert={accountsPanelVisible} data-dashboard-underlay={dashboardWallpaper || undefined} data-cmux-native-webview-occluder={showSetup ? "true" : undefined}
+            <div hidden={!showSetup} inert={accountsPanelVisible || dashboardOpen} data-dashboard-underlay={dashboardWallpaper || undefined} data-cmux-native-webview-occluder={showSetup ? "true" : undefined}
               style={{ position: "absolute", inset: 0, zIndex: 50, background: "var(--cmux-bg)" }}>
               <ErrorBoundary fallback={chromeCrashFallback("ワークスペース作成画面")}>
                 <WorkspaceSetup
                   defaultCwd={setupDefaultCwd}
                   visible={showSetup}
-                  covered={accountsPanelVisible || settingsMounted}
+                  covered={accountsPanelVisible || settingsMounted || dashboardOpen}
                   onLaunch={handleLaunch}
                   onCancel={handleCancelSetup}
                 />
@@ -1158,6 +1218,9 @@ export default function AppShell({ uiVariant = "default" }: AppShellProps) {
         </div>
         <GroupingStatusBar />
       </div>
+      <ErrorBoundary fallback={chromeCrashFallback("コマンドパレット")}>
+        <CrsmPalette open={isCrsmPaletteOpen} onClose={() => setIsCrsmPaletteOpen(false)} />
+      </ErrorBoundary>
       {/* Resident landing-flight layer: must stay a direct child of the themed
           root with data-cmux-overlay-root so OverlayShell isolation skips it. */}
       <GroupingFlightHost />

@@ -64,6 +64,7 @@ struct RolloutMeta {
     id: String,
     timestamp_ms: u64,
     from_mycmux: bool,
+    cli: bool,
 }
 
 #[derive(Debug)]
@@ -121,18 +122,60 @@ impl CodexRolloutDetector {
     }
 
     #[cfg(test)]
-    fn with_sessions_root(sessions_root: PathBuf) -> Self {
+    pub(super) fn with_sessions_root(sessions_root: PathBuf) -> Self {
         Self {
             sessions_root: Some(sessions_root),
             ..Self::new()
         }
     }
 
+    // During an overlap, never let the unfiltered time search pick a neighbour's record.
+    pub(super) fn launch_conversation(
+        &mut self,
+        session_id: &str,
+        identity: CodexProcessIdentity,
+        cwd: &str,
+        excluded: &HashSet<String>,
+        submitted: Option<crate::pty::session::CodexSubmission>,
+        args: &[std::ffi::OsString],
+    ) -> Option<String> {
+        let submitted = submitted.filter(|sent| {
+            (identity.started_at..=identity.started_at.saturating_add(BIND_WINDOW_MS)).contains(&sent.at)
+        });
+        if submitted.is_none() && args.len() <= 1 {
+            return None;
+        }
+        let key = super::normalize_cwd_key(cwd);
+        let claimed = &self.claimed_paths;
+        let (path, meta) = find_unique_rollout(
+            &self.roots(session_id), identity, None, &mut self.headers,
+            |path, meta| {
+                meta.timestamp_ms >= identity.started_at
+                    && !excluded.contains(&meta.id)
+                    && !claimed.get(path).is_some_and(|owner| owner != session_id)
+                    && super::codex_session_id_for_cwd(path, &key, true).as_ref() == Some(&meta.id)
+            },
+        )?;
+        // An idle pane must not claim the only record while the other pane is still unnumbered.
+        super::codex_input_matches(&path, submitted, args).then_some(meta.id)
+    }
+
+    #[cfg(test)]
     pub(super) fn poll(
         &mut self,
         session_id: &str,
         identity: CodexProcessIdentity,
         exact_rollout_id: Option<&str>,
+    ) -> Vec<Evidence> {
+        self.poll_observed(session_id, identity, exact_rollout_id, None)
+    }
+
+    pub(super) fn poll_observed(
+        &mut self,
+        session_id: &str,
+        identity: CodexProcessIdentity,
+        exact_rollout_id: Option<&str>,
+        observed: Option<&super::codex_owners::Ownership>,
     ) -> Vec<Evidence> {
         let roots = self.roots(session_id);
         if self.bindings.get(session_id).is_some_and(|binding| !roots.iter().any(|root| binding.path.starts_with(root))
@@ -146,29 +189,49 @@ impl CodexRolloutDetector {
             return Vec::new();
         }
         // /new and /resume change the conversation inside the same process.
-        if exact_rollout_id.is_some_and(|exact| {
-            self.bindings.get(session_id).is_some_and(|binding| binding.rollout_id != exact)
+        if self.bindings.get(session_id).is_some_and(|binding| match exact_rollout_id {
+            Some(exact) => binding.rollout_id != exact,
+            None => observed.is_some_and(|files| files.blocked.contains(&binding.rollout_id)),
         }) {
             self.drop_binding(session_id);
         }
 
         if !self.bindings.contains_key(session_id) {
             if self.known_identities.get(session_id).is_some_and(|known| {
+                // fg can bring back an older PID. Require a live monitor
+                // observation and a specific record in the same PTY.
+                let resumed_job = cfg!(target_os = "macos")
+                    && observed.is_some() && exact_rollout_id.is_some()
+                    && known.session_epoch == identity.session_epoch && known.pid != identity.pid;
                 (known.pid == identity.pid
                     && known.started_at == identity.started_at
                     && known.session_epoch != identity.session_epoch)
-                    || known.started_at > identity.started_at
+                    || (known.started_at > identity.started_at && !resumed_job)
             }) {
                 return Vec::new();
             }
-            if self.missed.get(session_id).is_some_and(|(process, exact, retry_at)| {
+            let owned = observed.and_then(|files| files.owned_path())
+                .filter(|path| roots.iter().any(|root| path.starts_with(root))
+                    && crate::agent_home_roots::record_path_allowed(path));
+            if owned.is_none() && self.missed.get(session_id).is_some_and(|(process, exact, retry_at)| {
                 *process == identity && exact.as_deref() == exact_rollout_id && Instant::now() < *retry_at
             }) {
                 return Vec::new();
             }
             let started = Instant::now();
             let found = super::runner::measure_folder_listing(|| {
-                find_unique_rollout(&roots, identity, exact_rollout_id, &mut self.headers)
+                if let Some(path) = owned {
+                    // The owner lookup already found this path. Check its header
+                    // again in case the file changed while the query was running.
+                    let meta = self.headers.read(path, None)?;
+                    return (meta.cli && Some(meta.id.as_str()) == exact_rollout_id)
+                        .then(|| (path.to_owned(), meta));
+                }
+                find_unique_rollout(&roots, identity, exact_rollout_id, &mut self.headers, |_, meta| {
+                    exact_rollout_id.is_some() || observed.is_none_or(|files| {
+                        if meta.cli { files.allows(&meta.id) } else { !files.blocked.contains(&meta.id) }
+                    })
+                })
             });
             let Some((path, meta)) = found else {
                 self.missed.insert(session_id.to_string(),
@@ -176,12 +239,11 @@ impl CodexRolloutDetector {
                 return Vec::new();
             };
             self.missed.remove(session_id);
-            if self
-                .claimed_paths
-                .get(&path)
-                .is_some_and(|owner| owner != session_id)
-            {
-                return Vec::new();
+            if let Some(other) = self.claimed_paths.get(&path).filter(|owner| owner.as_str() != session_id) {
+                // A provisional time match cannot keep the reader from the live owner.
+                if owned.is_none() { return Vec::new(); }
+                let other = other.clone();
+                self.drop_binding(&other);
             }
             let offset = initial_tail_offset(&path).unwrap_or_default();
             self.claimed_paths
@@ -241,6 +303,12 @@ impl CodexRolloutDetector {
             (rollout_id.to_string(), found.clone().ok_or_else(Instant::now)),
         );
         found
+    }
+
+    /// The conversation whose record the pane is bound to.
+    #[cfg(test)]
+    pub(super) fn conversation(&self, session_id: &str) -> Option<&str> {
+        self.bindings.get(session_id).map(|binding| binding.rollout_id.as_str())
     }
 
     pub(super) fn remove(&mut self, session_id: &str) {
@@ -336,6 +404,7 @@ fn find_unique_rollout(
     identity: CodexProcessIdentity,
     exact_rollout_id: Option<&str>,
     headers: &mut HeaderCache,
+    eligible: impl Fn(&Path, &RolloutMeta) -> bool,
 ) -> Option<(PathBuf, RolloutMeta)> {
     let search_roots = sessions_roots.iter().flat_map(|root| rollout_search_roots(root, identity.started_at, exact_rollout_id));
     let mut found = None;
@@ -355,7 +424,7 @@ fn find_unique_rollout(
                 // Only an explicit resume may attach a terminal to a conversation from the view.
                 None => !meta.from_mycmux && meta.timestamp_ms.abs_diff(identity.started_at) <= BIND_WINDOW_MS,
             };
-            if matches_identity {
+            if matches_identity && eligible(path, &meta) {
                 if found.is_some() {
                     return ControlFlow::Break(());
                 }
@@ -460,12 +529,16 @@ fn parse_rollout_meta(line: &str) -> Option<RolloutMeta> {
     }
     let timestamp_ms = parse_timestamp(value.get("timestamp")?.as_str()?).ok()?;
     let payload = value.get("payload")?;
+    if super::codex_child_or_exec(payload) {
+        return None;
+    }
     let id = payload.get("id")?.as_str()?.trim().to_string();
     if id.is_empty() {
         return None;
     }
     let from_mycmux = payload.get("originator").and_then(Value::as_str) == Some("mycmux");
-    Some(RolloutMeta { id, timestamp_ms, from_mycmux })
+    let cli = payload.get("source").and_then(Value::as_str) == Some("cli");
+    Some(RolloutMeta { id, timestamp_ms, from_mycmux, cli })
 }
 
 fn file_created_near(metadata: &std::fs::Metadata, started_at: u64) -> bool {
@@ -1055,6 +1128,271 @@ mod tests {
     }
 
     #[test]
+    fn empty_enter_cannot_claim_another_codex_first_message() {
+        use crate::pty::session::CodexSubmission;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        let header = origin_header("neighbour", now, "codex-tui", "cli");
+        let input = serde_json::json!({"timestamp": timestamp(now), "type": "event_msg",
+            "payload": {"type": "user_message", "message": "other pane"}});
+        std::fs::write(dir.path().join("rollout-neighbour.jsonl"), format!("{header}\n{input}\n")).unwrap();
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        let args = ["codex".into(), "--no-alt-screen".into()];
+        let mut lookup = |pane: &str, frame: &[u8]| {
+            let sent = CodexSubmission::from_input(now - 500, frame);
+            detector.launch_conversation(pane, identity(now - 2_000), "/same/work", &HashSet::new(), Some(sent), &args)
+        };
+        assert_eq!(lookup("idle", b"\r"), None);
+        assert_eq!(lookup("idle", b"another request\r"), None);
+        assert_eq!(lookup("other", b"other pane\r").as_deref(), Some("neighbour"));
+    }
+
+    #[test]
+    fn edited_codex_input_matches_a_single_timed_request_but_plain_input_still_needs_text() {
+        use super::super::find_codex_record;
+        use crate::pty::session::CodexSubmission;
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global, path: dir.path().to_owned(),
+        }];
+        let now = crate::session_state::unix_epoch_millis();
+        let started = now - 20_000;
+        let entered = now - 10_000;
+        let write = |id: &str, start: u64, message: &str, written: u64| {
+            let header = origin_header(id, started, "codex-tui", "cli");
+            let begin = serde_json::json!({"timestamp": timestamp(start), "type": "event_msg",
+                "payload": {"type": "task_started"}});
+            let input = serde_json::json!({"timestamp": timestamp(written), "type": "event_msg",
+                "payload": {"type": "user_message", "message": message}});
+            std::fs::write(dir.path().join(format!("rollout-{id}.jsonl")),
+                format!("{header}\n{begin}\n{input}\n")).unwrap();
+        };
+        let lookup = |frame: &[u8]| find_codex_record(&roots, "/same/work", None, true, &HashSet::new(),
+            Some(CodexSubmission::from_input(entered, frame)));
+        write("mine", entered, "corrected", now);
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        for frame in [
+            &b"corected\x1b[Dr\r"[..], b"old\x15corrected\r", b"old\x17corrected\r",
+            b"corrected\x1b[H\x1b[F\r", b"corrected\x1b[C\r", b"corrected\x1b[3~\r",
+            b"corrected\x0b\r", b"corrected\x1bb\r", b"\x1b[A\r", b"\x1b[B\r",
+            b"corrected\x1bOD\r", b"corrected\x1b[1;3D\r", b"corrected\x1b[98;3u\r",
+        ] {
+            let sent = CodexSubmission::from_input(entered, frame);
+            assert_eq!(lookup(frame).as_deref(), Some("mine"), "{frame:?}");
+            assert_eq!(detector.launch_conversation("pty", identity(started), "/same/work",
+                &HashSet::new(), Some(sent), &[]).as_deref(), Some("mine"));
+        }
+        let edited = b"wrong\x15right\r";
+        write("mine", entered - 5_001, "corrected", entered + 5_001);
+        assert_eq!(lookup(edited), None);
+        write("mine", entered - 5_001, "corrected", entered + 5_000);
+        assert_eq!(lookup(edited).as_deref(), Some("mine"));
+        write("mine", entered, "   ", entered);
+        assert_eq!(lookup(edited), None);
+        write("mine", entered, "corrected", entered);
+        for frame in [&b"\r"[..], b"\x1b[D\r", b"erased\x15\r", b"\x1b[A\x15\r", b"different\r",
+            b"word\x1b[13;2uline\r", b"wordx\x7f\r", b"\x1b[200~x\x15y\x1b[201~\r"] {
+            assert_eq!(lookup(frame), None, "{frame:?}");
+        }
+        write("other", entered - 5_000, "elsewhere", now);
+        assert_eq!(lookup(edited), None, "two matching records");
+        write("mine", entered - 5_001, "earlier", entered - 5_001);
+        assert_eq!(lookup(edited).as_deref(), Some("other"));
+        let header = origin_header("other", started, "codex-tui", "cli");
+        let begin = serde_json::json!({"timestamp": timestamp(now), "type": "event_msg",
+            "payload":{"type":"task_started","started_at":entered / 1_000}});
+        let item = serde_json::json!({"timestamp":timestamp(now), "type":"event_msg",
+            "payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"text":"corrected"}]}}});
+        std::fs::write(dir.path().join("rollout-other.jsonl"), format!("{header}\n{begin}\n{item}\n")).unwrap();
+        assert_eq!(lookup(edited).as_deref(), Some("other"), "late hook");
+    }
+
+    #[test]
+    fn a_hookless_codex_can_identify_its_own_launch_beside_another_one() {
+        use super::super::{find_codex_record, late_codex_search, ConversationOwnershipHistory, SuccessorWatch};
+        use crate::pty::session::CodexSubmission;
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global, path: dir.path().to_owned(),
+        }];
+        let now = crate::session_state::unix_epoch_millis();
+        let started = now - 2_000;
+        let at = |ms| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut owners = ConversationOwnershipHistory::default();
+        owners.remember("other", "other-pane");
+        let excluded = owners.exclusions("pty");
+        write_started(dir.path(), "other", now, "codex-tui", "cli");
+        write_started(dir.path(), "editor", now, "editor", "vscode");
+        let write = |id: &str| {
+            let header = origin_header(id, now, "codex-tui", "cli");
+            let input = serde_json::json!({"timestamp":timestamp(now), "type":"event_msg",
+                "payload":{"type":"user_message","message":"first\nline"}});
+            let done = serde_json::json!({"timestamp":timestamp(now+1), "type":"event_msg",
+                "payload":{"type":"task_complete","turn_id":"t"}});
+            std::fs::write(dir.path().join(format!("rollout-{id}.jsonl")),
+                format!("{header}\n{input}\n{done}\n")).unwrap();
+        };
+        write("mine");
+        let multiline = CodexSubmission::from_input(now - 100, b"first\x1b[13;2uline\r");
+        let edited = CodexSubmission::from_input(now - 100, b"first\x1b[13;2ulinx\x7fe\r");
+        let mut watch = SuccessorWatch::default();
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        let args = [std::ffi::OsString::from("codex"), "first\nline".into()];
+        let mut lookup = |rival, input, submitted, argv: &[std::ffi::OsString]| {
+            late_codex_search(&mut watch, at(started), at(now + 500), rival, input)
+                .and_then(|(floor, sent)| find_codex_record(&roots, "/same/work", Some(floor), true, &excluded, sent))
+                .or_else(|| detector.launch_conversation("pty", identity(started), "/same/work", &excluded, submitted, argv))
+        };
+        assert!(multiline.matches("first\nline", now));
+        assert_eq!(lookup(true, None, None, &args[..1]), None, "idle neighbour");
+        assert_eq!(lookup(true, None, None, &["codex".into(), "--no-alt-screen".into()]), None);
+        let later = CodexSubmission::from_input(now + 1, b"first\nline\r");
+        assert_eq!(lookup(true, None, Some(later), &[]), None, "record predates Enter");
+        assert_eq!(lookup(true, None, None, &args).as_deref(), Some("mine"));
+        assert_eq!(lookup(true, None, Some(edited), &[]).as_deref(), Some("mine"));
+        assert_eq!(lookup(true, Some(edited), Some(edited), &[]).as_deref(), Some("mine"));
+        let found = lookup(false, None, None, &args).unwrap();
+        write("ambiguous");
+        assert_eq!(lookup(true, None, None, &args), None);
+        assert_eq!(lookup(true, Some(multiline), Some(multiline), &[]), None);
+        let events = detector.poll("pty", identity(started), Some(&found));
+        assert_eq!(replay(&events).attention.kind, AttentionKind::Done);
+    }
+
+    #[test]
+    fn the_first_submission_matches_its_rollout_even_after_a_codex_in_the_same_folder_exits() {
+        use super::super::{bind_record_conversation, find_codex_record, late_codex_search,
+            ConversationOwnershipHistory, SuccessorWatch};
+        use crate::session_state::{seat::SeatKind, seat_event::SeatEvent, seat_hub::SeatHub};
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global, path: dir.path().to_owned(),
+        }];
+        let now = crate::session_state::unix_epoch_millis();
+        let started = now - 60_000;
+        let at = |ms| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        let submitted = crate::pty::session::CodexSubmission::from_input(now - 1_000, b"which one\r");
+        let write = |id: &str, message: &str, when| {
+            let header = origin_header(id, now, "codex-tui", "cli");
+            let event = |payload: Value| serde_json::json!({
+                "timestamp": timestamp(when), "type": "event_msg", "payload": payload,
+            });
+            let begin = event(serde_json::json!({"type":"task_started","turn_id":"t"}));
+            let input = event(serde_json::json!({"type":"user_message","message":message}));
+            let end = event(serde_json::json!({"type":"task_complete","turn_id":"t","last_agent_message":"done"}));
+            std::fs::write(dir.path().join(format!("rollout-{id}.jsonl")),
+                format!("{header}\n{begin}\n{input}\n{end}\n")).unwrap();
+        };
+        let mut owners = ConversationOwnershipHistory::default();
+        owners.remember("known", "other-pane");
+        let excluded = owners.exclusions("pty");
+        let mut watch = SuccessorWatch::default();
+        let mut lookup = |time, rival, input| late_codex_search(&mut watch, at(started), at(time), rival, input)
+            .and_then(|(floor, sent)| find_codex_record(&roots, "/same/work", Some(floor), true, &excluded, sent));
+        write("known", "which one", now);
+        write("unrelated", "other input", now);
+        write("old", "which one", now - 2_000);
+        assert_eq!(lookup(now, true, None), None);
+        assert_eq!(lookup(now, true, Some(submitted)), None);
+        write("mine", "which one", now);
+        assert_eq!(lookup(now + 100, true, Some(submitted)).as_deref(), Some("mine"));
+        let found = lookup(now + 500, false, Some(submitted)).unwrap();
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        let events = detector.poll("pty", identity(started), Some(&found));
+        assert_eq!(replay(&events).attention.kind, AttentionKind::Done);
+        let hub = SeatHub::default();
+        bind_record_conversation(&hub, "pty", None, &found);
+        let rows = std::fs::read_to_string(dir.path().join(format!("rollout-{found}.jsonl"))).unwrap();
+        for line in rows.lines() {
+            hub.send("pty", None, SeatEvent::Record(serde_json::from_str(line).unwrap()));
+        }
+        assert_eq!(hub.seat("pty").unwrap().kind, SeatKind::Ended);
+        write("twin", "which one", now);
+        assert_eq!(lookup(now + 900, false, Some(submitted)), None);
+    }
+
+    #[test]
+    fn a_long_record_whose_message_waited_for_the_hooks_is_found_by_its_first_message() {
+        use super::super::{find_codex_record, late_codex_search, ConversationOwnershipHistory, SuccessorWatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [crate::agent_home_roots::RecordRoot {
+            origin: crate::agent_home_roots::Origin::Global, path: dir.path().to_owned(),
+        }];
+        let now = crate::session_state::unix_epoch_millis();
+        let entered = now - 15_000;
+        let started = now - 60_000;
+        let at = |ms| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        let submitted = crate::pty::session::CodexSubmission::from_input(entered, b"which one\r");
+        let write = |id: &str, message: &str, begun: u64| {
+            let row = |kind: &str, payload: Value| {
+                // Codex writes the type before the contents.
+                format!("{{\"timestamp\":\"{}\",\"type\":\"{kind}\",\"payload\":{payload}}}\n", timestamp(now))
+            };
+            let rows = [
+                format!("{}\n", origin_header(id, now, "codex-tui", "cli")),
+                row("event_msg", serde_json::json!({"type":"task_started","turn_id":"t","started_at":begun / 1_000})),
+                row("world_state", serde_json::json!({"files":"x".repeat(1_300_000)})),
+                row("response_item", serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"which one"}]})),
+                row("event_msg", serde_json::json!({"type":"item_completed","turn_id":"t",
+                    "item":{"type":"UserMessage","content":[{"type":"text","text":message}]}})),
+            ];
+            std::fs::write(dir.path().join(format!("rollout-{id}.jsonl")), rows.concat()).unwrap();
+        };
+        let excluded = ConversationOwnershipHistory::default().exclusions("pty");
+        let mut watch = SuccessorWatch::default();
+        let mut lookup = || late_codex_search(&mut watch, at(started), at(now), true, Some(submitted))
+            .and_then(|(floor, sent)| find_codex_record(&roots, "/same/work", Some(floor), true, &excluded, sent));
+        write("other-words", "another one", entered);
+        write("much-later", "which one", now);
+        write("much-earlier", "which one", entered - 20_000);
+        assert_eq!(lookup(), None);
+        write("mine", "which one", entered);
+        assert_eq!(lookup().as_deref(), Some("mine"));
+        write("twin", "which one", entered + 1_000);
+        assert_eq!(lookup(), None, "two of them were asked the same at once");
+    }
+
+    #[test]
+    fn a_first_message_long_after_the_start_binds_the_folders_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        let started = now - 2 * BIND_WINDOW_MS;
+        for (name, cwd) in [("mine", "/work"), ("elsewhere", "/other")] {
+            let mut header = origin_header(name, now, "codex-tui", "cli");
+            header["payload"]["cwd"] = cwd.into();
+            let done = serde_json::json!({"timestamp": timestamp(now), "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "turn"}});
+            std::fs::write(dir.path().join(format!("rollout-{name}.jsonl")), format!("{header}\n{done}\n")).unwrap();
+        }
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        assert!(detector.poll("pty", identity(started), None).is_empty());
+        assert_eq!(detector.conversation("pty"), None, "the record came too late for the start time");
+
+        let at = |ms| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        let key = super::super::transcripts::normalize_cwd_key("/work");
+        let found = super::super::detection::late_codex_search(
+            &mut Default::default(), at(started), at(now), false, None,
+        ).and_then(|(floor, submitted)| {
+            let mut found = HashSet::new();
+            super::super::transcripts::visit_codex_sessions_dir(
+                dir.path(), &key, Some(floor), true, &HashSet::new(), submitted, &mut found);
+            assert_eq!(found.len(), 1);
+            found.into_iter().next()
+        });
+        let events = detector.poll("pty", identity(started), found.as_deref());
+        assert_eq!(detector.conversation("pty"), Some("mine"));
+        assert_eq!(replay(&events).attention.kind, AttentionKind::Done);
+        // The binding stays when the next tick names no conversation.
+        detector.poll("pty", identity(started), None);
+        assert_eq!(detector.conversation("pty"), Some("mine"));
+    }
+
+    #[test]
     fn records_as_codex_0_177_writes_them_are_followed_without_a_gap() {
         let dir = tempfile::tempdir().unwrap();
         let now = crate::session_state::unix_epoch_millis();
@@ -1406,6 +1744,27 @@ mod tests {
         assert_eq!(view.activity, Activity::Unknown);
         assert_eq!(view.health, Health::Degraded);
         assert_ne!(derive_ui_state(&view), UiSessionState::Idle);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fg_can_read_an_older_live_job_in_the_same_pty() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::session_state::unix_epoch_millis();
+        let a = identity(now - 60_000);
+        let b = CodexProcessIdentity { pid: 43, ..identity(now) };
+        let mut detector = CodexRolloutDetector::with_sessions_root(dir.path().to_owned());
+        for (id, job) in [("first", a), ("second", b)] {
+            write_rollout(&dir.path().join(format!("rollout-{id}.jsonl")), id, job.started_at, &[]);
+        }
+        detector.poll("pty", b, Some("second"));
+        assert_eq!(detector.conversation("pty"), Some("second"));
+        detector.poll("pty", a, Some("first"));
+        detector.poll("pty", a, Some("first"));
+        assert_eq!(detector.conversation("pty"), None);
+        let observed = super::super::codex_owners::Ownership::default();
+        detector.poll_observed("pty", a, Some("first"), Some(&observed));
+        assert_eq!(detector.conversation("pty"), Some("first"));
     }
 
     #[test]
@@ -1932,7 +2291,7 @@ mod fix2b1_link_tests {
     fn fix2b1_monitor_tail_follows_global_root_ancestor_and_nested_directory_links() {
         for mode in MODES {
             let f=Fixture::new(mode);let identity=CodexProcessIdentity {pid:42,started_at:f.started_at,session_epoch:7};
-            let found=find_unique_rollout(&[f.root.path],identity,Some(ID), &mut HeaderCache::default());assert_eq!(found.unwrap().1.id,ID,"{mode:?}");
+            let found=find_unique_rollout(&[f.root.path],identity,Some(ID), &mut HeaderCache::default(), |_, _| true);assert_eq!(found.unwrap().1.id,ID,"{mode:?}");
         }
     }
 }

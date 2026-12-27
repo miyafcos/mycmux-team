@@ -27,7 +27,7 @@ describe("dashboard icon presentation", () => {
   });
 
   it("distinguishes the visible A states by unframed SVG geometry and preserves each name", async () => {
-    const states: DashboardDisplayState[] = ["needsHuman", "error", "running", "done", "acknowledged", "idle", "stopped", "delegated", "delegationUnknown"];
+    const states: DashboardDisplayState[] = ["needsHuman", "error", "running", "done", "acknowledged", "idle", "stopped"];
     await act(async () => root.render(<>{states.map(state => <DashboardStatusMark key={state} state={state} />)}</>));
     const markers = [...host.querySelectorAll("[data-dashboard-status]")];
     expect(markers).toHaveLength(states.length);

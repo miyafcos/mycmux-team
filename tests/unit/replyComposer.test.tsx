@@ -17,14 +17,19 @@ vi.mock("../../src/components/layout/socketCommands", () => ({
 vi.mock("../../src/lib/skillsApi", () => ({ skillsApi: { peek: mocks.peek, cached: mocks.cached, refresh: mocks.refresh } }));
 vi.mock("../../src/components/terminal/AgentTabLiveStrip", () => ({ AgentTabLiveStrip: () => null }));
 import type { SkillCatalog, SkillRow } from "../../src/lib/skillsApi";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { dashboardSeatCases } from "../helpers/scenarioJudgement";
 import { AgentTabConversationControls } from "../../src/components/terminal/AgentTabConversationControls";
 import { AGENT_TAB_SLASH_RECENT_KEY, resetAgentTabSlashSkillsForTest } from "../../src/components/terminal/agentTabSlashSuggest";
 
+import * as humanSent from "../../src/lib/humanSent";
+import * as suggestions from "../../src/components/dashboard/NextActionSuggestions";
+import { routeReplyImageDrop } from "../../src/components/dashboard/replyImages";
+import { PaneComposer } from "../../src/components/composer/PaneComposer";
 import { ReplyComposer } from "../../src/components/dashboard/ReplyComposer";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
 import { resolveDisplayState, type DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
 import { DashboardCardRow } from "../../src/components/dashboard/DashboardCardRow";
-import { stateLabels } from "../../src/components/dashboard/stateLabels";
 import { buildDashboardMentionCandidates } from "../../src/components/dashboard/dashboardMentionCandidates";
 import { mentionTokenFromCandidate, buildMentionCandidates } from "../../src/lib/mentionModel";
 import { useComposerStore } from "../../src/stores/composerStore";
@@ -52,6 +57,7 @@ function card(id: string, sessionId: string, label: string, running = true): Das
   const pane = { id: `pane-${id}`, sessionId, agentId: "codex", activeTabId: id, tabs: [tab] };
   workspace.panes = [pane];
   return {
+    seat: running ? sampleSeat("working", { turn_active: true }) : sampleSeat("idle"),
     workspace,
     workspaceId: workspace.id,
     workspaceIndex: 0,
@@ -77,7 +83,7 @@ function card(id: string, sessionId: string, label: string, running = true): Das
     activityText: null,
     checkpoint: null,
     noUpdateMinutes: 0,
-  };
+  } as DashboardCardModel;
 }
 
 function activeBrief(sessionId: string): LiveSessionBrief {
@@ -92,6 +98,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {}).mockClear();
   resetAgentTabSlashSkillsForTest();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
@@ -143,6 +150,87 @@ async function key(textarea: HTMLTextAreaElement, keyName: string, options: Reco
 }
 
 describe("ReplyComposer and the CLI that runs now", () => {
+  it.each(["pane", "reply"])("keeps all 255 characters of a burst in the %s field", async source => {
+    const sessionId = first.tab.sessionId;
+    const reply = createRef<HTMLTextAreaElement>();
+    await act(async () => {
+      root.render(<>
+        <PaneComposer sessionId={sessionId} target={{ command: "codex" }} />
+        {source === "reply" && <ReplyComposer card={first} inputRef={reply} mentionTargets={[first]} />}
+      </>);
+    });
+    const pane = container.querySelector<HTMLTextAreaElement>("[data-composer-session] textarea")!;
+    const field = source === "pane" ? pane : reply.current!;
+    act(() => field.focus());
+    const text = "The quick brown fox jumps over the lazy dog. 0123456789 -=[];',./ !@#$%^&*()_+{}:<>? ".repeat(3);
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    // No yield between native edits. Appending to the actual field exposes any rollback.
+    act(() => {
+      for (const data of text) {
+        set.call(field, field.value + data);
+        field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data }));
+      }
+    });
+    expect(text).toHaveLength(255);
+    expect(pane.value).toBe(text);
+    if (source === "reply") expect(reply.current!.value).toBe(text);
+    expect(useComposerStore.getState().draftBySession[sessionId]).toBe(text);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("marks a single unsent character using the conversation on the card", async () => {
+    const peer = { ...second, tab: { ...second.tab, agentSessionId: "peer-talk" } };
+    await act(async () => {
+      root.render(<ReplyComposer card={peer} inputRef={createRef<HTMLTextAreaElement>()} mentionTargets={[peer]} />);
+    });
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+    await input(container.querySelector("textarea")!, "x");
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith("session-b", "peer-talk");
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("marks a dropped path without submitting the reply", async () => {
+    const textarea = await renderComposer();
+    await act(async () => { expect(routeReplyImageDrop(["D:/memo.txt"], textarea)).toBe(true); });
+    expect(textarea.value).toContain("memo.txt");
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith("session-a", null);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("never records the inbox placeholder as a conversation", async () => {
+    await act(async () => {
+      root.render(<ReplyComposer inbox card={null} inputRef={createRef<HTMLTextAreaElement>()} mentionTargets={[first]} />);
+    });
+    await input(container.querySelector("textarea")!, "x");
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+  });
+
+  it("marks a prefilled reply before attempting a failed write", async () => {
+    useComposerStore.getState().setDraft("session-a", "restored");
+    mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+    const textarea = await renderComposer();
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+    await key(textarea, "Enter");
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+    expect(humanSent.noteHumanSent).toHaveBeenCalledBefore(mocks.handleSocketCommand);
+  });
+
+  it.each(["confirmed", "failed"])("records a user-confirmed suggestion once before a %s send", async outcome => {
+    const panel = vi.spyOn(suggestions, "NextActionSuggestions").mockReturnValue(null);
+    try {
+      if (outcome === "failed") mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+      else mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: true });
+      await renderComposer();
+      expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+      await act(async () => { await panel.mock.calls[0][0].onConfirm({ label: "next", prompt: "continue" }); });
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+      expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith("session-a", null);
+      expect(humanSent.noteHumanSent).toHaveBeenCalledBefore(mocks.handleSocketCommand);
+    } finally {
+      panel.mockRestore();
+    }
+  });
+
   it("names and shapes the send for the CLI that replaced the card's Codex", async () => {
     mocks.handleSocketCommand.mockResolvedValue({ ok: true, confirmed: true });
     const switched = { ...first, brief: undefined, volatileMetadata: { liveAgentKind: "claude", liveAgentSeen: true, ptyAlive: true } };
@@ -179,53 +267,25 @@ describe("ReplyComposer and agy", () => {
 });
 
 describe("ReplyComposer mentions", () => {
-  it.each([
-    "needsHuman", "error", "running", "noUpdate", "done", "acknowledged",
-    "idle", "stopped", "delegated", "delegationUnknown", "unknown",
-  ] as const)("keeps %s mention menu and selected token marks aligned with the session row", async (state) => {
+  it.each(dashboardSeatCases)("keeps mention menu and selected token marks aligned with the session row for %j", async (seat, state, expectedLabel) => {
+    const mark = state === "done" ? "needsReview" : state;
     const target = card("state-target", "state-session", "State target", false);
     target.now = NOW;
-    if (state === "needsHuman") target.operationalState = "needsHuman";
-    if (state === "error") target.attentionCategory = "error";
-    if (state === "running") {
-      target.operationalState = "running";
-      target.brief = activeBrief(target.tab.sessionId);
-    }
-    if (state === "noUpdate") {
-      target.noUpdateMinutes = 45;
-      target.stall = { reason: "queued_input", since: NOW - 45 * 60000 };
-      target.brief = activeBrief(target.tab.sessionId);
-    }
-    if (state === "acknowledged") target.manualDoneAt = NOW;
-    if (state === "stopped") target.telemetryHealth = "ended";
-    if (state === "done" || state === "delegated" || state === "delegationUnknown") {
-      target.attentionCategory = "done";
-      if (state !== "done") {
-        target.tab = { ...target.tab, delegatedByTabId: "parent", delegatedByAgentSessionId: "parent-agent" };
-        if (state === "delegated") target.delegationParent = {
-          tabId: "parent", label: "Parent", alive: true, state: "alive", checkedAt: NOW, agentSessionId: "parent-agent",
-        };
-      }
-    }
+    target.seat = seat;
     // A different session's status cannot prove a turn in this one.
     if (state === "unknown") target.brief = activeBrief("foreign");
-    if (state === "unknown") target.statusSignals = {
-      activity: "unknown", health: "unknown", lastOutputAt: null, lastMonitorAt: null,
-      lastEvidenceAt: null, processStartedAt: null,
-    };
     expect(resolveDisplayState(target)).toBe(state);
     const candidates = buildDashboardMentionCandidates([target]);
     const candidate = candidates.find((item) => item.kind === "session")!;
-    expect(candidate.displayState).toBe(state);
-    const expectedLabel = state === "stopped" ? "終了済み" : stateLabels(state).tooltip;
+    expect(candidate.displayState).toBe(mark);
     expect(candidate.statusLabel).toBe(expectedLabel);
 
     const textarea = await renderComposer([target]);
     await input(textarea, "@State");
     const option = container.querySelector<HTMLElement>("[role=option]")!;
     const glyph = option.querySelector<HTMLElement>("[data-dashboard-status]")!;
-    expect(glyph.dataset.dashboardStatus).toBe(state);
-    if (state === "unknown" || state === "noUpdate") {
+    expect(glyph.dataset.dashboardStatus).toBe(mark);
+    if (state === "unknown") {
       expect(glyph.querySelector("svg,[data-status-shape]")).toBeNull();
       expect(option.querySelector("small")?.getAttribute("title")).toBe(expectedLabel);
     } else {
@@ -243,7 +303,7 @@ describe("ReplyComposer mentions", () => {
       expect(glyph.querySelector("svg")?.innerHTML).toBe(rowGlyph.querySelector("svg")?.innerHTML);
       await key(textarea, "Enter");
       const selected = container.querySelector<HTMLElement>(".cmux-dashboard-mention-token [data-dashboard-status]")!;
-      expect(selected.dataset.dashboardStatus).toBe(state);
+      expect(selected.dataset.dashboardStatus).toBe(mark);
       expect(selected.querySelector("svg")?.innerHTML).toBe(rowGlyph.querySelector("svg")?.innerHTML);
       expect(selected.getAttribute("title")).toBe(expectedLabel);
       expect(selected.getAttribute("aria-label")).toBe(expectedLabel);
@@ -505,7 +565,7 @@ describe("ReplyComposer mentions", () => {
       input.sessionId === "session-a" ? Promise.resolve({ confirmed: true }) : Promise.reject(new Error("offline"))
     ));
     const textarea = await renderComposer();
-    expect(textarea.getAttribute("placeholder")).toBe("メッセージを入力");
+    expect(textarea.getAttribute("placeholder")).toBe("続きを書く");
     expect(container.querySelector(".cmux-dashboard-composer-target")?.textContent).toBe("送信先：@で指定したタブ（2 件）");
     expect(container.querySelector("textarea")?.hasAttribute("aria-description")).toBe(false);
     const preview = container.querySelector<HTMLElement>(".cmux-dashboard-dispatch-preview");
@@ -514,6 +574,8 @@ describe("ReplyComposer mentions", () => {
     expect(container.querySelectorAll(".cmux-dashboard-dispatch-recipient")).toHaveLength(0);
     await key(textarea, "Enter");
     expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(2);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledWith("session-a", null);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledWith("session-b", null);
     const [report] = Object.values(useReportInboxStore.getState().dispatchBatchesById);
     expect(report?.batch.status).toBe("sealed");
     expect(report?.batch.assignments.map((assignment) => assignment.instructionRef)).toEqual(["session-a", "session-b"]);
@@ -610,7 +672,32 @@ describe("review fix 1: batch post-write refusal", () => {
   });
 });
 
+it("closes the list of targets with the message it was opened for", async () => {
+  await act(async () => root.render(<ReplyComposer card={first} inputRef={createRef()} mentionTargets={[first, second]} showSuggestions={false} />));
+  const field = container.querySelector<HTMLTextAreaElement>("textarea")!;
+  await input(field, "担当は @");
+  expect(container.querySelector("[role=listbox]")).not.toBeNull();
+  mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: true });
+  await act(async () => container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.click());
+  expect(field.value).toBe("");
+  expect(container.querySelector("[role=listbox]")).toBeNull();
+});
+
 describe("tab composer note space", () => {
+  it.each([[true, "only announced under a conversation, which shows the message"], [false, "shown under a terminal"]])(
+    "has the confirmation (sent bubbles %s) %s", async (bubbles) => {
+      await act(async () => root.render(<ReplyComposer card={first} inputRef={createRef()} mentionTargets={[first]}
+        tabSessionId={first.tab.sessionId} showSuggestions={false} showsSentBubbles={bubbles} />));
+      mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: true });
+      const field = container.querySelector<HTMLTextAreaElement>("textarea")!;
+      await input(field, "new tab message");
+      await key(field, "Enter");
+      const note = container.querySelector(".cmux-dashboard-composer-note")!;
+      expect(note.textContent).toContain(dashboardStrings.sendConfirmedOnScreen);
+      expect(note.getAttribute("role")).toBe("status");
+      expect(note.classList.contains("cmux-dashboard-sr-only")).toBe(bubbles);
+    });
+
   it.each([
     { label: "confirmation", outcome: { confirmed: true }, role: "status", live: "polite", text: dashboardStrings.sendConfirmedOnScreen },
     { label: "long error", outcome: { sent: false, message: "A long pre-write error. ".repeat(30) }, role: "alert", live: "assertive", text: "A long pre-write error. ".repeat(30) },

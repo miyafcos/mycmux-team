@@ -40,7 +40,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 vi.mock("../../src/lib/paneCloseConfirmation", () => ({ confirmPaneClose: mocks.confirmPaneClose }));
 vi.mock("../../src/lib/focusController", async original => ({ ...await original<object>(), focusController: { request: vi.fn() } }));
-vi.mock("../../src/lib/paneCloseLifecycle", () => ({ beforePaneClose: vi.fn() }));
+vi.mock("../../src/lib/paneCloseLifecycle", () => ({ beforePaneClose: vi.fn(), beforeWindowClose: vi.fn(() => () => []) }));
 vi.mock("../../src/lib/ipc", () => ({ killSession: mocks.killSession, openMainDashboard: mocks.openMainDashboard }));
 vi.mock("../../src/components/layout/SocketListener", () => ({ closeWindowWorkspacesAndDestroy: mocks.discardAndClose }));
 vi.mock("../../src/components/terminal/XTermWrapper", () => ({

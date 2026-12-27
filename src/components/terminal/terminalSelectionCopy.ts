@@ -1,3 +1,4 @@
+import type { SearchAddon } from "@xterm/addon-search";
 import type { Terminal } from "@xterm/xterm";
 import { isNonTerminalEditor } from "../../lib/keybindings";
 import {
@@ -9,6 +10,13 @@ import { useToastStore } from "../../stores/toastStore";
 import { useUiStore } from "../../stores/uiStore";
 
 const terminalSelectionCopyListeners = new WeakMap<Terminal, { dispose: () => void }>();
+// A cached terminal keeps its selection when its DOM listeners are reattached.
+const searchSelections = new WeakSet<Terminal>();
+
+export function markTerminalSearchSelection(term: Terminal | null): void {
+  if (term) searchSelections.add(term);
+}
+
 export const MIN_AUTO_COPY_SELECTION_LENGTH = 3;
 const SUCCESS_TOAST_REPLACEMENT_WINDOW_MS = 1_200;
 let lastSuccessToastId: string | null = null;
@@ -92,7 +100,11 @@ export function disposeSelectionCopyListener(currentTerm: Terminal | null | unde
   terminalSelectionCopyListeners.delete(currentTerm);
 }
 
-export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: string): void {
+export function registerSelectionCopyListener(
+  currentTerm: Terminal,
+  sessionId: string,
+  searchAddon?: Pick<SearchAddon, "onDidChangeResults">,
+): void {
   disposeSelectionCopyListener(currentTerm);
 
   let selectionDirty = false;
@@ -100,10 +112,16 @@ export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: 
   let lastNonEmptySelection = "";
   let copyFocusRevision = useUiStore.getState().focusRevision;
   const selectionDisposable = currentTerm.onSelectionChange(() => {
+    searchSelections.delete(currentTerm);
     selectionDirty = true;
+  });
+  // Decorated searches can refresh their match when more output arrives.
+  const searchDisposable = searchAddon?.onDidChangeResults?.(({ resultIndex }) => {
+    if (resultIndex >= 0) markTerminalSearchSelection(currentTerm);
   });
 
   const readSelectionForCopy = (): string => {
+    if (searchSelections.has(currentTerm)) return lastNonEmptySelection;
     const selectedText = currentTerm.getSelection();
     return selectedText || lastNonEmptySelection;
   };
@@ -139,7 +157,7 @@ export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: 
       selectionDirty = false;
       return;
     }
-    if (!selectionDirty) return;
+    if (!selectionDirty || searchSelections.has(currentTerm)) return;
     selectionDirty = false;
     if (copyTimer !== null) {
       window.clearTimeout(copyTimer);
@@ -158,7 +176,22 @@ export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: 
   const resetSelectionSnapshot = () => {
     lastNonEmptySelection = "";
   };
+  let pressTimer: number | null = null;
+  const watchNewSelection = () => {
+    resetSelectionSnapshot();
+    if (pressTimer !== null) window.clearTimeout(pressTimer);
+    pressTimer = null;
+    if (!currentTerm.hasSelection()) return;
+    // xterm says nothing when the same range is dragged again, so watch the press drop the old selection.
+    pressTimer = window.setTimeout(() => {
+      pressTimer = null;
+      if (currentTerm.hasSelection()) return;
+      searchSelections.delete(currentTerm);
+      selectionDirty = true;
+    }, 0);
+  };
   const flushContextMenuSelectionCopy = () => {
+    if (searchSelections.has(currentTerm)) return;
     if (copyTimer !== null) {
       window.clearTimeout(copyTimer);
     }
@@ -171,22 +204,25 @@ export function registerSelectionCopyListener(currentTerm: Terminal, sessionId: 
     }, 0);
   };
   win.addEventListener("pointerdown", resetSelectionSnapshot, true);
-  win.addEventListener("mousedown", resetSelectionSnapshot, true);
+  win.addEventListener("mousedown", watchNewSelection, true);
   win.addEventListener("pointerup", flushSelectionCopy, true);
-  win.addEventListener("mouseup", flushSelectionCopy, true);
+  // xterm tells about a drag only from its own mouseup on the document, so this one comes after it.
+  win.addEventListener("mouseup", flushSelectionCopy);
   win.addEventListener("touchend", flushSelectionCopy, true);
   termElement?.addEventListener("contextmenu", flushContextMenuSelectionCopy);
   terminalSelectionCopyListeners.set(currentTerm, {
     dispose: () => {
       selectionDisposable.dispose();
+      searchDisposable?.dispose();
       if (copyTimer !== null) {
         window.clearTimeout(copyTimer);
         copyTimer = null;
       }
+      if (pressTimer !== null) window.clearTimeout(pressTimer);
       win.removeEventListener("pointerdown", resetSelectionSnapshot, true);
-      win.removeEventListener("mousedown", resetSelectionSnapshot, true);
+      win.removeEventListener("mousedown", watchNewSelection, true);
       win.removeEventListener("pointerup", flushSelectionCopy, true);
-      win.removeEventListener("mouseup", flushSelectionCopy, true);
+      win.removeEventListener("mouseup", flushSelectionCopy);
       win.removeEventListener("touchend", flushSelectionCopy, true);
       termElement?.removeEventListener("contextmenu", flushContextMenuSelectionCopy);
     },

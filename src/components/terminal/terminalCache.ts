@@ -116,6 +116,11 @@ export function isTerminalBufferWritePending(sessionId: string): boolean {
     && currentOutputParsers.has(term));
 }
 
+/** Between the start of a redraw and its end (DECSET 2026), when rows of the screen can be missing. */
+export function isTerminalDrawing(sessionId: string): boolean {
+  return liveTerms.get(sessionId)?.modes?.synchronizedOutputMode === true;
+}
+
 export const terminalSizeCache = new Map<string, { cols: number; rows: number }>();
 export const terminalWriteCounters = new Map<string, number>();
 export const terminalDeferredBatches = new Map<string, PendingFrontendBatch[]>();
@@ -156,8 +161,10 @@ const INPUT_BACKPRESSURE_RETRY_DELAYS_MS = [8, 16, 32, 64, 128, 256, 512] as con
 const INPUT_BACKPRESSURE_RETRY_PAUSE_MS = 512;
 const TERMINAL_RAW_TAIL_MAX_BYTES = 32 * 1024;
 const INPUT_FAILURE_TOAST_DEBOUNCE_MS = 3000;
+// A reply must stay in order without sharing a revision with real input.
+type TerminalInput = string | { terminalReply: string } | { promptAnswer: string };
 interface TerminalInputQueue {
-  pending: string[];
+  pending: TerminalInput[];
   draining: boolean;
   cancelled: boolean;
 }
@@ -199,9 +206,9 @@ export function registerTerminalCacheEvictionCleanup(callback: (sessionId: strin
   return () => terminalEvictionCleanups.delete(callback);
 }
 
-export function enqueueSessionWrite(sessionId: string, data: string): void {
+export function enqueueSessionWrite(sessionId: string, data: TerminalInput): void {
   if (!data) return;
-  const queue = terminalInputQueues.get(sessionId) ?? {
+  const queue: TerminalInputQueue = terminalInputQueues.get(sessionId) ?? {
     pending: [],
     draining: false,
     cancelled: false,
@@ -222,10 +229,12 @@ function waitForInputRetry(delayMs: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
-async function writeTerminalInputWithRetry(sessionId: string, data: string): Promise<void> {
+async function writeTerminalInputWithRetry(sessionId: string, data: TerminalInput): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await writeToSession(sessionId, data);
+      if (typeof data === "string") await writeToSession(sessionId, data);
+      else if ("promptAnswer" in data) await writeToSession(sessionId, data.promptAnswer, false, true);
+      else await writeToSession(sessionId, data.terminalReply, true);
       return;
     } catch (error) {
       if (!isInputBackpressure(error) || attempt >= INPUT_BACKPRESSURE_RETRY_DELAYS_MS.length) {
@@ -236,10 +245,15 @@ async function writeTerminalInputWithRetry(sessionId: string, data: string): Pro
   }
 }
 
-function takeTerminalInputBatch(queue: TerminalInputQueue): string {
+function takeTerminalInputBatch(queue: TerminalInputQueue): TerminalInput {
   let batch = "";
   while (queue.pending.length > 0 && batch.length < INPUT_IPC_BATCH_CHARS) {
     const next = queue.pending[0];
+    if (typeof next !== "string") {
+      if (batch) break;
+      queue.pending.shift();
+      return next;
+    }
     const available = INPUT_IPC_BATCH_CHARS - batch.length;
     if (next.length <= available) {
       batch += next;
@@ -333,15 +347,16 @@ export function computeSafeChunkEnd(data: string, start: number, end: number): n
   return end;
 }
 
-export function chunkedWrite(sessionId: string, data: string): void {
-  if (data.length <= PASTE_CHUNK) {
+export function chunkedWrite(sessionId: string, data: string, promptAnswer = false): void {
+  if (!promptAnswer && data.length <= PASTE_CHUNK) {
     enqueueSessionWrite(sessionId, data);
     return;
   }
   let offset = 0;
   while (offset < data.length) {
     const end = computeSafeChunkEnd(data, offset, Math.min(offset + PASTE_CHUNK, data.length));
-    enqueueSessionWrite(sessionId, data.slice(offset, end));
+    const chunk = data.slice(offset, end);
+    enqueueSessionWrite(sessionId, promptAnswer ? { promptAnswer: chunk } : chunk);
     offset = end;
   }
 }

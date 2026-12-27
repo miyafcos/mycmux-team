@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Workspace } from "../types";
 import type { ClosedPaneEntry } from "../stores/closedPaneStore";
 import { getTabDisplayLabel } from "./tabDisplayLabel";
+import { preferredTabName, shownName } from "./autoNameOwnership";
 
 export interface PaneLeftoverProcess {
   pid: number;
@@ -128,12 +129,12 @@ export function groupPaneLeftovers(
     const openPane = openPanes.get(paneSessionId);
     const running = processes.some((process) => process.paneRunning);
     const closedPane = [...closedPanes].reverse().find((entry) => entry.paneSessionId === paneSessionId);
-    const label = closedPane?.label || closedPane?.displayName || closedPaneLabels.get(paneSessionId)
+    const label = (closedPane && preferredTabName({ ...closedPane, label: closedPane.label ?? undefined })) || closedPaneLabels.get(paneSessionId)
       || (closedPane ? "名前のないタブ" : undefined);
     return {
       paneSessionId,
       title: openPane
-        ? `タブ「${getTabDisplayLabel(openPane.tab)}」(${openPane.workspaceName}) から切り離されたもの`
+        ? `タブ「${getTabDisplayLabel(openPane.tab)}」(${shownName(openPane.workspaceName)}) から切り離されたもの`
         : running
           ? `動いているタブ (ID ${paneSessionId.slice(0, 8)}) から切り離されたもの`
           : label

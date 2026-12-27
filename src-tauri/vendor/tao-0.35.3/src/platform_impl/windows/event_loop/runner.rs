@@ -1,3 +1,4 @@
+// Modified by mycmux: messages after the loop is destroyed are ignored. See docs/tao-maintenance.md.
 // Copyright 2014-2021 The winit contributors
 // Copyright 2021-2023 Tauri Programme within The Commons Conservancy
 // SPDX-License-Identifier: Apache-2.0
@@ -201,11 +202,23 @@ impl<T> EventLoopRunner<T> {
 
 /// Event dispatch functions.
 impl<T> EventLoopRunner<T> {
+  /// `WM_ENDSESSION` destroys the loop, but Windows keeps sending messages to our windows
+  /// until the process ends.
+  fn is_destroyed(&self) -> bool {
+    self.runner_state.get() == RunnerState::Destroyed
+  }
+
   pub(crate) unsafe fn poll(&self) {
+    if self.is_destroyed() {
+      return;
+    }
     self.move_state_to(RunnerState::HandlingMainEvents);
   }
 
   pub(crate) unsafe fn send_event(&self, event: Event<'_, T>) {
+    if self.is_destroyed() {
+      return;
+    }
     if let Event::RedrawRequested(_) = event {
       if self.runner_state.get() != RunnerState::HandlingRedrawEvents {
         // TODO: Consider removing log once https://github.com/rust-windowing/winit/pull/2767 gets adopted.
@@ -228,10 +241,16 @@ impl<T> EventLoopRunner<T> {
   }
 
   pub(crate) unsafe fn main_events_cleared(&self) {
+    if self.is_destroyed() {
+      return;
+    }
     self.move_state_to(RunnerState::HandlingRedrawEvents);
   }
 
   pub(crate) unsafe fn redraw_events_cleared(&self) {
+    if self.is_destroyed() {
+      return;
+    }
     self.move_state_to(RunnerState::Idle);
   }
 

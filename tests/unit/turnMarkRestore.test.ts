@@ -198,6 +198,27 @@ describe("turn mark restore — buffer scan", () => {
     ]);
   });
 
+  it("does not mistake the cursor of the newer Claude dialog for a user turn, in a narrow terminal too", async () => {
+    // The hints under the choices lose their first part when they do not fit.
+    for (const [index, footer] of ["↑/↓ to navigate · enter to select · esc to cancel", "enter to confirm · esc to cancel", "esc to cancel"].entries()) {
+      const term = attach(`dialog-${index}`, { cols: 80 });
+      await redraw(term, [
+        "────────────────────",
+        "  Ask  足す列   科目の順   Submit",
+        "",
+        "  集計表に足す列はどれですか？",
+        "❯ 1. [ ] 平均点",
+        "  2. [ ] 順位",
+        "  3. [ ] Type something else",
+        "❯ Next",
+        "",
+        `  ${footer}`,
+        "❯ 実際のユーザー指示",
+      ]);
+      expect(scanTurnBoundaries(term.buffer.active), footer).toEqual([{ line: 10, label: "実際のユーザー指示" }]);
+    }
+  });
+
   it("does not mistake a vitest failure row for a user turn", async () => {
     // Taken from live scrollback: running vitest in the pane leaves rows that
     // open with the same glyph a prompt does.

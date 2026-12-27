@@ -3,9 +3,12 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { useEffect, useMemo, useState } from "react";
 import { agentWireTrialBoot } from "../../lib/agentWireProduct";
 import { trialHoldMessage } from "../../lib/agentWireLifecycle";
+import { withRestartHold } from "../../lib/forcedAutoUpdater";
 
 import { useGroupingRuntimeStore } from "../../stores/groupingRuntimeStore";
+import { useToastStore } from "../../stores/toastStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
+import { tabGroupingStrings } from "./dashboardStrings";
 import {
   selectGroupingStatusBarView,
   type GroupingStatusActionId,
@@ -46,15 +49,16 @@ export function GroupingStatusBar() {
       return;
     }
     if (id === "restart_app") {
-      if (agentWireTrialBoot()) {
-        setRestartHeld(null);
-        void relaunch().catch(error => {
-          const code = error instanceof Error ? error.message : String(error);
-          if (trialHoldMessage(code)) setRestartHeld(code);
-        });
-        return;
-      }
-      void relaunch();
+      setRestartHeld(null);
+      const reportFailure = (error: unknown) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (reason === "update_save_cancelled") return;
+        const code = agentWireTrialBoot() ? reason : null;
+        if (trialHoldMessage(code)) setRestartHeld(code);
+        else useToastStore.getState().pushToast(reason === "update_drafts_unconfirmed"
+          ? tabGroupingStrings.statusRestartUnconfirmed : tabGroupingStrings.statusRestartFailed, "error");
+      };
+      void withRestartHold("recovery", () => relaunch().catch(reportFailure)).catch(reportFailure);
       return;
     }
     if (id === "inspect_layout") {

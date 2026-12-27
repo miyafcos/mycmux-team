@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { performance as wallClock } from "node:perf_hooks";
 // @ts-expect-error Published ESM has no adjacent declarations.
 import { Terminal } from "@xterm/headless/lib-headless/xterm-headless.mjs";
@@ -15,13 +15,14 @@ import { createSession, killSession } from "../../src/lib/ipc";
 import * as registry from "../../src/lib/ptyReadGeneration";
 import { loadLiveTailOutputs, loadLiveTailTargets } from "../../src/lib/liveTail/targets";
 import { createLiveTailController, liveTailAttentionChanged } from "../../src/stores/liveTailStore";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
-import { trustedLiveTailAttention } from "../../src/lib/liveTail/status";
 import type { Workspace } from "../../src/types";
 import { xtermWritePump } from "../fixtures/xtermWritePump";
 
 const core = vi.hoisted(() => ({ invoke: vi.fn(), nextContext: 0 }));
+import { sidebarSample } from "../helpers/attentionSeats";
 vi.mock("@tauri-apps/api/core", async original => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke: async (command: string, ...parameters: any[]) => {
     const args = parameters[0] ?? {};
@@ -65,27 +66,37 @@ let controller: ReturnType<typeof createLiveTailController>, workspace: Workspac
 let reads: string[], roots: Root[], terms: RendererTerminal[], pumps: ReturnType<typeof xtermWritePump>[];
 async function step(ms = 20) { await act(async () => vi.advanceTimersByTimeAsync(ms)); }
 async function turns() { for (let i = 0; i < 70; i++) await Promise.resolve(); }
+// A tab that hit a limit is remembered, so every test has tabs of its own.
+let run = 0;
+const tabOf = (id: string) => `tab-${id}-${run}`;
 function scene(ids: string[]) {
   workspace = { id: "b3-workspace", name: "B3", gridTemplateId: "1x1", createdAt: start, status: "running",
-    panes: ids.map((id, i) => ({ id: `pane-${i}`, sessionId: id, agentId: "claude", activeTabId: `tab-${id}`,
-      tabs: [{ id: `tab-${id}`, sessionId: id, agentId: "claude", agentKind: "claude", type: "terminal" as const, label: id }] })) };
+    panes: ids.map((id, i) => ({ id: `pane-${i}`, sessionId: id, agentId: "claude", activeTabId: tabOf(id),
+      tabs: [{ id: tabOf(id), sessionId: id, agentId: "claude", agentKind: "claude", type: "terminal" as const, label: id }] })) };
   for (const [i, id] of ids.entries()) if (!backend.has(id)) backend.set(id, { epoch: 17 + i, text: `${id}\r\n${working}\r\n`, outputAt: start });
   useWorkspaceListStore.setState({ workspaces: ids.length ? [workspace] : [], activeWorkspaceId: "elsewhere" });
+  // A send waits until the monitor has seen the CLI.
+  usePaneMetadataStore.setState({ volatileMetadata: Object.fromEntries(ids.map(id => [id, { ptyAlive: true, liveAgentKind: "claude" }])) });
   attention();
 }
-function attention(kind: "none" | "error" | "rate_limited" = "none", id = "A", uiState: "working" | "waiting" | "idle" | "done" = kind === "none" ? "working" : "waiting") {
+function attention(state: "working" | "error" | "limit" | "idle" | "ended" = "working", id = "A") {
   const ids = workspace.panes.flatMap(pane => pane.tabs.map(tab => tab.sessionId));
-  useSessionAttentionStore.setState({ attentionBySession: Object.fromEntries(ids.map(sid => [sid, {
-    sessionId: sid, sessionEpoch: backend.get(sid)!.epoch, sessionRevision: backend.get(sid)!.epoch,
-    attentionId: null, kind: sid === id ? kind : "none", detail: null,
-    uiState: sid === id ? uiState : "working", stateSince: Date.now(), occurrenceOrder: 1,
-  }])) });
+  const { seat, kind, uiState } = sidebarSample(state);
+  useSessionAttentionStore.setState({
+    seatBySession: Object.fromEntries(ids.map(sid => [sid, sid === id ? seat : sidebarSample("working").seat])),
+    attentionBySession: Object.fromEntries(ids.map(sid => [sid, {
+      sessionId: sid, sessionEpoch: backend.get(sid)!.epoch, sessionRevision: backend.get(sid)!.epoch,
+      attentionId: null, kind: sid === id ? kind : "none", detail: null,
+      uiState: sid === id ? uiState : "working", stateSince: Date.now(), occurrenceOrder: 1,
+    }])),
+  });
 }
 const inspectRegistry = () => (registry as unknown as { __inspectPtyReadsForTests(): {
   generations: string[]; absent: string[]; transitions: string[];
 } }).__inspectPtyReadsForTests();
 
 beforeEach(async () => {
+  run++;
   core.invoke.mockReset(); __resetHeadlessBufferCacheForTests(); registry.__resetPtyReadGenerationsForTests();
   liveTerms.clear(); termCache.clear(); useSessionAttentionStore.getState().resetForTests();
   backend = new Map(); held = new Map(); oracle = []; reads = []; roots = []; terms = []; pumps = [];
@@ -197,7 +208,7 @@ const newMetrics = (pairCount: number) => ({ sequences: 0, states: 0, invariantC
   watchdogStates: 0, queuedInvalidations: 0, churnedSessions: 0, ordinaryReads: 0, confirmedSends: 0, parserDelays: 0 });
 const originalMetrics = newMetrics(events.length ** 2), stageCMetrics = newMetrics(stageCEvents.length ** 2);
 afterAll(() => {
-  mkdirSync(".dispatch", { recursive: true });
+  if (!existsSync(".dispatch")) return;
   for (const [name, metrics] of [["B3-original", originalMetrics], ["extended", stageCMetrics]] as const) {
     if (metrics.sequences) writeFileSync(`.dispatch/stage-C-${name}-counts.json`, JSON.stringify(metrics, null, 2) + "\n");
   }
@@ -313,9 +324,9 @@ describe("B3 generated 3–5 session real-path sequences", () => {
         expect(row, `sidebar omitted ${target.sessionId}`).not.toBeNull();
         expect(row?.dataset.fact).toBe(tab.fact.kind);
         const badge = host.querySelector(`[data-live-tail-tab="${tab.tabId}"] .live-tail-badge`);
-        const attentionKind = trustedLiveTailAttention(target.sessionId)?.kind;
-        if (attentionKind === "rate_limited") expect(badge?.textContent).toBe("利用上限");
-        else if (attentionKind === "error" || tab.fact.kind === "error") expect(badge?.textContent).toBe("エラー");
+        const seatKind = useSessionAttentionStore.getState().seatBySession[target.sessionId]?.kind;
+        if (seatKind === "limit") expect(badge?.textContent).toBe("利用上限");
+        else if (seatKind === "error") expect(badge?.textContent).toBe("エラー");
         expect(badge?.textContent).not.toBe("読めない");
         const sample = state.entries[target.sessionId];
         if (sample?.evidence.observations && (sample.retained || useSessionAttentionStore.getState().attentionBySession[target.sessionId]?.stateSince > tab.observedAt)) {
@@ -333,11 +344,12 @@ describe("B3 generated 3–5 session real-path sequences", () => {
       await act(async () => root.unmount()); roots = roots.filter(value => value !== root);
       metrics.states++; metrics.invariantChecks += 9;
     };
+    let limited = false;
     for (const event of sequence) {
       switch (event) {
         case "observe": await observe(); break;
         case "replace":
-          park(); await killSession("A"); backend.get("A")!.epoch++;
+          limited = false; park(); await killSession("A"); backend.get("A")!.epoch++;
           await createSession("A", "synthetic", [], 80, 24, () => {}, undefined, undefined, false, { backgroundOnly: true });
           attention(); await step(); break;
         case "release-reacquire":
@@ -357,15 +369,20 @@ describe("B3 generated 3–5 session real-path sequences", () => {
         case "pane-read": { park(); let result: unknown; const task = handleSocketCommand("pane.read", { sessionId: "A" }).then(value => { result = value; });
           await step(190); expect(result).toMatchObject({ sessionId: "A", lines: expect.any(Array) }); await task; metrics.ordinaryReads++; break; }
         case "send-confirm": { park(); const task = handleSocketCommand("pane.send_text", { sessionId: "A", text: "hello", enter: true });
-          await step(1_200); expect(await task).toMatchObject({ ok: true, confirmed: true }); metrics.confirmedSends++; break; }
+          limited ||= useSessionAttentionStore.getState().seatBySession.A?.kind === "limit";
+          await step(1_200);
+          // These screens show no input box, and without one nothing goes to a conversation that hit a limit.
+          if (limited) expect(await task).toMatchObject({ sent: false, reason: "limit_menu", textWritten: false, enterWritten: false });
+          else { expect(await task).toMatchObject({ ok: true, confirmed: true }); metrics.confirmedSends++; }
+          break; }
         case "quiet": vi.setSystemTime(Date.now() + 21_001); await observe(); break;
         case "invisible-output": backend.get("A")!.text += "\x1b[?25h"; backend.get("A")!.outputAt = Date.now(); break;
         case "error-attention": case "rate-attention":
-          park(); backend.get("A")!.text = errorScreen; attention(event === "error-attention" ? "error" : "rate_limited"); await observe(); break;
+          park(); backend.get("A")!.text = errorScreen; attention(event === "error-attention" ? "error" : "limit"); await observe(); break;
         case "idle-attention": case "done-attention": {
           const sample = controller.store.getState().entries.A;
           if (sample?.evidence.observations && ["error", "unreadable"].includes(sample.evidence.observation.crop.state)) metrics.exceptionalIdleTransitions++;
-          attention("none", "A", event === "idle-attention" ? "idle" : "done"); metrics.attentionTransitions++;
+          attention(event === "idle-attention" ? "idle" : "ended"); metrics.attentionTransitions++;
           break;
         }
         case "settled-unreadable":
@@ -408,7 +425,7 @@ describe("B3 baseline regressions using production paths", () => {
     scene(["A"]); backend.get("A")!.text = errorScreen; attention("error");
     const first = controller.getForApi(); await step(); await first;
     const observedAt = controller.store.getState().entries.A.evidence.observation.observedAt;
-    vi.setSystemTime(Date.now() + 2_001); attention("none", "A", "done");
+    vi.setSystemTime(Date.now() + 2_001); attention("ended");
     backend.get("A")!.text += "\x1b[3J\x1b[2J\x1b[H" + errorScreen;
     const request = controller.getForApi(); await turns();
     expect(__headlessBufferStateForTests().entries.some(entry => entry.busy)).toBe(true);
@@ -423,13 +440,13 @@ describe("B3 baseline regressions using production paths", () => {
       expect(state.entries.A.readFailures).toBe(0);
       const host = document.createElement("div"), root = createRoot(host); roots.push(root);
       await act(async () => root.render(<LiveTailList workspace={workspace} {...state} />));
-      const row = host.querySelector<HTMLButtonElement>('[data-live-tail-tab="tab-A"]')!;
+      const row = host.querySelector<HTMLButtonElement>(`[data-live-tail-tab="${tabOf("A")}"]`)!;
       expect(row.querySelector(".live-tail-badge")).toBeNull();
       expect(row.querySelector(".live-tail-summary")?.textContent).toContain("API Error: 500 sample");
       await act(async () => row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
       expect(document.querySelector('[role="tooltip"] .live-tail-evidence')).toBeNull();
       expect(document.querySelector('[role="tooltip"] .live-tail-popup-rows--previous')?.textContent).toContain("API Error: 500 sample");
-      expect(document.querySelector('[role="tooltip"] .live-tail-fact')?.textContent).toBe("入力待ち");
+      expect(document.querySelector('[role="tooltip"] .live-tail-fact')?.textContent).toContain("返答終了");
       await act(async () => root.unmount()); roots = roots.filter(value => value !== root);
       expect(reads).toHaveLength(count);
       expect(__headlessBufferStateForTests().entries.some(entry => entry.busy)).toBe(true);
@@ -441,7 +458,7 @@ describe("B3 baseline regressions using production paths", () => {
   it("C skips an ordinary target that becomes idle while queued without charging a start", async () => {
     const a = deferred<ArrayBuffer>(), b = deferred<ArrayBuffer>(); held.set("A", a); held.set("B", b);
     const request = controller.getForApi(); await step(); expect(reads).toEqual(["A", "B"]);
-    const generation = registry.ptyReadGeneration("C"); attention("none", "C", "done");
+    const generation = registry.ptyReadGeneration("C"); attention("ended", "C");
     expect(registry.ptyReadGeneration("C")).toBe(generation);
     a.resolve(frame(backend.get("A")!.text, backend.get("A")!.epoch)); await step(1_480);
     const response = await request;
@@ -470,6 +487,23 @@ describe("B3 baseline regressions using production paths", () => {
     expect(reads).toHaveLength(before); expect(registry.__inspectPtyReadsForTests().absent).toContain("F");
     foreignIds = []; vi.setSystemTime(Date.now() + 2_001); const removed = controller.getForApi(); await step(); await removed;
     expect(registry.__inspectPtyReadsForTests().generations).toEqual([]);
+  });
+  it.each([
+    { recheckPrompt: true, visible: true, scans: 1 },
+    { recheckPrompt: true, visible: false, scans: 0 },
+    { recheckPrompt: false, visible: true, scans: 0 },
+  ])("schedules a prompt recheck after writing only for a returning visible pane (%j)", async ({ recheckPrompt, visible, scans }) => {
+    const term = new Terminal({ cols: 80, rows: 24, allowProposedApi: true }) as RendererTerminal;
+    terms.push(term); liveTerms.set("A", term);
+    const scheduleBackgroundScan = vi.fn();
+    const pump = xtermWritePump("A", term, { recheckPrompt, scheduleBackgroundScan }); pumps.push(pump);
+    const writing = pump.submit("Allow this command?");
+    expect(pump.inspect().writingBatch).toBe(true);
+    expect(scheduleBackgroundScan).not.toHaveBeenCalled();
+    pump.visible(visible);
+    await step(); await writing;
+    expect(pump.inspect()).toEqual({ writingBatch: false, pending: 0 });
+    expect(scheduleBackgroundScan).toHaveBeenCalledTimes(scans);
   });
   it("owns both real pump parses after watchdogs and retires cancelled callbacks on disposal", async () => {
     const term = new Terminal({ cols: 80, rows: 24, allowProposedApi: true }) as RendererTerminal; terms.push(term); liveTerms.set("A", term);
@@ -532,9 +566,11 @@ describe("B3 baseline regressions using production paths", () => {
     vi.setSystemTime(Date.now() + 2_001); pump.watchdog(); await turns(); await writing;
     expect(pump.inspect()).toEqual({ writingBatch: false, pending: 0 });
     expect(isTerminalParsingCurrentOutput("A")).toBe(false);
+    // A read gives the parse a moment to end, and does not take the old screen for the answer.
     const count = reads.length, reading = readPaneTail("A", 40); await turns();
-    expect(reads.length).toBe(count + 1);
-    await step(); expect(await reading).toContain("A");
+    expect(isTerminalParsingCurrentOutput("A")).toBe(false);
+    await step(); expect(await reading).toEqual(["NEW RENDERER"]);
+    expect(reads.length).toBe(count);
     expect(isTerminalParsingCurrentOutput("A")).toBe(true);
   });
   it("N4 never ages an t=18 output acquisition into false silence at delayed t=21 publication", async () => {
@@ -552,14 +588,14 @@ describe("B3 baseline regressions using production paths", () => {
     expect(oraclePermitsSilence).toBe(false);
     expect(fact.kind === "frozen").toBe(oraclePermitsSilence);
   });
-  it.each(["error", "rate_limited"] as const)("N5 keeps a current parsed error in API and shows trusted %s attention in DOM", async kind => {
+  it.each(["error", "limit"] as const)("N5 keeps a current parsed error in API and shows trusted %s attention in DOM", async kind => {
     backend.get("A")!.text = errorScreen; attention(kind);
     const request = controller.getForApi(); await step(); const response = await request;
     const host = document.createElement("div"), root = createRoot(host); roots.push(root);
     await act(async () => root.render(<LiveTailList workspace={workspace} {...controller.store.getState()} />));
-    const row = host.querySelector('[data-live-tail-tab="tab-A"]')!;
+    const row = host.querySelector(`[data-live-tail-tab="${tabOf("A")}"]`)!;
     expect(response.tabs.find(tab => tab.sessionId === "A")?.fact).toMatchObject({ kind: "error", error: "API Error 500 sample" });
-    expect(row.querySelector(".live-tail-badge")?.textContent).toBe(kind === "rate_limited" ? "利用上限" : "エラー");
+    expect(row.querySelector(".live-tail-badge")?.textContent).toBe(kind === "limit" ? "利用上限" : "エラー");
     expect(row.getAttribute("data-tone")).toBe("stopped");
     expect(row.querySelector(".live-tail-summary")?.textContent).toContain("API Error: 500 sample");
   });

@@ -2,7 +2,7 @@ import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import { fitLayoutSizes } from "../../lib/layoutMetrics";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { isDeclaredTab } from "../../lib/tabLifecycle";
-import { resolveTabMark, type TabMark } from "../../lib/tabMark";
+import { observedTabMark, type TabMark } from "../../lib/tabMark";
 import type { Pane, PaneTab, Workspace } from "../../types";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
 
@@ -176,15 +176,12 @@ function chip(tab: PaneTab, pane: Pane, index: number, ctx: MinimapModelContext)
     tabId: tab.id,
     sessionId: tab.sessionId,
     index,
-    label: getTabDisplayLabel(
-      tab,
-      tab.id === pane.activeTabId,
-      (ctx.metadataBySession ?? {}) as Record<string, PaneMetadata | undefined>,
-    ),
+    // `metadataBySession` carries live values only; the label reads the store, as every other screen does.
+    label: getTabDisplayLabel(tab, tab.id === pane.activeTabId),
     lastOutputAt: metadata?.backendLastOutputAt,
     contextPct: ctx.contextPctBySession?.[tab.sessionId],
     typeGlyph: typeGlyph(tab.type),
-    mark: resolveTabMark(tab, metadata?.liveAgentKind, metadata?.ptyAlive === true),
+    mark: observedTabMark(tab, metadata),
     displayState: ctx.displayStateByTabId?.[tab.id],
     isActiveTab: tab.id === pane.activeTabId,
     isPinned: tab.id === pane.pinnedTabId,

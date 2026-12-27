@@ -31,6 +31,14 @@ describe("confirmShellObservation", () => {
     resetShellObservation("s4");
   });
 
+  it("gives a CLI that has not appeared yet much longer than one that has left", () => {
+    expect(confirmShellObservation("s9", true, 0, false)).toBe(false);
+    expect(confirmShellObservation("s9", true, 60_000, false)).toBe(false);
+    expect(confirmShellObservation("s9", true, 299_999, false)).toBe(false);
+    expect(confirmShellObservation("s9", true, 300_000, false)).toBe(true);
+    resetShellObservation("s9");
+  });
+
   it("resets when the agent is observed again (flap does not accumulate)", () => {
     expect(confirmShellObservation("s5", true, 0)).toBe(false);
     expect(confirmShellObservation("s5", false, 5_000)).toBe(false);

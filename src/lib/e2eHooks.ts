@@ -19,6 +19,8 @@ import { useWorkspaceListStore } from "../stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../stores/workspaceLayoutStore";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { useUiStore } from "../stores/uiStore";
+import { useDashboardViewStore } from "../stores/dashboardViewStore";
+import { useThemeStore } from "../stores/themeStore";
 import { useToastStore } from "../stores/toastStore";
 import { recordPerf } from "./perfTimeline";
 import { liveTerms, termCache, terminalWriteCounters } from "../components/terminal/terminalCache";
@@ -247,6 +249,8 @@ export function installE2eHooks(): void {
       paneMetadata: usePaneMetadataStore,
       ui: useUiStore,
       toast: useToastStore,
+      theme: useThemeStore,
+      dashboard: useDashboardViewStore,
     },
   };
 }

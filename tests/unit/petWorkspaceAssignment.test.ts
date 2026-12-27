@@ -145,6 +145,20 @@ describe("pet workspace assignment", () => {
     expect([create().pet, create().pet]).toEqual(["clawd", "clawd"]);
   });
 
+  it("waits for the startup catalog before repairing exclusions saved without a random bag", () => {
+    usePetSettingsStore.setState(usePetSettingsStore.getInitialState(), true);
+    const settings = usePetSettingsStore.getState();
+    settings.hydratePetSettings({ petDisplayMode: "ws", petDisabled: [bundledPet.id] });
+    expect(usePetSettingsStore.getState().petDisabled).toEqual([bundledPet.id]);
+    const request = settings.beginPetCatalogLoad();
+    settings.setPets([bundledPet, pet("a")], request);
+    expect(usePetSettingsStore.getState().petDisabled).toEqual([bundledPet.id]);
+    expect(create().pet).toBe("external:a");
+
+    settings.setPets([bundledPet]);
+    expect(usePetSettingsStore.getState().petDisabled).toEqual([]);
+  });
+
   it("uses cached candidate IDs while off without requiring external atlases", () => {
     usePetSettingsStore.setState(usePetSettingsStore.getInitialState(), true);
     usePetSettingsStore.getState().hydratePetSettings({

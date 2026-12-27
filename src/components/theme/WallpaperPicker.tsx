@@ -1,12 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Download, FolderOpen, Search, TriangleAlert } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Check, Download, TriangleAlert } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { ThemeBackgroundSettings } from "../../types";
+import { appearanceStrings } from "../../lib/appearanceStrings";
 import { DEFAULT_THEME_BACKGROUND, THEME_BACKGROUND_PRESETS } from "../../lib/themeBackgrounds";
 import { downloadWallpaper, formatCacheSize, wallpaperCardState, type WallpaperCache } from "../../lib/wallpaperCache";
 import { displayedBackground, useThemeStore } from "../../stores/themeStore";
-import { BackgroundRange } from "./BackgroundRange";
+import { backgroundSlider } from "./backgroundSlider";
+import { SettingRow, SettingSegmented, SettingSlider } from "../settings/SettingControls";
 
 type Patch = (values: Partial<ThemeBackgroundSettings>) => void;
 
@@ -19,7 +21,10 @@ interface WallpaperPickerProps {
   previewing: boolean;
 }
 
-const TONES = [["all", "すべて"], ["dark", "暗め"], ["mid", "中間"], ["bright", "明るめ"]] as const;
+const TONES = [
+  { value: "all", label: "すべて" }, { value: "dark", label: "暗め" },
+  { value: "mid", label: "中間" }, { value: "bright", label: "明るめ" },
+] as const;
 const PHOTO_DEFAULTS = {
   imageOpacity: DEFAULT_THEME_BACKGROUND.imageOpacity,
   imageBlur: DEFAULT_THEME_BACKGROUND.imageBlur,
@@ -52,23 +57,45 @@ function downloadMessage(reason: string) {
   return "時間をおいてもう一度お試しください。";
 }
 
+export function WallpaperFailure({ id, reason, clearing, retry }: {
+  id: string; reason: string; clearing: boolean; retry: () => void;
+}) {
+  return <div role="alert" className="cmux-set-message">
+    <span><b>{appearanceStrings.failed(pictureNames[id] ?? id)}</b> {downloadMessage(reason)}</span>
+    <button type="button" className="cmux-set-opener" disabled={clearing} onClick={retry}>{appearanceStrings.retry}</button>
+  </div>;
+}
+
+/** The three picture adjustments: the screen follows the drag, the value is saved on release. */
 function PhotoControls({ bg, set }: { bg: ThemeBackgroundSettings; set: Patch }) {
-  const tone = Math.round(bg.wallpaperTone * 100);
-  return <details className="bg-detail">
-    <summary><ChevronDown size={14} />壁紙の調整</summary>
-    <BackgroundRange label="画像の不透明度" min={0} max={100} value={Math.round(bg.imageOpacity * 100)} change={v => set({ imageOpacity: v / 100 })} />
-    <BackgroundRange label="画像のぼかし" min={0} max={32} unit=" ピクセル" value={Math.round(bg.imageBlur)} change={v => set({ imageBlur: v })} />
-    <BackgroundRange label="色調" min={-85} max={85} value={tone} change={v => set({ wallpaperTone: v / 100 })}
-      describe={tone ? `${tone < 0 ? "黒" : "テーマ色"}を ${Math.abs(tone)}%` : "そのまま"} />
-    <button type="button" className="bg-link" onClick={() => set(PHOTO_DEFAULTS)}>壁紙の調整だけ戻す</button>
-  </details>;
+  const drag = useThemeStore(state => state.dragPreview?.background);
+  const slider = (label: string, key: keyof typeof PHOTO_DEFAULTS, scale: number, min: number, max: number,
+    format: (value: number) => string) => {
+    const read = (background: ThemeBackgroundSettings) => Math.round(background[key] * scale);
+    const committed = read(bg);
+    return (
+      <SettingSlider label={label} value={read(drag ?? bg)} min={min} max={max}
+        initial={Math.round(PHOTO_DEFAULTS[key] * scale)} format={format}
+        {...backgroundSlider(key, committed, set, scale)} />
+    );
+  };
+  return <div className="bg-photo">
+    {slider(appearanceStrings.photoOpacity, "imageOpacity", 100, 0, 100, value => `${value}%`)}
+    {slider(appearanceStrings.photoBlur, "imageBlur", 1, 0, 32, value => `${value} px`)}
+    {slider(appearanceStrings.brightness, "wallpaperTone", 100, -85, 85, String)}
+    <div className="cmux-set-message">
+      <button type="button" className="cmux-set-opener" onClick={() => set(PHOTO_DEFAULTS)}>{appearanceStrings.photoReset}</button>
+    </div>
+  </div>;
 }
 
 export function WallpaperPicker({
   background: bg, onChange, cache, clearing, previewing, onClear,
 }: WallpaperPickerProps) {
-  const [tone, filter] = useState<string>("all");
+  const warningId = useId();
+  const [tone, filter] = useState<(typeof TONES)[number]["value"]>("all");
   const [query, search] = useState("");
+  const [typing, type] = useState(false);
   const [path, edit] = useState(bg.imagePath);
   const [error, report] = useState("");
   const [picking, pick] = useState(false);
@@ -80,7 +107,9 @@ export function WallpaperPicker({
   const options = THEME_BACKGROUND_PRESETS.filter(item =>
     (tone === "all" || tone === item.tone)
     && `${pictureNames[item.id]} ${item.label} ${item.description}`.toLowerCase().includes(query.trim().toLowerCase()));
-  const failed = THEME_BACKGROUND_PRESETS.filter(item => cache.errors[item.id]);
+  // The active wallpaper already has a persistent retry beside the background row.
+  const failed = THEME_BACKGROUND_PRESETS.filter(item => cache.errors[item.id]
+    && !(bg.mode === "preset" && item.id === bg.presetId && !cache.paths[item.id]));
   const needsDownload = options.some(item => wallpaperCardState(item.id, cache) === "notDownloaded");
 
   // Both the native picker and a download can return after a newer choice,
@@ -135,22 +164,42 @@ export function WallpaperPicker({
   const pending = Object.keys(cache.progress).length > 0;
   return <>
     <div className="bg-filters">
-      <div role="group" aria-label="壁紙の明るさ">
-        {TONES.map(([id, label]) => <button key={id} type="button" aria-pressed={tone === id}
-          onClick={() => filter(id)}>{label}</button>)}
-      </div>
-      <label><Search size={14} aria-hidden="true" /><input ref={searchInput} type="search" aria-label="壁紙を検索" placeholder="壁紙を検索"
-        value={query} onChange={event => search(event.target.value)} /></label>
+      <SettingSegmented label={appearanceStrings.wallpaperTones} value={tone} options={TONES} onChange={filter} />
+      <input ref={searchInput} type="search" aria-label={appearanceStrings.wallpaperSearch}
+        placeholder={appearanceStrings.wallpaperSearch} value={query} onChange={event => search(event.target.value)} />
+      <button type="button" className="cmux-set-opener" onClick={() => void choose()} disabled={picking || clearing}>
+        {appearanceStrings.ownImage}
+      </button>
+      <button type="button" className="cmux-set-opener" aria-expanded={typing} onClick={() => type(!typing)}>
+        {appearanceStrings.imagePath}
+      </button>
     </div>
+    {typing && <div className="bg-file">
+      <input type="text" aria-label={appearanceStrings.imagePathField} value={path}
+        onChange={event => { ++intent.current; edit(event.target.value); report(""); }}
+        onPaste={event => {
+          if (/[\r\n]/.test(event.clipboardData.getData("text"))) {
+            event.preventDefault();
+            report("画像ファイルの場所は1行ずつ入力してください。");
+          }
+        }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !clearing) {
+            event.preventDefault();
+            void applyFile(path);
+          } }} />
+      <button type="button" className="cmux-set-opener" disabled={!path.trim() || clearing}
+        onClick={() => void applyFile(path)}>{appearanceStrings.apply}</button>
+    </div>}
+    {error && <p className="cmux-set-message" role="alert">{error}</p>}
     <div className="bg-results">
-      <span role="status">{options.length ? `壁紙 ${options.length} 件` : "該当する壁紙がありません。"}</span>
-      {needsDownload && <small><Download size={13} aria-hidden="true" /> 矢印のある壁紙は選ぶとダウンロードします。</small>}
+      <span role="status">{options.length ? appearanceStrings.wallpaperCount(options.length) : appearanceStrings.wallpaperNone}</span>
+      {needsDownload && <span>{appearanceStrings.wallpaperDownloadLegend}</span>}
       {!options.length && (
-        <button type="button" className="bg-link" onClick={() => {
+        <button type="button" className="cmux-set-opener" onClick={() => {
           filter("all");
           search("");
           searchInput.current?.focus();
-        }}>絞り込みを解除</button>
+        }}>{appearanceStrings.wallpaperClearFilter}</button>
       )}
     </div>
     <div className="bg-wallpapers">
@@ -159,55 +208,33 @@ export function WallpaperPicker({
         const name = pictureNames[preset.id] ?? preset.label;
         const active = bg.mode === "preset" && bg.presetId === preset.id;
         const downloading = state === "downloading";
+        const failedHere = active && state === "failed" && !cache.paths[preset.id];
         return <button type="button" key={preset.id} data-wallpaper-id={preset.id} data-wallpaper-state={state}
-          disabled={clearing || downloading}
-          aria-label={name + ({ downloaded: "", downloading: "を取得中", failed: "を再試行", notDownloaded: "をダウンロード" })[state]}
+          disabled={clearing || downloading || failedHere}
+          aria-label={failedHere ? name : name + ({ downloaded: "", downloading: "を取得中", failed: "を再試行", notDownloaded: "をダウンロード" })[state]}
           aria-pressed={active} onClick={() => void apply(preset.id)}>
           <img alt="" src={preset.thumbnailUrl} loading="lazy" draggable={false} decoding="async" />
           <span className="bg-choice-name">
             {active && <Check className="bg-check" size={16} strokeWidth={3} aria-hidden="true" />}
             {name}
           </span>
-          {state !== "downloaded" && <span className="bg-badge">{downloading ? `${cache.progress[preset.id]}%` :
+          {!failedHere && state !== "downloaded" && <span className="bg-badge">{downloading ? `${cache.progress[preset.id]}%` :
             state === "failed" ? <TriangleAlert size={12} /> : <Download size={12} />}</span>}
         </button>;
       })}
     </div>
-    {failed.map(preset => <div role="alert" key={preset.id} className="bg-row">
-      <span><b>{pictureNames[preset.id]}（取得失敗）</b> {downloadMessage(cache.errors[preset.id])}</span>
-      <button type="button" className="bg-link" disabled={clearing} onClick={() => void apply(preset.id)}>再試行</button>
-    </div>)}
-    <div className="bg-file">
-      <button type="button" className="bg-link" onClick={() => void choose()} disabled={picking || clearing}>
-        <FolderOpen size={15} />自分の画像を選ぶ
-      </button>
-      <details className="bg-detail"><summary><ChevronDown size={14} />画像の場所を入力</summary>
-        <div className="bg-row">
-          <input type="text" aria-label="画像ファイルの場所" value={path} onChange={event => { ++intent.current; edit(event.target.value); report(""); }}
-            onPaste={event => {
-              if (/[\r\n]/.test(event.clipboardData.getData("text"))) {
-                event.preventDefault();
-                report("画像ファイルの場所は1行ずつ入力してください。");
-              }
-            }}
-            onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing && !clearing) {
-                event.preventDefault();
-                void applyFile(path);
-              } }} />
-          <button type="button" className="bg-link" disabled={!path.trim() || clearing} onClick={() => void applyFile(path)}>適用</button>
-        </div>
-      </details>
-    </div>
-    {error && <span role="alert">{error}</span>}
+    {failed.map(preset => <WallpaperFailure key={preset.id} id={preset.id} reason={cache.errors[preset.id]}
+      clearing={clearing} retry={() => void apply(preset.id)} />)}
     {!bg.solidSurfaces && (bg.mode === "image" || (bg.mode === "preset" && cache.paths[bg.presetId]))
       && <PhotoControls bg={bg} set={onChange} />}
-    <details className="bg-detail">
-      <summary><ChevronDown size={14} />保存済みの壁紙 <span>{downloaded} 件（{wallpaperSize(cache.totalBytes)}）</span></summary>
-      <small>保存済みの全件が対象です。使用中の壁紙を削除すると単色に戻ります。</small>
-      {previewing && <small>壁紙の削除は、見え方の試用を終えてから行えます。</small>}
-      <button type="button" className="bg-link" disabled={clearing || !downloaded || pending || previewing} onClick={onClear}>
-        ダウンロード済みの壁紙を削除
+    <SettingRow name={appearanceStrings.stored}
+      note={previewing ? appearanceStrings.storedRemoveTrying
+        : appearanceStrings.storedSummary(downloaded, formatCacheSize(cache.totalBytes))}>
+      <button type="button" className="cmux-set-opener" aria-describedby={downloaded ? warningId : undefined}
+        disabled={clearing || !downloaded || pending || previewing} onClick={onClear}>
+        {appearanceStrings.storedRemove}
       </button>
-    </details>
+    </SettingRow>
+    {downloaded > 0 && <p className="cmux-set-message" id={warningId}>{appearanceStrings.storedRemoveTitle}</p>}
   </>;
 }

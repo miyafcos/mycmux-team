@@ -7,7 +7,7 @@ describe("whole-container close label", () => {
   });
 
   it("includes the actual background count", () => {
-    expect(paneToolbarStrings.closePane(1)).toBe("このタブと裏のタブ 1 個を閉じる");
-    expect(paneToolbarStrings.closePane(7)).toBe("このタブと裏のタブ 7 個を閉じる");
+    expect(paneToolbarStrings.closePane(1)).toBe("この場所のタブ 2 個を閉じる");
+    expect(paneToolbarStrings.closePane(7)).toBe("この場所のタブ 8 個を閉じる");
   });
 });

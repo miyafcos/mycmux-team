@@ -38,7 +38,7 @@ function previewGroupingAtBoundary(
     }
     captureGroupingSchemaStamp();
     const adapter = getGroupingStoreAdapter();
-    const selection = adapter.getSelection();
+    const selection = adapter.getSelection("compile");
     return compileGroupingPlan(plan, adapter.getWorkspaces(), {
       ...structuredClone(context),
       activeWorkspaceId: selection.activeWorkspaceId,

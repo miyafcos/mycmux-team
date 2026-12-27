@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::livebrief::LiveBriefService;
 
-use super::store::transition_work_item_state;
+use super::store::{record_user_start, transition_work_item_state};
 use super::{
     build_source_digests, done_inputs, is_done, load_plan, record_source_snapshot,
     render_integrator_prompt, seal_plan, source_coverage, LogicalSessionId, PlanSnapshot,
@@ -428,6 +428,8 @@ pub fn retry_spawn(
             "expected exactly one pending integrator spawn request".into(),
         ));
     }
+    // Pressing start is how the user releases a plan an older build left stopped.
+    record_user_start(&transaction, work_order_id, snapshot.plan_version, now_ms)?;
     transaction.commit()?;
     Ok(request)
 }

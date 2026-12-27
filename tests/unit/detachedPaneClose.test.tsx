@@ -8,7 +8,7 @@ vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "my
 vi.mock("../../src/lib/ipc", async original => ({ ...await original<object>(), killSession: mocks.kill,
   setWindowCloseIntent: async (_closing: boolean, destroy: boolean) => { if (destroy) await mocks.destroy(); }, takePendingAdoption: async () => [] }));
 vi.mock("../../src/lib/paneCloseConfirmation", () => ({ confirmPaneClose: mocks.confirm }));
-vi.mock("../../src/lib/paneCloseLifecycle", () => ({ beforePaneClose: vi.fn() }));
+vi.mock("../../src/lib/paneCloseLifecycle", () => ({ beforePaneClose: vi.fn(), beforeWindowClose: vi.fn(() => () => []) }));
 vi.mock("../../src/lib/focusController", async original => ({ ...await original<object>(), focusController: { request: vi.fn(), clearSession: vi.fn() } }));
 vi.mock("../../src/components/terminal/terminalCache", async original => ({ ...await original<object>(), evictTerminalCache: mocks.evict }));
 vi.mock("../../src/components/terminal/XTermWrapper", () => ({ default: () => <div data-terminal-content="true" />,

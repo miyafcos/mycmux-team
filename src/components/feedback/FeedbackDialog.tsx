@@ -259,10 +259,10 @@ export function FeedbackDialog({ initialImages, captureMessage, onClose }: Props
   return <OverlayShell open ariaLabel={strings.open} size="dialog" onClose={close}
     closeOnEscape={!sending && preview === null} closeOnBackdrop={!sending && preview === null}>
     <div style={{ padding: "16px 20px", borderBottom: "1px solid var(--cmux-border)" }}>
-      <h2 style={{ margin: 0, fontSize: 14, color: "var(--cmux-text)" }}>{strings.open}</h2>
+      <h2 style={{ margin: 0, fontSize: "var(--cmux-text-14)", color: "var(--cmux-text)" }}>{strings.open}</h2>
     </div>
     <form ref={formRef} onSubmit={event => { void submit(event); }}
-      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, fontSize: 12, color: "var(--cmux-text)" }}>
+      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, fontSize: "var(--cmux-text-12)", color: "var(--cmux-text)" }}>
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 20 }}>
         {configured === undefined && !error && <p>{strings.checking}</p>}
         {configured === false && <p style={{ marginTop: 0 }}>{strings.errors.notConfigured}</p>}
@@ -295,7 +295,7 @@ export function FeedbackDialog({ initialImages, captureMessage, onClose }: Props
               onClick={() => imageInput.current?.click()}>{strings.addImage}</button>
             <input ref={imageInput} type="file" aria-label={strings.addImage} accept="image/*" multiple hidden
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; void addImages(files); }} />
-            {captureMessage && imageSelection.current === 0 && <p style={{ fontSize: 11, marginBottom: 0 }}>{captureMessage}</p>}
+            {captureMessage && imageSelection.current === 0 && <p style={{ fontSize: "var(--cmux-text-11)", marginBottom: 0 }}>{captureMessage}</p>}
             {imageMessage && <p role="alert">{imageMessage}</p>}
           </section>
           {choices(feedbackCategories, "category", strings.category)}

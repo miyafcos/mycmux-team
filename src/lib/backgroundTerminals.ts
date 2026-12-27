@@ -1,0 +1,1 @@
+export { backgroundTerminalCount } from "./workingIndicators";

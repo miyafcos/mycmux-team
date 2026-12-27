@@ -59,7 +59,12 @@ def test_ai_command_building_is_centralized() -> None:
             is_saved_pty_model = relative == "commands/terminal.rs" and token == '"--model"'
             # Hook attribution parses provider argv and skips option values;
             # it does not construct an AI command or select a model.
-            is_provider_argv_parse = relative == "agent_state/hook_source.rs" and token == '"--model"'
+            # The same goes for the state of a CLI without a record, which asks whether its
+            # argv held a text to work on, and for a saved fork, which asks what it copied.
+            is_provider_argv_parse = relative in {
+                "agent_state/hook_source.rs", "session_state/cli_status.rs",
+                "session_state/cli_status_tests.rs",
+            } and token == '"--model"' or relative == "pty/monitor/detection.rs" and token in {'"--model"', '"codex.cmd"'}
             # Like hook attribution, exact restore parses provider argv and
             # skips option values (also covered by its parser test vectors).
             # This parser does not construct an AI command or select a model. Limit
@@ -73,9 +78,15 @@ def test_ai_command_building_is_centralized() -> None:
             # reuses the shared Windows executable resolver and passes no model, so it
             # is not an internal AI call. Limit this exception to this file and this token.
             is_setup_token_launch = relative == "cli_accounts/setup_token.rs" and token == 'prepare_spawn_command("claude"'
+            # A fork's tests name the program whose arguments they read; nothing is started.
+            is_fork_argv_test = (relative == "commands/workspace.rs" and token == '"codex.cmd"'
+                                 and token not in source.split("#[cfg(test)]\nmod ", 1)[0])
+            # The daily summary's tests read back the arguments the shared builder made.
+            is_summary_test = (relative == "ailog/summarize.rs" and token == '"--model"'
+                               and token not in source.split("#[cfg(test)]\nmod tests {", 1)[0])
             if is_setup_token_launch:
                 assert source.count(token) <= 1, f"{path}: multiple setup-token command entry points"
-            assert token not in source or is_ai_module or is_saved_pty_model or is_provider_argv_parse or is_codex_restore_argv_parse or is_conversation_view or is_setup_token_launch, f"{path}: centralized AI command token {token}"
+            assert token not in source or is_ai_module or is_saved_pty_model or is_provider_argv_parse or is_codex_restore_argv_parse or is_conversation_view or is_setup_token_launch or is_summary_test or is_fork_argv_test, f"{path}: centralized AI command token {token}"
 
 
 def sql_model_literals(source: str) -> list[str]:

@@ -108,6 +108,16 @@ describe("launcher settings interactions", () => {
     expect(button, label).toBeDefined();
     return button!;
   };
+  const expand = async (name: string, count: string) => {
+    const row = [...container.querySelectorAll(".cmux-set-row")]
+      .find(row => row.querySelector(".cmux-set-name")?.textContent === name);
+    const button = row?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    expect(button?.getAttribute("aria-expanded"), name).toBe("false");
+    expect(button?.textContent).toBe(count + "▼");
+    await act(async () => { button!.click(); });
+    expect(button!.getAttribute("aria-expanded")).toBe("true");
+    expect(document.getElementById(button!.getAttribute("aria-controls")!)).not.toBeNull();
+  };
   const input = () => container.querySelector<HTMLInputElement>(`input[aria-label="${T.editLabelTooltip}"]`)!;
   const type = async (value: string) => {
     await act(async () => {
@@ -123,8 +133,12 @@ describe("launcher settings interactions", () => {
     const previous = useSettingsStore.getState().agentServiceVisibility;
     try {
       await act(async () => useSettingsStore.setState({ agentServiceVisibility: Object.fromEntries(launchItems().filter(item => item.kind === "agent").map(item => [item.target, false])) }));
-      const label = [...container.querySelectorAll("label")].find(label => label.textContent === T.terminalRow)!;
-      expect(label).toBeDefined(); expect(label.querySelector("svg")).not.toBeNull();
+      const ai = container.querySelector(`[role="group"][aria-label="${T.rowAi}"]`)!;
+      expect(ai.querySelectorAll("input")).toHaveLength(0);
+      const other = container.querySelector(`[role="group"][aria-label="${T.rowOther}"]`)!;
+      const label = [...other.querySelectorAll("label")].find(label => label.textContent === T.terminalRow)!;
+      expect(label).toBeDefined();
+      expect(label.querySelector("svg, img")).toBeNull();
       const checkbox = label.querySelector("input")!;
       expect(checkbox.checked).toBe(true);
       await act(async () => checkbox.click());
@@ -137,13 +151,13 @@ describe("launcher settings interactions", () => {
   });
 
   it("draws the catalog icons for omp, Hermes and Browser rows", () => {
-    const rows = [...container.querySelectorAll("label")];
-    for (const [name, selector] of [
-      ["Oh My Pi", 'svg rect[fill="#915ccf"]'],
-      ["Hermes", "img"],
-      ["Browser", "svg circle"],
+    for (const [group, name, selector] of [
+      [T.rowAi, "Oh My Pi", 'svg rect[fill="#915ccf"]'],
+      [T.rowAi, "Hermes", "img"],
+      [T.rowWeb, "ブラウザ", "svg circle"],
     ]) {
-      const row = rows.find((item) => item.textContent?.includes(name));
+      const rows = container.querySelectorAll(`[role="group"][aria-label="${group}"] label`);
+      const row = [...rows].find((item) => item.textContent?.includes(name));
       expect(row, `${name} row`).toBeDefined();
       expect(row?.querySelector(selector), `${name} icon`).not.toBeNull();
     }
@@ -156,11 +170,16 @@ describe("launcher settings interactions", () => {
         results: { r1: { count: 1, truncated: true, error: null } },
         candidates: [{ path, label: "Candidate project", section: "anken", signal: "session", seen_at: "2026-09-05", rule_id: "r1", source: "rule" }] } } };
     await act(async () => { useLauncherDirsStore.setState({ view: saved }); });
+    expect(container.textContent).not.toContain("Candidate project");
+    // One is listed and four more were found.
+    await expand(T.candidatesHeading, T.count(5));
+    expect(container.textContent).toContain("Candidate project");
     expect(container.textContent).toContain(T.scanTruncated);
     expect(container.textContent).toContain(T.scheduleOffInTest);
     expect(container.textContent).toContain(T.moreCandidates(4));
     expect(container.querySelector(`[title="${path}"]`)).not.toBeNull();
-    expect(byLabel(T.registerTo("Clients")).style.borderColor).toBe("var(--cmux-accent)");
+    expect(byLabel(T.registerTo("Clients")).style.fontWeight).toBe("700");
+    expect(byLabel(T.registerTo("Repos")).style.fontWeight).not.toBe("700");
     mocks.register.mockResolvedValue(data);
     await act(async () => { byLabel(T.registerTo("Clients")).click(); });
     expect(mocks.register).toHaveBeenCalledWith("anken", path);
@@ -168,6 +187,7 @@ describe("launcher settings interactions", () => {
   });
 
   it("creates a type-specific rule with validation and leaves an unsuccessful save open", async () => {
+    await expand(T.rulesHeading, T.ruleCount(0));
     await act(async () => { byLabel(T.addRule).click(); });
     expect(byLabel(T.ruleTypeGit).title).toBe(T.ruleTypeGitNote);
     await act(async () => { byLabel(T.ruleTypeGit).click(); });
@@ -190,6 +210,7 @@ describe("launcher settings interactions", () => {
   });
 
   it("translates prefixed rule-save path errors", async () => {
+    await expand(T.rulesHeading, T.ruleCount(0));
     await act(async () => { byLabel(T.addRule).click(); });
     await act(async () => { byLabel(T.ruleTypeGit).click(); });
     mocks.open.mockResolvedValue("C:/chosen parent");
@@ -208,12 +229,16 @@ describe("launcher settings interactions", () => {
     const saved = { ...data, doc: { ...data.doc, rules: [known, { id: "future", type: "future", custom: [1, 2] }] } };
     for (const mock of [mocks.mode, mocks.enabled, mocks.deleteRule]) mock.mockResolvedValue(saved);
     await act(async () => { useLauncherDirsStore.setState({ view: saved }); });
+    await expand(T.rulesHeading, T.ruleCount(2));
     const edits = buttons().filter((button) => button.textContent === T.editRule);
     expect(edits.map((button) => button.disabled)).toEqual([false, true]);
-    const auto = container.querySelector<HTMLInputElement>('input[name="known"][value="auto"]')!;
+    const auto = byLabel(T.modeAuto);
+    expect(auto.getAttribute("aria-pressed")).toBe("false");
+    expect(byLabel(T.modeSuggest).getAttribute("aria-pressed")).toBe("true");
     await act(async () => { auto.click(); });
     expect(mocks.mode).toHaveBeenCalledWith("known", "auto");
-    const enabled = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((input) => input.parentElement?.textContent === T.ruleEnabled)!;
+    const enabled = container.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${T.ruleTypeSessionCwd}: ${T.ruleEnabled}"]`)!;
+    expect(enabled.getAttribute("aria-checked")).toBe("true");
     await act(async () => { enabled.click(); });
     expect(mocks.enabled).toHaveBeenCalledWith("known", false);
     await act(async () => { byLabel(T.editRule).click(); });
@@ -228,6 +253,11 @@ describe("launcher settings interactions", () => {
 
   it("shows hidden sections for editing and enables only valid manual moves", async () => {
     expect(container.textContent).toContain("Clients");
+    expect(container.textContent).toContain(T.missingCount(1));
+    expect(container.textContent).not.toContain("Automatic");
+    await expand("Repos", T.count(2));
+    await expand("Clients", T.count(1));
+    expect(container.textContent).toContain("Automatic");
     expect(container.textContent).toContain(T.missing);
     expect(container.textContent).toContain("\u25cf09/05");
     const up = buttons().filter((button) => button.title === T.moveUp);
@@ -244,6 +274,7 @@ describe("launcher settings interactions", () => {
   });
 
   it("saves labels once on Enter or blur, cancels on Escape, and rejects empty labels", async () => {
+    await expand("Repos", T.count(2));
     await act(async () => { byLabel("One").click(); });
     await type(" Renamed ");
     await key("Enter");
@@ -290,10 +321,10 @@ describe("launcher settings interactions", () => {
   });
 
   it("shares visibility ids without losing unrelated hidden rows, and routes settings requests", async () => {
-    const sectionCheck = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
-      .find((input) => input.parentElement?.textContent === T.showSection && !input.checked)!;
-    expect(sectionCheck).toBeDefined();
+    const sectionCheck = container.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="Clients: ${T.showSection}"]`)!;
+    expect(sectionCheck.getAttribute("aria-checked")).toBe("false");
     await act(async () => { sectionCheck.click(); });
+    expect(sectionCheck.getAttribute("aria-checked")).toBe("true");
     expect(useSettingsStore.getState().launcherHiddenIds).toEqual(["codex"]);
     useUiStore.getState().requestSettingsTab("launcher");
     expect(useUiStore.getState().requestedSettingsTab).toBe("launcher");

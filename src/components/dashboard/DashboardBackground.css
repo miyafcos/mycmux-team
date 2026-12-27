@@ -41,8 +41,9 @@
   .cmux-dashboard-view[data-dashboard-ink] :is(
     .cmux-dashboard-toolbar > strong, .cmux-dashboard-toolbar > button, .cmux-dashboard-toolbar > details > summary,
     .cmux-dashboard-msg.is-agent, .cmux-dashboard-chat-empty, .cmux-dashboard-chat-empty-reason, .cmux-dashboard-thinking,
+    .cmux-turn-line, .cmux-turn-copy, .cmux-own-time,
     .cmux-dash-list-toggle, .cmux-dashboard-search-icon, .cmux-dashboard-list-tabs > button,
-    .cmux-dash-list-heading, .cmux-dash-list-empty, .cmux-dash-list-footer button,
+    .cmux-dash-list-heading, .cmux-dash-list-finished, .cmux-dash-list-empty, .cmux-dash-list-footer button,
     .cmux-dashboard-layout-heading, .cmux-minimap-workspace-header, .cmux-minimap-workspace-summary,
     .cmux-minimap-add-tab, .cmux-minimap-footer button, .cmux-minimap-selection-count
   ),
@@ -68,8 +69,9 @@
     .cmux-dashboard-chat-header .cmux-dashboard-chat-header-meta > span,
     .cmux-dashboard-chat-actions button:not(:disabled), .cmux-dashboard-chat-actions .cmux-dashboard-user-turn-nav,
     .cmux-dash-list .cmux-dash-list-toggle, .cmux-dashboard-right-pane .cmux-dash-list-toggle,
-    .cmux-dashboard-list-tabs > button, .cmux-dash-list-footer button, .cmux-dashboard-chat-latest button,
+    .cmux-dashboard-list-tabs > button, .cmux-dash-list-finished, .cmux-dash-list-footer button,
     .cmux-dashboard-msg.is-agent:not(.is-source-highlighted), .cmux-dashboard-thinking,
+    .cmux-turn-line, .cmux-turn-copy, .cmux-own-time,
     .cmux-dash-row:is(.is-selected, :not(.is-open, .is-ask, .is-error, :hover)) :is(.cmux-dash-row-title strong, .cmux-dash-row-workspace, .cmux-dash-row-preview, .cmux-dash-row-instrument, .cmux-dash-row-elapsed, .cmux-dashboard-status-text)
   ) {
     color: var(--dashboard-ink);

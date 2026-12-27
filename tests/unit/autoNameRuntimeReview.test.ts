@@ -10,6 +10,9 @@ import { useAutoNameRuntimeStore, clearNamingHolds, resetNamingPolicies } from "
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { tabNameKey } from "../../src/lib/tabNames";
+import { useTabNameStore } from "../../src/lib/tabNameStore";
+import { planByCapacity } from "../../src/components/layout/kindGrouping";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
 import { materialFor, fixtureEvents } from "./helpers/autoNamingInvariants";
@@ -49,6 +52,7 @@ beforeEach(() => {
   fake.invoke.mockReset().mockImplementation(async command => {
     if (command === "get_pty_metadata_snapshot") return Object.fromEntries(useWorkspaceListStore.getState().workspaces.flatMap(w => w.panes.flatMap(p => p.tabs.map(t => [t.sessionId, { process_status: "working" }]))));
     if (command === "get_session_output_snapshot") return {};
+    if (command === "get_window_tab_index") return [];
     if (command === "auto_name_materials") return [];
     throw new Error("Unexpected IPC: " + command);
   });
@@ -201,7 +205,7 @@ it.each(["add", "remove"] as const)("K4-FIX-1 scheduler: held known jobs recompo
   } });
   try {
     useSettingsStore.setState({ autoWorkspaceNamingEnabled: true }); await s.runNow();
-    const firstName = change === "add" ? "動画編集" : "動画編集・ほか1";
+    const firstName = "動画編集";
     expect(useWorkspaceListStore.getState().workspaces[0].name).toBe("作業内容未取得");
     vi.setSystemTime(1_120_000); await s.runNow();
     expect(writes).toEqual([{ at: 120_000, ids: [ws.id], name: firstName }]);
@@ -222,17 +226,17 @@ it.each(["add", "remove"] as const)("K4-FIX-1 scheduler: held known jobs recompo
     });
     expect(useAutoNameRuntimeStore.getState().invalidatedWorkspaces.size).toBe(0);
     expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("前回の情報を表示");
-    if (change === "add") expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("未取得 1件");
+    if (change === "add") expect(useAutoNameRuntimeStore.getState().descriptions.get(ws.id)).toContain("名前を決められないタブ 1件");
     for (const at of [1_270_000, 1_419_999]) {
       vi.setSystemTime(at); await s.runNow();
       expect(useWorkspaceListStore.getState().workspaces[0].name).toBe(firstName); expect(writes).toHaveLength(1);
     }
-    const expected = change === "add" ? "動画編集・ほか1" : "動画編集";
+    const expected = "動画編集";
     vi.setSystemTime(1_420_000); await s.runNow();
     expect.soft(useWorkspaceListStore.getState().workspaces[0].name).toBe(expected);
-    expect.soft(writes).toEqual([{ at: 120_000, ids: [ws.id], name: firstName }, { at: 420_000, ids: [ws.id], name: expected }]);
+    expect.soft(writes).toEqual([{ at: 120_000, ids: [ws.id], name: firstName }]);
     vi.setSystemTime(1_900_000); await s.runNow();
-    expect(useWorkspaceListStore.getState().workspaces[0].name).toBe(expected); expect(writes).toHaveLength(2);
+    expect(useWorkspaceListStore.getState().workspaces[0].name).toBe(expected); expect(writes).toHaveLength(1);
     expect(useWorkspaceListStore.getState().workspaces[0].nameSource).toBe("auto");
     expect(visible(a.id)).toBe("動画編集");
   } finally { useWorkspaceListStore.setState({ applyNamePatches: originalApply }); }
@@ -260,7 +264,7 @@ it("K4-FIX-2 scheduler: an unknown live binding change retires held support afte
     expect(accepted.every(m => m.strength === "strong" && m.fresh)).toBe(true);
     expect(writes).toEqual([]);
     vi.setSystemTime(1_120_000); refresh(); await s.runNow();
-    const first = { at: 120_000, ids: [ws.id], name: "動画編集・ほか2" };
+    const first = { at: 120_000, ids: [ws.id], name: "動画編集" };
     expect(writes).toEqual([first]);
     const rawTabs = structuredClone(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs);
     const oldBinding = liveNamingBinding(u, ws.panes[0]);
@@ -292,9 +296,9 @@ it("K4-FIX-2 scheduler: an unknown live binding change retires held support afte
     for (const at of [1_600_000, 1_900_000]) {
       vi.setSystemTime(at); await s.runNow();
       console.log("K4-FIX-2 live binding", JSON.stringify({ at: at - 1_000_000, writes, binding, name: useWorkspaceListStore.getState().workspaces[0].name }));
-      expect.soft(useWorkspaceListStore.getState().workspaces[0].name).toBe("動画編集・日付表示修正・ほか1");
+      expect.soft(useWorkspaceListStore.getState().workspaces[0].name).toBe("動画編集・日付表示修正");
     }
-    expect.soft(writes).toEqual([first, { at: 600_000, ids: [ws.id], name: "動画編集・日付表示修正・ほか1" }]);
+    expect.soft(writes).toEqual([first, { at: 600_000, ids: [ws.id], name: "動画編集・日付表示修正" }]);
     expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs).toEqual(rawTabs);
     expect(useWorkspaceListStore.getState().workspaces[0].nameSource).toBe("auto");
     expect(useAutoNameRuntimeStore.getState()).toMatchObject({ revision: 0, invalidatedTabs: new Map(), invalidatedWorkspaces: new Map() });
@@ -332,7 +336,7 @@ it("K4-FIX-2 composition CAS: an unknown live binding without accepted evidence 
       expect.soft(useWorkspaceListStore.getState().workspaces[0].name).toBe("以前の名前");
     }
     vi.setSystemTime(1_270_000); currentInstruction(a.id, "解説スライドを作る"); await s.runNow();
-    expect(useWorkspaceListStore.getState().workspaces[0].name).toBe("解説スライド制作・ほか1");
+    expect(useWorkspaceListStore.getState().workspaces[0].name).toBe("解説スライド制作");
     expect.soft(receipts).toEqual([[], [ws.id]]);
     expect(useAutoNameRuntimeStore.getState().meanings.has(u.id)).toBe(false);
     expect(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[1]).toEqual(raw);
@@ -354,4 +358,43 @@ it("names a Claude tab by its session title without touching its label, ID or re
   const after = useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0];
   expect(after.displayName).toBe("山田さんへのメール返信");
   expect({ ...after, displayName: before.displayName, displayNameSource: before.displayNameSource }).toEqual(before);
+});
+
+it("keeps the numbers assigned by rearrangement through stable observations and frees them after the conflict", async () => {
+  useAiSettingsStore.setState({ aiEnabled: true, tabNamingAiEnabled: true });
+  useSettingsStore.setState({ autoWorkspaceNamingEnabled: true });
+  const [a, b, c] = ["first", "second", "third"].map(workspace);
+  const project = "ひかりスタ";
+  const plan = planByCapacity([a, b].map(ws => ({
+    id: ws.id, name: "国語の動画直し", project, attribute: "編集・制作", human: true,
+    workspace: ws.id, column: 0, front: true, type: "terminal" as const,
+  })), 1).plans[0];
+  [a.name, b.name] = plan.workspaces.map(row => row.name);
+  expect([a.name, b.name]).toEqual([project, project + " 2"]);
+  useTabNameStore.setState({ names: Object.fromEntries([a, b, c].map(ws => [tabNameKey(ws.panes[0].tabs[0]), {
+    name: "国語の動画直し", number: 0, project, attribute: "編集・制作", previous: "",
+    namedAt: 0, textAt: 0, askedAt: 0, count: 0, countedTo: 0,
+  }])) });
+  const list = () => useWorkspaceListStore.getState().workspaces;
+  useWorkspaceListStore.setState({ workspaces: [c, b, a] });
+  const s = scheduler();
+  await s.runNow();
+  vi.setSystemTime(1_120_000); await s.runNow();
+  expect(list().map(ws => ws.name)).toEqual([project + " 3", project + " 2", project]);
+  useWorkspaceListStore.setState({ workspaces: list().filter(ws => ws.id !== b.id) });
+  await s.runNow();
+  vi.setSystemTime(1_420_000); await s.runNow();
+  expect(list().map(ws => ws.name)).toEqual([project + " 3", project]);
+  useWorkspaceListStore.setState({ workspaces: list().filter(ws => ws.id === c.id) });
+  const base = fake.invoke.getMockImplementation()!;
+  fake.invoke.mockImplementation(async (command, args) => command === "get_window_tab_index"
+    ? [{ window_label: "mycmux-w2", workspaces: [{ id: a.id, name: project, panes: [] }] }]
+    : base(command, args));
+  await s.runNow();
+  vi.setSystemTime(1_540_000); await s.runNow();
+  expect(list()[0].name).toBe(project + " 3");
+  fake.invoke.mockImplementation(base);
+  await s.runNow();
+  vi.setSystemTime(1_660_000); await s.runNow();
+  expect(list()[0]).toMatchObject({ name: project, nameSource: "auto" });
 });

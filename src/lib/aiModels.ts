@@ -3,7 +3,7 @@
 // This file is the single source of truth for the *presets*. The Rust side
 // deliberately keeps no catalog: it receives an opaque model string and puts
 // it on the argv. The only value duplicated across the boundary is the
-// default pair (codex / gpt-5.6-luna), which
+// initial pair (INITIAL_AI_SETS), which
 // tests/test_ai_settings_contract.py pins to db/storage.rs.
 //
 // Note that ailog/price.rs holds *family stems* ("opus-5", "gpt-5.6-luna")
@@ -29,12 +29,24 @@ export interface AiProviderDef {
   presets: AiModelPreset[];
 }
 
+/** What a new user starts on, mirrored by the constants in src-tauri/src/ai/mod.rs. */
+export const INITIAL_AI_SETS: Record<AiProviderId, { model: string; family: string; effort: string }> = {
+  codex: { model: "gpt-6.3-astra", family: "astra", effort: "low" },
+  "claude-code": { model: "haiku", family: "haiku", effort: "low" },
+};
+
+/** The initial models up to 0.91.4; a saved one of these moves to the new set. */
+export const PREVIOUS_DEFAULT_MODELS: Record<AiProviderId, string> = {
+  codex: "gpt-5.6-luna",
+  "claude-code": "claude-haiku-4-5-20251001",
+};
+
 export const AI_PROVIDERS: readonly AiProviderDef[] = [
   {
     id: "codex",
     label: "Codex",
     cli: "codex",
-    defaultModel: "gpt-5.6-luna",
+    defaultModel: INITIAL_AI_SETS.codex.model,
     presets: [
       { id: "gpt-6.2-sol", note: "最新・標準" },
       { id: "gpt-6.3-astra", note: "最新・最上位" },
@@ -43,7 +55,7 @@ export const AI_PROVIDERS: readonly AiProviderDef[] = [
       { id: "gpt-6-sol", note: "旧世代・標準" },
       { id: "gpt-6-luna", note: "前の世代・高速" },
       { id: "gpt-6-astra", note: "旧世代・最上位" },
-      { id: "gpt-5.6-luna", note: "既定・高速" },
+      { id: "gpt-5.6-luna", note: "旧世代・高速" },
       { id: "gpt-5.6-terra", note: "標準" },
       { id: "gpt-5.6-sol", note: "高精度・高コスト" },
     ],
@@ -52,7 +64,7 @@ export const AI_PROVIDERS: readonly AiProviderDef[] = [
     id: "claude-code",
     label: "Claude Code",
     cli: "claude",
-    defaultModel: "claude-haiku-4-5-20251001",
+    defaultModel: INITIAL_AI_SETS["claude-code"].model,
     presets: [
       { id: "claude-haiku-5-5", note: "最新・高速" },
       { id: "claude-haiku-4-5-20251001", note: "高速" },
@@ -68,7 +80,7 @@ export const AI_PROVIDERS: readonly AiProviderDef[] = [
 ] as const;
 
 export const DEFAULT_AI_PROVIDER: AiProviderId = "codex";
-export const DEFAULT_AI_MODEL = "gpt-5.6-luna";
+export const DEFAULT_AI_MODEL = INITIAL_AI_SETS.codex.model;
 
 export function aiProviderDef(id: AiProviderId): AiProviderDef {
   return AI_PROVIDERS.find((p) => p.id === id) ?? AI_PROVIDERS[0];
@@ -102,7 +114,7 @@ export function classifyModelForProvider(provider: AiProviderId, model: string):
   if (aiProviderDef(provider).presets.some((p) => p.id === trimmed)) return "preset";
 
   const lower = trimmed.toLowerCase();
-  const looksAnthropic = lower.startsWith("claude-");
+  const looksAnthropic = lower.startsWith("claude-") || ["haiku", "sonnet", "opus", "fable"].includes(lower);
   const looksOpenAi = lower.startsWith("gpt-") || /^o[134](-|$)/.test(lower);
   if (provider === "codex" && looksAnthropic) return "likely-mismatch";
   if (provider === "claude-code" && looksOpenAi) return "likely-mismatch";

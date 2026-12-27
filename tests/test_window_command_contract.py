@@ -132,7 +132,7 @@ def test_close_requested_blocks_quit_when_forced_workspace_save_fails() -> None:
     close_handler = socket_listener.split(
         "const unlistenCloseRequested =",
         1,
-    )[1].split("    });", 1)[0]
+    )[1].split("\n    });", 1)[0]
 
     for snippet in [
         "const sync = async (force = false): Promise<boolean> => {",
@@ -171,20 +171,21 @@ def test_window_commands_never_take_a_webview_window_argument() -> None:
         r"#\[tauri::command[^\]]*\]\s*(?://[^\n]*\n\s*)*pub\s+(?:async\s+)?fn\s+(\w+)\s*\(([^)]*)\)",
         re.S,
     )
-    for relative in [
-        "src-tauri/src/commands/window.rs",
-        "src-tauri/src/commands/window_registry.rs",
-        "src-tauri/src/commands/webpane.rs",
-    ]:
-        source = read_repo_text(relative)
+    seen = 0
+    for path in sorted((REPO_ROOT / "src-tauri" / "src").rglob("*.rs")):
+        source = path.read_text(encoding="utf-8")
+        if "#[tauri::command" not in source:
+            continue
         for name, params in command_re.findall(source):
+            seen += 1
             assert "WebviewWindow" not in params, (
-                f"{relative}: command {name} takes a tauri::WebviewWindow argument; "
+                f"{path.name}: command {name} takes a tauri::WebviewWindow argument; "
                 "it fails once a web pane is attached to the calling window"
             )
+    assert seen > 100, seen
 
     registry = read_repo_text("src-tauri/src/commands/window_registry.rs")
     start = registry.index("pub async fn release_workspaces(")
     body = registry[start:registry.index("pub async fn get_window_fragments", start)]
     assert "app.get_webview_window(" not in body, "release_workspaces must not refuse a receiver that hosts a web pane"
-    assert "app.get_window(&to_label).is_none()" in body
+    assert "!super::window::window_exists(&app, &to_label)" in body

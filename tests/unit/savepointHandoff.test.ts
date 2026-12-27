@@ -115,8 +115,8 @@ describe("savepoint drop open mode", () => {
     const full = {
       resolved_cwd: "C:/work",
       cwd_missing: false,
-      resume_session_id: "forked-session",
-      command_argv: ["claude", "--resume", "forked-session", "--fork-session"],
+      resume_session_id: "copied-session",
+      command_argv: ["claude", "--resume", "copied-session"],
       agent_kind: "claude" as const,
     };
     const joinFull = vi.fn().mockResolvedValue(full);

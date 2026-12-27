@@ -1,0 +1,17 @@
+{"t":-2832323,"src":"record","row":{"type":"attachment","attachment":{"type":"hook_success","hookEvent":"SessionStart"},"timestamp":"2026-01-04T23:12:47.677Z"}}
+{"t":-2832322,"src":"record","row":{"type":"attachment","attachment":{"type":"hook_success","hookEvent":"SessionStart"},"timestamp":"2026-01-04T23:12:47.678Z"}}
+{"src":"own","made":true,"waitingFor":null,"t":-1000,"status":"idle","pid":"p1","at":-86400000}
+{"t":-1000,"src":"session","made":true,"id":"session_0001"}
+{"src":"process","made":true,"t":-1000,"id":"p1","at":-86400000}
+{"t":64796,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"x"}]},"origin":{"kind":"human"},"promptSource":"typed","timestamp":"2026-01-05T00:01:04.796Z"}}
+{"src":"own","made":true,"waitingFor":null,"t":64846,"status":"busy","pid":"p1","at":-86400000}
+{"t":65558,"src":"hook","event":"UserPromptSubmit"}
+{"t":68768,"src":"record","row":{"type":"api-request","querySource":"repl_main_thread","timestamp":"2026-01-05T00:01:08.768Z"}}
+{"t":71823,"src":"record","row":{"type":"assistant","message":{"id":"msg_0001","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"x"}]},"timestamp":"2026-01-05T00:01:10.627Z"}}
+{"t":71823,"src":"record","row":{"type":"assistant","message":{"id":"msg_0001","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:01:10.953Z"}}
+{"t":71823,"src":"record","row":{"type":"assistant","message":{"id":"msg_0001","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_0001","name":"Grep","input":{}}]},"timestamp":"2026-01-05T00:01:11.823Z"}}
+{"t":72078,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_0001","is_error":false,"content":"x"}]},"permissionDecision":{"decision":"accept","source":"config","reasonType":"mode"},"timestamp":"2026-01-05T00:01:12.078Z"}}
+{"t":72978,"src":"record","row":{"type":"assistant","message":{"id":"msg_0001","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_0002","name":"Bash","input":{}}]},"timestamp":"2026-01-05T00:01:12.978Z"}}
+{"t":73253,"src":"hook","event":"PreToolUse","tool_use_id":"toolu_0002","tool_key":"key_0002","filled":["tool_key"]}
+{"t":78058,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_0002","is_error":false,"content":"x"}]},"permissionDecision":{"decision":"accept","source":"config","reasonType":"classifier"},"timestamp":"2026-01-05T00:01:18.058Z"}}
+{"t":78333,"src":"record","row":{"type":"api-request","querySource":"repl_main_thread","timestamp":"2026-01-05T00:01:18.333Z"}}

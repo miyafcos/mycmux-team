@@ -9,6 +9,13 @@ pub async fn agent_hooks_status() -> Result<AgentHooksStatus, String> {
         .map_err(|error| error.to_string())?
 }
 
+fn allow_hook_change(profile: bool) -> Result<(), String> {
+    if profile {
+        return Err("試用版では変えられません".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn agent_hooks_set(
     _trusted: crate::ipc_caller::TrustedAppCaller,
@@ -16,6 +23,7 @@ pub async fn agent_hooks_set(
     provider: Provider,
     enabled: bool,
 ) -> Result<AgentHooksStatus, String> {
+    allow_hook_change(crate::test_profile::is_active())?;
     // Serialize the filesystem update and the runtime-mode update together.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
@@ -70,5 +78,48 @@ pub fn install_at_startup(service: &agent_state::HookService) {
             }
             crate::diag_warn!("agent_hooks", "startup reconciliation failed: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_state::settings::{set_provider, HookInstallPaths};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    #[test]
+    fn profile_switches_leave_all_shared_hook_files_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let paths = HookInstallPaths {
+            claude_settings: root.join(".claude/settings.json"),
+            claude_codex_settings: root.join(".claude-codex/config/settings.json"),
+            codex_hooks: root.join(".codex/hooks.json"),
+            codex_config: root.join(".codex/config.toml"),
+            grok_config: root.join(".grok/config.toml"),
+            helper: root.join(".mycmux-dev-preview/hooks/v1/mycmux_hook.py"),
+            state: root.join(".mycmux-dev-preview/agent-hooks-state.json"),
+        };
+        let files = [
+            &paths.claude_settings, &paths.claude_codex_settings, &paths.codex_hooks,
+            &paths.codex_config, &paths.grok_config,
+        ];
+        for file in files {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, if file.ends_with("config.toml") { "# test\n" } else { "{}\n" }).unwrap();
+        }
+        let hashes = || files.map(|file| Sha256::digest(fs::read(file).unwrap()));
+        let before = hashes();
+        for provider in [Provider::Claude, Provider::Codex, Provider::Grok] {
+            for enabled in [true, false] {
+                let result = allow_hook_change(true).and_then(|_| set_provider(&paths, provider, enabled));
+                assert_eq!(result.unwrap_err(), "試用版では変えられません");
+                assert_eq!(hashes(), before);
+                assert!(!paths.state.exists() && !paths.helper.exists());
+            }
+        }
+        allow_hook_change(false).and_then(|_| set_provider(&paths, Provider::Claude, true)).unwrap();
+        assert_ne!(hashes(), before);
     }
 }

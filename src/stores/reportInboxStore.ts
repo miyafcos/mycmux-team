@@ -18,6 +18,7 @@ import {
 } from "../lib/dispatchBatch";
 import type { LogicalSessionId } from "../lib/logicalSessionId";
 import type { ComposerCommandKind } from "./composerStore";
+import { readSeat } from "../lib/seat";
 
 export type MachineReportState = "waiting" | "stopped" | "needsReview";
 
@@ -89,6 +90,7 @@ interface ReportInboxState {
   cardsById: Record<string, MachineReportCard>;
   cardIds: string[];
   dispatchBatchesById: Record<string, ReportDispatchBatch | undefined>;
+  assignmentByPty: Record<string, string | undefined>;
   ingestLiveBriefs: (briefs: readonly LiveSessionBrief[]) => void;
   ingestSemanticEvents: (ptySessionId: string, events: readonly SemanticEventEnvelope[]) => void;
   ingestStatusEvent: (payload: SessionStatusChangedPayload) => void;
@@ -102,7 +104,7 @@ interface ReportInboxState {
   reset: () => void;
 }
 
-type ReportInboxData = Pick<ReportInboxState, "cardsById" | "cardIds" | "dispatchBatchesById">;
+type ReportInboxData = Pick<ReportInboxState, "cardsById" | "cardIds" | "dispatchBatchesById" | "assignmentByPty">;
 
 function putCard(
   state: ReportInboxData,
@@ -113,6 +115,7 @@ function putCard(
     cardsById: { ...state.cardsById, [card.id]: card },
     cardIds: [card.id, ...state.cardIds],
     dispatchBatchesById: state.dispatchBatchesById,
+    assignmentByPty: state.assignmentByPty,
   }, card);
 }
 
@@ -167,14 +170,20 @@ function updateReportWithEvidence(
 function applyCardEvidence(state: ReportInboxData, card: MachineReportCard): ReportInboxData {
   const evidence = completionEvidenceForCard(card);
   if (!evidence) return state;
-  const matches = Object.values(state.dispatchBatchesById)
+  let matches = Object.values(state.dispatchBatchesById)
     .filter((report): report is ReportDispatchBatch => report !== undefined)
     .flatMap((report) => Object.values(report.membersByAssignmentId)
       .filter((member) => member.ptySessionId === card.ptySessionId)
       .map((member) => ({ report, assignmentId: member.assignmentId })));
-  // A runtime event cannot safely be attributed when multiple batch assignments
-  // target the same session. Leave it uncovered and surface that fact instead
-  // of guessing which command cycle owns the evidence.
+  // A later poll can repeat an older turn. Only the current dispatch owns a new end.
+  if (matches.length > 1 && evidence.kind === "turn-ended") {
+    const current = matches.find(({ assignmentId }) => assignmentId === state.assignmentByPty[card.ptySessionId]);
+    if (!current) return state;
+    const member = current.report.membersByAssignmentId[current.assignmentId];
+    if (card.observedAt < member.cycle.startedAt || member.delivery.state === "blocked" || member.delivery.state === "failed") return state;
+    matches = [current];
+  }
+  // Other machine evidence can contradict a previous receipt. Do not guess its owner.
   if (matches.length !== 1) {
     if (matches.length === 0) return state;
     const currentCandidates = matches.filter(({ report, assignmentId }) =>
@@ -281,41 +290,24 @@ function semanticCard(
 
 function statusCard(payload: SessionStatusChangedPayload): MachineReportCard | null {
   const source = `status:${payload.server_epoch}:${payload.session_id}:${payload.session_revision}`;
+  const seat = readSeat(payload.status.seat);
+  const card = {
+    id: source,
+    ptySessionId: payload.session_id,
+    sourceEventId: source,
+    syntheticSource: true,
+    observedAt: seat?.since ?? payload.status.attention.state_since,
+    source: "status" as const,
+  };
+  // An interrupted reply can arrive with the terminal exit in the same update.
+  if (seat?.kind === "error" || seat?.kind === "cut" || seat?.kind === "limit") {
+    return { ...card, state: machineStateForActivity("error")!, detail: "状態の確認が必要です" };
+  }
   if (payload.status.lifecycle === "exited") {
-    return {
-      id: source,
-      ptySessionId: payload.session_id,
-      sourceEventId: source,
-      syntheticSource: true,
-      observedAt: payload.status.attention.state_since,
-      state: machineStateForActivity("exited")!,
-      detail: "タブで動いていたプログラムが終了しました。",
-      source: "status",
-    };
+    return { ...card, state: machineStateForActivity("exited")!, detail: "タブで動いていたプログラムが終了しました。" };
   }
-  if (payload.status.attention.kind === "done") {
-    return {
-      id: source,
-      ptySessionId: payload.session_id,
-      sourceEventId: source,
-      syntheticSource: true,
-      observedAt: payload.status.attention.state_since,
-      state: machineStateForActivity("waiting")!,
-      detail: "処理が終わり、待機中です。",
-      source: "status",
-    };
-  }
-  if (payload.status.attention.kind === "error" || payload.status.attention.kind === "rate_limited") {
-    return {
-      id: source,
-      ptySessionId: payload.session_id,
-      sourceEventId: source,
-      syntheticSource: true,
-      observedAt: payload.status.attention.state_since,
-      state: machineStateForActivity("error")!,
-      detail: payload.status.attention.detail ?? "状態の確認が必要です",
-      source: "status",
-    };
+  if (seat?.kind === "ended") {
+    return { ...card, observedAt: seat.turn_ended_at ?? card.observedAt, state: machineStateForActivity("waiting")!, detail: "処理が終わり、待機中です。" };
   }
   return null;
 }
@@ -324,6 +316,7 @@ export const useReportInboxStore = create<ReportInboxState>((set) => ({
   cardsById: {},
   cardIds: [],
   dispatchBatchesById: {},
+  assignmentByPty: {},
   ingestLiveBriefs: (briefs) => set((state) => {
     let next: ReportInboxData = state;
     for (const brief of briefs) {
@@ -333,7 +326,7 @@ export const useReportInboxStore = create<ReportInboxState>((set) => ({
         ptySessionId: brief.ptySessionId,
         sourceEventId: `livebrief-ended:${brief.serviceEpoch}:${brief.ptySessionId}:${brief.briefRevision}`,
         syntheticSource: true,
-        observedAt: brief.updatedAt,
+        observedAt: brief.lastEventAt ?? brief.updatedAt,
         state: machineStateForActivity("waiting")!,
         detail: "エージェントの応答が終わり、待機中です。",
         source: "livebrief",
@@ -357,7 +350,11 @@ export const useReportInboxStore = create<ReportInboxState>((set) => ({
     if (state.dispatchBatchesById[registration.batch.id]) return state;
     const report = reportFromRegistration(registration);
     if (!report) return state;
-    return { dispatchBatchesById: { ...state.dispatchBatchesById, [report.batch.id]: report } };
+    const assignmentByPty = { ...state.assignmentByPty };
+    for (const member of Object.values(report.membersByAssignmentId)) {
+      assignmentByPty[member.ptySessionId] = member.assignmentId;
+    }
+    return { dispatchBatchesById: { ...state.dispatchBatchesById, [report.batch.id]: report }, assignmentByPty };
   }),
   updateDispatchDelivery: (batchId, ptySessionId, delivery) => set((state) => {
     const report = state.dispatchBatchesById[batchId];
@@ -388,7 +385,7 @@ export const useReportInboxStore = create<ReportInboxState>((set) => ({
     if (updated === report) return state;
     return { dispatchBatchesById: { ...state.dispatchBatchesById, [batchId]: updated } };
   }),
-  reset: () => set({ cardsById: {}, cardIds: [], dispatchBatchesById: {} }),
+  reset: () => set({ cardsById: {}, cardIds: [], dispatchBatchesById: {}, assignmentByPty: {} }),
 }));
 
 let statusSubscriberCount = 0;

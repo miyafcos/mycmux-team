@@ -62,6 +62,13 @@ export function identityRomaji(token: string): string | null {
 }
 const cleanProjectLabel = (s: string) => s.trim().replace(/\s*[/／]\s*/gu, "/").replace(/\s+/gu, " ");
 
+/** The spelling of a registered project on a named tab, independent of its heading. */
+export function registeredTabProject(label: string) {
+  const parts = label.split("/").map(s => stripNumber(s.trim())).filter(Boolean);
+  const name = parts.filter(s => !UNNAMED_SEGMENTS.has(s)).slice(-2).join(" ");
+  return { parts, name };
+}
+
 function registryEntries(registry: readonly ProjectRegistration[], dashboard = false): Entry[] {
   const merged = new Map<string, Entry>();
   // A dashboard heading must not depend on which spelling of a merged registration arrived first.
@@ -70,12 +77,11 @@ function registryEntries(registry: readonly ProjectRegistration[], dashboard = f
     const label = dashboard
       ? cleanProjectLabel(item.label.replace(/(?:\s*[（(][^()（）]*[)）])+\s*$/u, ""))
       : item.label.replace(/\s*\(.*?\)\s*$/, "").trim();
-    const parts = label.split("/").map(s => stripNumber(s.trim())).filter(Boolean);
     // ponytail: 資料 names storage and 標準版 a default edition, neither a client nor a product;
     // they stay in the registry shape (facets, weights) but never name the 案件.
-    const meaningful = parts.filter(s => !UNNAMED_SEGMENTS.has(s));
-    if (!meaningful.length) continue;
-    const display = dashboard ? label : meaningful.slice(-2).join(" ");
+    const { parts, name } = registeredTabProject(label);
+    if (!name) continue;
+    const display = dashboard ? label : name;
     const key = dashboard ? JSON.stringify([item.section, normalizeIdentityText(label)]) : label;
     const mergeKey = dashboard ? key : display;
     const found = merged.get(mergeKey);

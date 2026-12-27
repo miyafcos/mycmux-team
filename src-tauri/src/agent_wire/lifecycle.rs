@@ -61,31 +61,59 @@ impl Coordinator {
 
 const DRAFT_NOTICE: &str = "mycmux://agent-wire-notice";
 
-fn draft_windows(app: &AppHandle) -> std::collections::BTreeSet<String> {
-    crate::commands::window::all_window_labels(app).into_iter()
-        .filter(|label| label == "main" || crate::commands::window::is_valid_child_window_label(label))
-        .collect()
+use super::account_switch::application_windows as draft_windows;
+
+/// The installer can return or be cancelled, so it cannot leave the editors locked.
+struct ExitDrafts {
+    app: AppHandle,
+    lease: Option<Lifecycle>,
+}
+
+impl ExitDrafts {
+    fn hold(app: &AppHandle, lease: Option<Lifecycle>) -> Result<Self, String> {
+        let held = Self { app: app.clone(), lease };
+        if let Some(lease) = held.lease.as_ref() {
+            if !lease.flush_quit_drafts(app) && !crate::commands::quit::confirm_trial_loss(app) {
+                return Err("trial_quit_cancelled".into());
+            }
+        }
+        Ok(held)
+    }
+}
+
+impl Drop for ExitDrafts {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() { lease.release_quit_drafts(&self.app); }
+    }
 }
 
 impl Lifecycle {
     /// Reuse the switch's per-document draft acknowledgements without recording an account switch.
-    /// This waits only on the quit worker, while editing is held through the final confirmation.
+    /// Only a blocking worker waits here. Keep editing held through the final confirmation.
     pub(crate) fn flush_quit_drafts(&self, app: &AppHandle) -> bool {
         let labels = draft_windows(app);
         let Ok((windows, ready)) = self.begin_draft_flush(&labels) else { return false; };
-        let Some(ready) = ready else { return true; };
+        let Some(ready) = ready else { return self.finish_draft_flush(); };
+        let mut notified = true;
         for label in windows.keys() {
             if app.emit_to(label.as_str(), DRAFT_NOTICE, serde_json::json!({
                 "accountDrafts": { "action":"flush", "operation":self.id, "quit":true }
             })).is_err() {
-                return false;
+                notified = false;
             }
         }
+        if !notified { return false; }
         let saved = tauri::async_runtime::block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(8), ready).await
         });
-        matches!(saved, Ok(Ok(true))) && draft_windows(app) == labels
+        let recorded = self.finish_draft_flush();
+        recorded && matches!(saved, Ok(Ok(true))) && draft_windows(app) == labels
             && self.coordinator.lock().placements.stop_window_revisions().as_ref() == Some(&windows)
+    }
+
+    fn finish_draft_flush(&self) -> bool {
+        let mut state = self.coordinator.lock();
+        state.lifecycle == Some(self.id) && state.store.as_mut().is_some_and(|store| store.flush_pending().is_ok())
     }
 
     pub(crate) fn release_quit_drafts(self, app: &AppHandle) {
@@ -183,14 +211,23 @@ impl Plugin<tauri::Wry> for GuardedProcess {
                         invoke.resolver.reject("trial_fixture_restart_held");
                         return true;
                     }
+                    let mut drafts = match ExitDrafts::hold(&app, reservation) {
+                        Ok(drafts) => drafts,
+                        Err(error) => {
+                            invoke.resolver.reject(error);
+                            return true;
+                        }
+                    };
                     let view = invoke.message.webview_ref();
                     if !app.try_state::<AppState>().is_some_and(|state| state.window_registry.wire_document_is_ready(view.label())) {
                         invoke.resolver.reject("trial_document_unconfirmed");
                         return true;
                     }
                     let mut target = target.lock().unwrap_or_else(|error| error.into_inner());
-                    target.reservation = reservation;
-                    target.inner.extend_api(invoke)
+                    target.reservation = drafts.lease.take();
+                    let handled = target.inner.extend_api(invoke);
+                    if !handled { drafts.lease = target.reservation.take(); }
+                    handled
                 },
             ) {
                 Ok(handled) => handled,
@@ -315,7 +352,8 @@ pub(super) fn blocked_message(error: &str) -> &str {
             "会話の表示で、更新・終了・再起動・タブやウィンドウを閉じる処理のどれかが進んでいます。終わってから、もう一度お試しください。",
         "trial_lifecycle_failed" => "会話の表示の処理を始められなかったため、中止しました。もう一度お試しください。",
         "trial_store_unavailable" => "会話の表示の記録を読み取れないため、中止しました。mycmux を起動し直すまで、この状態が続きます。",
-        "trial_store_unconfirmed" => "会話の表示の記録を保存できなかったため、先に進めません。mycmux を終了して起動し直すまで、この状態が続きます。",
+        "trial_store_save_failed" => "保存できませんでした。もう一度お試しください。",
+        "trial_store_unconfirmed" => "会話の表示の記録を保存できたか確認できません。少し待ってから、もう一度お試しください。直らないときは、書きかけの文をほかの場所に写してから、mycmux を終了して起動し直してください。",
         "trial_lifecycle_cancelled" => "Codex を止めなかったため、中止しました。",
         "trial_lifecycle_confirmation_expired" =>
             "確認の画面を開いてから時間がたったため、中止しました。もう一度お試しください。",
@@ -345,7 +383,10 @@ pub(crate) async fn install_update(
     // Stopping an earlier boot's child can take seconds: not on an async thread (review SA-04).
     let _lease = {
         let (app, label) = (app.clone(), label.to_owned());
-        tauri::async_runtime::spawn_blocking(move || reserve_trial_update(&app, &label)).await
+        tauri::async_runtime::spawn_blocking(move || {
+            let lease = reserve_trial_update(&app, &label)?;
+            ExitDrafts::hold(&app, lease)
+        }).await
             .map_err(|_| "update_install_failed")??
     };
     let state = app.state::<AppState>();
@@ -438,6 +479,16 @@ mod recovery_exit_tests {
         let _fixture = wire.attach_waiting_fixture(Uuid::new_v4(), &[(tab, thread, "main".into(), placement)]);
         let operation = wire.begin_fixture_turn(tab);
         wire.end_fixture_turn(tab, operation);
+    }
+
+    #[test]
+    fn update_and_process_exit_hold_drafts_before_handing_off() {
+        let source = include_str!("lifecycle.rs").split_once("mod recovery_exit_tests").unwrap().0;
+        let install = source.split_once("pub(crate) async fn install_update(").unwrap().1;
+        assert!(install.find("reserve_trial_update(").unwrap() < install.find("ExitDrafts::hold(").unwrap());
+        assert!(install.find("ExitDrafts::hold(").unwrap() < install.find("updater.check()").unwrap());
+        let process = source.split_once("fn extend_api(").unwrap().1;
+        assert!(process.find("ExitDrafts::hold(").unwrap() < process.find("target.inner.extend_api(").unwrap());
     }
 
     #[test]

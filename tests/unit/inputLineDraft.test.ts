@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   applyInputToDraft,
   BLIND_ERASE_COUNT,
   EMPTY_DRAFT,
   eraseSequenceFor,
+  forgetSessionDraft,
+  holdSessionDraft,
+  observeSessionInput,
   restorableText,
+  sessionDraft,
 } from "../../src/lib/inputLineDraft";
 
 const DELETE = "\x7f";
@@ -13,6 +17,60 @@ const DELETE = "\x7f";
 function typed(...chunks: string[]) {
   return chunks.reduce((draft, chunk) => applyInputToDraft(draft, chunk), EMPTY_DRAFT);
 }
+
+describe("a line set aside for a send", () => {
+  const id = "pty-held";
+  const type = (...chunks: string[]) => chunks.forEach((chunk) => observeSessionInput(id, chunk));
+  const text = () => sessionDraft(id).text;
+  beforeEach(() => forgetSessionDraft(id));
+
+  it.each([
+    ["nothing", [], "前半", ""],
+    ["more text", ["続き"], "前半続き", "続き"],
+    ["a backspace", [DELETE], "前", ""],
+    ["a kill and more text", ["\x15", "次"], "次", "次"],
+    ["Enter", ["\r"], "", ""],
+  ])("is back after a refusal and gone after a send, with %s typed since", (_name, since, refused, sent) => {
+    for (const [ok, left] of [[false, refused], [true, sent]] as const) {
+      forgetSessionDraft(id);
+      type("前半");
+      const line = holdSessionDraft(id);
+      expect(line.before.text).toBe("前半");
+      expect(text()).toBe("");
+      type(...since);
+      line.settle(ok);
+      expect(text()).toBe(left);
+      line.settle(false);
+      expect(text()).toBe(left);
+    }
+  });
+
+  it.each([
+    ["both are refused", [[0, false], [1, false]], "前半中後"],
+    ["both are refused, the later one first", [[1, false], [0, false]], "前半中後"],
+    ["only the first is refused", [[0, false], [1, true]], "後"],
+    ["only the second is refused", [[0, true], [1, false]], "中後"],
+    ["the second is refused at once and the first goes through", [[1, false], [0, true]], "中後"],
+    ["both go through", [[0, true], [1, true]], "後"],
+  ] as const)("follows two sends in a row when %s", (_name, order, left) => {
+    type("前半");
+    const lines = [holdSessionDraft(id)];
+    type("中");
+    lines.push(holdSessionDraft(id));
+    type("後");
+    for (const [at, ok] of order) lines[at].settle(ok);
+    expect(text()).toBe(left);
+  });
+
+  it("does not come back to a terminal that was closed meanwhile", () => {
+    type("前半");
+    const line = holdSessionDraft(id);
+    forgetSessionDraft(id);
+    type("新しい端末");
+    line.settle(false);
+    expect(text()).toBe("新しい端末");
+  });
+});
 
 describe("input line draft", () => {
   it("mirrors printable typing and backspaces", () => {

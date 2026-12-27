@@ -22,6 +22,11 @@ export interface ArchiveItem {
   bodyRef: string | null;
   wrappedPaste?: boolean;
   images?: ArchiveImage[];
+  codexImageCount?: number;
+  /** A tool result whose call ran and failed (never a refused, interrupted or unknown one). Count each callId once. */
+  failed?: boolean;
+  /** Assistant rows only: true when the AI stopped there, false when work went on, absent when unrecorded. */
+  turnEnd?: boolean;
   callId: string | null;
   tool: string | null;
   target: string | null;
@@ -164,7 +169,7 @@ export type SemanticEvent =
   | { type: "userMessage"; kind: UserMessageKind; text: string; digest: string }
   | { type: "agentMessage"; text: string }
   | { type: "toolStart"; call_id: string; tool: string; target: string | null }
-  | { type: "toolEnd"; call_id: string; tool: string; target: string | null; ok: boolean; summary: string | null }
+  | { type: "toolEnd"; call_id: string; tool: string; target: string | null; ok: boolean; failed?: boolean; summary: string | null }
   | { type: "question"; prompt_event_id: string; provider_call_id: string; prompt: string; kind: PendingInputKind; options: PendingOption[] }
   | { type: "questionResolved"; prompt_event_id: string; provider_call_id: string }
   | { type: "testResult"; pass: number; fail: number }
@@ -215,7 +220,11 @@ export interface InterventionExpectation {
   promptHash: string;
 }
 
-export type InterventionAction = { type: "replyText"; text: string } | { type: "choose"; optionId: string };
+export type InterventionAction =
+  | { type: "replyText"; text: string }
+  | { type: "choose"; optionId: string }
+  | { type: "replyImagePart"; text: string }
+  | { type: "submitImageReply" };
 export type InterventionResult =
   | { type: "conflict"; reason: string; latestBrief: LiveSessionBrief | null }
   | { type: "busy" }
@@ -289,28 +298,42 @@ export function sendIntervention(expectation: InterventionExpectation, action: I
 
 /** Native receipt; the same frozen identity is used for text, Enter and proof. */
 export interface MessageSendGuard {
+  sendInProgress?: boolean;
   sessionId: string;
   sessionEpoch: number;
   sessionRevision: number;
   strictRevision: boolean;
   attentionId: string | null;
   inputRevision: number;
+  lastEnterRevision?: number;
+  clearedInputRevision?: number;
   agentKind: string | null;
   agentSessionId: string | null;
   agentPid: number | null;
   agentStartedAt: number | null;
   agentMessage: boolean;
+  requireForeground?: boolean;
+  codexImageCount?: number;
+  foreground?: [string, number] | null;
+  foregroundStartedAt?: number | null;
+  promptCheck?: "limit" | "menu" | "stalled" | null;
   source: unknown | null;
   firstRecordAfter?: number | null;
 }
 
-export const preparePaneMessage = (sessionId: string, agentMessage: boolean, strictRevision = false): Promise<{ guard: MessageSendGuard | null; reason: string | null }> =>
-  invoke("prepare_pane_message", { sessionId, agentMessage, strictRevision });
-export const writePaneMessage = (guard: MessageSendGuard, data: string, submit: boolean): Promise<{ sent: boolean; reason: string | null }> => {
+export const preparePaneMessage = (sessionId: string, agentMessage: boolean, strictRevision = false, requireForeground = false): Promise<{ guard: MessageSendGuard | null; reason: string | null }> =>
+  invoke("prepare_pane_message", { sessionId, agentMessage, strictRevision, requireForeground });
+export const writePaneMessage = (
+  guard: MessageSendGuard, data: string, submit: boolean, options?: { holdBody: boolean; guardDeadlineMs?: number },
+): Promise<{ sent: boolean; reason: string | null }> => {
   markSessionFrontendActivity(guard.sessionId);
-  return invoke("write_pane_message", { guard, data, submit });
+  const holdBody = options?.holdBody ?? (!submit && guard.agentMessage && data !== "\r");
+  return invoke("write_pane_message", { guard, data, submit, holdBody,
+    ...(options?.guardDeadlineMs !== undefined && { guardDeadlineMs: options.guardDeadlineMs }) });
 };
-export const verifyPaneMessage = (guard: MessageSendGuard, text: string): Promise<{ confirmed: boolean; matchedEventId: string | null; queued?: boolean }> =>
+export const verifyPaneMessage = (guard: MessageSendGuard, text: string): Promise<{
+  confirmed: boolean; matchedEventId: string | null; queued?: boolean; foregroundObserved: boolean;
+}> =>
   invoke("verify_pane_message", { guard, text });
 
 export async function onLiveBriefUpdate(handler: (brief: LiveSessionBrief) => void): Promise<UnlistenFn> {

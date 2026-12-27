@@ -266,7 +266,7 @@ fn snapshot_and_current_projection_refresh_owned_reader_values_with_one_clock_sa
             let snapshot = f.feed.frontend_snapshot();
             assert_eq!(snapshot.sessions[0].status.ui_state, UiSessionState::Working);
             let record = f.store.inner.sessions.get(SESSION).unwrap();
-            record.projected()
+            record.projected(now)
         };
         assert_eq!(f.clock_reads.load(Ordering::SeqCst), 1);
         assert_eq!(projected.ui_state, UiSessionState::Working);

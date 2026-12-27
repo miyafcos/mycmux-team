@@ -38,8 +38,9 @@ WINDOWS_KITS_BIN = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")
 
 # RAM gate: rustc release build peaks >2GB; this machine has BSOD 0x133 history
 # under RAM exhaustion, and long-running production jobs may share the box.
-# Refuse to start a build below MIN_BUILD_RAM_GB and throttle below LOW_RAM_JOBS_GB.
-MIN_BUILD_RAM_GB = 5.0
+# A small GitHub-hosted runner cannot reach the shared-machine threshold.
+MIN_BUILD_RAM_GB = 8.0
+RAM_LOG = REPO_ROOT / "run_windows_tests.log"
 LOW_RAM_JOBS_GB = 12.0
 RAM_POLL_SECONDS = 60
 TEST_SUMMARY = re.compile(
@@ -48,8 +49,23 @@ TEST_SUMMARY = re.compile(
 )
 
 
-def available_ram_gb() -> float | None:
-    """Windows の空き物理メモリ (GB)。取得できなければ None。"""
+def build_memory_gb() -> tuple[float, float] | None:
+    """空きメモリと総メモリ (GiB)。取得できなければ None。"""
+    if sys.platform == "darwin":
+        try:
+            pressure = subprocess.check_output(
+                ["/usr/bin/memory_pressure"], text=True, timeout=30
+            )
+            total = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True, timeout=30
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        free = re.search(r"System-wide memory free percentage:\s*(\d+)%", pressure)
+        if not free or int(free[1]) > 100 or not total.isdecimal() or int(total) == 0:
+            return None
+        total_gib = int(total) / 1024**3
+        return total_gib * int(free[1]) / 100, total_gib
     if os.name != "nt":
         return None
     import ctypes
@@ -71,35 +87,46 @@ def available_ram_gb() -> float | None:
     stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
         return None
-    return stat.ullAvailPhys / (1024**3)
+    return stat.ullAvailPhys / 1024**3, stat.ullTotalPhys / 1024**3
 
 
-def wait_for_build_ram() -> list[str]:
-    """空きRAMがビルド安全水準に達するまで待ち、cargo に足す追加引数を返す。
+def log_build_ram(message: str) -> None:
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} RAM gate: {message}"
+    with RAM_LOG.open("a", encoding="utf-8", newline="\n") as stream:
+        print(line, file=stream)
+    print(line, flush=True)
 
-    MYCMUX_SKIP_RAM_GATE=1 で無効化。既定の最大待ち時間は 120 分で、
-    それでも足りなければ RAM を食い潰すよりビルド中止を選ぶ (fail-closed)。
-    """
-    if os.environ.get("MYCMUX_SKIP_RAM_GATE") == "1":
-        return []
-    avail = available_ram_gb()
-    if avail is None:
-        return []
+
+def wait_for_build_ram(*, limit_jobs: bool = True) -> list[str]:
+    """空きRAMを確認できるまで待つ。既定の最大待ち時間は 120 分。"""
     max_wait_min = float(os.environ.get("MYCMUX_RAM_GATE_MAX_WAIT_MIN", "120"))
     deadline = time.monotonic() + max_wait_min * 60
-    while avail is not None and avail < MIN_BUILD_RAM_GB:
-        if time.monotonic() >= deadline:
-            sys.exit(
-                f"空きRAM {avail:.1f}GB < {MIN_BUILD_RAM_GB}GB のままビルドを中止しました "
-                f"(BSOD 0x133 予防・{max_wait_min:.0f}分待機後)。他ジョブ終了後に再実行してください。"
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    while True:
+        avail, total = build_memory_gb() or (None, None)
+        free = "不明" if avail is None else f"{int(avail * 10) / 10:.1f}GB"
+        if avail is not None and avail >= MIN_BUILD_RAM_GB:
+            log_build_ram(f"空き {free}。ビルドを開始します。")
+            break
+        if hosted and avail is not None and total is not None and 0 < total <= MIN_BUILD_RAM_GB:
+            log_build_ram(
+                f"github-hosted の総メモリが {total:.1f} GiB で空き {MIN_BUILD_RAM_GB} GiB を確保できないため、"
+                f"待たずにビルドを開始します（空き {free}）。"
             )
-        print(
-            f"RAM gate: 空き {avail:.1f}GB < {MIN_BUILD_RAM_GB}GB — {RAM_POLL_SECONDS}秒待機",
-            flush=True,
+            break
+        if time.monotonic() >= deadline:
+            message = (
+                f"空きRAM {free} のためビルドを中止しました "
+                f"({max_wait_min:.0f}分待機後)。{MIN_BUILD_RAM_GB}GB 以上になったら再実行してください。"
+            )
+            log_build_ram(message)
+            sys.exit(message)
+        log_build_ram(
+            f"空き {free}。ビルドを開始していません。{MIN_BUILD_RAM_GB}GB 以上になったら開始します。"
+            f"次の確認は {RAM_POLL_SECONDS} 秒後です。"
         )
         time.sleep(RAM_POLL_SECONDS)
-        avail = available_ram_gb()
-    if avail is not None and avail < LOW_RAM_JOBS_GB:
+    if limit_jobs and avail < LOW_RAM_JOBS_GB:
         print(f"RAM gate: 空き {avail:.1f}GB < {LOW_RAM_JOBS_GB}GB — cargo -j 1 で実行", flush=True)
         return ["-j", "1"]
     return []
@@ -192,7 +219,17 @@ def main() -> int:
         default=str(REPO_ROOT / "src-tauri"),
         help="cargo を走らせるディレクトリ (既定: src-tauri)",
     )
+    parser.add_argument("--wait-for-build-ram", action="store_true",
+                        help="Mac で外部の cargo test を始める前に空きメモリを確認する")
     args = parser.parse_args()
+
+    if sys.platform == "darwin":
+        extra = wait_for_build_ram(limit_jobs=not args.wait_for_build_ram)
+        if args.wait_for_build_ram:
+            return 0
+        return subprocess.run(["cargo", "test", "--release", *extra], cwd=args.manifest_dir).returncode
+    if args.wait_for_build_ram:
+        parser.error("--wait-for-build-ram requires macOS")
 
     if os.name != "nt":
         # 非 Windows では素の cargo test で十分 (manifest は Windows 固有の話)

@@ -456,12 +456,18 @@ impl Coordinator {
     /// Drop the slot's record if it is still the same child.
     fn forget_child(&self, slot: slots::ChildSlot, operation: Uuid) -> Result<(), &'static str> {
         let mut state = self.lock();
-        let forgotten = state.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data| {
-            if data.children.get(&slot).is_some_and(|child| child.operation == operation) {
-                data.children.remove(&slot);
-            }
-            Ok(())
-        });
+        let exiting = state.lifecycle.is_some() && state.switching.is_none();
+        let store = state.store.as_mut().ok_or("trial_store_unavailable")?;
+        let forgotten = if exiting {
+            store.record_stopped(slot, operation)
+        } else {
+            store.edit(|data| {
+                if data.children.get(&slot).is_some_and(|child| child.operation == operation) {
+                    data.children.remove(&slot);
+                }
+                Ok(())
+            })
+        };
         if forgotten.is_ok() {
             state.unstopped.retain(|(held, held_operation, _)| !(*held == slot && *held_operation == operation));
         }
@@ -575,6 +581,7 @@ impl Coordinator {
         label: &str,
         app: &AppHandle,
         app_state: &AppState,
+        entries: Vec<serde_json::Value>,
         commit: impl FnOnce() -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         let mut state = self.lock();
@@ -585,21 +592,21 @@ impl Coordinator {
         let store = store.as_mut().ok_or("trial_store_unavailable")?;
         close.check_implicit_exit_with(self::close::window_would_exit(app, label), store,
             &|slot| direct.acp_preparing(slot))?;
-        close.settle_quit(self::close::window_quits(app, label), store)?;
+        let quits = self::close::window_quits(app, label);
         // Publish, adoption and closure all use the same order before touching
         // the old registry. Drop this lock before the native destroy callback.
-        commit()
+        let committed = commit()?;
+        close.stage_window_destroy(quits, entries);
+        Ok(committed)
     }
 
-    pub(crate) fn finish_window_destroy(&self, label: &str) {
+    pub(crate) fn finish_window_destroy(&self, label: &str, destroyed: bool) -> Option<Vec<serde_json::Value>> {
         let mut state = self.lock();
-        if !state.close.as_ref().is_some_and(|close| close.window() == label && close.destroyed()) {
-            return;
-        }
-        if let Inner { store: Some(store), close: Some(close), .. } = &mut *state {
-            let _ = close.remove_record(store, false);
-        }
-        state.close = None;
+        let Inner { store, close, .. } = &mut *state;
+        let plan = close.as_mut().filter(|plan| plan.window() == label && plan.destroyed() && plan.destroy_pending())?;
+        let entries = plan.finish_window_destroy(store.as_mut()?, destroyed);
+        *close = None;
+        Some(entries)
     }
 }
 
@@ -741,7 +748,7 @@ impl SwitchOutcome {
         /// Refused before any write, for every agent of the shared API.
         const SHARED: &[&str] = &[
             ERR_ACCOUNTS_UNAVAILABLE, ERR_BACKUP_FAILED, ERR_LIVE_LOGIN_UNAVAILABLE, ERR_NEEDS_RELOGIN,
-            ERR_PROFILE_NOT_FOUND, ERR_REGISTRY_SAVE_FAILED, ERR_SNAPSHOT_INVALID,
+            ERR_PROFILE_NOT_FOUND, ERR_REGISTRY_SAVE_FAILED, ERR_SNAPSHOT_FOREIGN, ERR_SNAPSHOT_INVALID,
             ERR_SNAPSHOT_PROVIDER_MISMATCH, ERR_SNAPSHOT_UNAVAILABLE, crate::cli_accounts::api::ALREADY_ACTIVE,
         ];
         /// Codex: the credential store check and the capture of the current sign-in.
@@ -749,8 +756,8 @@ impl SwitchOutcome {
             ERR_CODEX_CONFIG_UNREADABLE, ERR_CODEX_CREDENTIALS_STORE_UNSUPPORTED, ERR_CODEX_IDENTITY_INVALID,
             ERR_CODEX_IDENTITY_UNREADABLE,
         ];
-        /// Claude: the capture of the current sign-in, and a target marked as another owner's.
-        const CLAUDE: &[&str] = &[ERR_CLAUDE_IDENTITY_INVALID, ERR_CLAUDE_IDENTITY_UNREADABLE, ERR_SNAPSHOT_FOREIGN];
+        /// Claude: the capture of the current sign-in.
+        const CLAUDE: &[&str] = &[ERR_CLAUDE_IDENTITY_INVALID, ERR_CLAUDE_IDENTITY_UNREADABLE];
         /// Grok: its auth lock (taken first, and checked again just before the write) and the capture.
         const GROK: &[&str] = &[
             ERR_GROK_AUTH_LOCK_TIMEOUT,
@@ -815,16 +822,14 @@ impl Lifecycle {
     /// thread tries again; a later press goes ahead once it is gone. The update and the switches stop
     /// it themselves, off the async threads.
     ///
-    /// A ledger whose save failed says so first, and starts no settling thread: the records it holds
-    /// cannot be dropped in this boot (review SA2-06). A slot being stopped holds too (review SA2-04).
+    /// Never settle earlier children from an unverified ledger. A slot already being
+    /// stopped holds too. A verified handle from this boot can still be stopped.
     fn acquire_for_restart(coordinator: &Coordinator) -> Result<Self, String> {
         coordinator.wait_for_codex_stop();
         coordinator.finish_failed_connection(None, false).map_err(|_| STOP_UNCONFIRMED)?;
         let left = {
             let state = coordinator.lock_after_claude_stop()?;
-            if let Some(store) = state.store.as_ref() {
-                store.view()?;
-            }
+            if state.store.is_some() { state.exit_records()?; }
             state.stopping.iter().next().map(|slot| slot.agent).or_else(|| state.store.as_ref()
                 .and_then(|store| store.earlier_children().first().map(|(slot, _)| slot.agent)))
         };
@@ -860,9 +865,8 @@ impl Lifecycle {
     /// A quit explicitly rechecks the earlier Codex. Earlier children of the
     /// other agents keep their records for the next start (DESIGN-C3 §3.2).
     ///
-    /// A held ledger (a save not shown to be done, at the boot or later) lets quitting through the same
-    /// way while no child of this boot is recorded: nothing this boot started is left behind (review
-    /// SB2-07). A child of this boot still holds it.
+    /// With no child of this boot, an unreadable ledger can stay as it is. A current child
+    /// still requires its own verified stop before the draft question can allow quitting.
     fn acquire_for_quit(coordinator: &Coordinator) -> Result<Self, String> {
         if coordinator.codex_stop_failed(None) && coordinator.lock().store.as_ref().is_some_and(|s| s.view().is_err()) {
             return Err(CODEX_STOP_FAILED.into());

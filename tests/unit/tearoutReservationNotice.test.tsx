@@ -173,6 +173,24 @@ it("notices an ordinary prepare reservation without reporting a failed creation 
     .toMatchObject({ refusal_source: "backend_transfer", blocker_id: "first", blocker_phase: "moving" });
 });
 
+it("names the tabs, not the saved placeholder, when an ordinary move fails and is undone", async () => {
+  const unnamed = structuredClone(workspace);
+  unnamed.name = "作業内容未取得";
+  Object.assign(unnamed.panes[0].tabs[0], { displayName: "作業内容未取得", displayNameSource: "auto" });
+  useWorkspaceListStore.setState({ workspaces: [unnamed] });
+  const base = boundary.invoke.getMockImplementation()!;
+  boundary.invoke.mockImplementation(async (command: string, args: any) => {
+    if (command === "tearout_prepare") throw new Error("prepare failed");
+    return base(command, args);
+  });
+  const shown: string[] = [];
+  const stopWatching = useToastStore.subscribe(state => { shown.push(...state.toasts.map(toast => toast.message)); });
+  await act(async () => { await attempt("ordinary").catch(() => {}); await flush(); });
+  stopWatching();
+  expect(shown.length).toBeGreaterThan(0);
+  expect(shown.join()).not.toContain("作業内容未取得");
+});
+
 it("L3 fix2 10 never prepares or retires the successor to a failed ordinary window", async () => {
   const invoke = boundary.invoke.getMockImplementation()!;
   boundary.refusePrepare = true;

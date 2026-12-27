@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn().mockResolvedValue("0.90.17") }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(null) }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(null), Channel: class {} }));
 vi.mock("../../src/lib/forcedAutoUpdater", () => ({ runUpdateCheck: vi.fn() }));
 vi.mock("../../src/lib/windowContext", () => ({ hasWindowRole: () => true, useWindowRole: () => true }));
 
@@ -109,7 +109,14 @@ it("C3f1 step 10 carries the Apache licence and OpenAI's notice for the Codex sc
   expect(text).toContain("4. Redistribution. You may reproduce and distribute copies of the");
   expect(text).toContain("END OF TERMS AND CONDITIONS");
   expect(text).toContain("OpenAI Codex\nCopyright 2025 OpenAI");
-  const schema = sources("src-tauri/src").filter(path => /SPDX-License-Identifier: Apache-2\.0/.test(head(path)));
+  const licensed = sources("src-tauri/src").filter(path => /SPDX-License-Identifier: Apache-2\.0/.test(head(path)));
+  // The one adapted from Tauri has its own section.
+  const tauri = "src-tauri/src/commands/artifact/asset.rs";
+  expect(licensed).toContain(tauri);
+  const section = text.slice(text.indexOf("## Tauri (Apache License 2.0)"), text.indexOf("## tao (Apache License 2.0)"));
+  expect(section).toContain("`" + tauri + "`");
+  expect(section).toContain("Copyright 2019-2024 Tauri Programme within The Commons Conservancy");
+  const schema = licensed.filter(path => path !== tauri);
   expect(schema.sort()).toEqual([
     "src-tauri/src/agent_wire/codex_schema.rs",
     "src-tauri/src/agent_wire/codex_schema/approval.rs",
@@ -124,15 +131,25 @@ it("C3f1 step 10 carries the Apache licence and OpenAI's notice for the Codex sc
   expect(text.match(/END OF TERMS AND CONDITIONS/g)).toHaveLength(1);
 });
 
+it("points from the software notices to the visible font licence heading", async () => {
+  await act(async () => root.render(<AppInfoTab />));
+  const names = [...host.querySelectorAll(".cmux-set-name")];
+  const heading = names.find(item => item.textContent === "フォントのライセンス")!.textContent;
+  const software = names.find(item => item.textContent === "使っているソフトのライセンス")!;
+  await act(async () => software.closest(".cmux-set-row")!.querySelector("button")!.click());
+  expect(host.querySelector("pre")?.textContent).toContain(`「アプリ情報」の「${heading}」`);
+});
+
 it("C3f1 step 10 shows the notices in App Info after the fonts, bundled with ?raw", async () => {
   await act(async () => root.render(<AppInfoTab />));
-  const sections = [...host.querySelectorAll("details")];
-  const fonts = sections.findIndex(item => item.textContent?.includes("SIL Open Font License"));
-  const third = sections.findIndex(item => item.querySelector("summary")?.textContent?.trim() === "T3 Code (MIT)・OpenAI Codex の app-server の schema と Agent Client Protocol の schema (Apache-2.0)");
-  expect(fonts).toBeGreaterThanOrEqual(0);
-  expect(third).toBe(fonts + 1);
-  expect(host.textContent).toContain("第三者ライセンス");
-  expect(sections[third]!.querySelector("pre")?.textContent).toBe(notices);
+  const rows = [...host.querySelectorAll(".cmux-set-row")].map(item => item.querySelector(".cmux-set-name")?.textContent);
+  expect(rows.indexOf("使っているソフトのライセンス")).toBe(rows.indexOf("フォントのライセンス") + 1);
+  const third = [...host.querySelectorAll(".cmux-set-row")]
+    .find(item => item.textContent?.includes("使っているソフトのライセンス"))!;
+  await act(async () => third.querySelector("button")!.click());
+  expect(host.querySelector("pre")?.textContent).toBe(
+    notices.replace("「同梱フォントのライセンス」", "「フォントのライセンス」"),
+  );
   const tab = readFileSync("src/components/settings/tabs/AppInfoTab.tsx", "utf8");
   expect(tab).toMatch(/import thirdPartyNotices from "\.\.\/\.\.\/\.\.\/\.\.\/THIRD_PARTY_NOTICES\.md\?raw";/);
 });

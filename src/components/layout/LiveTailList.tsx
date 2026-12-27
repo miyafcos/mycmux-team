@@ -1,28 +1,26 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { jumpToPaneTab } from "../../lib/jumpToPaneTab";
 import { type LiveTailFact } from "../../lib/liveTail/facts";
-import type { LiveTailCrop } from "../../lib/liveTail/crop";
-import type { SessionAttentionKind } from "../../lib/ipc";
-import { trustedLiveTailAttention } from "../../lib/liveTail/status";
 import { liveTailStateLine } from "../../lib/liveTail/stateLine";
 import { isAutomaticNameTarget } from "../../lib/autoNameOwnership";
 import { autoNameDescription } from "../../lib/autoNameStatus";
 import { useAutoNameRuntimeStore } from "../../stores/autoNameRuntimeStore";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
-import { acquireLiveTailConsumer, liveTailAttentionChanged, liveTailTargetsForView, statusForLiveTailTarget, useLiveTailStore, type LiveTailEntry, type LiveTailTarget } from "../../stores/liveTailStore";
+import { acquireLiveTailConsumer, liveTailAttentionChanged, liveTailTargetsForView, useLiveTailStore, type LiveTailEntry, type LiveTailTarget } from "../../stores/liveTailStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
-import { useComposerStore } from "../../stores/composerStore";
-import { useSessionStateTick } from "../../hooks/useSessionStateClock";
-import { useStallStore } from "../../stores/stallStore";
-import { isRecordlessAgentKind, presentationAgentSessionId } from "../../lib/agentDisplayKind";
-import { presentSessionState, type PresentedSessionState } from "../../lib/sessionStatePresentation";
-import { connectLiveBriefStore, useLiveBriefStore } from "../../stores/liveBriefStore";
+import { trustedLiveTailSeat } from "../../lib/liveTail/status";
+import { ptyReadRevision, subscribePtyReads } from "../../lib/ptyReadGeneration";
+import { seatWords } from "../../lib/seatPresentation";
+import type { Seat } from "../../lib/seat";
+import { connectLiveBriefStore } from "../../stores/liveBriefStore";
 import { setLiveTailRowVisible } from "../../lib/liveTail/rowVisibility";
 import { useThemeStore } from "../../stores/themeStore";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
 import type { PaneTab, Workspace } from "../../types";
 import { AgentKindIcon } from "../icons/AgentIcons";
+import TabNameText from "../common/TabNameText";
+import { shownName } from "../../lib/autoNameOwnership";
 import { buildLiveTailThemeVars } from "./themeVars";
 import { applyThemeTweaks } from "../../lib/themeTweaks";
 import "./LiveTailList.css";
@@ -134,6 +132,8 @@ interface TailRowInput {
   entry?: LiveTailEntry;
   fact: LiveTailFact;
   name: string;
+  /** The workspace's name; a project it already says is left off the row. */
+  heading: string;
   child: boolean;
   compact?: boolean;
 }
@@ -145,17 +145,14 @@ type TailRowVisual = Readonly<{
   sessionId: string;
   agentKind: LiveTailTarget["agentKind"];
   name: string;
+  heading: string;
   child: boolean;
   fact: Readonly<LiveTailFact>;
   summary: string;
   rows: readonly string[];
   progressAt: number | null;
   previousScreen: boolean;
-  attentionKind: SessionAttentionKind | null;
-  attentionSince: number | null;
-  status: LiveTailTarget["status"];
-  cropState: LiveTailCrop["state"] | null;
-  presentation?: PresentedSessionState | null;
+  seat?: Seat;
 }>;
 
 interface TailRowProps {
@@ -165,21 +162,17 @@ interface TailRowProps {
 }
 
 /** Snapshot every row/popup/effect input; do not retain mutable entry history. */
-function projectTailRow({ workspaceId, paneId, tab, target, entry, fact, name, child, compact = false }: TailRowInput): TailRowVisual {
+function projectTailRow({ workspaceId, paneId, tab, target, entry, fact, name, heading, child, compact = false }: TailRowInput): TailRowVisual {
   const previousScreen = liveTailAttentionChanged(target, entry);
   const crop = entry?.evidence.observation.crop;
   const readable = crop?.readable && fact.kind !== "unreadable";
   const summary = readable && !compact && (fact.kind !== "idle" || previousScreen)
     ? (crop.tool || crop.state === "error" ? crop.rows[0] : crop.marker ?? crop.rows[crop.rows.length - 1]) ?? ""
     : "";
-  const status = statusForLiveTailTarget(target);
-  const attention = trustedLiveTailAttention(target.sessionId);
   return {
-    workspaceId, paneId, tabId: tab.id, sessionId: target.sessionId, agentKind: target.agentKind, name, child,
+    workspaceId, paneId, tabId: tab.id, sessionId: target.sessionId, agentKind: target.agentKind, name, heading, child,
     fact: { ...fact }, summary, rows: readable ? crop.rows.slice(-3) : [],
     progressAt: entry?.evidence.lastProgressAt ?? null, previousScreen,
-    attentionKind: attention?.kind ?? null, attentionSince: attention?.stateSince ?? null,
-    status, cropState: crop?.state ?? null,
   };
 }
 
@@ -201,12 +194,11 @@ function sameRowPresentation(a: TailRowProps, b: TailRowProps): boolean {
 }
 
 function TailRow({ visual, tab, colors }: TailRowProps) {
-  const { workspaceId, paneId, tabId, sessionId, agentKind, fact, name, child,
-    summary, rows, progressAt, previousScreen, attentionKind, attentionSince, status, cropState } = visual;
+  const { workspaceId, paneId, tabId, agentKind, fact, name, heading, child,
+    summary, rows, progressAt, previousScreen } = visual;
   const meaning = useAutoNameRuntimeStore(state => state.meanings.get(tabId));
   const automatic = isAutomaticNameTarget(tab);
   const namingHint = automatic ? autoNameDescription(meaning) : undefined;
-  useSessionAttentionStore(state => state.attentionBySession[sessionId]);
   const fontFamily = useThemeStore(state => state.fontFamily);
   const fontScale = useThemeStore(state => state.uiFontScale);
   const { ref: lineRef, fitted } = useFittedLine(summary, fontFamily, fontScale);
@@ -289,7 +281,7 @@ function TailRow({ visual, tab, colors }: TailRowProps) {
   const enter = () => { clearTimeout(leaveTimer.current); setDismissed(false); setHovered(true); };
   const leave = () => { leaveTimer.current = setTimeout(() => setHovered(false), 120); };
   const jump = () => jumpToPaneTab({ workspaceId, paneId, tab });
-  const stateLine = liveTailStateLine({ fact, status, attentionKind, attentionSince, cropState, now, presentation: visual.presentation });
+  const stateLine = liveTailStateLine(visual.seat, now);
   const tone = stateLine?.tone ?? "neutral";
   const badge = stateLine?.badge;
 
@@ -318,7 +310,7 @@ function TailRow({ visual, tab, colors }: TailRowProps) {
         <span className="live-tail-heading">
           {child && <span className="live-tail-tree" aria-hidden="true">└</span>}
           <span className="live-tail-agent" aria-hidden="true"><AgentKindIcon kind={agentKind} size={12} chip={false} /></span>
-          <span className="live-tail-name" title={namingHint}>{name}</span>
+          <span className="live-tail-name" title={namingHint}><TabNameText tab={tab} label={name} besides={[heading]} /></span>
           {automatic && meaning?.staleSince !== undefined && <span className="live-tail-badge" title={namingHint}>前回</span>}
           {badge && <span className="live-tail-badge">{badge}</span>}
         </span>
@@ -344,6 +336,7 @@ function TailRow({ visual, tab, colors }: TailRowProps) {
           <div className="live-tail-popup-heading"><AgentKindIcon kind={agentKind} size={12} chip={false} /><b>{name}</b></div>
           {rows.length > 0 && <div className={`live-tail-popup-rows${previousScreen ? " live-tail-popup-rows--previous" : ""}`} style={{ fontFamily }}>{rows.map((row, index) => <div key={index}>{row}</div>)}</div>}
           {stateLine && <div className="live-tail-fact">{stateLine.text}</div>}
+          {stateLine?.hint && <div className="live-tail-fact">{stateLine.hint}</div>}
         </div>, portal,
       )}
     </>
@@ -354,17 +347,9 @@ const MemoTailRow = memo(TailRow, sameRowPresentation);
 
 /** Workspace order and names come from the same layout as the pane tab bar. */
 export function LiveTailList({ workspace, targets, entries, metadataBySession = {}, volatileMetadataBySession = {} }: LiveTailListProps) {
-  const attention = useSessionAttentionStore(state => state.attentionBySession);
-  const signals = useSessionAttentionStore(state => state.statusSignalsBySession);
-  const stalls = useStallStore(state => state.entries);
-  const briefs = useLiveBriefStore(state => state.briefsBySession);
-  const observations = useLiveBriefStore(state => state.observationsBySession);
-  const sent = useComposerStore(state => state.dashboardSentAtBySession);
-  useSessionStateTick(targets.some(({ sessionId }) =>
-    Boolean(signals[sessionId]?.hookTurnActiveAt || sent[sessionId] || observations[sessionId]
-      || (briefs[sessionId]?.telemetryDetail === "readFailed" && attention[sessionId])
-      // Its state expires with the process observation, which may simply stop.
-      || isRecordlessAgentKind(volatileMetadataBySession[sessionId]?.liveAgentKind))));
+  useSessionAttentionStore(state => state.attentionBySession);
+  useSessionAttentionStore(state => state.seatBySession);
+  useSyncExternalStore(subscribePtyReads, ptyReadRevision, ptyReadRevision);
   const baseTheme = useThemeStore(state => state.theme);
   const tweaks = useThemeStore(state => state.themeTweaks);
   const colors = useMemo(() => buildLiveTailThemeVars(applyThemeTweaks(baseTheme, tweaks)), [baseTheme, tweaks]);
@@ -384,26 +369,14 @@ export function LiveTailList({ workspace, targets, entries, metadataBySession = 
     const view = byTab.get(tab.id);
     if (!view || view.target.paneId !== pane.id || view.target.sessionId !== tab.sessionId) return [];
     const { target, entry, fact } = view;
-    const id = tab.sessionId;
-    const meta = metadataBySession[id];
-    const kind = meta?.agentKind ?? tab.agentKind ?? target.agentKind ?? briefs[id]?.agentKind;
-    // A legacy attention snapshot without the status feed has its own
-    // verified crop/idle rules. Do not replace it with a guessed state.
-    const hasEvidence = !!(briefs[id]?.telemetryHealth || signals[id] || sent[id]);
-    const liveKind = volatileMetadataBySession[id]?.liveAgentKind;
-    const presentation = hasEvidence && (isRecordlessAgentKind(liveKind)
-      || kind && ["claude", "claude-codex", "codex", "grok"].includes(kind))
-      ? presentSessionState({ attention: attention[id], signals: signals[id], brief: briefs[id], observation: observations[id],
-          ptyAlive: stalls[id]?.reason !== "pty_dead" && volatileMetadataBySession[id]?.ptyAlive !== false,
-          liveAgentKind: liveKind, liveAgentObservedAt: volatileMetadataBySession[id]?.liveAgentObservedAt,
-          dashboardSentAt: sent[id], identity: { sessionId: id, agentKind: kind,
-            agentSessionId: presentationAgentSessionId(kind, volatileMetadataBySession[id],
-              meta?.agentSessionId ?? tab.agentSessionId ?? tab.claudeSessionId) } })
-      : null;
-    const inputIdle = view.inputIdle && presentation !== "running" && presentation !== "needsHuman";
-    const row = <MemoTailRow key={tab.id} tab={tab} colors={colors} visual={{ presentation, ...projectTailRow({
+    const seat = trustedLiveTailSeat(tab.sessionId);
+    // A quiet screen can still carry a badge, including a limit that lifts by itself.
+    const section = view.inputIdle ? seatWords(seat, Date.now())?.section : undefined;
+    const inputIdle = view.inputIdle && section !== "running" && section !== "needsAnswer" && section !== "limit";
+    const row = <MemoTailRow key={tab.id} tab={tab} colors={colors} visual={{ seat, ...projectTailRow({
       workspaceId: workspace.id, paneId: pane.id, tab, target, entry, fact, compact: inputIdle,
       name: getTabDisplayLabel(tab, tab.id === pane.activeTabId, metadataBySession, volatileMetadataBySession),
+      heading: shownName(workspace.name),
       child: tab.origin?.kind === "agent" && Boolean(tab.origin.parentTabId),
     })}} />;
     if (inputIdle) { idleRows.push(row); return []; }

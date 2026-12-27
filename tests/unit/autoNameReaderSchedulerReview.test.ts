@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAutoPaneNamingScheduler } from "../../src/lib/autoPaneNaming";
 import { getTabDisplayLabel, getTabDisplayFullLabel } from "../../src/lib/tabDisplayLabel";
 import { uncertainName } from "./helpers/autoNameRetainedContract";
-import { namePrefix } from "../../src/lib/autoNamePolicy";
+import { namePrefix, UNKNOWN_AUTO_NAME } from "../../src/lib/autoNamePolicy";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
@@ -80,7 +80,9 @@ for (const fixture of fixtures) it("reader/scheduler: " + fixture.id + " — " +
     for (const word of job.must) {
       const expected = fixture.id === "continuation" || fixture.id === "heading-tail-loss"
         ? uncertainName(useAutoNameRuntimeStore.getState().meanings.get(tab.id), fixture.id === "continuation" ? "方程式の解説スライド制作" : "解説スライド制作") : word;
-      expect(tab.displayName, job.id + " full").toContain(expected); expect(short, job.id + " short").toContain(expected);
+      expect(tab.displayName, job.id + " full").toContain(expected);
+      // The saved placeholder is never shown; the tab goes by its service and folder.
+      expect(short, job.id + " short").toContain(expected === UNKNOWN_AUTO_NAME ? "Claude Code · " : expected);
     }
     for (const word of job.forbidden ?? []) { expect(tab.displayName).not.toContain(word); expect(short).not.toContain(word); }
     const { displayName: _name, displayNameSource: _source, ...immutable } = tab;

@@ -168,12 +168,12 @@ export const TERMINAL_FONT_PRESETS: TerminalFontPreset[] = [
   },
 ];
 
-export const FONT_SIZE_MIN = 10;
+export const FONT_SIZE_MIN = 8;
 export const FONT_SIZE_MAX = 24;
 
 export type UiDensity = "compact" | "standard" | "relaxed";
 export const UI_FONT_SCALE_DEFAULT = 1;
-export const UI_FONT_SCALE_MIN = 0.9;
+export const UI_FONT_SCALE_MIN = 0.7;
 export const UI_FONT_SCALE_MAX = 1.5;
 export const UI_FONT_SCALE_STEP = 0.05;
 
@@ -206,6 +206,21 @@ export interface ThemeSnapshot {
 
 type BackgroundSelection = Pick<ThemeTweaks, "background" | "hanabiBackgroundRestore">;
 
+/** The values a settings slider shows while it is dragged. */
+interface DragSizes {
+  fontSize?: number;
+  lineHeight?: number;
+  chatFontSize?: number;
+  uiFontScale?: number;
+}
+
+/** "Small / medium / large" sets all of these at once. */
+export const QUICK_SIZES = {
+  small: { fontSize: 12, chatFontSize: 13, uiFontScale: 0.95, uiDensity: "compact" },
+  medium: { fontSize: 14, chatFontSize: 14, uiFontScale: 1, uiDensity: "standard" },
+  large: { fontSize: 16, chatFontSize: 18, uiFontScale: 1.15, uiDensity: "relaxed" },
+} as const;
+
 interface ThemeState {
   themeId: string;
   theme: ThemeDefinition;
@@ -216,10 +231,16 @@ interface ThemeState {
   previousThemeSnapshot: ThemeSnapshot | null;
   /** Window-local only. Autosave and theme undo always use the committed themeTweaks. */
   backgroundPreview: BackgroundSelection | null;
+  /** Window-local, never saved: the screen follows a slider that has not been let go yet. */
+  dragPreview: (DragSizes & { background?: ThemeBackgroundSettings }) | null;
+  previewDrag: (values: (DragSizes & { background?: Partial<ThemeBackgroundSettings> }) | null) => void;
   uiDensity: UiDensity;
   uiFontScale: number;
   /** The saved preference. Null follows the OS, and strings from newer versions round-trip. */
   uiFontSource: string | null;
+  /** Conversation text size in px; `null` until the user changes it. */
+  chatFontSize: number | null;
+  setChatFontSize: (size: number | null) => void;
   /**
    * The stack hydration replaced because this machine can resolve none of it,
    * or null. Hydration runs before the autosave subscription is attached, so a
@@ -250,7 +271,7 @@ interface ThemeState {
   cancelBackgroundPreview: () => void;
   clearThemeTweakColor: (key: ThemeTweakColorKey) => void;
   resetThemeTweaks: () => void;
-  hydrateSettings: (settings: { themeId?: string; fontSize?: number; fontFamily?: unknown; lineHeight?: unknown; themeTweaks?: unknown; uiDensity?: unknown; uiFontScale?: unknown; uiFontSource?: unknown }) => void;
+  hydrateSettings: (settings: { themeId?: string; fontSize?: number; fontFamily?: unknown; lineHeight?: unknown; themeTweaks?: unknown; uiDensity?: unknown; uiFontScale?: unknown; uiFontSource?: unknown; chatFontSize?: unknown }) => void;
 }
 
 const ALL_THEME_TWEAK_COLOR_KEYS = Array.from(
@@ -259,7 +280,7 @@ const ALL_THEME_TWEAK_COLOR_KEYS = Array.from(
   ),
 );
 
-function resolveTheme(themeId: string, tweaks: ThemeTweaks): ThemeDefinition {
+export function resolveTheme(themeId: string, tweaks: ThemeTweaks): ThemeDefinition {
   return applyThemeTweaks(getTheme(themeId), tweaks);
 }
 
@@ -281,7 +302,22 @@ function normalizeStoredThemeTweaks(input: unknown): ThemeTweaks {
 }
 
 export function displayedBackground(state: ThemeState): ThemeBackgroundSettings {
-  return state.backgroundPreview?.background ?? state.themeTweaks.background;
+  return state.dragPreview?.background ?? state.backgroundPreview?.background ?? state.themeTweaks.background;
+}
+
+function patchedBackground(state: ThemeState, patch: Partial<ThemeBackgroundSettings>): BackgroundSelection {
+  const selection = state.backgroundPreview ?? state.themeTweaks;
+  const edited = Object.keys(patch).some(key => key !== "completionFireworks" && key !== "showOnDashboard" && key !== "backgroundCustomized");
+  return {
+    background: normalizeThemeBackground({
+      ...selection.background,
+      ...(patch.panelOpacity !== undefined || patch.terminalOpacity !== undefined
+        ? { ...migrateSurfaceOpacity(state.theme, selection.background), surfacePolicy: "direct-v2" } : {}),
+      ...patch,
+      ...(edited ? { backgroundCustomized: true } : {}),
+    }),
+    hanabiBackgroundRestore: edited ? undefined : selection.hanabiBackgroundRestore,
+  };
 }
 
 function initialBackground(background: ThemeBackgroundSettings, theme: ThemeDefinition): ThemeBackgroundSettings {
@@ -298,10 +334,15 @@ function commitBackground(tweaks: ThemeTweaks, selection: BackgroundSelection): 
   });
 }
 
+// A background change settles or cancels its drag, never a text-size drag.
+function replaceBackgroundPreview(state: ThemeState, backgroundPreview: BackgroundSelection | null) {
+  return { backgroundPreview, dragPreview: state.dragPreview?.background ? null : state.dragPreview };
+}
+
 function updateBackground(state: ThemeState, selection: BackgroundSelection): Partial<ThemeState> {
   return state.backgroundPreview
-    ? { backgroundPreview: selection }
-    : { themeTweaks: commitBackground(state.themeTweaks, selection) };
+    ? replaceBackgroundPreview(state, selection)
+    : { themeTweaks: commitBackground(state.themeTweaks, selection), ...replaceBackgroundPreview(state, null) };
 }
 
 function migrateLegacyThemeSettings(themeId: string | undefined, themeTweaksInput: unknown): ThemeTweaks {
@@ -359,6 +400,15 @@ export function normalizeLineHeight(value: unknown): number {
   return Math.round(clamped * 100) / 100;
 }
 
+export const CHAT_FONT_SIZE_MIN = 10;
+export const CHAT_FONT_SIZE_MAX = 24;
+
+/** `null` = never changed: each conversation view keeps its own calculation. */
+export function normalizeChatFontSize(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.max(CHAT_FONT_SIZE_MIN, Math.min(CHAT_FONT_SIZE_MAX, Math.round(value)));
+}
+
 export function normalizeFontSize(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return 14;
@@ -376,9 +426,15 @@ export const useThemeStore = create<ThemeState>((set) => ({
   themeTweaks: DEFAULT_THEME_TWEAKS,
   previousThemeSnapshot: null,
   backgroundPreview: null,
+  dragPreview: null,
   uiDensity: "standard",
   uiFontScale: UI_FONT_SCALE_DEFAULT,
   uiFontSource: null,
+  chatFontSize: null,
+
+  setChatFontSize: (size) => {
+    set({ chatFontSize: normalizeChatFontSize(size) });
+  },
 
   setUiDensity: (density) => {
     set({ uiDensity: normalizeUiDensity(density) });
@@ -391,19 +447,23 @@ export const useThemeStore = create<ThemeState>((set) => ({
   },
 
   applyQuickSize: (size) => {
-    const next =
-      size === "small"
-        ? { fontSize: 12, uiFontScale: 0.95, uiDensity: "compact" as const }
-        : size === "large"
-          ? { fontSize: 16, uiFontScale: 1.15, uiDensity: "relaxed" as const }
-          : { fontSize: 14, uiFontScale: 1, uiDensity: "standard" as const };
+    const next = QUICK_SIZES[size];
     set((state) => (
       state.fontSize === next.fontSize
+      && state.chatFontSize === next.chatFontSize
       && state.uiFontScale === next.uiFontScale
       && state.uiDensity === next.uiDensity
         ? state
         : next
     ));
+  },
+
+  previewDrag: (values) => {
+    set((state) => {
+      if (!values) return state.dragPreview ? { dragPreview: null } : state;
+      const { background, ...sizes } = values;
+      return { dragPreview: background ? { ...sizes, background: patchedBackground(state, background).background } : sizes };
+    });
   },
 
   setTheme: (id) => {
@@ -435,7 +495,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
         themeId: nextThemeId,
         theme: resolveTheme(nextThemeId, themeTweaks),
         themeTweaks,
-        backgroundPreview: null,
+        ...replaceBackgroundPreview(state, null),
         previousThemeSnapshot: {
           themeId: state.themeId,
           themeTweaks: state.themeTweaks,
@@ -455,7 +515,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
         themeId: snapshot.themeId,
         theme: resolveTheme(snapshot.themeId, themeTweaks),
         themeTweaks,
-        backgroundPreview: null,
+        ...replaceBackgroundPreview(state, null),
         previousThemeSnapshot: null,
       };
     });
@@ -543,25 +603,12 @@ export const useThemeStore = create<ThemeState>((set) => ({
   },
 
   setThemeBackground: (patch) => {
-    set((state) => {
-      const selection = state.backgroundPreview ?? state.themeTweaks;
-      const edited = Object.keys(patch).some(key => key !== "completionFireworks" && key !== "showOnDashboard" && key !== "backgroundCustomized");
-      return updateBackground(state, {
-        background: normalizeThemeBackground({
-          ...selection.background,
-          ...(patch.panelOpacity !== undefined || patch.terminalOpacity !== undefined
-            ? { ...migrateSurfaceOpacity(state.theme, selection.background), surfacePolicy: "direct-v2" } : {}),
-          ...patch,
-          ...(edited ? { backgroundCustomized: true } : {}),
-        }),
-        hanabiBackgroundRestore: edited ? undefined : selection.hanabiBackgroundRestore,
-      });
-    });
+    set((state) => updateBackground(state, patchedBackground(state, patch)));
   },
 
   restoreBackground: (selection) => set(state => ({
     themeTweaks: commitBackground(state.themeTweaks, selection),
-    backgroundPreview: null,
+    ...replaceBackgroundPreview(state, null),
   })),
   resetThemeBackground: () => {
     set((state) => updateBackground(state, { background: initialBackground(displayedBackground(state), state.theme) }));
@@ -571,26 +618,25 @@ export const useThemeStore = create<ThemeState>((set) => ({
     set((state) => {
       const { background, hanabiBackgroundRestore } = state.themeTweaks;
       if (state.backgroundPreview || background.surfacePolicy) return state;
-      return {
-        backgroundPreview: {
-          background: migrateSurfaceOpacity(state.theme, { ...background, surfacePolicy: "readable-v1" }),
-          hanabiBackgroundRestore: hanabiBackgroundRestore
-            ? migrateSurfaceOpacity(state.theme, { ...hanabiBackgroundRestore, surfacePolicy: "readable-v1" })
-            : undefined,
-        },
-      };
+      return replaceBackgroundPreview(state, {
+        background: migrateSurfaceOpacity(state.theme, { ...background, surfacePolicy: "readable-v1" }),
+        hanabiBackgroundRestore: hanabiBackgroundRestore
+          ? migrateSurfaceOpacity(state.theme, { ...hanabiBackgroundRestore, surfacePolicy: "readable-v1" })
+          : undefined,
+      });
     });
   },
 
   adoptBackgroundPreview: () => {
     set((state) => state.backgroundPreview ? {
       themeTweaks: commitBackground(state.themeTweaks, state.backgroundPreview),
-      backgroundPreview: null,
+      ...replaceBackgroundPreview(state, null),
     } : state);
   },
 
   cancelBackgroundPreview: () => {
-    set((state) => state.backgroundPreview ? { backgroundPreview: null } : state);
+    set((state) => state.backgroundPreview || state.dragPreview?.background
+      ? replaceBackgroundPreview(state, null) : state);
   },
 
   clearThemeTweakColor: (key) => {
@@ -612,7 +658,7 @@ export const useThemeStore = create<ThemeState>((set) => ({
     set((state) => ({
       themeTweaks: { ...DEFAULT_THEME_TWEAKS, background: initialBackground(state.themeTweaks.background, getTheme(state.themeId)) },
       theme: resolveTheme(state.themeId, DEFAULT_THEME_TWEAKS),
-      backgroundPreview: null,
+      ...replaceBackgroundPreview(state, null),
     }));
   },
 
@@ -659,9 +705,11 @@ export const useThemeStore = create<ThemeState>((set) => ({
       themeTweaks,
       previousThemeSnapshot: null,
       backgroundPreview: null,
+      dragPreview: null,
       uiDensity: normalizeUiDensity(settings.uiDensity),
       uiFontScale: normalizeUiFontScale(settings.uiFontScale),
       uiFontSource: typeof settings.uiFontSource === "string" ? settings.uiFontSource : null,
+      chatFontSize: normalizeChatFontSize(settings.chatFontSize),
       fontFamilyRepairedFrom: nextFontFamily === savedFontFamily ? null : savedFontFamily,
     });
   },

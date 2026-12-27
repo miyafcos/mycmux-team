@@ -8,7 +8,7 @@ function isXtermTarget(target: EventTarget | null): boolean {
 }
 
 export function handleDetachedDashboardKey(event: KeyboardEvent, target?: DashboardTarget, reopen?: () => void): void {
-  if (event.isComposing || event.repeat
+  if (document.getElementById("closed-tabs-panel") || event.isComposing || event.repeat
     || (isEditableTarget(event.target) && !isXtermTarget(event.target))) return;
   const action = useKeybindingStore.getState().getActionsForEvent(event)[0];
   if (action === "pane.reopen" && reopen) {

@@ -43,6 +43,8 @@ fn load_persistent_data_for<T: storage::PersistentDataTarget + ?Sized>(
             }
         }
         sanitize_agent_sessions(data);
+        // A reload while saving fails must not bring back the old values.
+        crate::ai::shared_settings::apply(&mut data.settings);
     }
     crate::perf_timeline::mark("store.load.sanitized", None);
     Ok(envelope)
@@ -71,7 +73,8 @@ pub async fn save_persistent_data(
     window: tauri::Window,
     mut data: PersistentData,
     selection_changed: Option<bool>,
-) -> Result<(), storage::PersistentStorageError> {
+    final_save: Option<bool>,
+) -> Result<storage::LayoutSave, storage::PersistentStorageError> {
     let writer = window.label().to_owned();
     crate::util::task::run_blocking_result("save_persistent_data", move || {
         crate::perf_timeline::mark("store.save.enter", None);
@@ -83,12 +86,36 @@ pub async fn save_persistent_data(
             });
         }
         let result = save_persistent_data_for(
-            &app_handle, data, state.as_ref().map(|state| &state.window_registry), Some(&writer),
-            selection_changed.unwrap_or(false),
+            &app_handle, data, state.as_ref().map(|state| &state.window_registry),
+            Some((&writer, final_save.unwrap_or(false))), selection_changed.unwrap_or(false),
         );
         crate::perf_timeline::mark("store.save.done", None);
         result
     }).await
+}
+
+// GetWindowRect can return the parked icon, while WINDOWPLACEMENT keeps
+// the normal bounds. Only native tear-outs persist the maximized flag.
+#[cfg(any(target_os = "windows", test))]
+fn window_frames_for_save(
+    live: Option<(storage::WindowFrameConfig, storage::WindowFrameConfig)>,
+    native: bool,
+    minimized: bool,
+    placement: impl FnOnce() -> Option<(storage::WindowFrameConfig, storage::WindowFrameConfig, bool)>,
+) -> Option<(storage::WindowFrameConfig, storage::WindowFrameConfig, bool)> {
+    let parked = live.as_ref().is_none_or(|(frame, _)| {
+        super::window::minimized_origin(frame.x, frame.y)
+            || (minimized && (frame.width < 240.0 || frame.height < 160.0))
+    });
+    if native || parked {
+        if let Some((inner, outer, maximized)) = placement() {
+            if parked || maximized {
+                return Some((inner, outer, native && maximized));
+            }
+        }
+    }
+    if parked { return None; }
+    live.map(|(inner, outer)| (inner, outer, false))
 }
 
 /// The registry is the authority for ownership, including normal child
@@ -120,26 +147,28 @@ fn attach_detached_window_frames(app_handle: &AppHandle, data: &mut PersistentDa
         };
         if let Some(window) = app_handle.get_window(&label) {
             group.decorated = window.is_decorated().ok();
-            if let (Ok(scale), Ok(position), Ok(inner), Ok(outer)) = (
-                window.scale_factor(), window.outer_position(), window.inner_size(), window.outer_size(),
-            ) {
-                let position = position.to_logical::<f64>(scale);
-                let inner = inner.to_logical::<f64>(scale);
-                let outer = outer.to_logical::<f64>(scale);
-                group.frame = Some(storage::WindowFrameConfig {
-                    x: position.x, y: position.y, width: inner.width, height: inner.height,
-                });
-                outer_frames.insert(label.clone(), storage::WindowFrameConfig {
-                    x: position.x, y: position.y, width: outer.width, height: outer.height,
-                });
-            }
-            #[cfg(target_os = "windows")]
-            if group.native_tearout == Some(true) {
-                if let Ok((inner, outer, true)) = crate::tearout::saved_native_frame(&window) {
-                    group.maximized = Some(true);
-                    group.frame = Some(inner);
-                    outer_frames.insert(label.clone(), outer);
+            let live = match (window.scale_factor(), window.outer_position(), window.inner_size(), window.outer_size()) {
+                (Ok(scale), Ok(position), Ok(inner), Ok(outer)) => {
+                    let position = position.to_logical::<f64>(scale);
+                    let inner = inner.to_logical::<f64>(scale);
+                    let outer = outer.to_logical::<f64>(scale);
+                    Some((storage::WindowFrameConfig {
+                        x: position.x, y: position.y, width: inner.width, height: inner.height,
+                    }, storage::WindowFrameConfig {
+                        x: position.x, y: position.y, width: outer.width, height: outer.height,
+                    }))
                 }
+                _ => None,
+            };
+            #[cfg(target_os = "windows")]
+            let frames = window_frames_for_save(live, group.native_tearout == Some(true),
+                window.is_minimized().unwrap_or(false), || crate::tearout::saved_native_frame(&window).ok());
+            #[cfg(not(target_os = "windows"))]
+            let frames = live.map(|(inner, outer)| (inner, outer, false));
+            if let Some((inner, outer, maximized)) = frames {
+                group.maximized = maximized.then_some(true);
+                group.frame = Some(inner);
+                outer_frames.insert(label.clone(), outer);
             }
         }
         groups.insert(label, group);
@@ -170,19 +199,25 @@ fn save_persistent_data_for<T: storage::PersistentDataTarget + ?Sized>(
     target: &T,
     mut data: PersistentData,
     registry: Option<&WindowRegistry>,
-    writer: Option<&str>,
+    writer: Option<(&str, bool)>,
     selection_changed: bool,
-) -> Result<(), storage::PersistentStorageError> {
+) -> Result<storage::LayoutSave, storage::PersistentStorageError> {
     data.schema_version = storage::CURRENT_SCHEMA_VERSION;
+    let listed = match data.settings.ai_model_family {
+        Some(_) => crate::commands::codex_models::listed_ids(),
+        None => Vec::new(),
+    };
     storage::update_reporting_layout(
-        target,
+        target, writer.is_some_and(|(_, final_save)| final_save),
         move |disk| {
             let live = registry.map(WindowRegistry::workspace_ids_for_save).unwrap_or_default();
+            crate::ai::shared_settings::apply_tables_for_save(&mut data.settings);
+            crate::ai::write_compat_values(&mut data.settings, &listed);
             merge_persistent_data(disk, data, &live, selection_changed);
         },
         |counts| {
             static FIRST_LAYOUT_SAVE: std::sync::Once = std::sync::Once::new();
-            if let Some(writer) = writer {
+            if let Some((writer, _)) = writer {
                 FIRST_LAYOUT_SAVE.call_once(|| crate::diag::log(&format!(
                     "[persist] first save window={writer} workspaces={} tabs={} pid={}",
                     counts.workspaces, counts.tabs, std::process::id()
@@ -225,6 +260,17 @@ fn merge_persistent_data(
 ) {
     disk.schema_version = data.schema_version;
     let mut workspaces = data.workspaces;
+    // An unsuccessful native geometry read must not erase the last good frame.
+    for row in &mut workspaces {
+        let Some(group) = row.window_group.as_mut().filter(|g| g.frame.is_none()) else { continue; };
+        if let Some(prior) = disk.workspaces.iter().find(|old| old.id == row.id) {
+            if let Some(saved) = prior.window_group.as_ref().filter(|g| g.label == group.label && g.frame.is_some()) {
+                group.frame = saved.frame.clone();
+                group.maximized = saved.maximized;
+                row.window_frame = prior.window_frame.clone();
+            }
+        }
+    }
     let carried = carry_over_live_workspaces(&disk.workspaces, &workspaces, live);
     let keep_selection = !selection_changed && disk.active_workspace_id.as_ref().is_some_and(|id| {
         carried.iter().any(|row| &row.id == id && has_restorable_panes(row))
@@ -321,6 +367,11 @@ fn sanitize_tab_agent_session(
             })
         {
             tab.claude_session_id = Some(session_id.clone());
+            if let Some(check) = &mut tab.pending_layout_check {
+                if check.kind == kind && check.conversation_id == session_id {
+                    check.kind = "claude".into();
+                }
+            }
             "claude".to_string()
         } else {
             kind
@@ -385,9 +436,8 @@ fn sanitize_pane_agent_sessions(pane: &mut PaneConfig, projects: Option<&ClaudeR
     }
 }
 
-/// The launch request stands in until its agent has been seen, with no time
-/// limit: a CLI that is slow or fails to start must not cost the conversation.
-/// Once seen, a pane whose agent is gone must not get it back from a save.
+/// A slow launch must not cost the conversation. A savepoint fork needs its
+/// copy until the first new identity, even if the CLI is already visible.
 fn saved_pane_identity(manager: &crate::pty::manager::SessionManager, session: &str) -> Option<(String, String)> {
     manager.trusted_agent_identity(session)
         .map(|identity| (identity.kind, identity.session_id))
@@ -422,11 +472,195 @@ fn sanitize_agent_sessions(data: &mut PersistentData) {
     }
 }
 
+fn grok_layout_unsent(
+    sent: &crate::human_sent::HumanSent, created_at: Option<u64>, has_turns: bool,
+    ids: &[Option<&str>],
+) -> bool {
+    !has_turns && sent.sent_to_any(ids, created_at) == Some(false)
+}
+
+fn layout_conversation_status(
+    kind: &str,
+    record: Result<Option<std::path::PathBuf>, crate::livebrief::record_lookup::RecordMiss>,
+    before_launch: Option<bool>,
+    running: impl FnOnce() -> bool,
+    unsent: impl FnOnce() -> bool,
+) -> &'static str {
+    use crate::livebrief::record_lookup::RecordMiss;
+
+    let found = match record {
+        Err(RecordMiss::AccountMissing) => return "account_missing",
+        Err(RecordMiss::Ambiguous) => return "ambiguous",
+        _ if before_launch != Some(false) && running() => return "running",
+        Err(RecordMiss::NotFound) => return "not_found",
+        Ok(None) => false,
+        Ok(Some(session)) if kind == "grok" => {
+            // Grok resumes from history, even if the updates stream was lost.
+            let history = session.join("chat_history.jsonl");
+            if !crate::agent_home_roots::record_path_allowed(&history) { return "not_found"; }
+            let recorded = match history.symlink_metadata() {
+                Ok(meta) if meta.is_file() => meta.len() > 0,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => return "not_found",
+            };
+            // Without the update stream even a zero-count summary may be incomplete.
+            if !recorded {
+                let summary = session.join("summary.json");
+                let updates = session.join("updates.jsonl");
+                if !crate::agent_home_roots::record_path_allowed(&summary) { return "not_found"; }
+                match summary.symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(meta) if meta.is_file() && crate::agent_home_roots::record_path_allowed(&updates)
+                        && updates.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                        && std::fs::read(&summary).ok()
+                            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                            .is_some_and(|value| value["num_chat_messages"].as_u64() == Some(0)) => {}
+                    _ => return "not_found",
+                }
+            }
+            recorded
+        }
+        Ok(_) => true,
+    };
+    if found { return "ok"; }
+    if kind == "grok" && unsent() { return "new_grok"; }
+    "not_found"
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn check_layout_conversation(
+    _trusted: crate::ipc_caller::TrustedAppCaller,
+    state: tauri::State<'_, crate::AppState>,
+    kind: String,
+    account_id: Option<String>,
+    conversation_id: String,
+    session_id: Option<String>,
+    tab_id: Option<String>,
+    created_at: Option<u64>,
+    has_turns: Option<bool>,
+    before_launch: Option<bool>,
+) -> Result<&'static str, String> {
+    let unsent_grok = kind == "grok" && crate::util::ids::is_uuid_like(&conversation_id)
+        && grok_layout_unsent(
+            &crate::human_sent::human_sent_snapshot().await, created_at, has_turns.unwrap_or(false),
+            &[Some(conversation_id.as_str()), session_id.as_deref(), tab_id.as_deref()],
+        );
+    let manager = state.session_manager.clone();
+    crate::util::task::run_blocking("check_layout_conversation", move || {
+        let record = crate::livebrief::record_lookup::find_layout_record(
+            crate::agent_home_roots::base(), &kind, account_id.as_deref(), &conversation_id,
+        );
+        Ok(layout_conversation_status(&kind, record, before_launch,
+            || super::pane_leftovers::leftover_uses_conversation(
+                &manager, &kind, &conversation_id, session_id.as_deref(),
+            ),
+            || unsent_grok,
+        ))
+    }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::collections::HashSet;
+
+    #[test]
+    fn layout_requires_one_record_in_the_saved_account_and_blocks_only_its_running_agent() {
+        use crate::livebrief::record_lookup::RecordMiss;
+
+        for kind in ["claude", "claude-codex", "codex", "grok"] {
+            for (reason, status) in [
+                (RecordMiss::AccountMissing, "account_missing"),
+                (RecordMiss::Ambiguous, "ambiguous"),
+                (RecordMiss::NotFound, "not_found"),
+            ] {
+                assert_eq!(layout_conversation_status(kind, Err(reason), None, || false, || false), status);
+            }
+            for reason in [RecordMiss::AccountMissing, RecordMiss::Ambiguous] {
+                assert_ne!(layout_conversation_status(kind, Err(reason), None, || false, || true), "new_grok");
+            }
+        }
+        for kind in ["claude", "claude-codex", "codex"] {
+            let record = Ok(Some(std::path::PathBuf::from("saved.jsonl")));
+            assert_eq!(layout_conversation_status(kind, record.clone(), Some(false), || unreachable!(), || false), "ok");
+            assert_eq!(layout_conversation_status(kind, record.clone(), Some(true), || true, || false), "running");
+            assert_eq!(layout_conversation_status(kind, record.clone(), None, || true, || false), "running");
+            assert_eq!(layout_conversation_status(kind, record, None, || false, || false), "ok");
+            assert_eq!(layout_conversation_status(kind, Err(RecordMiss::NotFound), None, || false, || true), "not_found");
+        }
+    }
+
+    #[test]
+    fn layout_only_starts_another_grok_conversation_when_there_was_nothing_to_resume() {
+        use crate::livebrief::record_lookup::RecordMiss;
+
+        let ids = [Some("conversation"), Some("pty"), Some("tab")];
+        let mut sent = crate::human_sent::HumanSent::default();
+        sent.since = 100;
+        assert!(!grok_layout_unsent(&sent, None, false, &ids));
+        assert!(!grok_layout_unsent(&sent, Some(99), false, &ids));
+        assert!(!grok_layout_unsent(&sent, Some(100), true, &ids));
+        for id in ids.iter().flatten() {
+            sent.sent.insert(id.to_string(), 101);
+            assert!(!grok_layout_unsent(&sent, Some(100), false, &ids));
+            sent.sent.clear();
+        }
+        let unsent = || grok_layout_unsent(&sent, Some(100), false, &ids);
+        assert_eq!(layout_conversation_status("grok", Err(RecordMiss::NotFound), None, || false, unsent), "not_found");
+        assert_eq!(layout_conversation_status("grok", Ok(None), None, || false, unsent), "new_grok");
+        assert_eq!(layout_conversation_status("grok", Ok(None), None, || true, unsent), "running");
+        let temp = tempfile::tempdir().unwrap();
+        let updates = temp.path().join("updates.jsonl");
+        let status = |running| layout_conversation_status("grok", Ok(Some(temp.path().to_owned())), None, || running, unsent);
+        std::fs::write(&updates, b"{}").unwrap();
+        assert_eq!(status(false), "new_grok");
+        let summary = temp.path().join("summary.json");
+        std::fs::write(&summary, br#"{"num_chat_messages":0}"#).unwrap();
+        assert_eq!(status(false), "new_grok");
+        std::fs::write(&summary, br#"{"num_chat_messages":2}"#).unwrap();
+        assert_eq!(status(false), "not_found");
+        std::fs::write(temp.path().join("chat_history.jsonl"), b"{}").unwrap();
+        assert_eq!(status(false), "ok");
+        assert_eq!(status(true), "running");
+    }
+
+    #[test]
+    fn grok_layout_checks_the_saved_account_even_without_updates() {
+        use crate::livebrief::record_lookup::find_layout_record;
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let id = "0f0e0d0c-1111-2222-3333-444455556666";
+        let homes = base.join("cli_account_homes/grok");
+        let session = homes.join("grok-A/sessions/project").join(id);
+        let other = homes.join("grok-B/sessions/project").join(id);
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("chat_history.jsonl"), b"{}").unwrap();
+        let profiles = ["grok-A", "grok-B", "grok-C"].map(|account| serde_json::json!({
+            "id": account, "provider": "grok", "label": account, "identity_key": account, "captured_at": "x"
+        }));
+        fs::write(base.join("cli_accounts.json"), serde_json::json!({"profiles": profiles}).to_string()).unwrap();
+        let status = |running| {
+            let record = find_layout_record(Some(base), "grok", Some("grok-A"), id);
+            layout_conversation_status("grok", record, None, || running, || true)
+        };
+
+        assert!(find_layout_record(Some(base), "grok", Some("grok-C"), id).is_err());
+        assert_eq!(status(false), "new_grok");
+        fs::write(session.join("summary.json"), br#"{"num_chat_messages":0}"#).unwrap();
+        assert_eq!(status(false), "not_found");
+        fs::write(session.join("summary.json"), br#"{"num_chat_messages":2}"#).unwrap();
+        assert_eq!(status(false), "not_found");
+        assert_eq!(status(true), "running");
+        fs::write(session.join("chat_history.jsonl"), b"{}").unwrap();
+        assert_eq!(status(false), "ok");
+        fs::create_dir_all(homes.join("grok-A/sessions/another").join(id)).unwrap();
+        assert_eq!(status(false), "ambiguous");
+    }
 
     struct SchemaLatchReset;
 
@@ -715,6 +949,8 @@ mod tests {
                   "agent_session_id": other },
                 { "agent_id": "shell-starter", "tab_id": original, "session_id": "pty-original",
                   "type": "terminal", "agent_kind": "claude-codex", "agent_session_id": original,
+                  "pending_layout_check": { "sessionId": "pty-before-recovery", "tabId": original,
+                    "kind": "claude-codex", "conversationId": original, "createdAt": 1, "hasTurns": true },
                   "label": "existing", "launch_env": { "KEEP": "value" } }
             ]
         })).unwrap();
@@ -727,6 +963,9 @@ mod tests {
         assert_eq!(tab.agent_session_id.as_deref(), Some(original));
         assert_eq!(tab.claude_session_id.as_deref(), Some(original));
         assert_eq!(tab.session_id.as_deref(), Some("pty-original"));
+        let check = tab.pending_layout_check.as_ref().unwrap();
+        assert_eq!(check.kind, "claude");
+        assert_eq!(check.session_id.as_deref(), Some("pty-before-recovery"));
         assert_eq!(tab.label.as_deref(), Some("existing"));
         assert_eq!(tab.launch_env.as_ref().unwrap()["KEEP"], "value");
         assert_eq!(pane.agent_id, tab.agent_id);
@@ -789,6 +1028,49 @@ mod tests {
     }
 
     #[test]
+    fn a_savepoint_fork_saves_the_copy_only_until_the_new_conversation_is_known() {
+        let manager = crate::pty::manager::SessionManager::new();
+        let copy = "24680000-0000-4000-8000-000000000001";
+        let new = "24680000-0000-4000-8000-000000000002";
+        let args = ["-c", "check_for_update_on_startup=false", "fork", "--no-alt-screen", copy].map(str::to_owned);
+        manager.install_fixture_owner("pty", 42, std::time::Duration::ZERO, Default::default());
+        manager.remember_codex_fork("pty", "zsh", &[]);
+        assert_eq!(crate::commands::terminal::codex_fork_copy("zsh", &args), None);
+        let plain = ["fork", copy].map(str::to_owned);
+        assert_eq!(crate::commands::terminal::codex_fork_copy("codex.cmd", &plain), Some(copy));
+        let manual = ["codex", "fork", copy].map(str::to_owned);
+        assert_eq!(crate::pty::monitor::session_id_from_args(&manual, true), None);
+        assert_eq!(saved_pane_identity(&manager, "pty"), None);
+        manager.remember_codex_fork("pty", "codex", &args);
+        let save = |expected: &str| {
+            let mut data = PersistentData::default();
+            data.workspaces.push(l3_workspace("workspace", "main", serde_json::json!([{
+                "agent_id":"codex", "tab_id":"tab", "session_id":"pty", "agent_kind":"codex"
+            }])));
+            data.workspaces[0].panes[0].active_tab_id = Some("tab".into());
+            canonicalize_live_agent_sessions(&mut data, |pty| saved_pane_identity(&manager, pty));
+            let saved: PersistentData = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+            let pane = &saved.workspaces[0].panes[0];
+            assert_eq!(pane.agent_session_id.as_deref(), Some(expected));
+            assert_eq!(pane.tabs.as_ref().unwrap()[0].agent_session_id.as_deref(), Some(expected));
+        };
+        save(copy);
+        assert_eq!(manager.pending_requested_conversation("pty"), None);
+        assert_eq!(manager.current_requested_conversation("pty"), None);
+        assert_eq!(manager.requested_conversation("pty"), None);
+        assert_eq!(manager.requested_conversation_for_process("pty", (42, 1)), None);
+        manager.note_agent_seen("pty");
+        save(copy);
+        let epoch = manager.session_observation("pty").unwrap().0;
+        manager.remember_agent_identity("pty", crate::pty::manager::TrustedAgentIdentity {
+            session_epoch: epoch, kind: "codex".into(), session_id: new.into(),
+            agent_pid: 42, agent_started_at: 1, from_hook: true,
+        });
+        save(new);
+        assert_eq!(manager.unseen_requested_conversation("pty"), None);
+    }
+
+    #[test]
     fn a_save_takes_the_launch_request_only_until_its_agent_has_been_seen() {
         let manager = crate::pty::manager::SessionManager::new();
         manager.install_fixture_owner("pty-a", 1, std::time::Duration::ZERO, Default::default());
@@ -813,6 +1095,8 @@ mod tests {
             agent_id: "codex".to_string(),
             label: Some("Codex".to_string()),
             label_source: None,
+            launch_label: None,
+            pending_layout_check: None,
             display_name: None,
             display_name_source: None,
             r#type: None,
@@ -863,6 +1147,82 @@ mod tests {
             "created_at": 0,
         }))
         .expect("workspace config fixture")
+    }
+
+    #[test]
+    fn minimized_windows_keep_their_previous_inner_and_legacy_outer_sizes() {
+        let inner = storage::WindowFrameConfig { x: -1020.0, y: 125.5, width: 860.5, height: 620.0 };
+        let outer = storage::WindowFrameConfig { width: 876.5, height: 652.0, ..inner.clone() };
+        let parked = storage::WindowFrameConfig { x: -32000.0, y: -32000.0, width: 160.0, height: 28.0 };
+        let mut data = PersistentData::default();
+        for (id, label, native) in [("a", "mycmux-w1", false), ("b", "mycmux-w2", true)] {
+            let (normal, legacy, maximized) = window_frames_for_save(
+                Some((parked.clone(), parked.clone())), native, true,
+                || Some((inner.clone(), outer.clone(), false)),
+            ).unwrap();
+            assert!(!maximized);
+            let mut row = workspace_config(id);
+            row.window_group = Some(serde_json::from_value(serde_json::json!({
+                "label": label, "native_tearout": native, "frame": normal,
+            })).unwrap());
+            row.window_frame = Some(legacy);
+            data.workspaces.push(row);
+        }
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let saved: PersistentData = serde_json::from_slice(&bytes).unwrap();
+        for row in saved.workspaces {
+            let group = row.window_group.unwrap();
+            assert_eq!(group.frame.as_ref(), Some(&inner));
+            assert_eq!(row.window_frame.as_ref(), Some(&outer));
+            assert!(group.maximized.is_none());
+        }
+    }
+
+    #[test]
+    fn a_valid_minimized_frame_is_not_replaced_and_only_native_maximization_is_marked() {
+        let good = storage::WindowFrameConfig { x: 140.0, y: 80.0, width: 840.0, height: 600.0 };
+        let live = Some((good.clone(), good.clone()));
+        let alternative = storage::WindowFrameConfig { x: 12.0, ..good.clone() };
+        let saved = window_frames_for_save(live.clone(), false, true, || panic!("normal frame already present"));
+        assert_eq!(saved, Some((good.clone(), good.clone(), false)));
+        let saved = window_frames_for_save(live.clone(), true, true,
+            || Some((alternative.clone(), alternative.clone(), false)));
+        assert_eq!(saved, Some((good.clone(), good.clone(), false)));
+        let saved = window_frames_for_save(live, true, false,
+            || Some((alternative.clone(), alternative.clone(), true)));
+        assert_eq!(saved, Some((alternative.clone(), alternative.clone(), true)));
+        let tiny = storage::WindowFrameConfig { width: 0.0, height: 0.0, ..good };
+        let saved = window_frames_for_save(Some((tiny.clone(), tiny)), false, true,
+            || Some((alternative.clone(), alternative.clone(), true)));
+        assert_eq!(saved, Some((alternative.clone(), alternative, false)));
+    }
+
+    #[test]
+    fn failed_placement_read_preserves_geometry_only_for_the_same_saved_window() {
+        let good = storage::WindowFrameConfig { x: 40.0, y: 80.0, width: 800.0, height: 600.0 };
+        let parked = storage::WindowFrameConfig { x: -32000.0, y: -32000.0, ..good.clone() };
+        assert!(window_frames_for_save(Some((parked.clone(), parked)), false, true, || None).is_none());
+        for label in ["mycmux-w1", "mycmux-w2"] {
+            let mut disk = PersistentData::default();
+            let mut old = workspace_config("a");
+            old.window_group = Some(serde_json::from_value(serde_json::json!({
+                "label":"mycmux-w1", "frame": good, "active_tab_id": "old",
+            })).unwrap());
+            old.window_frame = Some(good.clone());
+            disk.workspaces.push(old);
+            let mut fresh = PersistentData::default();
+            let mut row = workspace_config("a");
+            row.window_group = Some(serde_json::from_value(serde_json::json!({
+                "label":label, "active_tab_id":"new",
+            })).unwrap());
+            fresh.workspaces.push(row);
+            merge_persistent_data(&mut disk, fresh, &HashSet::new(), false);
+            let group = disk.workspaces[0].window_group.as_ref().unwrap();
+            assert_eq!(group.active_tab_id.as_deref(), Some("new"));
+            let expected = (label == "mycmux-w1").then_some(&good);
+            assert_eq!(group.frame.as_ref(), expected);
+            assert_eq!(disk.workspaces[0].window_frame.as_ref(), expected);
+        }
     }
 
     #[test]
@@ -929,6 +1289,103 @@ mod tests {
             save_persistent_data_for(path.as_path(), data, None, None, false).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), first);
         }
+    }
+
+    #[test]
+    fn a_change_made_in_this_run_is_what_every_reader_of_data_json_sees() {
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let _reset = SchemaLatchReset;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("data.json");
+        save_persistent_data_for(path.as_path(), PersistentData::default(), None, None, false).unwrap();
+        let _changed = crate::ai::shared_settings::ChangeForTest::new(serde_json::json!({
+            "ai_link_enabled": true, "ai_provider": "claude-code", "ai_model": "opus",
+            "ai_model_family": null, "theme_id": "chikurin",
+        }));
+        // A reload of the main window, a child window's start and an AI call.
+        let main = load_persistent_data_for(path.as_path(), None).unwrap().data.unwrap().settings;
+        assert_eq!(main.theme_id, "chikurin");
+        let child = crate::commands::window_registry::window_settings_for(path.as_path()).unwrap();
+        assert_eq!(child.settings.theme_id, "chikurin");
+        let feature = crate::ai::AiFeature::ReplyDraft;
+        let call = crate::ai::resolve_loaded(storage::load(path.as_path()), feature).unwrap();
+        assert_eq!(call.model, "opus");
+        // Unreadable settings send nothing.
+        let unreadable = Err::<PersistentData, String>("unreadable".into());
+        assert!(crate::ai::resolve_loaded(unreadable, feature).is_none());
+    }
+
+    #[test]
+    fn a_queued_save_keeps_the_merged_keybindings() {
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let _reset = SchemaLatchReset;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("data.json");
+        let mut stale = PersistentData::default();
+        stale.settings.keybindings.insert("sidebar.toggle".into(), "ctrl+j".into());
+        crate::ai::shared_settings::apply(&mut stale.settings);
+        let _changed = crate::ai::shared_settings::ChangeForTest::new(serde_json::json!({
+            "keybindings": { "pane.close": "" }
+        }));
+        save_persistent_data_for(path.as_path(), stale, None, None, false).unwrap();
+        let saved = storage::load(path.as_path()).unwrap();
+        assert_eq!(saved.settings.keybindings["sidebar.toggle"], "ctrl+j");
+        assert_eq!(saved.settings.keybindings["pane.close"], "");
+    }
+
+    #[test]
+    fn a_queued_save_persists_both_windows_feature_edits_after_restart() {
+        use crate::ai::shared_settings::{self, ChangeForTest};
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let _reset = SchemaLatchReset;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("data.json");
+        let mut stale = PersistentData::default();
+        stale.settings.ai_link_enabled = Some(true);
+        stale.settings.ai_provider = "codex".into();
+        shared_settings::apply(&mut stale.settings);
+        {
+            let _first = ChangeForTest::new(serde_json::json!({ "ai_feature_sets": {
+                "presend": { "provider": "codex", "model": "fixture", "effort": "medium" }
+            }}));
+            let _second = ChangeForTest::new(serde_json::json!({ "ai_feature_sets": {
+                "tab_naming": { "provider": "claude-code", "model": "haiku", "effort": "low" }
+            }}));
+            save_persistent_data_for(path.as_path(), stale, None, None, false).unwrap();
+        }
+        let saved = load_persistent_data_for(path.as_path(), None).unwrap().data.unwrap().settings;
+        assert_eq!(saved.ai_feature_sets["presend"].effort, "medium");
+        assert_eq!(saved.ai_feature_sets["tab_naming"].provider, "claude-code");
+        assert_eq!(saved.ai_link_enabled, Some(true));
+        assert!(!saved.ai_enabled);
+    }
+
+    #[test]
+    fn saving_writes_what_an_older_build_reads() {
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let _reset = SchemaLatchReset;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("data.json");
+        let mut data = PersistentData::default();
+        data.settings.ai_provider = "codex".into();
+        data.settings.ai_link_enabled = Some(true);
+        data.settings.ai_feature_sets.insert(
+            "session_summary".into(),
+            storage::AiFeatureSet {
+                provider: "claude-code".into(),
+                model: "haiku".into(),
+                family: Some("haiku".into()),
+                effort: "low".into(),
+            },
+        );
+        save_persistent_data_for(path.as_path(), data, None, None, false).unwrap();
+        let saved = load_persistent_data_for(path.as_path(), None).unwrap().data.unwrap().settings;
+        assert_eq!(saved.ai_link_enabled, Some(true));
+        assert!(!saved.ai_enabled);
     }
 
     #[test]

@@ -40,18 +40,19 @@ export function PaneTabRenameEditor({ label, value, anchor, editorRef, workspace
         display: "block", height: "auto", minHeight: 0, margin: 0, flex: "initial", overflow: "visible",
         boxSizing: "border-box", padding: 10, borderRadius: 6, background: "var(--cmux-popover)",
         color: "var(--cmux-text)", border: "1px solid var(--cmux-border)", boxShadow: "0 4px 16px #0004" }}>
-      <label style={{ display: "block", fontSize: 12, marginBottom: 6 }}>
+      <label style={{ display: "block", fontSize: "var(--cmux-text-12)", marginBottom: 6 }}>
         {label}
         <input ref={input} data-pane-tab-rename-input aria-label={"\u30bf\u30d6\u540d"} value={value}
           onChange={event => onChange(event.target.value)}
           onKeyDown={event => {
             event.stopPropagation();
-            if (event.nativeEvent.isComposing) return;
+            // On a Mac the Enter that accepts a conversion comes after its end, marked only by the key code.
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "Enter") { event.preventDefault(); onSave(); }
             if (event.key === "Escape") { event.preventDefault(); onCancel(); }
           }}
           style={{ display: "block", width: "100%", boxSizing: "border-box", padding: "4px 6px", marginTop: 4,
-            fontSize: 13, color: "var(--cmux-text)", background: "var(--cmux-selected)",
+            fontSize: "var(--cmux-text-13)", color: "var(--cmux-text)", background: "var(--cmux-selected)",
             border: "1px solid var(--cmux-accent)", borderRadius: 4, userSelect: "text" }} />
       </label>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>

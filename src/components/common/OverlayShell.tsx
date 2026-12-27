@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { captureOverlayFocus, confirmationCovers, isolateOverlayBackground, overlayPortalTarget } from "../../lib/overlayIsolation";
+import { captureOverlayFocus, confirmationCovers, frontDialog, isolateOverlayBackground, overlayPortalTarget } from "../../lib/overlayIsolation";
+import { holdDockedScreen, type DockLayout } from "../../lib/settingsDock";
 
 type OverlaySize = "full" | "wide" | "dialog";
 type OverlayLayer = "base" | "top";
@@ -16,12 +17,10 @@ interface OverlayShellProps {
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
   /**
-   * Let the page behind show through, for a tab whose settings change it —
-   * terminal font size, theme colors. The scrim and blur come off and the panel
-   * fades out until it is hovered or focused, so a change lands on the real
-   * terminal instead of a mock-up that can drift from it.
+   * Stand beside the app instead of over it, for a screen whose settings change
+   * how the app looks: the app moves aside at its own size and stays visible.
    */
-  seeThrough?: boolean;
+  dock?: DockLayout;
   onEscape?: () => boolean;
   children: ReactNode;
 }
@@ -96,7 +95,7 @@ export function OverlayShell({
   closeOnBackdrop = true,
   closeOnEscape = true,
   onEscape,
-  seeThrough = false,
+  dock,
   children,
 }: OverlayShellProps) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -113,7 +112,8 @@ export function OverlayShell({
     panel?.focus();
   }, [open, portalTarget]);
 
-  const backgroundIsolationActive = open || closing;
+  // A docked panel leaves the app usable for switching and scrolling, so nothing is made inert.
+  const backgroundIsolationActive = (open || closing) && !dock;
   useLayoutEffect(() => {
     if (!backgroundIsolationActive || (closing && !isolationWasOpenedRef.current)) return;
     isolationWasOpenedRef.current = true;
@@ -123,14 +123,33 @@ export function OverlayShell({
 
   useEffect(() => () => focusRef.current?.restore(), []);
 
+  // The fading backdrop no longer takes clicks, but the screen must still refuse them.
+  const holdScreen = (open || closing) && dock !== undefined;
+  useLayoutEffect(() => {
+    if (holdScreen && panelRef.current && portalTarget) return holdDockedScreen(panelRef.current);
+  }, [holdScreen, portalTarget]);
+
+  const docked = open && !closing && dock !== undefined;
+  const shift = dock?.side ? dock.shift : null;
+  const panelWidth = dock?.side ? dock.panelWidth : null;
+  useLayoutEffect(() => {
+    if (!docked || !portalTarget) return;
+    portalTarget.setAttribute("data-settings-dock", shift === null ? "below" : "side");
+    if (shift !== null) portalTarget.style.setProperty("--cmux-dock-shift", `${shift}px`);
+    if (panelWidth !== null) portalTarget.style.setProperty("--cmux-dock-panel-width", `${panelWidth}px`);
+    return () => {
+      portalTarget.style.removeProperty("--cmux-dock-panel-width");
+      portalTarget.removeAttribute("data-settings-dock");
+      portalTarget.style.removeProperty("--cmux-dock-shift");
+    };
+  }, [docked, shift, panelWidth, portalTarget]);
+
   useEffect(() => {
     if (!open || closing) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" && event.key !== "Escape") return;
       const panel = panelRef.current;
-      if (!panel) return;
-      const dialogs = [...document.querySelectorAll<HTMLElement>(".cmux-overlay-panel[role='dialog']")]
-        .filter((dialog) => !dialog.closest("[inert]"));
-      if (dialogs[dialogs.length - 1] !== panel) return;
+      if (!panel || frontDialog() !== panel) return;
       if (event.key === "Tab") {
         const focusable = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)]
           .filter((element) => (
@@ -178,7 +197,7 @@ export function OverlayShell({
     <div
       data-cmux-overlay-root="true"
       className={`cmux-overlay-backdrop${closing ? " is-closing" : ""}`}
-      data-see-through={seeThrough ? "true" : undefined}
+      data-dock={dock ? (dock.side ? "side" : "below") : undefined}
       inert={closing ? true : undefined}
       aria-hidden={closing ? true : undefined}
       style={backdropStyle(layer)}
@@ -190,12 +209,13 @@ export function OverlayShell({
         id={id}
         ref={panelRef}
         className={`cmux-overlay-panel${closing ? " is-closing" : ""}`}
-        data-see-through={seeThrough ? "true" : undefined}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
         tabIndex={-1}
-        style={panelStyle(size)}
+        style={dock
+          ? { ...panelStyle(size), width: dock.side ? dock.panelWidth : "100%", height: dock.side ? "100%" : "57%" }
+          : panelStyle(size)}
         onMouseDown={(event) => event.stopPropagation()}
       >
         {children}

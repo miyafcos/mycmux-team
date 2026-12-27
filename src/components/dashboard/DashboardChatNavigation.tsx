@@ -1,7 +1,8 @@
-import { createContext, useContext, useLayoutEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ArrowDownToLine, Ellipsis } from "lucide-react";
+import { ArrowDownToLine, ChevronDown, ChevronUp, Ellipsis } from "lucide-react";
 import { useComposerStore } from "../../stores/composerStore";
+import { atTranscriptBottom } from "./useTranscriptScrollIntent";
 
 // Watch the receipt transition, not the draft or the time of a send attempt.
 // An echo can remove the in-flight receipt before the PTY acknowledgment arrives.
@@ -22,7 +23,8 @@ export function useDashboardSend(sessionId: string | null | undefined, onSent: (
   }, [sessionId, onSent]);
 }
 
-export const ColumnNavigation = createContext<{ header: HTMLElement | null; footer: HTMLElement | null } | null>(null);
+/** Where a column keeps the buttons that move through its conversation. A tab has none: they are in its menu. */
+export const ColumnNavigation = createContext<{ header: HTMLElement | null } | null>(null);
 
 // Transcript buttons use a portal, so both React handlers navigate the same DOM group.
 function moveActionFocus(event: KeyboardEvent<HTMLDivElement>) {
@@ -88,15 +90,31 @@ export function ConversationActions({ children }: { children: ReactNode }) {
   return targets ? targets.header && createPortal(steps, targets.header) : steps;
 }
 
-export function LatestRow({ away, unread, disabled, onLatest }: {
+const keepFocus = (event: MouseEvent) => event.preventDefault();
+
+// A search can pause following without moving the last line off screen.
+export function useConversationBottom() {
+  const [atBottom, setAtBottom] = useState(false);
+  const measureBottom = useCallback((node: HTMLElement) => {
+    setAtBottom(node.clientHeight > 0 && atTranscriptBottom(node));
+  }, []);
+  return { atBottom, measureBottom };
+}
+
+/** Floats over a conversation while it is scrolled away from its end. */
+export function ConversationJumps({ away, unread, disabled, onLatest, onPrevious, onNext }: {
   away: boolean; unread: boolean; disabled?: boolean; onLatest: () => void;
+  /** Left out while there is nowhere to go. */
+  onPrevious?: () => void; onNext?: () => void;
 }) {
-  const targets = useContext(ColumnNavigation);
-  const row = <div className="cmux-dashboard-chat-latest" data-following={!away} aria-live="polite">
-    {away && <button type="button" aria-label="最新へ" title="最新へ" disabled={disabled}
-      onMouseDown={event => event.preventDefault()} onClick={onLatest}>
-      {unread && <strong>新しい返答</strong>}<ArrowDownToLine aria-hidden="true" />最新へ
-    </button>}
+  return <div className="cmux-dashboard-chat-latest" data-following={!away}>
+    <span className="cmux-dashboard-sr-only" role="status">{away && unread ? "新しい返答" : ""}</span>
+    {away && <>
+      <button type="button" aria-label="前の指示へ" title="前の指示へ" disabled={!onPrevious} onMouseDown={keepFocus} onClick={onPrevious}><ChevronUp aria-hidden="true" /></button>
+      <button type="button" aria-label="次の指示へ" title="次の指示へ" disabled={!onNext} onMouseDown={keepFocus} onClick={onNext}><ChevronDown aria-hidden="true" /></button>
+      <button type="button" aria-label="最新へ" title="最新へ" disabled={disabled} onMouseDown={keepFocus} onClick={onLatest}>
+        {unread && <strong>新しい返答</strong>}<ArrowDownToLine aria-hidden="true" />最新へ
+      </button>
+    </>}
   </div>;
-  return targets ? targets.footer && createPortal(row, targets.footer) : row;
 }

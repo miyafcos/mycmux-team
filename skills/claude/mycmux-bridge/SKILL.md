@@ -25,6 +25,7 @@ python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" list
 python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" read --session <PTY-sessionId> --lines 400
 python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" status --session <PTY-sessionId>
 python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" send --session <PTY-sessionId> --text "<message>"
+python "$HOME/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" send --session <PTY-sessionId> --text-file "追加の指示.txt"
 python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" answer-ask --session <PTY-sessionId> --answers-json '{"<question>": 2}'
 ```
 
@@ -39,19 +40,27 @@ python "~/.claude/skills/mycmux-bridge/scripts/mycmux_bridge.py" answer-ask --se
 
 ## 送信契約
 
-一般メッセージは `send` だけを使う。wrapper は次の順で処理する。
+`send --session <PTY-sessionId> --expect-conversation <会話の番号> --text "<message>"` で、確認済みの `agent_session_id` を本文と Enter の両方に指定できる。省略時は番号を補わない。照合はアプリ 0.91.5 以降で使う。番号が違う場合や照合できない場合は、その入力を止めて `write_reason: "target_changed"` を返す。agy は「この AI では会話を確かめられません」と表示する。`/clear` 直後は前の番号が残る間、誤送信を防げない。新しい番号を確認してから送る。4 つの版を付けたキーは照合と書き込みの間に会話が替わると防げない。
 
-1. `lifecycle == alive`、`health == fresh`、期待 attention を確認する。
+一般メッセージは `send` だけを使う。`--text` と `--text-file` はどちらか一方を指定する。`--text-file` では UTF-8 のファイルを 100,000 字まで読み、先頭の BOM と末尾の改行を除き、改行を LF にそろえる。ファイルを読めない場合や、本文が空か読み取り上限を超えた場合は何も送らない。`--text` でも `--text-file` でも、送れる本文は 20,000 字まで。上限を超えると本文も Enter も送らず、`text_too_long` と上限の `maxChars` を返す。文を短くするか、相手が開けるファイルの場所を伝える。
+
+送信は次の順で行う。
+
+1. `lifecycle == alive`、`health == fresh` を確認する。通常は `attention` が `none` のときと、返答終了後 (`done`) に送れる。`--expect-attention done` を付けると返答終了後だけに、`--expect-attention none` を付けると `none` のときだけに送る。質問・許可待ち、エラー、利用上限のときは送らない。
 2. 送信直前に canonical state と screen fingerprint を再確認し、epoch・attention id (無しも JSON null)・session revision・input revision の4点を揃える。
-3. text-only 送信後、input revision が自分の入力分だけ1進んだことと draft の安定を確認し、semantic key `enter` を1回送る。外部入力による revision 変化があれば Enter 前に拒否する。
-4. Enter 後は最後の入力行 (Codex `›` / Claude Code `>`・`❯` / シェルのプロンプト) に始まる本文だけを残留とみなす。履歴の本文は数えない。入力欄から本文が消え、画面か state が変われば `observed_delivered`。入力行を特定できなければ、Enter 直前からの fingerprint 変化で判定する (変化あり = `observed_delivered`、なし = `residue_remains`)。入力行の種類・行番号か、fallback の根拠を `detail` に返す。
+3. 本文を書いた後、入力の番号が自分の分だけ 1 つ進み、入力欄に本文が安定して見えたら Enter を 1 回送る。待つのは 10 秒と「8 秒 ＋ 1 字あたり 3 ミリ秒」の長いほうで、最長 60 秒。読み取りが失敗したら期限内で読み直す。期限が来たとき、人が入力したとき、質問や端末が変わったときは Enter を送らない。監視からの送信は Enter 後の確認も含めて 10 秒以内。
+4. Enter 後は最後の入力欄だけを見て、履歴の本文は数えない。Claude Code の `↑ N more` で先頭が隠れた文や、複数の貼り付けの印も照合する。入力欄から本文が消え、画面か state が変われば `observed_delivered`。入力行を特定できなければ、Enter 直前からの fingerprint 変化で判定する (変化あり = `observed_delivered`、なし = `residue_remains`)。入力行の種類・行番号か、fallback の根拠を `detail` に返す。
+
+一般メッセージの結果の `text_written` は、本文を書いたら `true`、書く前に止まったら `false`、書き込みの返事が不確かなときは `"unknown"`。本文を書いた後で Enter の返事がなくても `true` のまま。本文を書いた可能性があれば、送り直す前に入力欄と会話を確かめる。
 
 一般メッセージの結果 JSON は `enter_sent` を常に持つ。Enter 要求を送ったら true (応答消失を含む)、要求前の拒否・明示的な `sent: false` 応答なら false。配送の確度とは別の値なので、true の結果から本文・Enter を自動再送しない。bridge CLI は従来どおり `observed_delivered` 以外で非 0 を返す。`dispatch_send.py` は再送防止のため `enter_sent: true` なら exit 0 とし、配送未確認時は stdout JSON に `warning` を付ける。自動経路で生の `mycmux_agent_cli.py send --enter` を使わない。`SendMessage` と PTY text send は相互互換ではない。
 
 ## 到達の判定と再送禁止
 
+- `write_reason: "send_in_progress"` のときは、先の送信が終わるまで待つ。`write_reason: "still_pasting"` のときは本文の控えが残り、Enter を送る期限が切れている。`mycmux-bridge` 単独では再送しない。`dispatch_send.py` が `guard_pending: true` を返したときは監視に任せ、手動で Enter を押さない。単独で使ったときは相手と本文を確かめ、下記の 4 点を付けて Enter だけを送る。`--expect-conversation` を指定した場合は同じ番号も付ける。
+
 - `input_revision` が 1 進んだことを到達と読まない。`pane.send_text` は composer (入力欄) に本文を出さずに revision だけ進めることがある。到達の根拠は、入力欄に本文が安定して見えたこと (draft) と、Enter 後に入力欄から本文が消えて画面か state が変わったこと (`observed_delivered`) の 2 つだけ。
-- `draft_not_observed` と `screen_changed_ambiguously` はどちらも Enter を送っていない (`enter_sent: false`)。本文を再送しない (入力欄に同じ本文が重なって届く)。`read` で入力行を見直し、本文が入力行に残っていれば Enter だけを 1 回送る (`mycmux_agent_cli.py send --key enter` に `status` の view から取った `--expect-epoch` `--expect-attention-id` `--expect-revision` `--expect-input-revision` の 4 点を付ける)。入力行が読めない席 (描画待ち・作業中のアニメーション) は待って `read` し直す。
+- `draft_not_observed` と `screen_changed_ambiguously` はどちらも Enter を送っていない (`enter_sent: false`)。本文を再送しない (入力欄に同じ本文が重なって届く)。`read` で入力行を見直し、本文が入力行に残っていれば Enter だけを 1 回送る (`mycmux_agent_cli.py send --key enter` に `status` の view から取った `--expect-epoch` `--expect-attention-id` `--expect-revision` `--expect-input-revision` の 4 点を付ける。`--expect-conversation` を指定した場合は同じ番号も付ける)。入力行が読めない席 (描画待ち・作業中のアニメーション) は待って `read` し直す。
 
 ## Enter が通らないときの手順 (v0.90.7 と旧版)
 

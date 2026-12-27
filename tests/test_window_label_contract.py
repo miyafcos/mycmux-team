@@ -40,10 +40,16 @@ def test_all_four_window_decisions_share_the_os_window_label_list() -> None:
     window = read_repo_text(WINDOW_SOURCES[0])
     registry_commands = read_repo_text(WINDOW_SOURCES[1])
     helper = window.split("fn all_window_labels(", 1)[1].split("\n}", 1)[0]
-    assert "app.windows().keys().cloned().collect()" in helper
-    resolver = window.split("pub fn resolve_child_window_label(", 1)[1].split("\n}", 1)[0]
+    assert "without_unbuilt(app.windows().into_keys(), &unbuilt_windows())" in helper
+    # Tauri refuses a label it still lists, so a new label avoids the windows that failed too.
+    resolver = window.split("fn resolve_window_label(", 1)[1].split("\n}", 1)[0]
+    assert "app.windows().into_keys().collect()" in resolver
+    for name in ("pub fn resolve_child_window_label(", "pub(crate) fn reserve_child_window_label("):
+        assert "resolve_window_label(app, label)" in window.split(name, 1)[1].split("\n}", 1)[0]
+    # The last exit check asks every window itself: a label without one must not keep the process.
     lifecycle = window.split("pub fn handle_app_run_event(", 1)[1].split("\n}", 1)[0]
+    assert "app.windows().values().filter(|window| has_native_window(window))" in lifecycle
     quit_app = window.split("pub fn quit_app(", 1)[1].split("\n}", 1)[0]
     rescue = registry_commands.split("pub fn reclaim_destroyed_window(", 1)[1]
-    for body in (resolver, lifecycle, quit_app, rescue):
+    for body in (quit_app, rescue):
         assert "all_window_labels(" in body

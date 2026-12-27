@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LAUNCHABLE_AGENTS } from "../../src/lib/agentCatalog";
 const mocks = vi.hoisted(() => ({ main: true, invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -200,5 +201,78 @@ describe("login PATH readiness and startup retry (K2)", () => {
     subscribed(remove);
     await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce(), { timeout: 5000 });
     expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("service detection requested from a settings view", () => {
+  beforeEach(() => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("queues one Mac PATH check behind startup without inheriting its defaults write", async () => {
+    const { useSettingsStore } = await import("../../src/stores/settingsStore");
+    const { detectAgentServicesOnStartup, useAgentServiceDetectionStore: store } = await import("../../src/stores/agentServiceDetectionStore");
+    let finish!: (value: unknown) => void;
+    mocks.invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(true).mockResolvedValueOnce({ status: "success", installed });
+    const startup = detectAgentServicesOnStartup();
+    const view = store.getState().refresh({ path: "check" });
+    const reopened = store.getState().refresh({ path: "check" });
+    await nextTurn();
+    expect(mocks.invoke.mock.calls).toEqual([["detect_agent_services"]]);
+    finish({ status: "waiting-for-path" });
+    await Promise.all([startup, view, reopened]);
+    expect(mocks.invoke.mock.calls).toEqual([
+      ["detect_agent_services"], ["ensure_agent_service_path", { retry: false }], ["detect_agent_services"],
+    ]);
+    expect(store.getState().detection).toEqual({ status: "success", installed });
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({});
+    expect(localStorage.getItem("mycmux-settings")).toBeNull();
+    await detectAgentServicesOnStartup();
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({});
+  });
+
+  it("allows only a pane readiness signal to save defaults after a Mac view gets there first", async () => {
+    const { useSettingsStore } = await import("../../src/stores/settingsStore");
+    const { startAgentServiceDetectionOnStartup, useAgentServiceDetectionStore: store } = await import("../../src/stores/agentServiceDetectionStore");
+    mocks.invoke.mockResolvedValueOnce(true).mockResolvedValue({ status: "success", installed });
+    await store.getState().refresh({ path: "check" });
+    const stop = startAgentServiceDetectionOnStartup();
+    await nextTurn();
+    expect(localStorage.getItem("mycmux-settings")).toBeNull();
+    mocks.listen.mock.calls[0][1]({ payload: null });
+    await nextTurn();
+    expect(useSettingsStore.getState().agentServiceVisibility).toEqual({ ...installed, claude: true, codex: true });
+    stop();
+  });
+
+  it("accepts a slow manual retry and ignores an older reply delivered out of order", async () => {
+    const { useAgentServiceDetectionStore: store } = await import("../../src/stores/agentServiceDetectionStore");
+    vi.useFakeTimers();
+    let finish!: (ready: boolean) => void;
+    mocks.invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(true).mockResolvedValueOnce({ status: "success", installed });
+    const first = store.getState().refresh({ path: "check" });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(store.getState().pathSearch).toBe("slow");
+    await Promise.all(Array.from({ length: 3 }, () => store.getState().refresh({ path: "retry" })));
+    finish(false);
+    await first;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(mocks.invoke.mock.calls).toEqual([
+      ["ensure_agent_service_path", { retry: false }], ["ensure_agent_service_path", { retry: true }], ["detect_agent_services"],
+    ]);
+    expect(store.getState().pathSearch).toBe("idle");
+    expect(store.getState().detection).toEqual({ status: "success", installed });
+  });
+
+  it.each(["Win32", "Linux x86_64"])("only runs file probes on %s, including manual retries", async platform => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const { useAgentServiceDetectionStore: store } = await import("../../src/stores/agentServiceDetectionStore");
+    mocks.invoke.mockResolvedValue({ status: "success", installed });
+    await store.getState().refresh({ path: "check" });
+    await store.getState().refresh({ path: "retry" });
+    expect(mocks.invoke.mock.calls).toEqual([["detect_agent_services"], ["detect_agent_services"]]);
   });
 });

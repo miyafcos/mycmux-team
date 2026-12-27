@@ -15,6 +15,34 @@ describe("visible terminal stream recovery", () => {
     expect(channel.inspect(true, now)).toBe("channel-stall");
     expect(pump.inspect(true, now)).toBe("write-stall");
   });
+  it("distinguishes a single unparsed receipt from a silent PTY with unread history", () => {
+    let now = 0;
+    const writing = new TerminalStreamHealth(() => now);
+    const unread = new TerminalStreamHealth(() => now);
+    writing.inspect(true, null);
+    unread.inspect(true, null);
+    now++;
+    writing.received();
+    now += TERMINAL_STREAM_STALE_MS;
+    expect(writing.inspect(true, 1)).toBe("write-stall");
+    expect(unread.inspect(true, undefined, true)).toBeNull();
+    expect(unread.inspect(true, null, true)).toBe("channel-stall");
+  });
+  it("accepts a ring parse without a live receipt but rejects old channel and read positions", () => {
+    const health = new TerminalStreamHealth();
+    const read = { revision: 1, available: true };
+    health.observeParse(read, undefined, 4);
+    expect(health.parsedEnd(read)).toBe(4);
+    health.observeReceipt(read, 1, 8);
+    health.observeParse(read, 1, 8);
+    expect(health.parsedEnd(read)).toBe(8);
+    health.observeReceipt(read, 2, 12);
+    expect(health.observeParse(read, 1, 12)).toBe(false);
+    expect(health.parsedEnd(read)).toBeUndefined();
+    expect(health.parsedEnd({ ...read })).toBeUndefined();
+    health.observeParse(read, 2, 12);
+    expect(health.parsedEnd(read)).toBe(12);
+  });
   it("does not reconnect an idle, hidden, or recently returned pane", () => {
     let now = 0; const health = new TerminalStreamHealth(() => now);
     health.inspect(true, null); now = 50_000;
@@ -32,6 +60,43 @@ describe("visible terminal stream recovery", () => {
     }
     expect(health.inspect(true, now)).toBeNull(); now += TERMINAL_RECOVERY_WINDOW_MS;
     expect(health.inspect(true, now)).not.toBeNull();
+  });
+  it("keeps the cooldown and five-attempt window when a terminal leaves the retained views", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const monitor = new TerminalHealthMonitor(async () => ({ one: Date.now(), peer: Date.now() }));
+    const recover = vi.fn(async () => {});
+    const mount = () => monitor.watch({ sessionId: "one", visible: () => true,
+      health: new TerminalStreamHealth(), recover });
+    let stop = mount();
+    try {
+      await monitor.poll();
+      await vi.advanceTimersByTimeAsync(TERMINAL_STREAM_STALE_MS);
+      const firstAttempt = Date.now();
+      expect(recover).toHaveBeenCalledOnce();
+      stop();
+      stop = mount();
+      await monitor.poll();
+      await vi.advanceTimersByTimeAsync(TERMINAL_STREAM_STALE_MS);
+      expect(recover).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(4 * TERMINAL_RECOVERY_COOLDOWN_MS - TERMINAL_STREAM_STALE_MS);
+      expect(recover).toHaveBeenCalledTimes(5);
+      stop();
+      stop = mount();
+      const peer = vi.fn(async () => {});
+      const stopPeer = monitor.watch({ sessionId: "peer", visible: () => true,
+        health: new TerminalStreamHealth(), recover: peer });
+      try {
+        await monitor.poll();
+        await vi.advanceTimersByTimeAsync(TERMINAL_RECOVERY_COOLDOWN_MS);
+        expect(peer).toHaveBeenCalledOnce();
+        expect(recover).toHaveBeenCalledTimes(5);
+      } finally { stopPeer(); }
+      await vi.advanceTimersByTimeAsync(firstAttempt + TERMINAL_RECOVERY_WINDOW_MS - Date.now() - 1);
+      expect(recover).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(recover).toHaveBeenCalledTimes(6);
+    } finally { stop(); }
   });
   it("shares one snapshot, sends no hidden-pane probes, and serializes reconnects", async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
@@ -82,6 +147,110 @@ describe("visible terminal stream recovery", () => {
       stops.forEach(stop => stop());
     }
   });
+  it("resumes only the still stalled PTY on the first poll after the layout refusal", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const monitor = new TerminalHealthMonitor(async () => ({ one: 1, two: 1 }));
+    const one = new TerminalStreamHealth();
+    const two = new TerminalStreamHealth();
+    const attempts: string[] = [];
+    const reply = (layout: boolean) => {
+      if (!layout) monitor.reloadHeld?.("5", "42");
+    };
+    const stopOne = monitor.watch({ sessionId: "one", visible: () => true, health: one,
+      recover: async () => { attempts.push("one"); one.applied(); } });
+    const stopTwo = monitor.watch({ sessionId: "two", visible: () => true, health: two,
+      recover: async () => {
+        attempts.push("two");
+        if (attempts.length === 2) {
+          setTimeout(() => reply(false), 1000);
+          throw "terminal_reconnect_suppressed:60000:reload:5:42";
+        }
+        two.applied();
+      } });
+    try {
+      await monitor.poll();
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(attempts).toEqual(["one", "two"]);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(attempts).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attempts).toEqual(["one", "two", "two"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(attempts).toHaveLength(3);
+    } finally { stopOne(); stopTwo(); }
+  });
+
+  it("matches the document and request, leaving a newer wait and the long pause intact", async () => {
+    vi.useFakeTimers();
+    const monitor = new TerminalHealthMonitor();
+    const other = new TerminalHealthMonitor();
+    monitor.deferReconnects(60_000, { documentId: "5", requestId: "42" });
+    other.reloadHeld("5", "42");
+    monitor.reloadHeld("4", "42");
+    monitor.reloadHeld("5", "41");
+    expect(monitor.suppressedMs).toBe(60_000);
+    monitor.deferReconnects(60_000, { documentId: "5", requestId: "43" });
+    monitor.reloadHeld("5", "42");
+    expect(monitor.suppressedMs).toBe(60_000);
+    monitor.deferReconnects(600_000);
+    monitor.reloadHeld("5", "43");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(monitor.suppressedMs).toBe(540_000);
+    await vi.advanceTimersByTimeAsync(540_000);
+    expect(monitor.suppressedMs).toBe(0);
+    monitor.reloadHeld("6", "44");
+    monitor.deferReconnects(60_000, { documentId: "6", requestId: "44" });
+    expect(monitor.suppressedMs).toBe(0);
+  });
+
+  it("rechecks visibility and progress before spending a deferred attempt", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const health = new TerminalStreamHealth();
+    const monitor = new TerminalHealthMonitor(async () => ({ one: 1 }));
+    let visible = true;
+    const recover = vi.fn(async () => { throw "terminal_reconnect_suppressed:60000:reload:1:2"; });
+    const stop = monitor.watch({ sessionId: "one", health, visible: () => visible, recover });
+    try {
+      await monitor.poll();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(monitor.suppressedMs).toBe(60_000);
+      visible = false;
+      monitor.reloadHeld("1", "2");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(recover).toHaveBeenCalledOnce();
+      visible = true;
+      health.applied();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(recover).toHaveBeenCalledOnce();
+    } finally { stop(); }
+  });
+
+  it("charges five real attempts even after a refusal and keeps polling another pane", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const monitor = new TerminalHealthMonitor(async () => ({ one: 1, two: 1 }));
+    const first = vi.fn(async () => { throw Error("unavailable"); })
+      .mockRejectedValueOnce("terminal_reconnect_suppressed:60000:reload:1:2");
+    const peer = new TerminalStreamHealth();
+    const second = vi.fn(async () => peer.applied());
+    const stopOne = monitor.watch({ sessionId: "one", visible: () => true, health: new TerminalStreamHealth(),
+      resync: () => "missed", recover: first });
+    const stopTwo = monitor.watch({ sessionId: "two", visible: () => true, health: peer, recover: second });
+    try {
+      await monitor.poll();
+      await vi.advanceTimersByTimeAsync(10_000);
+      monitor.reloadHeld("1", "2");
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(first).toHaveBeenCalledTimes(2);
+      expect(second).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(6 * TERMINAL_RECOVERY_COOLDOWN_MS);
+      expect(first).toHaveBeenCalledTimes(6);
+      expect(second).toHaveBeenCalledOnce();
+    } finally { stopOne(); stopTwo(); }
+  });
+
   it("releases the polling slot after an unanswered snapshot", async () => {
     vi.useFakeTimers(); const snapshot = vi.fn<() => Promise<Record<string, number>>>()
       .mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue({});

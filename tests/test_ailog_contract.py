@@ -44,6 +44,7 @@ EXPECTED_COMMANDS = {
     "ailog_index_start",
     "ailog_index_cancel",
     "ailog_index_status",
+    "ailog_reprice_now",
     "ailog_summarize_start",
     "ailog_summarize_cancel",
     "ailog_summarize_status",

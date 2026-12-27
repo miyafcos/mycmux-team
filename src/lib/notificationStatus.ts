@@ -1,9 +1,7 @@
-import type { PaneMetadata, PaneVolatileMetadata } from "../stores/paneMetadataStore";
 import type { DispatchEntry } from "./ipc";
+import { isSeatRunning, type Seat } from "./seat";
 
 export type EffectiveStatus = "waiting" | "working" | "idle";
-
-const BACKEND_OUTPUT_ACTIVE_WINDOW_MS = 15_000;
 
 const SHELL_LEAVES: ReadonlySet<string> = new Set([
   "bash",
@@ -23,24 +21,11 @@ export function isShellProcess(processName?: string): boolean | undefined {
   return SHELL_LEAVES.has(leaf);
 }
 
-export function deriveEffectiveStatus(meta?: PaneMetadata): EffectiveStatus {
-  if (meta?.agentStatus === "waiting") return "waiting";
-  if (meta?.processIsShell === false) return "working";
-  return "idle";
-}
-
-export function deriveDisplayStatus(meta?: PaneMetadata, volatile?: PaneVolatileMetadata): EffectiveStatus {
-  if (meta?.agentStatus === "waiting") return "waiting";
-  // The metadata fallback keeps pure callers and persisted historical test
-  // fixtures compatible while live renderers read the separate volatile slice.
-  const display = volatile ?? meta;
-  const backendOutputRecent = display?.backendLastOutputAt !== undefined
-    && Date.now() - display.backendLastOutputAt <= BACKEND_OUTPUT_ACTIVE_WINDOW_MS;
-  if (meta?.processIsShell === false
-    && (display?.outputActive || display?.workingPatternVisible || backendOutputRecent)) {
-    return "working";
-  }
-  return "idle";
+/** The dot beside a tab: what the backend's seat says, in the dot's three colours. */
+export function deriveDisplayStatus(seat: Seat | null | undefined): EffectiveStatus {
+  if (!seat || seat.dormant || seat.done_marked) return "idle";
+  if (seat.kind === "needs_answer" || (seat.kind === "unknown" && seat.needs_you)) return "waiting";
+  return isSeatRunning(seat) ? "working" : "idle";
 }
 
 const dispatchStateLabels: Record<DispatchEntry["liveState"], string> = {

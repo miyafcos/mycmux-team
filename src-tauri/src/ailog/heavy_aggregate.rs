@@ -447,6 +447,7 @@ pub(crate) fn record_idle_source_mark(conn: &Connection) -> Result<(), String> {
 /// scan on the caller's thread. Tests exercise build_next explicitly.
 pub fn schedule(path: &Path) {
     if cfg!(test) { return; }
+    super::migrate::schedule_reprice(path);
     if !request_worker(&RUNNING) {
         // Use the waiter's mutex so a notification cannot fall between its
         // predicate check and the actual wait.

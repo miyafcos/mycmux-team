@@ -122,8 +122,24 @@ def test_relay_auto_close_obeys_run_ownership_and_the_final_check(tmp_path, monk
         assert final.dispatches[-1].status == "closed"
 
 
+@pytest.mark.parametrize("timeout", [10, 2.5])
+def test_live_bridge_reports_the_wake_timeout_even_with_an_older_cli(monkeypatch, timeout):
+    from types import SimpleNamespace
+
+    cli = SimpleNamespace(send_request=lambda command, payload: payload)
+    monkeypatch.setattr(relay_wake, "load_agent_cli", lambda: cli)
+    monkeypatch.setattr(relay_wake, "load_bridge", lambda: SimpleNamespace(Bridge=lambda transport: transport))
+    request = relay_wake.live_bridge(timeout=timeout)
+    args = {"sessionId": TAB, "text": box.WAKE_TEXT, "enter": True}
+    assert request("pane.send_text", args) == {**args, "replyTimeoutMs": int(timeout * 1000)}
+    assert cli.TIMEOUT_SECONDS == timeout and "replyTimeoutMs" not in args
+    assert request("pane.read", {"sessionId": TAB}) == {"sessionId": TAB}
+
+
 def test_an_unconfirmed_wake_needs_one_receipt_from_the_right_conversation(tmp_path):
     assert relay_wake.read_reply({"enterWritten": True, "confirmed": False})[0] == "unconfirmed"
+    assert relay_wake.read_reply({"enterWritten": True, "confirmed": False, "queued": True}) == (
+        "unconfirmed", "順番待ちに入りました。今の返事が終わると送られます。")
     assert relay_wake.read_reply({"sent": False, "textWritten": True})[0] == "partial"
     path = tmp_path / "parent.jsonl"
     row = json.dumps({"type": "user", "timestamp": "2026-12-08T00:00:05+00:00",

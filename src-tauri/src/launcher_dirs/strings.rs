@@ -10,7 +10,7 @@ pub const DEFAULT_SECTIONS: [(&str, &str); 2] = [("dev", "開発"), ("anken", "�
 /// Comment lines at the top of the derived `launch-roots.txt`. Each line already
 /// starts with `# ` and ends with a newline.
 pub const ROOTS_TXT_HEADER: &str = "\
-# mycmux が launch-dirs.json から書き出したファイルです。編集は 設定 → ランチャー で行ってください (手編集は次の書き出しで上書きされます)。
+# mycmux が launch-dirs.json から書き出したファイルです。編集は 設定 → 起動メニューと再開 で行ってください (手編集は次の書き出しで上書きされます)。
 # 形式: 1行 = 表示名|フルパス。「案件: 」で始まる行が案件セクション。# short-root: の行は表示短縮の起点。
 ";
 

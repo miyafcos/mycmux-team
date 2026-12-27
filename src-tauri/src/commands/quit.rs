@@ -29,6 +29,7 @@ const PREPARE_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct QuitCoordinator {
+    browser_notice: AtomicBool,
     running: AtomicBool,
     attempt: Mutex<u32>,
     prepared: Mutex<HashMap<String, bool>>,
@@ -44,6 +45,12 @@ pub struct QuitCoordinator {
 impl QuitCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn browser_choice(&self, reply: tauri_plugin_dialog::MessageDialogResult) -> Option<bool> {
+        // A native close and a dialog reply may arrive together.
+        if !self.browser_notice.swap(false, Ordering::SeqCst) { return None; }
+        Some(matches!(reply, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == BROWSER_REOPEN))
     }
 
     fn start(&self) -> bool {
@@ -126,23 +133,28 @@ impl QuitCoordinator {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// The notice rides on the first question, so quitting is asked about once. `unstopped` is
-    /// set, to whether the drafts were saved, when Codex could not be stopped: that question is
-    /// always asked, so it also takes a notice that no earlier question has used.
+    /// The first question includes the notice. A trial can save its drafts but lose the layout.
+    /// Only a boot without the trial has no draft result. An unconfirmed stop has its own
+    /// question, which also reports the draft result.
     fn confirm_exit_once(
-        &self, participants: &HashSet<String>, trial: bool, ready: bool, saved: bool,
-        mut notice: Option<String>, unstopped: Option<bool>,
+        &self, participants: &HashSet<String>, trial_drafts: Option<bool>, ready: bool, saved: bool,
+        mut notice: Option<String>, failed_stop: bool,
         mut ask: impl FnMut(String, QuitAsk) -> bool,
     ) -> bool {
-        if !self.confirm_exit(participants, trial, ready, saved, |message| {
+        if trial_drafts == Some(false) && !failed_stop
+            && !ask(with_notice(notice.take(), TRIAL_UNSAVED), QuitAsk::Trial)
+        {
+            return false;
+        }
+        if !self.confirm_exit(participants, trial_drafts.is_some(), ready, saved, |message| {
             ask(with_notice(notice.take(), message), QuitAsk::Unsaved)
         }) {
             return false;
         }
-        match unstopped {
-            Some(drafts_saved) => ask(with_notice(notice, &codex_quit_message(drafts_saved)), QuitAsk::Codex),
-            None => notice.is_none_or(|notice| ask(with_notice(Some(notice), "終了しますか？"), QuitAsk::Running)),
+        if failed_stop {
+            return ask(with_notice(notice, &codex_quit_message(trial_drafts == Some(true))), QuitAsk::Codex);
         }
+        notice.is_none_or(|notice| ask(with_notice(Some(notice), "終了しますか？"), QuitAsk::Running))
     }
 
     fn reported_dirty(&self, participants: &HashSet<String>) -> bool {
@@ -297,10 +309,12 @@ fn allow_quit(
     trial: bool, prepared: bool, saved: bool,
     confirm_unsaved: impl FnOnce(&'static str) -> bool,
 ) -> bool {
-    if prepared && (trial || saved) {
+    if prepared && saved {
         return true;
     }
-    confirm_unsaved(if prepared {
+    confirm_unsaved(if prepared && trial {
+        "配置を保存できませんでした。保存せずに終了しますか？"
+    } else if prepared {
         "ワークスペースの保存を確認できませんでした。保存せずに終了しますか？"
     } else {
         "一部のウィンドウで、ワークスペースを保存できたか、資料に未保存の変更があるかを確認できませんでした。保存せずに終了しますか？"
@@ -319,18 +333,33 @@ fn quit_participants(
 }
 
 fn unsaved_quit_buttons() -> tauri_plugin_dialog::MessageDialogButtons {
-    tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("戻る".into(), "保存せずに終了".into())
+    tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("戻る".into(), "このまま終了".into())
 }
 
 fn unsaved_quit_confirmed(reply: Option<tauri_plugin_dialog::MessageDialogResult>) -> bool {
-    matches!(reply, Some(tauri_plugin_dialog::MessageDialogResult::Custom(label)) if label == "保存せずに終了")
+    matches!(reply, Some(tauri_plugin_dialog::MessageDialogResult::Custom(label)) if label == "このまま終了")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuitAsk {
     Unsaved,
+    Trial,
     Running,
     Codex,
+}
+
+const TRIAL_UNSAVED: &str = "会話の記録を保存できたか確認できませんでした。書きかけの文や最後の変更が失われることがあります。このまま終了しますか？";
+
+fn trial_quit_buttons() -> tauri_plugin_dialog::MessageDialogButtons {
+    unsaved_quit_buttons()
+}
+
+fn trial_quit_confirmed(reply: Option<tauri_plugin_dialog::MessageDialogResult>) -> bool {
+    unsaved_quit_confirmed(reply)
+}
+
+pub(crate) fn confirm_trial_loss(app: &AppHandle) -> bool {
+    confirm_unsaved_quit(app, TRIAL_UNSAVED.into(), QuitAsk::Trial)
 }
 
 fn running_quit_buttons() -> tauri_plugin_dialog::MessageDialogButtons {
@@ -383,6 +412,7 @@ fn confirm_unsaved_quit(app: &AppHandle, message: String, ask: QuitAsk) -> bool 
         .kind(MessageDialogKind::Warning)
         .buttons(match ask {
             QuitAsk::Unsaved => unsaved_quit_buttons(),
+            QuitAsk::Trial => trial_quit_buttons(),
             QuitAsk::Running => running_quit_buttons(),
             QuitAsk::Codex => codex_quit_buttons(main.is_some()),
         });
@@ -397,16 +427,22 @@ fn confirm_unsaved_quit(app: &AppHandle, message: String, ask: QuitAsk) -> bool 
             return false;
         }
         dialog.parent(&main)
-    } else if ask == QuitAsk::Codex {
-        // The last window may already be gone on an implicit exit.
-        dialog
+    } else if ask == QuitAsk::Unsaved {
+        // The original window may have closed before the remaining windows quit.
+        let Some(child) = app.windows().into_values().find(|window|
+            super::window::is_valid_child_window_label(window.label()) && window.is_visible().unwrap_or(false)
+        ) else { return false; };
+        let _ = child.unminimize();
+        dialog.parent(&child)
     } else {
-        return false;
+        // A detached window can be the last one left.
+        dialog
     };
     dialog.show_with_result(move |reply| { let _ = send.send(reply); });
     let answer = receive.recv().ok();
     match ask {
         QuitAsk::Unsaved => unsaved_quit_confirmed(answer),
+        QuitAsk::Trial => trial_quit_confirmed(answer),
         QuitAsk::Running => running_quit_confirmed(answer),
         QuitAsk::Codex => codex_quit_confirmed(answer),
     }
@@ -477,22 +513,131 @@ fn cancel_windows(app: &AppHandle, attempt: u32) {
     app.state::<QuitCoordinator>().cancel(&state.window_registry.child_window_labels);
 }
 
+#[cfg(any(windows, test))]
+fn finish_update_writes(
+    state: &QuitCoordinator, labels: &HashSet<String>,
+    save_layout: impl FnOnce() -> bool,
+    flush_scrollback: impl FnOnce() -> bool,
+    save_position: impl FnOnce() -> bool,
+    ask: impl FnOnce(String) -> bool,
+) -> Result<bool, String> {
+    if state.reported_dirty(labels) { return Err("update_drafts_changed".into()); }
+    // The draft check did not publish. Only seal replies attest to fresh fragments.
+    let published = !labels.is_empty() && state.all_sealed(labels)
+        && !state.preparation_timed_out.load(Ordering::SeqCst);
+    let mut missing = Vec::new();
+    if !save_layout() || !published { missing.push("配置"); }
+    if !flush_scrollback() { missing.push("端末の画面の記録"); }
+    if !save_position() { missing.push("ウィンドウの位置"); }
+    if missing.is_empty() { return Ok(true); }
+    let message = format!("{}の保存を確認できませんでした。保存せずに更新して終了しますか？", missing.join("・"));
+    if !ask(message) { return Err("update_save_cancelled".into()); }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn save_update_window_state(app: &AppHandle) -> bool {
+    use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+    // The plugin holds its cache lock while querying the window. Move events
+    // take the same lock, so run this on the window thread.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = handle.save_window_state(StateFlags::all() & !StateFlags::VISIBLE);
+        let _ = send.send(result.is_ok());
+    }).is_ok() && receive.recv_timeout(SAVE_TIMEOUT).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn stage_windows_update(
+    app: &AppHandle, state: &QuitCoordinator, labels: HashSet<String>,
+) -> Result<crate::db::storage::UpdateExit, String> {
+    use crate::db::storage::{PersistentDataTarget, UpdateExit};
+    let app_state = app.state::<crate::AppState>();
+    let (labels, _) = quit_participants((labels, false), crate::tearout::idle_spare_label(app));
+    let attempt = state.attempt();
+    let deadline = Instant::now() + SAVE_TIMEOUT;
+    seal_fragments(app, state, &labels, Instant::now() + PREPARE_TIMEOUT);
+    let saved = finish_update_writes(state, &labels, || {
+        let saved = save_published_fragments(state, deadline,
+            || app_state.window_registry.revision(),
+            || { let _ = app.emit(QUIT_SAVE_EVENT, attempt); },
+        );
+        fill_in_unsaved_workspaces(app, Instant::now() + crate::shutdown::SHUTDOWN_BUDGET);
+        saved
+    }, || app_state.scrollback_dir.get()
+        .is_some_and(|dir| app_state.session_manager.flush_all_scrollbacks(dir).is_ok()),
+        || save_update_window_state(app),
+        |message| confirm_unsaved_quit(app, message, QuitAsk::Unsaved),
+    )?;
+    let path = app.persistent_data_path()?;
+    UpdateExit::stage(&path, Instant::now(), saved)
+}
+
 /// Owns the short interval between verifying the drafts and handing control
 /// to the installer or process plugin. A failed check also releases the input.
 pub(crate) struct UpdatePreparation {
     app: AppHandle,
     pub(super) attempt: u32,
     pub(super) dirty: bool,
+    #[cfg(windows)]
+    exit: Option<crate::db::storage::UpdateExit>,
 }
 
 impl Drop for UpdatePreparation {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.exit.take());
         cancel_windows(&self.app, self.attempt);
     }
 }
 
+fn finish_restart(
+    state: &QuitCoordinator, labels: &HashSet<String>, answered: bool, update: bool,
+    save_layout: impl FnOnce() -> bool, ask: impl FnMut(&'static str) -> bool,
+) -> Result<(), String> {
+    if update && state.reported_dirty(labels) {
+        return Err("update_drafts_changed".into());
+    }
+    // The draft check holds input, but only the seal publishes the current layout.
+    let ready = answered && !state.preparation_timed_out.load(Ordering::SeqCst);
+    let saved = save_layout() && !labels.is_empty() && state.all_sealed(labels);
+    if !state.confirm_exit(labels, false, ready, saved, ask) {
+        return Err("update_save_cancelled".into());
+    }
+    Ok(())
+}
+
+fn save_restart_layout(
+    app: &AppHandle, state: &QuitCoordinator, labels: &HashSet<String>, ready: bool, update: bool,
+) -> Result<(), String> {
+    let app_state = app.state::<crate::AppState>();
+    let attempt = state.attempt();
+    let deadline = Instant::now() + SAVE_TIMEOUT;
+    let answered = ready && seal_fragments(app, state, labels, Instant::now() + PREPARE_TIMEOUT);
+    finish_restart(state, labels, answered, update,
+        || save_published_fragments(state, deadline,
+            || app_state.window_registry.revision(),
+            || { let _ = app.emit(QUIT_SAVE_EVENT, attempt); },
+        ),
+        |message| confirm_unsaved_quit(app, message.into(), QuitAsk::Unsaved),
+    )
+}
+
+pub(super) async fn prepare_restart(
+    app: &AppHandle, approved_attempt: Option<u32>,
+) -> Result<UpdatePreparation, String> {
+    prepare_update_inner(app, approved_attempt, true).await
+}
+
 pub(crate) async fn prepare_update(
     app: &AppHandle, approved_attempt: Option<u32>,
+) -> Result<UpdatePreparation, String> {
+    prepare_update_inner(app, approved_attempt, false).await
+}
+
+async fn prepare_update_inner(
+    app: &AppHandle, approved_attempt: Option<u32>, restart: bool,
 ) -> Result<UpdatePreparation, String> {
     let app = app.clone();
     crate::util::task::run_blocking("prepare update", move || {
@@ -502,41 +647,194 @@ pub(crate) async fn prepare_update(
             return Err("update_drafts_unconfirmed".into());
         }
         let attempt = state.attempt();
-        let mut guard = UpdatePreparation { app: app.clone(), attempt, dirty: false };
+        let mut guard = UpdatePreparation {
+            app: app.clone(), attempt, dirty: false,
+            #[cfg(windows)]
+            exit: None,
+        };
         let reservations = &app_state.window_registry.child_window_labels;
         reservations.stop_for_quit();
-        let phase = if approved_attempt.is_some() { "apply-update" } else { "check-update" };
+        let phase = if restart || approved_attempt.is_some() { "apply-update" } else { "check-update" };
         let event = serde_json::json!({ "attempt": attempt, "phase": phase, "approvedAttempt": approved_attempt });
-        // Include the spare as well: it could be taken during the download.
-        // This draft-only check never asks a window to publish a layout.
         let (labels, ready) = prepare_windows(
             &state, Instant::now() + PREPARE_TIMEOUT,
-            || reservations.quit_targets(|| super::window::all_window_labels(&app)),
+            || {
+                let targets = reservations.quit_targets(|| super::window::all_window_labels(&app));
+                // A spare can be taken during a download, but owns no layout at restart.
+                if restart { quit_participants(targets, crate::tearout::idle_spare_label(&app)) }
+                else { targets }
+            },
             |label| { let _ = app.emit_to(label, QUIT_PREPARE_EVENT, &event); },
         );
-        guard.dirty = state.update_drafts(&labels, ready, approved_attempt.is_some())?;
+        if !restart || approved_attempt.is_some() {
+            guard.dirty = state.update_drafts(&labels, ready, approved_attempt.is_some())?;
+        }
+        if restart {
+            save_restart_layout(&app, &state, &labels, ready, approved_attempt.is_some())?;
+        }
+        #[cfg(windows)]
+        if !restart && approved_attempt.is_some() {
+            guard.exit = Some(stage_windows_update(&app, &state, labels)?);
+        }
         Ok(guard)
     }).await
 }
 
+const BROWSER_REOPEN: &str = "開き直す";
+
+pub(crate) fn offer_browser_restart(app: &AppHandle, message: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    app.state::<QuitCoordinator>().browser_notice.store(true, Ordering::SeqCst);
+    let handle = app.clone();
+    app.dialog().message(message).title("mycmux").kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(BROWSER_REOPEN.into(), "終了する".into()))
+        .show_with_result(move |reply| { finish_browser_exit(&handle, reply); });
+}
+
+// A dead WebView2 cannot answer a close event or publish a fresh layout.
+pub(super) fn close_after_browser_exit(app: &AppHandle) -> bool {
+    finish_browser_exit(app, tauri_plugin_dialog::MessageDialogResult::Cancel)
+}
+
+fn finish_browser_exit(app: &AppHandle, reply: tauri_plugin_dialog::MessageDialogResult) -> bool {
+    let Some(reopen) = app.try_state::<QuitCoordinator>().and_then(|state| state.browser_choice(reply))
+        else { return false; };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if reopen {
+            #[cfg(windows)]
+            if let Err(error) = schedule_browser_restart() {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+                crate::diag_warn!("quit", "could not schedule restart: {:?}", error.kind());
+                app.state::<QuitCoordinator>().browser_notice.store(true, Ordering::SeqCst);
+                let handle = app.clone();
+                app.dialog().message("mycmux を開き直せませんでした。終了後にもう一度起動してください。")
+                    .title("mycmux").kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCustom("終了する".into()))
+                    .show_with_result(move |_| { close_after_browser_exit(&handle); });
+                return;
+            }
+        }
+        // A previous stop can still be waiting on a lost connection. Leave
+        // unconfirmed records for the next boot rather than blocking exit.
+        let (send, stopped) = std::sync::mpsc::sync_channel(1);
+        let worker = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = send.send(crate::agent_wire::reserve_native_quit(&worker));
+        });
+        let lease = stopped.recv_timeout(crate::shutdown::SHUTDOWN_BUDGET);
+        if !matches!(&lease, Ok(Ok(_))) {
+            crate::diag_warn!("quit", "agent shutdown unconfirmed after browser exit");
+        }
+        #[cfg(not(windows))]
+        if reopen {
+            app.request_restart();
+            return;
+        }
+        app.exit(0);
+    });
+    true
+}
+
+// Tauri launches the replacement before dropping our single-instance mutex.
+// Pin the old process handle while it is alive and arm the helper only after
+// its acknowledgement. A timeout closes stdin without authorizing a launch.
+#[cfg(any(windows, test))]
+const BROWSER_RESTART_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$old = Get-Process -Id $env:MYCMUX_REOPEN_PID
+$null = $old.Handle
+$launch = @{FilePath = $env:MYCMUX_REOPEN_EXE}
+if ($env:MYCMUX_REOPEN_PROFILE) { $launch.ArgumentList = '--profile', $env:MYCMUX_REOPEN_PROFILE }
+$env:MYCMUX_REOPEN_PID = $env:MYCMUX_REOPEN_EXE = $env:MYCMUX_REOPEN_PROFILE = $null
+[Console]::WriteLine('1')
+if ([Console]::ReadLine() -ne '1') { exit 1 }
+try {
+    $old.WaitForExit()
+    Start-Process @launch
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show('mycmux を開き直せませんでした。もう一度起動してください。', 'mycmux')
+}
+"#;
+
+#[cfg(windows)]
+fn schedule_browser_restart() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute()).ok_or(ErrorKind::NotFound)?;
+    let mut child = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", BROWSER_RESTART_SCRIPT])
+        .env("MYCMUX_REOPEN_PID", std::process::id().to_string())
+        .env("MYCMUX_REOPEN_EXE", std::env::current_exe()?)
+        .env("MYCMUX_REOPEN_PROFILE", crate::test_profile::name().unwrap_or_default())
+        .creation_flags(crate::util::process::CREATE_NO_WINDOW)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let (send, ready) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let mut byte = [0];
+        let _ = send.send(output.read_exact(&mut byte).is_ok() && byte == [b'1']);
+    })?;
+    if !ready.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::from(ErrorKind::TimedOut))? {
+        return Err(ErrorKind::BrokenPipe.into());
+    }
+    child.stdin.take().ok_or(ErrorKind::BrokenPipe)?.write_all(b"1\n")
+}
+
 /// Start a bounded quit attempt. The worker either exits or releases every window.
 pub fn begin_quit(app: &AppHandle) {
-    begin_quit_with(app, None);
+    begin_quit_with(app, None, None);
 }
 
 /// A failed window close has already tried to stop this exact generation. Repeating
 /// the stop would delay the confirmation and could target a replacement connection.
 pub(crate) fn begin_codex_quit(app: &AppHandle, generation: uuid::Uuid) {
-    begin_quit_with(app, Some(generation));
+    begin_quit_with(app, Some(generation), None);
 }
 
-fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>) {
-    let Some(state) = app.try_state::<QuitCoordinator>() else { return; };
-    let Some(app_state) = app.try_state::<crate::AppState>() else { return; };
-    if !state.start() {
-        return; // A quit is already under way, including a stop in progress.
+fn last_quit_window(label: &str, (windows, pending): (HashSet<String>, bool)) -> bool {
+    !pending && windows.len() == 1 && windows.contains(label)
+}
+
+/// Decide before the ordinary close would need a working ledger or a layout save.
+#[tauri::command(async)]
+pub(crate) async fn quit_last_trial_window(
+    _trusted: crate::ipc_caller::TrustedAppCaller, window: tauri::Window, state: State<'_, crate::AppState>,
+    document: crate::agent_wire::ipc::Document, publication_id: Option<String>,
+) -> Result<bool, String> {
+    let registry = &state.window_registry;
+    if cfg!(target_os = "macos") || registry.agent_wire().is_none() { return Ok(false); }
+    if !registry.owns_wire_document(window.label(), publication_id.as_deref(), document.proof) {
+        return Err("trial_document_changed".into());
     }
-    app_state.window_registry.child_window_labels.stop_for_quit();
+    if registry.pending_adoption_len(window.label()) != 0 {
+        return Err("trial_window_adoption_pending".into());
+    }
+    Ok(begin_quit_with(window.app_handle(), None, Some(window.label())))
+}
+
+fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>, last: Option<&str>) -> bool {
+    let Some(state) = app.try_state::<QuitCoordinator>() else { return false; };
+    let Some(app_state) = app.try_state::<crate::AppState>() else { return false; };
+    if !state.start() {
+        return true; // A quit is already under way, including a stop in progress.
+    }
+    let reservations = &app_state.window_registry.child_window_labels;
+    reservations.stop_for_quit();
+    if let Some(label) = last {
+        let targets = quit_participants(reservations.quit_targets(|| super::window::all_window_labels(app)),
+            crate::tearout::idle_spare_label(app));
+        if !last_quit_window(label, targets) {
+            state.cancel(reservations);
+            return false;
+        }
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<QuitCoordinator>();
@@ -564,8 +862,7 @@ fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>) {
                 return;
             }
         };
-        let trial = trial_lease.is_some();
-        let drafts_saved = !failed_stop || trial_lease.as_ref().is_some_and(|lease| lease.flush_quit_drafts(&app));
+        let trial_drafts = trial_lease.as_ref().map(|lease| lease.flush_quit_drafts(&app));
         let participants = || quit_participants(
             reservations.quit_targets(|| super::window::all_window_labels(&app)),
             crate::tearout::idle_spare_label(&app),
@@ -577,8 +874,8 @@ fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>) {
         let finish = |ready: bool, saved: bool| {
             // Ask after preparation and sealing, with input still blocked.
             // The window close behind a failed Codex stop has already asked about the tabs.
-            let notice = if failed.is_none() { state.quit_notice(&labels, failed_stop) } else { None };
-            if state.confirm_exit_once(&labels, trial, ready, saved, notice, failed_stop.then_some(drafts_saved),
+            let notice = if failed.is_none() { state.quit_notice(&labels, failed_stop || trial_drafts == Some(false)) } else { None };
+            if state.confirm_exit_once(&labels, trial_drafts, ready, saved, notice, failed_stop,
                 |message, ask| confirm_unsaved_quit(&app, message, ask))
             {
                 if saved && !labels.is_empty() {
@@ -588,7 +885,7 @@ fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>) {
             } else {
                 // The lifecycle hold must be gone when the windows regain input.
                 if let Some(lease) = trial_lease {
-                    if failed_stop { lease.release_quit_drafts(&app); }
+                    lease.release_quit_drafts(&app);
                 }
                 cancel();
             }
@@ -617,6 +914,7 @@ fn begin_quit_with(app: &AppHandle, failed: Option<uuid::Uuid>) {
         ));
         finish(ready, coordinated);
     });
+    true
 }
 
 /// Last-chance save for the exits that never reach a window: the Dock's Quit,
@@ -681,6 +979,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_exit_reopens_once_after_the_old_process_or_closes_without_a_renderer() {
+        use tauri_plugin_dialog::MessageDialogResult::{Cancel, Custom};
+
+        for (reply, reopen) in [(Custom("開き直す".into()), true), (Custom("終了する".into()), false), (Cancel, false)] {
+            let state = QuitCoordinator::new();
+            assert_eq!(state.browser_choice(Cancel), None, "ordinary closes stay with the window");
+            state.browser_notice.store(true, Ordering::SeqCst);
+            assert_eq!(state.browser_choice(reply), Some(reopen));
+            assert_eq!(state.browser_choice(Custom("開き直す".into())), None);
+            assert_eq!(state.browser_choice(Cancel), None);
+        }
+        let event = include_str!("window.rs").split_once("pub fn handle_app_run_event(").unwrap().1;
+        let close = event.split_once("WindowEvent::CloseRequested").unwrap().1.split_once("return;").unwrap().0;
+        assert!(close.contains("close_after_browser_exit(app)"));
+        let finish = include_str!("quit.rs").split_once("fn finish_browser_exit(").unwrap().1;
+        let finish = finish.split_once("\n}").unwrap().0;
+        assert!(!finish.contains("prepare_windows(") && !finish.contains("save_published_fragments("));
+        assert!(finish.find("schedule_browser_restart()").unwrap() < finish.find("app.exit(0)").unwrap());
+        assert!(finish.contains("stopped.recv_timeout(crate::shutdown::SHUTDOWN_BUDGET)"));
+        let (prepare, launch) = BROWSER_RESTART_SCRIPT.split_once("$old.WaitForExit()").unwrap();
+        assert!(prepare.find("$old.Handle").unwrap() < prepare.find("[Console]::WriteLine").unwrap());
+        assert!(prepare.contains("[Console]::ReadLine() -ne '1'"));
+        assert!(prepare.contains("'--profile', $env:MYCMUX_REOPEN_PROFILE"));
+        assert!(!prepare.contains("Start-Process") && launch.contains("Start-Process @launch"));
+    }
+
+    #[test]
     fn recovery5_quit_reserves_once_before_waiting_for_codex_off_the_window_thread() {
         let begin = include_str!("quit.rs").split_once("pub fn begin_quit(").unwrap().1;
         let begin = begin.split_once("pub fn fill_in_unsaved_workspaces").unwrap().0;
@@ -702,8 +1027,9 @@ mod tests {
         let source = include_str!("quit.rs").split_once("\nmod tests {").unwrap().0;
         assert_eq!(codex_quit_message(true), "Codex が止まったことを確認できませんでした。このまま終了すると、Codex が動き続けることがあります。会話の表示で始めた会話の、書きかけの文と保存済みのやり取りは残りますが、途中の返事は残らないことがあります。");
         assert_eq!(codex_quit_message(false), "Codex が止まったことを確認できませんでした。このまま終了すると、Codex が動き続けることがあります。会話の表示で始めた会話の、書きかけの文は、保存できたか確認できないため、失われることがあります。途中の返事も残らないことがあります。");
-        let finish = source.split_once("let finish = |ready: bool, saved: bool|").unwrap().1;
-        assert!(finish.find("failed_stop.then_some(drafts_saved)").unwrap() < finish.find("app.exit(").unwrap());
+        let (prepare, finish) = source.split_once("let finish = |ready: bool, saved: bool|").unwrap();
+        assert!(prepare.contains("lease.flush_quit_drafts(&app)"));
+        assert!(finish.contains("state.confirm_exit_once(&labels, trial_drafts, ready, saved, notice, failed_stop,"));
         assert!(finish.find("state.confirm_exit_once(").unwrap() < finish.find("app.exit(").unwrap());
     }
 
@@ -808,7 +1134,7 @@ mod tests {
         let tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(first, second) =
             unsaved_quit_buttons() else { panic!("expected custom buttons"); };
         assert_eq!(first, "戻る");
-        assert_eq!(second, "保存せずに終了");
+        assert_eq!(second, "このまま終了");
 
         let confirm = include_str!("quit.rs").split_once("fn confirm_unsaved_quit(").unwrap().1;
         let confirm = confirm.split_once("\n}").unwrap().0;
@@ -1003,7 +1329,7 @@ mod tests {
         let mut prompts = 0;
         let mut ask = |_: &'static str| {
             prompts += 1;
-            let reply = if prompts == 1 { "保存せずに終了" } else { "戻る" };
+            let reply = if prompts == 1 { "このまま終了" } else { "戻る" };
             unsaved_quit_confirmed(Some(MessageDialogResult::Custom(reply.into())))
         };
         let exit = state.confirm_exit(&labels, false, true, false, &mut ask);
@@ -1032,7 +1358,7 @@ mod tests {
         assert_eq!(notice, "稼働中のタブが 3 個あります。\n未送信の下書きがあります。終了すると消えます。");
         for consent in [false, true] {
             let mut prompts = Vec::new();
-            let exit = state.confirm_exit_once(&labels, false, true, true, Some(notice.clone()), None, |message, ask| {
+            let exit = state.confirm_exit_once(&labels, None, true, true, Some(notice.clone()), false, |message, ask| {
                 prompts.push((message, ask));
                 consent
             });
@@ -1042,7 +1368,7 @@ mod tests {
         // An unsaved document already asks, so the same question carries the notice.
         state.record_preparation("main", true, false, false, true);
         let mut prompts = Vec::new();
-        assert!(state.confirm_exit_once(&labels, false, true, true, Some(notice.clone()), None, |message, ask| {
+        assert!(state.confirm_exit_once(&labels, None, true, true, Some(notice.clone()), false, |message, ask| {
             prompts.push((message, ask));
             true
         }));
@@ -1054,7 +1380,7 @@ mod tests {
         assert_eq!(state.quit_notice(&labels, false), None, "an earlier attempt's tabs are not counted");
         state.record_impact("main", 0, false);
         assert_eq!(state.quit_notice(&labels, false), None);
-        assert!(state.confirm_exit_once(&labels, false, true, true, None, None, |_, _| panic!("nothing to ask")));
+        assert!(state.confirm_exit_once(&labels, None, true, true, None, false, |_, _| panic!("nothing to ask")));
     }
 
     #[test]
@@ -1069,7 +1395,7 @@ mod tests {
         for drafts_saved in [true, false] {
             for consent in [false, true] {
                 let mut prompts = Vec::new();
-                let exit = state.confirm_exit_once(&labels, true, true, true, Some(notice.clone()), Some(drafts_saved),
+                let exit = state.confirm_exit_once(&labels, Some(drafts_saved), true, true, Some(notice.clone()), true,
                     |message, ask| {
                         prompts.push((message, ask));
                         consent
@@ -1081,7 +1407,7 @@ mod tests {
         // An unsaved document is asked first and uses the notice up.
         state.record_preparation("main", true, false, false, true);
         let mut prompts = Vec::new();
-        assert!(state.confirm_exit_once(&labels, true, true, true, Some(notice.clone()), Some(true), |message, ask| {
+        assert!(state.confirm_exit_once(&labels, Some(true), true, true, Some(notice.clone()), true, |message, ask| {
             prompts.push((message, ask));
             true
         }));
@@ -1099,6 +1425,100 @@ mod tests {
         assert!(running_quit_confirmed(Some(MessageDialogResult::Custom(second))));
         for reply in [None, Some(MessageDialogResult::Custom(first)), Some(MessageDialogResult::Cancel)] {
             assert!(!running_quit_confirmed(reply));
+        }
+    }
+
+    #[test]
+    fn update_seals_both_windows_and_finishes_all_writes_before_installation() {
+        let state = QuitCoordinator::new();
+        assert!(state.start());
+        let labels = HashSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
+        for label in &labels {
+            state.record_preparation(label, false, false, false, false);
+            state.record_impact(label, 3, true);
+            state.record_preparation(label, true, true, false, false);
+        }
+        let steps = std::cell::RefCell::new(Vec::new());
+        let revision = std::cell::Cell::new(1);
+        let saved = finish_update_writes(&state, &labels,
+            || save_published_fragments(&state, Instant::now() + SAVE_TIMEOUT, || revision.get(), || {
+                steps.borrow_mut().push("layout");
+                revision.set(2);
+                state.note_saved();
+            }),
+            || { steps.borrow_mut().push("scrollback"); true },
+            || { steps.borrow_mut().push("position"); true },
+            |_| panic!("an update with saved work needs no extra question"),
+        ).unwrap();
+        assert!(saved);
+        assert_eq!(steps.into_inner(), ["layout", "layout", "scrollback", "position"]);
+    }
+
+    #[test]
+    fn update_returns_on_each_unconfirmed_write_unless_the_user_accepts_the_loss() {
+        for (publish, layout, history, frame, missing) in [
+            (false, true, true, true, "配置"), (true, false, true, true, "配置"),
+            (true, true, false, true, "端末の画面"), (true, true, true, false, "ウィンドウの位置"),
+        ] {
+            for accept in [false, true] {
+                let state = QuitCoordinator::new();
+                assert!(state.start());
+                state.record_preparation("main", publish, true, false, false);
+                let mut writes = Vec::new();
+                let mut asked = 0;
+                let result = finish_update_writes(&state, &HashSet::from(["main".into()]),
+                    || layout, || { writes.push("history"); history }, || frame,
+                    |message| { asked += 1; assert!(message.contains(missing)); accept });
+                assert_eq!(writes, ["history"]);
+                assert_eq!(asked, 1);
+                assert_eq!(result, if accept { Ok(false) } else { Err("update_save_cancelled".into()) });
+            }
+        }
+    }
+
+    #[test]
+    fn update_rejects_a_new_edit_at_the_seal_even_after_the_draft_check() {
+        let state = QuitCoordinator::new();
+        assert!(state.start());
+        let labels = HashSet::from(["main".to_owned()]);
+        state.record_preparation("main", false, false, false, false);
+        assert_eq!(state.update_drafts(&labels, true, true), Ok(false));
+        state.record_preparation("main", true, true, false, true);
+        assert_eq!(finish_update_writes(&state, &labels, || panic!(), || panic!(), || panic!(), |_| panic!()),
+            Err("update_drafts_changed".into()));
+    }
+
+    #[test]
+    fn recovery_and_update_restarts_require_a_final_save_or_explicit_consent() {
+        let labels = HashSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
+        for update in [false, true] {
+            for (published, saved, consent) in [
+                (true, true, false), (true, false, false), (true, false, true), (false, true, false),
+            ] {
+                let state = QuitCoordinator::new();
+                assert!(state.start());
+                for label in &labels {
+                    // The draft check happens before either window publishes its latest layout.
+                    state.record_preparation(label, false, false, false, false);
+                    state.record_preparation(label, label == "main" || published, true, false, false);
+                }
+                let mut writes = 0;
+                let mut questions = 0;
+                let result = finish_restart(&state, &labels, true, update, || {
+                    writes += 1;
+                    saved
+                }, |_| {
+                    questions += 1;
+                    consent
+                });
+                assert_eq!(writes, 1);
+                assert_eq!(questions, if published && saved { 0 } else { 1 });
+                assert_eq!(result, if published && saved || consent {
+                    Ok(())
+                } else {
+                    Err("update_save_cancelled".into())
+                });
+            }
         }
     }
 
@@ -1129,7 +1549,63 @@ mod tests {
             false
         }));
         assert!(allow_quit(false, true, false, |_| true));
-        assert!(allow_quit(true, true, false, |_| panic!("trial lease owns the layout")));
+        for consent in [true, false] {
+            assert_eq!(allow_quit(true, true, false, |message| {
+                assert!(message.contains("配置を保存できませんでした"));
+                consent
+            }), consent);
+        }
+    }
+
+    #[test]
+    fn a_saved_trial_draft_does_not_hide_a_failed_layout_save() {
+        let state = QuitCoordinator::new();
+        for consent in [false, true] {
+            let mut count = 0;
+            let exit = state.confirm_exit_once(&HashSet::new(), Some(true), true, false, None, false,
+                |message, ask| {
+                    count += 1;
+                    assert_eq!(ask, QuitAsk::Unsaved);
+                    assert!(message.contains("配置を保存できませんでした"));
+                    consent
+                });
+            assert_eq!((count, exit), (1, consent));
+        }
+    }
+
+    #[test]
+    fn only_the_last_trial_window_can_hand_its_close_to_quit() {
+        let main = "main".to_owned();
+        let peer = "mycmux-w1".to_owned();
+        for (pending, spare, last) in [(false, None, false), (true, Some(peer.clone()), false),
+            (false, Some(peer.clone()), true)]
+        {
+            let targets = quit_participants((HashSet::from([main.clone(), peer.clone()]), pending), spare);
+            assert_eq!(last_quit_window(&main, targets), last);
+        }
+        assert!(!last_quit_window(&peer, (HashSet::from([main]), false)));
+    }
+
+    #[test]
+    fn trial_drafts_need_explicit_consent_even_when_the_layout_was_saved() {
+        use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogResult};
+        let MessageDialogButtons::OkCancelCustom(back, leave) = trial_quit_buttons() else { panic!() };
+        assert_eq!((&*back, &*leave), ("戻る", "このまま終了"));
+        assert!(!trial_quit_confirmed(None));
+        assert!(!trial_quit_confirmed(Some(MessageDialogResult::Custom(back))));
+        assert!(trial_quit_confirmed(Some(MessageDialogResult::Custom(leave))));
+        let state = QuitCoordinator::new();
+        for consent in [true, false] {
+            let mut count = 0;
+            let exit = state.confirm_exit_once(&HashSet::new(), Some(false), true, true, Some("notice".into()), false,
+                |message, ask| {
+                    count += 1;
+                    assert_eq!(ask, QuitAsk::Trial);
+                    assert!(message.contains("書きかけ") && message.contains("notice"));
+                    consent
+                });
+            assert_eq!((count, exit), (1, consent));
+        }
     }
 
     #[test]

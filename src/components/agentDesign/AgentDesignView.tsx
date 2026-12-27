@@ -38,6 +38,11 @@ export function AgentDesignView({ onClose, active = true, api = agentDesignApi, 
   const reflectionBack = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (embedded === "reflection") reflectionBack.current?.focus({ preventScroll: true }); }, [embedded]);
   const [busy, setBusy] = useState(false); const [notice, setNotice] = useState(""); const alive = useRef(0); const publication = useRef(0); const search = useRef<HTMLInputElement>(null); const surface = useRef<HTMLDivElement>(null); const flowIndex = useRef(0);
+  useEffect(() => {
+    // The shell initially focuses the dialog outside our keyboard handler.
+    const view = surface.current;
+    if (active && view && document.activeElement === view.parentElement) view.focus({ preventScroll: true });
+  }, [active]);
   const origin = useRef<string | null>(null); const returning = useRef(false);
   useEffect(() => {
     if (embedded || !embeddedOrigin.current) return;

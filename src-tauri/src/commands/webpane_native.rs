@@ -346,8 +346,7 @@ pub(super) fn screenshot_path(
     super::webpane::webview_label(tab_id)?;
     let path = match requested {
         Some(path) => std::path::PathBuf::from(path),
-        None => home
-            .join(".mycmux")
+        None => crate::test_profile::runtime_dir_from(home.to_path_buf())
             .join("handoff")
             .join("web")
             .join(tab_id)
@@ -684,6 +683,20 @@ mod tests {
                 .join(".mycmux/handoff/web/tab_1-abc/shot-20260908-030405-006.png")
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn screenshot_in_a_profile_uses_its_runtime_unless_a_path_is_given() {
+        let _profile = crate::test_profile::preview_for_test();
+        let home = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let path = screenshot_path(home.path(), "tab_1", None, now).unwrap();
+        assert!(path.starts_with(home.path().join(".mycmux-dev-preview/handoff/web/tab_1")));
+        write_screenshot(&path, &ihdr(20, 10)).unwrap();
+        assert!(path.is_file());
+        assert!(!home.path().join(".mycmux").exists());
+        let explicit = home.path().join("chosen.png");
+        assert_eq!(screenshot_path(home.path(), "tab_1", explicit.to_str(), now).unwrap(), explicit);
     }
 
     #[test]

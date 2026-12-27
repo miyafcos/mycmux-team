@@ -193,23 +193,39 @@ afterEach(async () => {
 // This fixture uses a fake terminal and a fully mocked native invoke. It never opens a real PTY.
 import { useToastStore } from "../../src/stores/toastStore";
 import { cliAccountMessage } from "../../src/lib/cliAccounts";
+import { hasSessionStarted } from "../../src/lib/agentDormancy";
 
 describe("E-1 terminal account launch failures", () => {
-  const deny = (reason: unknown) => {
+  const deny = (reason: unknown, operation: "create_session" | "tearout_attach" = "create_session") => {
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === "get_terminal_config") return { font_size: 14, shell: "fixture-shell", background: "#000000", foreground: "#ffffff", ansi: [] };
-      if (command === "create_session") throw reason;
+      if (command === operation) throw reason;
       return undefined;
     });
   };
   const lines = () => mocks.terminalInstances.flatMap(term => term.writeln.mock.calls).map(args => String(args[0])).join("\n");
   const createCount = () => mocks.invoke.mock.calls.filter(([command]) => command === "create_session").length;
 
-  it.each(["cli_account.error.launch_token_missing", "cli_account.error.home_not_ready", "launch_account_not_found"])("shows %s in Japanese with red terminal output and never retries with default", async key => {
+  const cacheTerminal = async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await render();
+    await vi.waitFor(() => expect(hasSessionStarted(sessionId)).toBe(true), { timeout: 5000 });
+    expect(createCount()).toBe(1);
+    await act(async () => root.render(null));
+    useToastStore.setState({ toasts: [] });
+  };
+
+  it.each([
+    ["cli_account.error.launch_token_missing", "タブを開き直してください"],
+    ["cli_account.error.home_not_ready", "タブを開き直してください"],
+    ["launch_account_not_found", "起動に指定した登録アカウントが見つかりません"],
+    ["grok_record_not_found", "会話の記録が見つかりません"],
+    ["grok_record_ambiguous", "会話の記録が複数あります"],
+  ])("shows %s in Japanese with red terminal output and never retries with default", async (key, expected) => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     deny(key);
     await render();
-    await vi.waitFor(() => expect(lines()).toContain("タブを開き直してください"), { timeout: 5000 });
+    await vi.waitFor(() => expect(lines()).toContain(expected), { timeout: 5000 });
     expect(lines()).toContain("\x1b[31m");
     expect(lines()).not.toContain(key);
     expect(lines()).not.toContain("Failed to start:");
@@ -223,11 +239,11 @@ describe("E-1 terminal account launch failures", () => {
     expect(createCount()).toBe(1);
   });
   it.each(["cli_account.error.home_not_ready", "ordinary reattach failure"])("translates reattach only for account errors (%s)", async reason => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    await render();
-    await vi.waitFor(() => expect(createCount()).toBe(1), { timeout: 5000 });
-    await act(async () => root.render(null));
-    useToastStore.setState({ toasts: [] });
+    await cacheTerminal();
+    // Without a saved id this Grok tab can only attach to an existing PTY.
+    useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata(sessionId, {
+      agentKind: "grok", agentSessionId: "99999999-2222-4333-8444-555555555555",
+    });
     deny(new Error(reason));
     await render();
     await vi.waitFor(() => expect(useToastStore.getState().toasts.length).toBeGreaterThan(0), { timeout: 5000 });
@@ -238,5 +254,15 @@ describe("E-1 terminal account launch failures", () => {
       expect(message).not.toContain(reason);
     } else expect(message).toBe("Terminal reattach failed");
     expect(createCount()).toBe(2);
+  });
+  it("reports a failed attachment without restarting a conversation that has no id", async () => {
+    await cacheTerminal();
+    deny(new Error("ordinary reattach failure"), "tearout_attach");
+    await render();
+    await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.message).toBe("Terminal reattach failed"), { timeout: 5000 });
+    expect(mocks.invoke).toHaveBeenCalledWith("tearout_attach", expect.objectContaining({
+      sessionId, attachmentContext: expect.objectContaining({ existing_only: true }),
+    }));
+    expect(createCount()).toBe(1);
   });
 });

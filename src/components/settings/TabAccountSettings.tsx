@@ -136,7 +136,7 @@ export function TabAccountSettingsProvider({ children, accountSection }: {
 }
 
 const sectionStyle: CSSProperties = {
-  gridColumn: "2 / -1", display: "grid", gap: "var(--cmux-space-3)", minWidth: 0,
+  display: "grid", gap: "var(--cmux-space-3)", minWidth: 0,
   marginTop: "var(--cmux-space-4)", paddingTop: "var(--cmux-space-4)", borderTop: "1px solid var(--cmux-border-hairline)",
   color: "var(--cmux-text-secondary)", fontSize: "var(--cmux-font-size-xs)",
 };
@@ -150,12 +150,16 @@ function expiryDate(value: string): string {
   return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "不明";
 }
 
-export function TabAccountSettings({ profile, onLoginOpened }: { profile: CliAccountProfile; onLoginOpened?: () => void }) {
+export function useTabRegistrationRequested(profile: CliAccountProfile) {
   const { accountSection } = useContext(RegistrationContext);
   const recentProfileId = useCliAccountStore(state => state.recentlyAdded?.[profile.provider]);
   const requestedProfileId = accountSection?.provider === profile.provider
     && recentProfileId === accountSection.recentProfileIdAtOpen ? accountSection.profileId : undefined;
-  const recentlyAdded = (requestedProfileId ?? recentProfileId) === profile.id;
+  return (requestedProfileId ?? recentProfileId) === profile.id;
+}
+
+export function TabAccountSettings({ profile, onLoginOpened }: { profile: CliAccountProfile; onLoginOpened?: () => void }) {
+  const recentlyAdded = useTabRegistrationRequested(profile);
   return profile.provider === "claude"
     ? <ClaudeTokenSettings profile={profile} recentlyAdded={recentlyAdded} />
     : <AccountHomeSettings profile={profile} recentlyAdded={recentlyAdded} onLoginOpened={onLoginOpened} />;

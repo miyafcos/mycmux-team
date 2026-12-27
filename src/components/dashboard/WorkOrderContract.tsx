@@ -14,9 +14,12 @@ import {
   workorderCancel,
   workorderCreateDraft,
   workorderGo,
+  workorderPausedPlans,
   workorderPreview,
   workorderRefreshSources,
+  workorderResume,
   workorderRetrySpawn,
+  type PausedWorkOrder,
   type WorkOrderPreview,
 } from "../../lib/workOrderCommands";
 import { useComposerStore } from "../../stores/composerStore";
@@ -33,6 +36,7 @@ import {
   type ContractParticipant,
   type ContractRole,
 } from "./workOrderModel";
+import { shownName } from "../../lib/autoNameOwnership";
 
 const EMPTY_TOKENS: MentionToken[] = [];
 const newIntegratorId = "integrator-pending";
@@ -367,6 +371,73 @@ function ContractRoleChip({
   </span>;
 }
 
+// A restored plan need not have a surviving source tab or composer.
+export function PausedWorkOrders() {
+  const [plans, setPlans] = useState<PausedWorkOrder[]>([]);
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const resuming = useRef(false);
+  const revision = useRef(0);
+
+  useEffect(() => {
+    const refresh = async () => {
+      if (resuming.current) return;
+      const request = ++revision.current;
+      try {
+        const saved = await workorderPausedPlans();
+        if (request !== revision.current) return;
+        setPlans(saved ?? []);
+        setError("");
+      } catch {
+        if (request === revision.current) setError("停止中の作業計画を読み込めませんでした。");
+      }
+    };
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      revision.current += 1;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [reload]);
+
+  const resume = async (plan: PausedWorkOrder) => {
+    if (resuming.current) return;
+    resuming.current = true;
+    revision.current += 1;
+    setBusy(true);
+    setNotice("");
+    try {
+      const result = await workorderResume(plan.workOrderId, plan.planVersion);
+      setPlans((previous) => previous.filter((item) => item.workOrderId !== plan.workOrderId));
+      setNotice(result.spawnRequestId ? "次の作業の起動を依頼しました。" : "自動進行を再開しました。");
+    } catch {
+      setError("作業計画の再開を確認できませんでした。計画を読み直してください。");
+    } finally {
+      resuming.current = false;
+      setBusy(false);
+    }
+  };
+
+  if (!plans.length && !error && !notice) return null;
+  return <section className="cmux-dashboard-contract" aria-label="作業計画">
+    {plans.length > 0 && <header className="cmux-dashboard-contract-head"><strong>停止中の作業計画</strong></header>}
+    {plans.map((plan) => <div className="cmux-dashboard-contract-foot" key={plan.workOrderId}>
+      <strong style={{ overflowWrap: "anywhere" }}>{safeDisplayText(plan.goal)}</strong>
+      <span>{new Date(plan.sealedAt).toLocaleString()} ・ 第{plan.planVersion}版</span>
+      <button type="button" className="cmux-dashboard-contract-button" disabled={busy || !!error}
+        aria-label={`「${safeDisplayText(plan.goal)}」を再開`} onClick={() => void resume(plan)}>再開</button>
+    </div>)}
+    {error && <div className="cmux-dashboard-contract-foot" role="alert">
+      {error}
+      <button type="button" className="cmux-dashboard-contract-button"
+        onClick={() => setReload((value) => value + 1)}>読み直す</button>
+    </div>}
+    {notice && <div className="cmux-dashboard-contract-foot" role="status">{notice}</div>}
+  </section>;
+}
+
 export function WorkOrderContract({
   card,
   mentionTargets,
@@ -398,7 +469,7 @@ export function WorkOrderContract({
     logicalSessionId: target.tab.id,
     sessionId: target.tab.sessionId,
     label: target.label,
-    workspaceName: target.workspace.name,
+    workspaceName: shownName(target.workspace.name),
     statusLabel: target.status,
     isWorking: target.status === "working",
   }))).filter((candidate): candidate is MentionCandidate => candidate.kind === "session"), [mentionTargets]);

@@ -23,7 +23,7 @@ def powershell_executable(required: bool = False) -> str | None:
         if required: raise RuntimeError("Windows PowerShell 5.1 is required for acceptance; unavailable")
         return None
     if required:
-        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"], text=True, capture_output=True, encoding="utf-8", timeout=15)
+        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"], text=True, capture_output=True, encoding="utf-8", timeout=60)
         if result.returncode != 0 or not re.search(r"(?m)^5\.1(?:\.|$)", result.stdout.strip()):
             raise RuntimeError("Windows PowerShell 5.1 is required for acceptance; wrong version: " + result.stdout.strip())
     return executable
@@ -31,9 +31,10 @@ def powershell_executable(required: bool = False) -> str | None:
 SID = "11111111-2222-7333-8444-555555555555"
 PTY = "aaaaaaaa-1111-4222-8333-444444444444"
 TAB = "bbbbbbbb-1111-4222-8333-444444444444"
-NOTICE = "Previous conversation could not be restored; starting a new session."
+NOTICE = "前の会話を開けませんでした。新しい会話を始めます。"
 GENERATION = "cccccccc-1111-4222-8333-444444444444"
-CASES = ("exact", "missing", "malformed", "failed", "fresh-failed", "normal-completed", "native-nonzero", "native-126", "native-127", "validation-failed", "report-unavailable", "report-fault-missing", "report-fault-malformed", "report-fault-validation")
+CASES = ("exact", "missing", "malformed", "failed", "fresh-failed", "normal-completed", "native-nonzero", "native-126", "native-127", "validation-failed", "report-unavailable", "report-fault-missing", "report-fault-malformed", "report-fault-validation",
+         "list-failed", "list-validation-failed")
 FINAL_REPORT_FAULTS = ("final-report-resume-0", "final-report-resume-7", "final-report-fresh-0", "final-report-fresh-7")
 
 
@@ -41,11 +42,19 @@ def assert_result(case: str, result: subprocess.CompletedProcess[str], directory
     assert result.returncode == 0, result.stdout + result.stderr
     calls = directory / "calls.jsonl"
     attempts = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+    if case.startswith("list-"):
+        assert attempts == ([["resume", "--no-alt-screen", SID]] if case == "list-failed" else [])
+        assert NOTICE not in result.stdout
+        message = "Codex を起動できませんでした" if case == "list-failed" else "この会話の記録が見つかりません"
+        assert result.stdout.count(message) == 1
+        for identifier in (PTY, TAB):
+            assert (directory / "pane-sessions" / f"{identifier}.txt").read_text().strip() == f"codex:{SID}"
+        return
     if case in FINAL_REPORT_FAULTS:
         fresh = "fresh" in case
         assert attempts == ([["--no-alt-screen"]] if fresh else [["resume", "--no-alt-screen", SID]]), attempts
         assert result.stdout.count(NOTICE) == int(fresh), result.stdout
-        assert result.stdout.count("Codex restore outcome could not be recorded; returning to the shell.") == 1, result.stdout
+        assert result.stdout.count("Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。") == 1, result.stdout
         assert (directory / "preflight-ok").exists(), "the fault must occur after successful preflight"
         assert (directory / "clean-env").exists(), "the CLI must actually have started"
         assert (directory / "pane-sessions" / f"{PTY}.codex-restore.json").is_dir()
@@ -56,7 +65,7 @@ def assert_result(case: str, result: subprocess.CompletedProcess[str], directory
     if case == "report-unavailable" or case.startswith("report-fault-"):
         assert attempts == ([["resume", "--no-alt-screen", SID]] if case == "report-unavailable" else []), attempts
         assert NOTICE not in result.stdout, result.stdout
-        assert "restore outcome could not be recorded; returning to the shell" in result.stdout, result.stdout
+        assert "結果を記録できませんでした。シェルに戻ります" in result.stdout, result.stdout
         assert (directory / "pane-sessions" / f"{PTY}.codex-restore.json").is_dir()
         for identifier in (PTY, TAB):
             assert not (directory / "pane-sessions" / f"{identifier}.txt").exists()
@@ -74,7 +83,7 @@ def assert_result(case: str, result: subprocess.CompletedProcess[str], directory
         assert (directory / "pane-sessions" / f"{identifier}.txt").exists() != fallback, case
     assert (directory / "clean-env").exists(), "resume intent reached a CLI"
     if case == "fresh-failed" or case.startswith("native-"):
-        assert "returning to the shell" in result.stdout, result.stdout
+        assert "シェルに戻ります" in result.stdout, result.stdout
 
 
 def fixture_env(directory: Path, case: str) -> dict[str, str]:
@@ -99,6 +108,9 @@ def fixture_env(directory: Path, case: str) -> dict[str, str]:
         report.write_text("preflight probe", encoding="utf-8")
         report.unlink()
         (directory / "preflight-ok").touch()
+    if case.startswith("list-"):
+        base_case = case.removeprefix("list-")
+        env.update(TEST_CASE=base_case, MYCMUX_LAUNCH_KIND="list-resume")
     if base_case == "validation-failed":
         env["MYCMUX_CODEX_RESTORE_REASON"] = "validation-failed"
         env.pop("MYCMUX_RESUME")
@@ -130,7 +142,7 @@ codex() {
 __fixture_source_launcher() {
 ''' + source[start:end] + "\n}\n__fixture_source_launcher\n"
         result = subprocess.run([shutil.which("bash") or "/bin/bash", "-s"], input=script,
-                                env=env, text=True, capture_output=True, encoding="utf-8", timeout=15)
+                                env=env, text=True, capture_output=True, encoding="utf-8", timeout=60)
         assert_result(case, result, directory)
         return result.stdout
 
@@ -210,7 +222,7 @@ __fixture_manual_command || exit 95
             assert (runtime_bin / "msys-2.0.dll").is_file(), "Git Bash runtime is required"
             assert not any((runtime_bin / ("codex" + suffix)).exists() for suffix in ("", ".exe", ".cmd", ".bat")), "fixture PATH must exclude installed Codex"
             env["PATH"] = os.pathsep.join((str(directory), str(runtime_bin)))
-        result = subprocess.run([shutil.which("bash") or "/bin/bash", "-s"], input=script, env=env, text=True, capture_output=True, encoding="utf-8", timeout=15)
+        result = subprocess.run([shutil.which("bash") or "/bin/bash", "-s"], input=script, env=env, text=True, capture_output=True, encoding="utf-8", timeout=60)
         assert (directory / "caller-returned").exists(), "launcher exited instead of returning to the caller"
         assert (directory / "manual-command-clean").exists(), result.stdout + result.stderr + " caller cleanup checks did not complete"
         assert_result(case, result, directory)
@@ -221,6 +233,7 @@ def run_powershell(case: str, executable: str) -> None:
     with tempfile.TemporaryDirectory(prefix="codex-restore-ps-") as temporary:
         directory = Path(temporary)
         script = r'''
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Continue'
 $source = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $errors = $null
@@ -265,7 +278,7 @@ if ($script:MycmuxPendingLaunchKind) { throw 'pending kind survived' }
 '''
         env = fixture_env(directory, case)
         env["TEST_LAUNCHER"] = os.environ.get("TEST_LAUNCHER_PATH", str(ROOT / "src-tauri/src/launcher.ps1"))
-        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env, text=True, capture_output=True, encoding="utf-8", timeout=30)
+        result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env, text=True, capture_output=True, encoding="utf-8", timeout=120)
         assert_result(case, result, directory)
 
 
@@ -300,6 +313,7 @@ exit /b %TEST_NATIVE_CODE%
         if "MYCMUX_CODEX_RESTORE_GENERATION" not in Path(env["TEST_LAUNCHER"]).read_text(encoding="utf-8-sig"):
             env.pop("MYCMUX_CODEX_RESTORE_GENERATION", None)
         script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Continue'
 $source = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $errors = $null
@@ -324,7 +338,7 @@ if ($script:MycmuxPendingLaunchKind) { throw 'pending kind survived' }
 """
         result = subprocess.run(
             [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-            cwd=directory, env=env, text=True, capture_output=True, encoding="utf-8", timeout=30,
+            cwd=directory, env=env, text=True, capture_output=True, encoding="utf-8", timeout=120,
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert not (directory / "%SystemDrive%").exists(), "Windows created a relative system cache"

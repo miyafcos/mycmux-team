@@ -1,4 +1,5 @@
 mod hook;
+mod hook_signal;
 mod hook_source;
 pub(crate) use hook_source::is_noninteractive_agent;
 mod ledger;

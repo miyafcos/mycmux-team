@@ -29,7 +29,6 @@ import { ChartHatchDefs, Num, noteStyle, paintFill, paintSwatchBackground } from
 
 const HEIGHT = 168;
 const GAP = 2;
-const AXIS_WIDTH = 52;
 const DAILY_DATE_FORMATTER = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" });
 
 export function UsageBucketChart({
@@ -69,17 +68,25 @@ export function UsageBucketChart({
 
   const activeBucket = selectedDay === undefined ? selectedBucket : selectedDay;
   const width = measured > 0 ? measured : 760;
-  const plotWidth = Math.max(1, width - AXIS_WIDTH);
-  const slot = plotWidth / model.days.length;
+  const slot = width / model.days.length;
   const barWidth = Math.max(1, Math.min(28, slot - GAP));
   const unit = bucketNoun(bucket);
-  const presentCount = model.days.filter((row) => row.present).length;
   const costNote = metric === "costUsd" && priceCoverage ? costCoverageLabel(priceCoverage) : null;
-  const ticks = mode === "share" ? [0, 0.5, 1] : valueAxisTicks(model.max);
+  const ticks = (mode === "share" ? [0, 0.5, 1] : valueAxisTicks(model.max)).map(tick => ({
+    tick,
+    y: HEIGHT * (1 - (mode === "share" ? tick : model.max > 0 ? tick / model.max : 0)),
+    label: mode === "share" ? `${Math.round(tick * 100)}%` : formatMetric(tick, metric),
+  }));
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
-      <div ref={widthRef} style={{ minWidth: 0 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", columnGap: 4 }}>
+        <div style={{ display: "grid", placeItems: "start end", whiteSpace: "nowrap", color: "var(--cmux-text-tertiary)", fontSize: "var(--cmux-font-size-xs)" }}>
+          {ticks.map(({ tick, y, label }) => (
+            <span key={tick} style={{ gridArea: "1 / 1", transform: `translateY(calc(${y}px - 50%))` }}>{label}</span>
+          ))}
+        </div>
+        <div ref={widthRef} style={{ minWidth: 0 }}>
         <svg
           viewBox={`0 0 ${width} ${HEIGHT + 24}`}
           role="group"
@@ -87,13 +94,11 @@ export function UsageBucketChart({
           style={{ display: "block", width: "100%", height: HEIGHT + 24 }}
         >
           <ChartHatchDefs paints={[...model.legend, ...model.days.flatMap((row) => row.slices)]} />
-          {ticks.map((tick) => {
-            const y = mode === "share" ? HEIGHT - tick * HEIGHT : (model.max > 0 ? HEIGHT - (tick / model.max) * HEIGHT : HEIGHT);
-            const label = mode === "share" ? `${Math.round(tick * 100)}%` : formatMetric(tick, metric);
-            return <g key={tick} pointerEvents="none"><line x1={AXIS_WIDTH} x2={width} y1={y} y2={y} stroke="var(--cmux-border-hairline)" /><text x={AXIS_WIDTH - 4} y={y} textAnchor="end" dominantBaseline="middle" fill="var(--cmux-text-tertiary)" fontSize="var(--cmux-font-size-xs)">{label}</text></g>;
-          })}
+          {ticks.map(({ tick, y }) => (
+            <line key={tick} x1={0} x2={width} y1={y} y2={y} stroke="var(--cmux-border-hairline)" pointerEvents="none" />
+          ))}
           {model.days.map((row, index) => {
-            const x = AXIS_WIDTH + index * slot;
+            const x = index * slot;
             const rects = layoutStack(row, model.max, mode);
             const dateLabel = bucket === "day" ? DAILY_DATE_FORMATTER.format(row.bucket) : row.label;
             const tooltip = [
@@ -132,7 +137,7 @@ export function UsageBucketChart({
                     />
                   );
                 })}
-                {index === 0 || index === model.days.length - 1 || index % Math.max(1, Math.ceil(model.days.length / 7)) === 0 ? <text x={x + barWidth / 2} y={HEIGHT + 18} textAnchor={index === model.days.length - 1 ? "end" : "middle"} fill="var(--cmux-text-secondary)" fontSize="var(--cmux-font-size-xs)">{row.label}</text> : null}
+                {index === 0 || index === model.days.length - 1 || index % Math.max(1, Math.ceil(model.days.length / 7)) === 0 ? <text x={index === 0 ? 0 : x + barWidth / 2} y={HEIGHT + 18} textAnchor={index === 0 ? "start" : index === model.days.length - 1 ? "end" : "middle"} fill="var(--cmux-text-secondary)" fontSize="var(--cmux-font-size-xs)">{row.label}</text> : null}
                 {onPickDay ? (
                   <foreignObject x={x} y={0} width={barWidth} height={HEIGHT}>
                     <button
@@ -160,6 +165,7 @@ export function UsageBucketChart({
             );
           })}
         </svg>
+        </div>
       </div>
 
       {selectedBucket !== null && onOpenDigest ? <button type="button" onClick={() => onOpenDigest(selectedBucket)} style={{ alignSelf: "flex-start", border: "1px solid var(--cmux-border)", borderRadius: 5, background: "var(--cmux-hover)", color: "var(--cmux-text)", padding: "3px 9px", fontSize: "var(--cmux-font-size-xs)", cursor: "pointer" }}>{digestLinkLabel}</button> : null}
@@ -200,7 +206,7 @@ export function UsageBucketChart({
       </div>
 
       <div style={noteStyle}>
-        {`${model.days[0].label} 〜 ${model.days[model.days.length - 1].label}・記録のある${unit} ${presentCount} / ${model.days.length} ${unit}`}
+        {`${model.days[0].label} 〜 ${model.days[model.days.length - 1].label}`}
         {model.foldedCount > 0 ? `・下位 ${model.foldedCount} ${groupByLabel(groupBy)}は「下位まとめ」にまとめています` : ""}
         {costNote ? `・${costNote}` : ""}
         {slot < 3 ? "・棒が細いときは、下の日別の表で数値を確認できます。" : ""}

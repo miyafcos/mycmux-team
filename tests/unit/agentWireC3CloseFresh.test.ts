@@ -10,6 +10,9 @@ import {
 
 import { closePaneOperation } from "../../src/lib/paneCloseOperation";
 import * as confirmation from "../../src/lib/paneCloseConfirmation";
+import * as dialogs from "../../src/lib/appConfirmation";
+import * as ipc from "../../src/lib/ipc";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { getClosedPaneCount } from "../../src/stores/closedPaneStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -217,6 +220,52 @@ it.each(["pane", "tabs", "cli"] as const)("never uses launcher cleanup for a %s 
   expect(tabs()[0]).toBe(launcher);
   expect(native.invoke).not.toHaveBeenCalled();
 });
+
+it.each(["same command", "trial", "another command", "new draft"])(
+  "rechecks only unapproved changes when the monitor catches up during confirmation: %s", async change => {
+    const state = rust();
+    if (change !== "trial") delete window.__MYCMUX_AGENT_WIRE_BOOT__;
+    const workspace = fixture(2, 2);
+    const [first, second] = workspace.panes[0].tabs;
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+    const store = usePaneMetadataStore.getState();
+    store.setMetadata(first.sessionId, { processIsShell: true });
+    store.setMetadata(second.sessionId, { processIsShell: true });
+    state.epochs.set(first.sessionId, "8");
+    const backend = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation(async (command, args) => command === "get_pty_metadata_snapshot"
+      ? { [first.sessionId]: { session_id: first.sessionId, session_epoch: 8, process_status: "working", observed_at: Date.now() } }
+      : backend(command, args));
+    const kill = vi.spyOn(ipc, "killSession").mockResolvedValue(undefined);
+    const ask = vi.spyOn(dialogs, "confirm").mockResolvedValue(false).mockImplementationOnce(async () => {
+      store.setMetadata(first.sessionId, { processIsShell: false });
+      if (change === "another command") store.setMetadata(second.sessionId, { processIsShell: false });
+      if (change === "new draft") useComposerStore.getState().setDraft(first.sessionId, "下書き");
+      return true;
+    });
+    try {
+      const target = { workspaceId: workspace.id, paneId: workspace.panes[0].id };
+      const result = await closePaneOperation(change === "another command"
+        ? { ...target, kind: "pane" } : { ...target, kind: "tab", tabId: first.id }, "ui");
+      expect(ask.mock.calls[0][0]).toContain("稼働中");
+      if (change === "another command" || change === "new draft") {
+        expect(ask).toHaveBeenCalledTimes(2);
+        expect(ask.mock.calls[1][0]).toContain(change === "another command" ? "稼働中のタブが 2 個" : "未送信の下書き");
+        expect(result.status).toBe("cancelled");
+        expect(kill).not.toHaveBeenCalled();
+      } else {
+        expect(ask).toHaveBeenCalledOnce();
+        expect(result.closedTabIds).toEqual([first.id]);
+        if (change === "trial") expect(state.stopped).toEqual([first.sessionId + "@8"]);
+        else expect(kill).toHaveBeenCalledExactlyOnceWith(first.sessionId);
+      }
+    } finally {
+      ask.mockRestore();
+      kill.mockRestore();
+      useComposerStore.getState().clearDraft(first.sessionId);
+      usePaneMetadataStore.setState(store, true);
+    }
+  });
 
 it("refuses a close when reply-box input appears while it asks", async () => {
   const { state, launcher, terminal, tabs, target } = launcherClose();

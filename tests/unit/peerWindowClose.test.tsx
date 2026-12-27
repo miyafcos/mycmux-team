@@ -13,12 +13,17 @@ const mocks = vi.hoisted(() => ({
   intent: vi.fn(async (_closing: boolean, _persist?: true) => {}),
   dispatchIntent: vi.fn<(args: { closing: boolean; sequence?: number }) => Promise<void>>(),
   kill: vi.fn(async (_id: string) => {}),
-  destroy: vi.fn(async () => {}),
-  save: vi.fn(async (_data: import("../../src/lib/ipc").PersistentData) => {}),
+  destroy: vi.fn(async (_entries?: ClosedPaneEntry[]) => {}),
+  save: vi.fn<typeof import("../../src/lib/ipc").savePersistentData>(async () => {}),
+  noteLayoutClose: vi.fn<typeof import("../../src/lib/ipc").noteLayoutClose>(async () => {}),
+  workspaceCleanup: vi.fn(async (_command: string, _args: unknown) => {}),
   publish: vi.fn(async (_fragment: import("../../src/lib/ipc").WindowFragment) => {}),
   release: vi.fn(async () => 0),
   response: vi.fn(async (_id: string, _result: unknown, _error: string | null) => {}),
   quit: vi.fn(async () => {}),
+  quitLastTrialWindow: vi.fn(async (_args: unknown) => false),
+  prepared: vi.fn(async () => {}),
+  saved: vi.fn(async (_attempt: number) => {}),
   wire: vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => null),
   fragments: [] as Array<Record<string, unknown>>,
   metadata: vi.fn(async () => ({})),
@@ -35,6 +40,11 @@ vi.mock("@tauri-apps/api/event", () => ({ emitTo: mocks.handoff, listen: async (
   mocks.events.set(name, handler); return () => { mocks.events.delete(name); };
 } }));
 vi.mock("../../src/lib/paneCloseConfirmation", () => ({ confirmPaneClose: mocks.confirm }));
+// The production constant is read on import, before a test can set its platform.
+vi.mock("../../src/lib/keybindings", async original => {
+  const keys = await original<typeof import("../../src/lib/keybindings")>();
+  return { ...keys, get IS_MAC() { return keys.isMacPlatform(); } };
+});
 vi.mock("@tauri-apps/api/core", async (original) => {
   const actual = await original<typeof import("@tauri-apps/api/core")>();
   return {
@@ -43,7 +53,9 @@ vi.mock("@tauri-apps/api/core", async (original) => {
       if (command === "publish_window_fragment" && (args as { readCloseIntentDocument?: boolean })?.readCloseIntentDocument) {
         return Promise.resolve(0);
       }
+      if (command === "quit_last_trial_window") return mocks.quitLastTrialWindow(args);
       if (command.startsWith("agent_wire_")) return mocks.wire(command, args);
+      if (command === "note_layout_close" || command === "remove_workspace_scrollback") return mocks.workspaceCleanup(command, args);
       return command === "set_window_close_intent"
         ? mocks.dispatchIntent(args as { closing: boolean; sequence?: number })
         : actual.invoke(command, args);
@@ -61,8 +73,10 @@ vi.mock("../../src/lib/ipc", async (original) => {
     releaseWorkspaces: mocks.release, publishWindowFragment: mocks.publish, sendSocketResponse: mocks.response, getPtyMetadataSnapshot: mocks.metadata,
     listRunningSessionIds: async () => [],
     readAgentSessionMappings: async () => ({}), listPets: async () => [], setAppFrontendVisible: async () => {},
-    savePersistentData: mocks.save, setWindowCloseIntent: (closing: boolean, destroy = false) => destroy ? mocks.destroy() : mocks.intent(closing),
-    killSession: mocks.kill, quitApp: mocks.quit,
+    noteLayoutClose: mocks.noteLayoutClose,
+    savePersistentData: mocks.save, setWindowCloseIntent: (closing: boolean, destroy = false, entries?: ClosedPaneEntry[]) =>
+      destroy ? mocks.destroy(entries) : mocks.intent(closing),
+    killSession: mocks.kill, quitApp: mocks.quit, quitPrepared: mocks.prepared, quitSaved: mocks.saved,
   };
 });
 
@@ -85,7 +99,13 @@ import { __resetGroupingRuntimeForTests } from "../../src/stores/groupingRuntime
 import type { Workspace } from "../../src/types";
 import { closePreparedTrialWindow } from "../../src/components/layout/SocketListener";
 import { closePaneOperation } from "../../src/lib/paneCloseOperation";
-import { reopenTrialRecovery } from "../../src/lib/trialClosedTab";
+import { getTabDisplayLabel } from "../../src/lib/tabDisplayLabel";
+import * as history from "../../src/stores/closedPaneStore";
+import { getClosedPaneEntries, popClosedPane, returnClosedPanes, type ClosedPaneEntry } from "../../src/stores/closedPaneStore";
+import * as ipc from "../../src/lib/ipc";
+import * as core from "@tauri-apps/api/core";
+import * as wireProduct from "../../src/lib/agentWireProduct";
+import { reopenClosedTrialWindow, reopenTrialRecovery } from "../../src/lib/trialClosedTab";
 import { restoreWorkspaceConfigs } from "../../src/lib/workspaceRestore";
 import {
   TRIAL_CLOSE_ANSWER_LIMIT_MS, publishTrialWindowFragment, trialClosePresentation, wireTabs, type AgentWireTab, type TrialCloseResult,
@@ -99,6 +119,8 @@ import {
   endTrialClose, isTrialCloseRunning, showClosingNotice, showTabClosingNotice, turnAwayTrialClose, useClosingNoticeStore,
 } from "../../src/stores/closingNoticeStore";
 import { isAccountManagementBlocked, setAppShellClosing } from "../../src/lib/mainDashboardRequests";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 
 function trialReceipt(phase: TrialCloseResult["phase"] = "confirm"): TrialCloseResult {
   const targets = wireTabs(useWorkspaceListStore.getState().workspaces, { kind: "window" });
@@ -125,6 +147,9 @@ describe("native close-request path scopes its victims to the closing window", (
   beforeEach(() => {
     vi.clearAllMocks(); mocks.close = null; mocks.events.clear();
     mocks.wire.mockReset().mockResolvedValue(null);
+    // Unless quit takes ownership, the renderer must continue its own close. This
+    // can happen even with an empty peer list when another window is opening.
+    mocks.quitLastTrialWindow.mockReset().mockResolvedValue(false);
     __resetWindowCloseStateForTests();
     mocks.metadata.mockReset().mockResolvedValue({});
     mocks.getFragments.mockReset().mockImplementation(async () => mocks.fragments);
@@ -134,7 +159,8 @@ describe("native close-request path scopes its victims to the closing window", (
     mocks.destroy.mockReset().mockResolvedValue(undefined);
     __resetGroupingRuntimeForTests(); __resetPersistenceCoordinatorForTests();
     setWindowRole(false); resetWindowContextCacheForTests();
-    mocks.confirm.mockResolvedValue(true);
+    // A close may finish before asking. Never leave a one-shot answer for the next test.
+    mocks.confirm.mockReset().mockResolvedValue(true);
     mocks.takePending.mockReset().mockResolvedValue([]);
     alive.clear(); ["victim-a", "victim-b", "keeper-a", "keeper-b"].forEach((id) => alive.add(id));
     mocks.kill.mockImplementation(async (id) => { alive.delete(id); });
@@ -269,6 +295,48 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(usePaneMetadataStore.getState().metadata["replacement-pty"]?.cwd).toBe("/fixture/replacement");
   });
 
+  it.each(["delayed", "failed"])("records five unopened terminals before a %s trial workspace finalize", async outcome => {
+    bootTrial();
+    const live = workspace();
+    const pane = live.panes[0];
+    const sessions = Array.from({ length: 5 }, (_, index) => "dormant-" + index);
+    pane.tabs = sessions.map((sessionId, index) => ({
+      id: "tab-" + index, sessionId, agentId: "shell", type: "terminal",
+      agentKind: "codex", agentSessionId: "conversation-" + index,
+    }));
+    pane.sessionId = sessions[0];
+    pane.activeTabId = pane.tabs[0].id;
+    pane.tabs.push({ id: "menu", sessionId: "launcher", agentId: "shell", type: "launcher" });
+    useWorkspaceListStore.setState({ workspaces: [live], activeWorkspaceId: null });
+    vi.spyOn(history, "pushClosedWorkspace").mockReturnValue(0);
+    const prepared = trialReceipt();
+    for (const target of prepared.targets) target.epoch = null;
+    mocks.wire.mockResolvedValueOnce(prepared).mockResolvedValueOnce({
+      ...prepared, phase: "complete", trialTabs: ["trial"],
+      targets: prepared.targets.map(target => ({ ...target, result: "stopped" })),
+    });
+    let finish!: () => void;
+    const finalize = vi.spyOn(wireProduct, "finalizeTrialClose").mockImplementation(() => new Promise<void>((resolve, reject) => {
+      finish = outcome === "failed" ? () => reject(new Error("finalize failed")) : resolve;
+    }));
+    const closing = closeWorkspaceAfterConfirmation(live.id, prepared);
+    await vi.waitFor(() => expect(finalize).toHaveBeenCalledOnce(), { timeout: 10_000 });
+    expect(useWorkspaceListStore.getState().getWorkspace(live.id)).toBeUndefined();
+    expect(mocks.workspaceCleanup.mock.calls).toEqual([
+      ["note_layout_close", {
+        workspaceIds: [live.id], tabs: { workspace: sessions }, trialTabIds: ["trial"],
+        snapshot: [expect.objectContaining({ id: live.id, panes: [expect.objectContaining({
+          tabs: [...sessions.map(session_id => expect.objectContaining({ session_id })), expect.objectContaining({ type: "launcher" })],
+        })] })],
+      }],
+      ["remove_workspace_scrollback", { workspaceId: live.id, sessionIds: [] }],
+    ]);
+    expect(mocks.workspaceCleanup.mock.invocationCallOrder[0]).toBeLessThan(finalize.mock.invocationCallOrder[0]);
+    finish();
+    if (outcome === "failed") await expect(closing).rejects.toThrow("finalize failed");
+    else await expect(closing).resolves.toMatchObject({ closed: true, killedSessionIds: [] });
+  });
+
   it("C2FR-003 retains the declared prompt in a saved workspace after a refused stop", async () => {
     const live = workspace();
     const pane = live.panes[0];
@@ -311,6 +379,7 @@ describe("native close-request path scopes its victims to the closing window", (
     useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
     bootTrial();
     const save = vi.spyOn(socketListener, "saveTrialRecoveredLayout").mockResolvedValue(undefined);
+    const claim = vi.spyOn(wireProduct, "claimTrialRecovery").mockImplementation(async closed => closed);
     const accepted: string[] = [];
     mocks.wire.mockImplementation(async (_command, value) => {
       const { request } = value as { request: { action: string; tab?: string } };
@@ -325,6 +394,7 @@ describe("native close-request path scopes its victims to the closing window", (
           insertIndex: 0, tab: { agent_id: "shell", type: "terminal", cwd: "/fixture/work-" + index } },
       });
     }
+    expect(claim).toHaveBeenCalledTimes(33);
     expect(accepted).toHaveLength(33);
     expect(save).toHaveBeenCalledTimes(33);
     expect(useWorkspaceListStore.getState().getWorkspace(current.id)?.panes[0].tabs.map(tab => tab.cwd))
@@ -404,6 +474,8 @@ describe("native close-request path scopes its victims to the closing window", (
     pane.tabs = [pane.tabs[0]!];
     current.panes.push(keeper);
     current.splitColumns = [[pane.id, keeper.id]];
+    pane.tabs[0].label = "Sample";
+    pane.tabs[0].agentKind = "claude-codex";
     useWorkspaceListStore.setState({ workspaces: [current], activeWorkspaceId: current.id });
     bootTrial();
     const place = { workspaceId: current.id, paneId: pane.id };
@@ -418,6 +490,7 @@ describe("native close-request path scopes its victims to the closing window", (
       === "placement" ? { generation: "synthetic-generation", revision: "layout", tabs: trials } : receipt);
     await closePaneOperation({ kind: "pane", workspaceId: current.id, paneId: pane.id }, "ui");
     const options = (mocks.confirm.mock.lastCall as unknown as [unknown, string, { targetLabels?: string[] }])[2];
+    expect(options.targetLabels![0]).toBe("Victim / 表示場所 1 / Sample（claude-codex）");
     expect(options.targetLabels!.slice(1).map(label => label.split(" / ").at(-1))).toEqual(
       ["Codex の会話 1", "Claude の会話 1", "Gemini の会話 1", "Grok の会話 1", "Claude の会話 2"]);
   });
@@ -533,11 +606,13 @@ describe("native close-request path scopes its victims to the closing window", (
     const pane = () => useWorkspaceListStore.getState().getWorkspace(current.id)!.panes[0]!;
     expect(pane().tabs.map(tab => tab.id)).toEqual(["victim-b"]);
     const save = vi.spyOn(socketListener, "saveTrialRecoveredLayout").mockResolvedValue(undefined);
+    const claim = vi.spyOn(wireProduct, "claimTrialRecovery").mockImplementation(async closed => closed);
     await reopenTrialRecovery({
       kind: "recovery", operation: prepared.operation, order: "1",
       snapshot: { place: { workspaceId: current.id, paneId: pane().id }, workspaceName: current.name,
         paneIndex: 0, tabIndex: 0, insertIndex: 0, reopenId: "recovered-cwd", tab: snapshot },
     });
+    expect(claim).toHaveBeenCalledOnce();
     expect(save).toHaveBeenCalledOnce();
     expect(pane().tabs.find(tab => tab.id === "recovered-cwd")?.cwd).toBe("/example/active");
   });
@@ -591,11 +666,120 @@ describe("native close-request path scopes its victims to the closing window", (
         // What the window shows while Rust puts the conversations away (the wait of about a minute).
         seen.push(useClosingNoticeStore.getState().text);
         if (failStop) throw new Error("trial_close_conversation_busy");
-        return { ...receipt, phase: "complete", targets: receipt.targets.map(row => ({ ...row, result: "stopped" })) };
+        return { ...receipt, phase: "complete", normalCloseOrder: "18",
+          quits: !mocks.fragments.some(row => row.window_label !== mocks.label),
+          targets: receipt.targets.map(row => ({ ...row, result: "stopped" })) };
       }
       return receipt;
     });
   }
+
+  it.each(["accepted", "cancelled with no reply"] as const)(
+    "leaves the last trial window to native quit when it is %s", async outcome => {
+      await boot("mycmux-w2");
+      bootTrial();
+      mocks.fragments = [];
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mocks.quitLastTrialWindow.mockImplementationOnce(async () => {
+        if (outcome === "accepted") return true;
+        const prepare = mocks.events.get("mycmux://prepare-quit")!;
+        prepare({ payload: { phase: "prepare", attempt: 1 } });
+        prepare({ payload: { phase: "cancel", attempt: 1 } });
+        return new Promise<boolean>(() => {});
+      });
+      await act(async () => {
+        const closing = mocks.close!({ preventDefault: vi.fn() });
+        await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS);
+        await closing;
+      });
+      expect(mocks.quitLastTrialWindow).toHaveBeenCalledOnce();
+      expect(mocks.wire).not.toHaveBeenCalledWith("agent_wire_close", expect.anything());
+      expect(mocks.confirm).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(isTrialCloseRunning()).toBe(false);
+    },
+  );
+
+  it.each([
+    ["rejects", false], ["rejects", true],
+    ["does not reply", false], ["does not reply", true],
+  ] as const)(
+    "confirms and closes the last window when native quit %s (trial conversation: %s)", async (outcome, conversation) => {
+      await boot("mycmux-w2");
+      useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+      bootTrial();
+      mocks.fragments = [];
+      mocks.publish.mockImplementation(async fragment => { mocks.fragments = [{ ...fragment }]; });
+      const plan = trialReceipt();
+      const trial = { tabId: "sample", allocation: "sample-allocation",
+        place: { workspaceId: "victim-ws", paneId: "victim-pane" } };
+      if (conversation) {
+        plan.trialTabs = [trial.tabId];
+        plan.trialTargets = [{ ...trial, result: "untouched", error: null }];
+      }
+      const stop = vi.fn();
+      mocks.wire.mockImplementation(async (command, value) => {
+        if (command === "agent_wire_status") {
+          return { generation: "synthetic-generation", revision: "layout", tabs: conversation ? [trial] : [] };
+        }
+        if ((value as { request: { action: string } }).request.action !== "confirm") return plan;
+        stop();
+        return { ...plan, phase: "complete", targets: plan.targets.map(row => ({ ...row, result: "stopped" })),
+          trialTargets: plan.trialTargets.map(row => ({ ...row, result: "stopped" })) };
+      });
+      vi.useFakeTimers();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      if (outcome === "rejects") mocks.quitLastTrialWindow.mockRejectedValueOnce(new Error("unavailable"));
+      else mocks.quitLastTrialWindow.mockReturnValueOnce(new Promise(() => {}));
+      await act(async () => {
+        const closing = mocks.close!({ preventDefault: vi.fn() });
+        if (outcome === "does not reply") {
+          await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS - 1);
+          expect(mocks.quitLastTrialWindow).toHaveBeenCalledOnce();
+          expect(mocks.confirm).not.toHaveBeenCalled();
+          expect(mocks.destroy).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await closing;
+      });
+      expect(mocks.quitLastTrialWindow).toHaveBeenCalledOnce();
+      expect(mocks.confirm).toHaveBeenCalledExactlyOnceWith(expect.anything(), "window", expect.objectContaining({
+        peerWindowCount: 0,
+        targetLabels: conversation ? expect.arrayContaining([expect.stringContaining("Codex の会話 1")])
+          : [expect.any(String), expect.any(String)],
+      }));
+      expect(stop).toHaveBeenCalledOnce();
+      expect(mocks.save).toHaveBeenCalled();
+      expect(mocks.confirm.mock.invocationCallOrder[0]).toBeLessThan(mocks.save.mock.invocationCallOrder.at(-1)!);
+      expect(mocks.save.mock.invocationCallOrder.at(-1)!).toBeLessThan(stop.mock.invocationCallOrder[0]);
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(stop.mock.invocationCallOrder[0]).toBeLessThan(mocks.destroy.mock.invocationCallOrder[0]);
+      expect(isTrialCloseRunning()).toBe(false);
+    },
+  );
+  it("leaves the last trial window and its tabs to native quit when the handoff succeeds", async () => {
+    await boot("mycmux-w2");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    bootTrial();
+    mocks.fragments = [];
+    mocks.quitLastTrialWindow.mockResolvedValueOnce(true);
+    const previous = [...getClosedPaneEntries()];
+    await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+    expect(mocks.quitLastTrialWindow).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      document: { proof: "synthetic-document" },
+    }));
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.wire.mock.calls.some(([command]) => command === "agent_wire_close")).toBe(false);
+    expect(mocks.noteLayoutClose).not.toHaveBeenCalled();
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs.map(tab => tab.id))
+      .toEqual(["victim-a", "victim-b"]);
+    expect(mocks.kill).not.toHaveBeenCalled();
+    expect(getClosedPaneEntries()).toEqual(previous);
+    expect(isTrialCloseRunning()).toBe(false);
+  });
 
   it.each([
     [true, CLOSING_NOTICE_WINDOW],
@@ -617,6 +801,7 @@ describe("native close-request path scopes its victims to the closing window", (
     await act(async () => mocks.close!({ preventDefault: vi.fn() }));
     expect((mocks.confirm.mock.lastCall as unknown as [unknown, string, { peerWindowCount?: number }])[2]
       .peerWindowCount).toBe(peer ? 1 : 0);
+    expect(mocks.quitLastTrialWindow).toHaveBeenCalledTimes(peer ? 0 : 1);
     // Nothing while the person is asked; the words from the agreement through the stop.
     expect(seen).toEqual([null, text]);
     expect(mocks.destroy).toHaveBeenCalledOnce();
@@ -1285,13 +1470,7 @@ describe("native close-request path scopes its victims to the closing window", (
     }
   });
 
-  // A failed save also shows the save's own toast, but at most once in 10 s for the whole module
-  // (`SAVE_FAILURE_TOAST_DEBOUNCE_MS`), so whether it appears in a test depends on the tests that ran
-  // before it: run alone, these tests saw it and failed. They are about what the close says, so they
-  // compare the toasts without it (C3 R0 check r4 §8.1).
-  const SAVE_FAILED_TOAST = "Workspace save failed — check before restarting";
-  const closeToasts = () => useToastStore.getState().toasts.map(toast => toast.message)
-    .filter(message => message !== SAVE_FAILED_TOAST);
+  const closeToasts = () => useToastStore.getState().toasts.map(toast => toast.message);
 
   /** Returns a window's workspaces to another window and fails the close that follows at its save. */
   async function failReturnedWindowClose(steps: string[]) {
@@ -1358,7 +1537,9 @@ describe("native close-request path scopes its victims to the closing window", (
         [unknown, string, { peerWindowCount?: number; targetLabels?: string[] }];
       expect(scope).toBe("window");
       expect(options.peerWindowCount).toBe(1);
-      expect(options.targetLabels).toEqual(["Victim / 表示場所 1 / shell", "Victim / 表示場所 1 / shell"]);
+      const shell = getTabDisplayLabel({ agentId: "shell" });
+      expect(shell).not.toBe("shell");
+      expect(options.targetLabels).toEqual([`Victim / 表示場所 1 / ${shell}`, `Victim / 表示場所 1 / ${shell}`]);
       expect(steps).toEqual(agreed ? ["prepare", "stop", "cancel-after-destroy"] : ["prepare", "cancel"]);
       expect(state.prepared.size).toBe(0);
       expect(mocks.destroy).toHaveBeenCalledTimes(agreed ? 1 : 0);
@@ -1373,16 +1554,16 @@ describe("native close-request path scopes its victims to the closing window", (
         });
         expect(mocks.takePending).toHaveBeenCalled();
         expect(closeToasts()).toHaveLength(1);
-        // Rust no longer counts it as closing, and its next X is the normal one (check r4 T4-0-1):
-        // there an unreadable window list counts no other window, where a returned window's X
-        // counts one.
+        // Its next X is a normal close. An unreadable window list cannot establish a last window.
         expect(mocks.intent).toHaveBeenLastCalledWith(false);
         mocks.getFragments.mockRejectedValue(new Error("synthetic list failure"));
         mocks.confirm.mockClear();
+        mocks.quitLastTrialWindow.mockClear();
         await act(async () => mocks.close!({ preventDefault: vi.fn() }));
-        expect(mocks.confirm).toHaveBeenCalledOnce();
-        expect((mocks.confirm.mock.lastCall as unknown as [unknown, string, { peerWindowCount?: number }])[2]
-          .peerWindowCount).toBe(0);
+        expect(mocks.quitLastTrialWindow).not.toHaveBeenCalled();
+        expect(mocks.confirm).not.toHaveBeenCalled();
+        expect(mocks.destroy).not.toHaveBeenCalled();
+        expect(closeToasts().some(text => text.includes("開いているウィンドウを確認できません"))).toBe(true);
       }
     } finally {
       setAppShellClosing(false);
@@ -1569,10 +1750,13 @@ describe("native close-request path scopes its victims to the closing window", (
     };
     useWorkspaceListStore.setState({ workspaces: [agentTab()], activeWorkspaceId: "victim-ws" });
     bootTrial();
-    const working = (active: boolean) => usePaneMetadataStore.setState({
-      metadata: { "victim-b": { processIsShell: false } } as never,
-      volatileMetadata: { "victim-b": { outputActive: active } } as never,
-    });
+    const working = (active: boolean) => {
+      usePaneMetadataStore.setState({
+        metadata: { "victim-b": { processIsShell: false } } as never,
+        volatileMetadata: { "victim-b": { outputActive: active } } as never,
+      });
+      useSessionAttentionStore.setState({ seatBySession: { "victim-b": sampleSeat(active ? "working" : "ended") } });
+    };
     working(from === "working");
     try {
       const steps: string[] = [];
@@ -1691,6 +1875,96 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(owned[0].panes[0].tabs.map((tab) => tab.sessionId)).toEqual(["victim-a", "pty-carried", "victim-b"]);
     expect(mocks.kill).not.toHaveBeenCalled();
   });
+  it.each([
+    { phase: "apply-update", blocked: false },
+    { phase: "apply-update", blocked: true },
+    { phase: "prepare", blocked: true },
+  ])(
+    "saves at $phase and retries only a separate copy after cancellation (blocked: $blocked)",
+    async ({ phase, blocked }) => {
+      vi.useFakeTimers();
+      await boot("main");
+      useToastStore.setState({ toasts: [] });
+      if (blocked) {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        mocks.save.mockRejectedValue(new Error("busy"));
+      }
+      renameVictim("before-update");
+      await act(async () => vi.advanceTimersByTimeAsync(65_000));
+      expect(mocks.save).toHaveBeenCalled();
+      const snapshot = mocks.save.mock.lastCall![0];
+      const warnings = () => useToastStore.getState().toasts
+        .filter(toast => toast.message.includes("配置を保存できていません"));
+      expect(warnings()).toHaveLength(blocked ? 1 : 0);
+      const prepare = mocks.events.get("mycmux://prepare-quit")!;
+      const attempt = 1;
+      try {
+        await act(async () => { prepare({ payload: { phase, attempt, approvedAttempt: 0 } }); });
+        await vi.waitFor(() => expect(mocks.prepared).toHaveBeenCalledOnce());
+        await act(async () => { prepare({ payload: { phase: "seal", attempt } }); });
+        await vi.waitFor(() => expect(mocks.prepared).toHaveBeenCalledTimes(2));
+        mocks.save.mockClear().mockResolvedValue({ savedSeparately: false })
+          .mockResolvedValueOnce({ savedSeparately: blocked });
+        await act(async () => { mocks.events.get("mycmux://save-and-quit")!({ payload: attempt }); });
+        await vi.waitFor(() => expect(mocks.saved).toHaveBeenCalledWith(attempt));
+        expect(mocks.save).toHaveBeenCalledOnce();
+        expect(mocks.save.mock.calls[0][0]).toEqual(snapshot);
+        expect(mocks.save.mock.calls[0][2]).toBe(true);
+        expect(warnings()).toHaveLength(blocked ? 1 : 0);
+      } finally {
+        await act(async () => { prepare({ payload: { phase: "cancel", attempt } }); });
+      }
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(mocks.save).toHaveBeenCalledTimes(blocked ? 2 : 1);
+      if (blocked) {
+        expect(mocks.save.mock.calls[1][0]).toEqual(snapshot);
+        expect(mocks.save.mock.calls[1][2]).toBeUndefined();
+      }
+      expect(warnings()).toEqual([]);
+    },
+  );
+
+  it("retries a separate trial window save even when the leader stays idle", async () => {
+    vi.useFakeTimers();
+    await boot("main");
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    mocks.publish.mockImplementation(async fragment => { mocks.fragments = [{ ...fragment }]; });
+    mocks.save.mockClear().mockResolvedValueOnce({ savedSeparately: true });
+    await act(async () => socketListener.saveTrialRecoveredLayout());
+    expect(mocks.save).toHaveBeenCalledOnce();
+    expect(mocks.save.mock.calls[0][2]).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(mocks.save).toHaveBeenCalledTimes(2);
+    expect(mocks.save.mock.calls[1][2]).toBeUndefined();
+  });
+
+  it("acknowledges a quit only after the final save of both windows", async () => {
+    await boot("main");
+    renameVictim("changed-before-quit");
+    const prepare = mocks.events.get("mycmux://prepare-quit")!;
+    const save = mocks.events.get("mycmux://save-and-quit")!;
+    const attempt = 1;
+    try {
+      await act(async () => { prepare({ payload: { phase: "prepare", attempt } }); });
+      await vi.waitFor(() => expect(mocks.prepared).toHaveBeenCalledOnce());
+      await act(async () => { prepare({ payload: { phase: "seal", attempt } }); });
+      await vi.waitFor(() => expect(mocks.prepared).toHaveBeenCalledTimes(2));
+      mocks.save.mockClear();
+      let resolve!: () => void;
+      mocks.save.mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));
+      await act(async () => { save({ payload: attempt }); });
+      await vi.waitFor(() => expect(mocks.save).toHaveBeenCalledOnce());
+      const [data, , finalSave] = mocks.save.mock.calls[0];
+      expect(data.workspaces.map(ws => ws.id).sort()).toEqual(["keeper-ws", "victim-ws"]);
+      expect(finalSave).toBe(true);
+      expect(mocks.saved).not.toHaveBeenCalled();
+      await act(async () => { resolve(); });
+      await vi.waitFor(() => expect(mocks.saved).toHaveBeenCalledWith(attempt));
+    } finally {
+      await act(async () => { prepare({ payload: { phase: "cancel", attempt } }); });
+    }
+  });
+
   it.each(["main", "mycmux-w2"])("closing %s confirms its panes and leaves the keeper PTYs alive", async (label) => {
     await boot(label);
     mocks.save.mockClear();
@@ -1723,11 +1997,17 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(mocks.quit).not.toHaveBeenCalled();
     expect(mocks.release).not.toHaveBeenCalled();
     expect(preventDefault.mock.invocationCallOrder[0]).toBeLessThan(mocks.confirm.mock.invocationCallOrder[0]);
+    expect(mocks.noteLayoutClose).toHaveBeenCalledWith(
+      ["victim-ws"], { window: ["victim-a", "victim-b"] }, undefined,
+      [expect.objectContaining({ id: "victim-ws", panes: [expect.objectContaining({ pane_id: "victim-pane" })] })],
+    );
+    expect(mocks.noteLayoutClose.mock.invocationCallOrder[0]).toBeLessThan(mocks.destroy.mock.invocationCallOrder[0]);
     expect(mocks.intent.mock.invocationCallOrder[0]).toBeLessThan(mocks.takePending.mock.invocationCallOrder.at(-1)!);
     if (label === "main") {
       expect(mocks.save).toHaveBeenCalledOnce();
       expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(mocks.intent.mock.invocationCallOrder[0]);
       expect(mocks.save.mock.calls[0][0].workspaces.map((ws) => ws.id).sort()).toEqual(["keeper-ws", "victim-ws"]);
+      expect(mocks.save.mock.calls[0][2]).toBe(true);
     }
   });
   it.each(["main", "mycmux-w2"])("dispatches socket success and error only while %s owns the role", async (label) => {
@@ -1770,6 +2050,268 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(mocks.quit).not.toHaveBeenCalled();
     expect(mocks.release).not.toHaveBeenCalled();
   });
+  it.each([["another window stays open", true], ["the last window closes", false]] as const)(
+    "records the tabs as closed only when %s", async (_name, peerStays) => {
+      while (popClosedPane()) { /* empty the history */ }
+      if (!peerStays) mocks.fragments = [];
+      await boot("mycmux-w2");
+      await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(mocks.quitLastTrialWindow).not.toHaveBeenCalled();
+      expect(getClosedPaneEntries().map((entry) => [entry.tabId, entry.from]))
+        .toEqual(peerStays ? [["victim-b", "window"], ["victim-a", "window"]] : []);
+    });
+  it.each([["another window stays open", true], ["the last window closes", false]] as const)(
+    "records the tabs of a trial window close only when %s", async (_name, peerStays) => {
+      while (popClosedPane()) { /* empty the history */ }
+      await boot("mycmux-w2");
+      useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+      bootTrial();
+      const others = peerStays ? mocks.fragments.slice() : [];
+      mocks.fragments = others.slice();
+      mocks.publish.mockImplementation(async fragment => {
+        mocks.fragments = [...others, fragment as unknown as Record<string, unknown>];
+      });
+      stoppingWire([]);
+      await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(mocks.quitLastTrialWindow).toHaveBeenCalledTimes(peerStays ? 0 : 1);
+      // Both cases go to the native commit. Neither publishes a speculative local copy.
+      expect(mocks.destroy.mock.calls[0][0]?.map(entry => [entry.tabId, entry.order]))
+        .toEqual([["victim-b", "18"], ["victim-a", "18"]]);
+      expect(mocks.noteLayoutClose).toHaveBeenCalledTimes(peerStays ? 1 : 0);
+      expect(getClosedPaneEntries()).toEqual([]);
+    });
+  function fillClosedHistory(): readonly ClosedPaneEntry[] {
+    while (popClosedPane()) { /* replace the previous history */ }
+    returnClosedPanes(Array.from({ length: 60 }, (_, index) => ({
+      id: "previous-" + index, from: "button" as const, closedAt: 1 + index, cwd: null,
+      label: "Earlier " + index, agentKind: null, agentSessionId: null,
+    })));
+    expect(getClosedPaneEntries()).toHaveLength(60);
+    return getClosedPaneEntries();
+  }
+
+  it("restores the front and three background tabs from the surviving window after it opened during confirmation", async () => {
+    while (popClosedPane()) { /* empty the history */ }
+    await boot("mycmux-w2");
+    const closing = workspace();
+    usePaneMetadataStore.setState({ metadata: {} });
+    closing.panes[0].tabs = ["victim-a", "victim-b", "victim-c", "victim-d"].map(id => ({
+      id, sessionId: id, agentId: "shell", type: "terminal" as const, cwd: "/" + id,
+      label: id, agentKind: "codex" as const, agentSessionId: "talk-" + id,
+    }));
+    useWorkspaceListStore.setState({ workspaces: [closing], activeWorkspaceId: closing.id });
+    bootTrial();
+    const peer = { window_label: "mycmux-w9", workspaces: [] };
+    mocks.fragments = [];
+    mocks.publish.mockImplementation(async fragment => {
+      mocks.fragments = [...mocks.fragments.filter(row => row.window_label !== mocks.label), { ...fragment }];
+    });
+    mocks.confirm.mockImplementationOnce(async (_panes, _kind, options) => {
+      expect(options?.peerWindowCount).toBe(0);
+      mocks.fragments.push(peer);
+      return true;
+    });
+    stoppingWire([]);
+    const shared: ClosedPaneEntry[] = [];
+    mocks.destroy.mockImplementationOnce(async entries => {
+      expect(getClosedPaneEntries()).toEqual([]);
+      shared.push(...structuredClone(entries ?? []));
+    });
+    await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+    expect(mocks.destroy).toHaveBeenCalledOnce();
+    expect(mocks.quitLastTrialWindow).toHaveBeenCalledOnce();
+    expect(mocks.quitLastTrialWindow.mock.invocationCallOrder[0]).toBeLessThan(mocks.confirm.mock.invocationCallOrder[0]);
+    expect(mocks.noteLayoutClose).toHaveBeenCalledOnce();
+    expect(shared).toHaveLength(4);
+    expect(shared.at(-1)?.tabId).toBe("victim-a");
+    expect(getClosedPaneEntries()).toEqual([]);
+
+    // Only the surviving window's list and take calls can supply the records.
+    mocks.label = peer.window_label;
+    resetWindowContextCacheForTests();
+    setAppShellClosing(false);
+    mocks.fragments = [peer];
+    const keeper = workspace();
+    keeper.id = "keeper";
+    keeper.panes[0].id = "kept-pane";
+    keeper.panes[0].tabs = [{ id: "kept", sessionId: "kept", agentId: "shell", type: "terminal" }];
+    keeper.panes[0].activeTabId = keeper.panes[0].sessionId = "kept";
+    useWorkspaceListStore.setState({ workspaces: [keeper], activeWorkspaceId: keeper.id });
+    vi.spyOn(core, "isTauri").mockReturnValue(true);
+    vi.spyOn(ipc, "getClosedTabs").mockResolvedValue({ revision: 1, entries: [...shared] });
+    vi.spyOn(ipc, "takeClosedTabs").mockImplementation(async ids => {
+      const index = shared.findIndex(entry => ids.includes(entry.id));
+      return index < 0 ? [] : shared.splice(index, 1);
+    });
+    mocks.wire.mockImplementation(async (_command, value) => {
+      const action = (value as { request?: { action?: string } })?.request?.action;
+      return action === "placement" ? { generation: "synthetic-generation", revision: "layout", tabs: [] } : null;
+    });
+    for (let i = 0; i < 4; i++) await reopenClosedTrialWindow();
+    expect(shared).toHaveLength(0);
+    const restored = useWorkspaceListStore.getState().getWorkspace(closing.id)?.panes[0];
+    expect(restored?.tabs.map(tab => [tab.id, tab.cwd, tab.label, tab.agentSessionId]))
+      .toEqual(closing.panes[0].tabs.map(tab => [tab.id, tab.cwd, tab.label, tab.agentSessionId]));
+    expect(getClosedPaneEntries()).toEqual([]);
+  });
+
+  it("never publishes trial tabs while destruction is pending or after a late rejection", async () => {
+    const saved = fillClosedHistory();
+    await boot("mycmux-w2");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    bootTrial();
+    mocks.publish.mockImplementation(async fragment => {
+      mocks.fragments = [{ window_label: "mycmux-w9", workspaces: [] }, { ...fragment }];
+    });
+    stoppingWire([]);
+    let refuse!: () => void;
+    mocks.destroy.mockReturnValueOnce(new Promise<void>((_resolve, reject) => {
+      refuse = () => reject(new Error("destroy refused"));
+    }));
+    vi.useFakeTimers();
+    await act(async () => {
+      const pending = mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS + 1);
+      await pending;
+    });
+    expect(mocks.destroy.mock.calls[0][0]?.length).toBe(2);
+    expect(getClosedPaneEntries()).toEqual(saved);
+    refuse();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getClosedPaneEntries()).toEqual(saved);
+    expect(mocks.noteLayoutClose).toHaveBeenLastCalledWith(["victim-ws"], { window: [] });
+    expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].tabs).toHaveLength(2);
+  });
+
+  it.each(["failure", "timeout"])("keeps the window when closing without the tab history is declined after a %s", async reason => {
+    await boot("mycmux-w2");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    const saved = vi.spyOn(history, "closedPanesSaved");
+    if (reason === "timeout") saved.mockReturnValueOnce(new Promise(() => {}));
+    else saved.mockRejectedValueOnce(new Error("closed_tabs_unsent"));
+    vi.useFakeTimers();
+    await act(async () => {
+      const pending = mocks.close!({ preventDefault: vi.fn() });
+      await vi.advanceTimersByTimeAsync(WINDOW_CLOSE_TIMEOUT_MS + 1);
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain("閉じたタブの控え");
+      expect(dialog?.closest("[inert]")).toBeNull();
+      expect([...dialog!.querySelectorAll("button")].map(button => button.textContent)).toEqual(["戻る", "保存せずに閉じる"]);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await pending;
+    });
+    expect(saved).toHaveBeenCalledOnce();
+    expect(mocks.intent).not.toHaveBeenCalled();
+    expect(mocks.kill).not.toHaveBeenCalled();
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    expect(isAccountManagementBlocked()).toBe(false);
+    expect(document.body.hasAttribute("inert")).toBe(false);
+  });
+
+  it.each(["earlier tab", "closing tabs", "last window with unsaved layout", "trial window"])(
+    "closes with one explicit consent when the tab history cannot be saved (%s)", async scenario => {
+      await boot("main");
+      const last = scenario === "last window with unsaved layout";
+      if (last) {
+        mocks.fragments = [];
+        mocks.save.mockRejectedValueOnce(new Error("write failed"));
+      }
+      if (scenario === "trial window") {
+        bootTrial();
+        mocks.publish.mockImplementation(async fragment => {
+          mocks.fragments = [{ window_label: "mycmux-w9", workspaces: [] }, { ...fragment }];
+        });
+        stoppingWire([]);
+      }
+      const saved = vi.spyOn(history, "closedPanesSaved").mockRejectedValue(new Error("closed_tabs_unsent"));
+      if (scenario === "closing tabs") saved.mockResolvedValueOnce(undefined);
+      const dialogs = await import("../../src/lib/appConfirmation");
+      const answer = vi.spyOn(dialogs, "confirm").mockResolvedValueOnce(true).mockResolvedValue(false);
+      let blocked = false;
+      mocks.destroy.mockImplementationOnce(async () => { blocked = document.body.hasAttribute("inert"); });
+
+      await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+      expect(answer).toHaveBeenCalledOnce();
+      expect(answer.mock.calls[0][0]).toContain(last ? "ワークスペース" : "閉じたタブの控え");
+      expect(answer.mock.calls[0][1]?.cancelLabel).toBe(scenario === "closing tabs" ? "ウィンドウを残す" : "戻る");
+      expect(saved).toHaveBeenCalledTimes(2);
+      expect(mocks.destroy).toHaveBeenCalledOnce();
+      expect(blocked).toBe(true);
+      expect(document.body.hasAttribute("inert")).toBe(false);
+    },
+  );
+
+  it.each(["a kill fails", "a document is edited during the stop", "the trial stop is refused", "the trial destroy fails"] as const)(
+    "records no closed tab for a window that stays open because %s", async reason => {
+      const saved = fillClosedHistory();
+      await boot("mycmux-w2");
+      useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const owner = "victim-a";
+      if (reason === "a kill fails") mocks.kill.mockRejectedValueOnce(new Error("kill failed"));
+      if (reason === "a document is edited during the stop") {
+        mocks.kill.mockImplementationOnce(async () => putArtifactDraft("late-memo", {
+          owner, sourcePath: "memo.md", sourceMtimeMs: 1, content: "late", dirty: true, revision: 1, editId: Symbol(),
+        }));
+      }
+      if (reason.includes("trial")) {
+        bootTrial();
+        mocks.publish.mockImplementation(async fragment => {
+          mocks.fragments = [{ window_label: "mycmux-w9", workspaces: [] },
+            fragment as unknown as Record<string, unknown>];
+        });
+        stoppingWire([], reason === "the trial stop is refused");
+        if (reason === "the trial destroy fails") mocks.destroy.mockRejectedValueOnce(new Error("destroy failed"));
+      }
+      try {
+        await act(async () => mocks.close!({ preventDefault: vi.fn() }));
+        expect(useWorkspaceListStore.getState().workspaces).toHaveLength(1);
+        expect(getClosedPaneEntries()).toEqual(saved);
+        if (reason === "the trial destroy fails") {
+          expect(mocks.destroy).toHaveBeenCalledOnce();
+          expect(mocks.destroy.mock.calls[0][0]?.map(entry => entry.tabId)).toEqual(["victim-b", "victim-a"]);
+          expect(mocks.noteLayoutClose).toHaveBeenLastCalledWith(["victim-ws"], { window: [] });
+        } else {
+          expect(mocks.destroy).not.toHaveBeenCalled();
+          if (reason.includes("trial")) expect(mocks.wire.mock.calls.some(([, value]) =>
+            (value as { request?: { action?: string } })?.request?.action === "confirm")).toBe(true);
+          else expect(mocks.kill).toHaveBeenCalled();
+        }
+      } finally {
+        discardArtifactDraft("late-memo");
+      }
+    });
+
+  it.each(["Win32", "MacIntel"])("can cancel then close the active terminal with a peer and AI linking off on %s", async platform => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    expect((await import("../../src/lib/keybindings")).IS_MAC).toBe(platform === "MacIntel");
+    await boot("main");
+    useWorkspaceListStore.setState({ workspaces: [workspace()], activeWorkspaceId: "victim-ws" });
+    const { useAiSettingsStore } = await import("../../src/stores/aiSettingsStore");
+    const before = useAiSettingsStore.getState();
+    try {
+      before.setAiEnabled(false);
+      const close = () => closePaneOperation({
+        kind: "tab", workspaceId: "victim-ws", paneId: "victim-pane", tabId: "victim-a",
+      }, "ui");
+      mocks.confirm.mockResolvedValueOnce(false);
+      expect((await close()).status).toBe("cancelled");
+      expect(mocks.kill).not.toHaveBeenCalled();
+      expect(await close()).toMatchObject({ status: "closed", closedTabIds: ["victim-a"] });
+      expect(mocks.confirm).toHaveBeenCalledTimes(2);
+      expect(mocks.kill).toHaveBeenCalledExactlyOnceWith("victim-a");
+      expect(useWorkspaceListStore.getState().getWorkspace("victim-ws")?.panes[0].activeTabId).toBe("victim-b");
+      expect([...alive].sort()).toEqual(["keeper-a", "keeper-b", "victim-b"]);
+      expect(mocks.wire).not.toHaveBeenCalled();
+      expect(mocks.quitLastTrialWindow).not.toHaveBeenCalled();
+      expect(mocks.destroy).not.toHaveBeenCalled();
+    } finally {
+      useAiSettingsStore.setState(before, true);
+    }
+  });
+
   it("cancellation leaves all sessions and both windows untouched", async () => {
     mocks.confirm.mockResolvedValue(false);
     await boot("main");
@@ -2248,6 +2790,10 @@ describe("native close-request path scopes its victims to the closing window", (
       expect(tabs?.map(t => t.id)).toEqual(phase === "complete" ? [tab.id] : [tab.id, "refused"]);
       expect(getArtifactDraft(key)).toBe(late);
       expect(actions).toContain("cancel");
+      const cancelled = mocks.wire.mock.calls.map(([, value]) =>
+        (value as { request?: { action?: string; removedTabIds?: string[] } })?.request)
+        .find(request => request?.action === "cancel");
+      expect(cancelled?.removedTabIds).toEqual(["victim-b"]);
       expect(useClosingNoticeStore.getState().text).toBeNull();
       expect(answer).toHaveBeenCalledOnce();
       expect(blocked).toBe(true);
@@ -2583,10 +3129,8 @@ describe("native close-request path scopes its victims to the closing window", (
     expect(answer).toHaveBeenCalledOnce();
     const message = answer.mock.calls[0][0];
     expect(message).toContain("稼働中のタブが 3 個あります");
-    expect(message).toContain("claude-pty");
-    expect(message).toContain("codex-pty");
-    expect(message).toContain("agy-pty");
-    expect(message).not.toContain("shell-pty");
+    expect(answer.mock.calls[0][1]?.closingTabs).toEqual(rows.map(row => expect.stringContaining(row.sessionId)));
+    expect(message).not.toContain("claude-pty");
     expect(mocks.destroy).not.toHaveBeenCalled();
   });
 

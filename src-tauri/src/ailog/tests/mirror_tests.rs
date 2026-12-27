@@ -273,6 +273,33 @@ fn lane_a_full_text_mirror_setting_requires_an_absolute_path_and_persists_off() 
 }
 
 #[test]
+fn full_text_copy_uses_the_exact_selected_folder_after_reload() {
+    use crate::db::storage;
+
+    let _serial = storage::persistence_test_lock();
+    storage::reset_quarantined_schema_for_test();
+    let f = MirrorFixture::new();
+    let settings = f._dir.path().join("data.json");
+    let plain = f._dir.path().join("記録");
+    let chosen = f._dir.path().join("記録　");
+    fs::create_dir(&plain).unwrap();
+    fs::create_dir(&chosen).unwrap();
+    let source = f.write_source("rollout.jsonl", b"{\"copy\":true}\n");
+    let saved = set_full_text_root(settings.as_path(), Some(chosen.to_str().unwrap().into())).unwrap();
+    assert_eq!(saved.root.as_deref(), chosen.to_str());
+    let reloaded = storage::load(settings.as_path()).unwrap().settings.ailog_mirror_full_text_root;
+    let mut config = f.config(false);
+    config.tier2_root = crate::ailog::mirror::full_text_root(reloaded);
+    assert_eq!(config.tier2_root.as_ref(), Some(&chosen));
+    simulate(&chosen, Some(20 << 30));
+    simulate(&config.state_path, Some(20 << 30));
+    assert_eq!(run_once_with(&config).tier2_written, 1);
+    let copy = mirror_destination(&f.source_root, &source, &chosen, KIND_CODEX).unwrap();
+    assert_eq!(decode(&copy), fs::read(source).unwrap());
+    assert!(fs::read_dir(plain).unwrap().next().is_none());
+}
+
+#[test]
 fn lane_a_0917_mirror_root_save_and_disable_keep_raw_layout() {
     use crate::db::storage::{self, AppSettings, CURRENT_SCHEMA_VERSION};
     use serde_json::{json, Value};

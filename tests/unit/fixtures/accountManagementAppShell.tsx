@@ -1,6 +1,7 @@
 import { Suspense, type ReactNode } from "react";
 import { afterEach, beforeEach, vi } from "vitest";
 import type { WindowFragment, WindowTabIndex } from "../../../src/lib/ipc";
+import { DEFAULT_JEV_SETTINGS } from "../../../src/stores/jevSettingsStore";
 
 const ipc = vi.hoisted(() => ({
   child: "mycmux-w2",
@@ -42,6 +43,8 @@ const ipc = vi.hoisted(() => ({
 
 export { ipc };
 
+// Tab naming polls the live terminals on its own; these tests script those replies one by one.
+vi.mock("../../../src/lib/autoNameAiRunner", () => ({ startNameRunner: () => () => {} }));
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
   isTauri: () => false,
@@ -61,6 +64,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         } };
       case "get_app_settings":
         return { schema_version: 1, theme_id: "default", font_size: 14, line_height: 1.2, font_family: "monospace" };
+      case "get_jev_settings":
+        return DEFAULT_JEV_SETTINGS;
       case "get_default_shell":
         return { command: "/bin/bash", args: [] };
       case "get_terminal_config":
@@ -123,6 +128,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         return { sessions: [], occurrence_order: 0 };
       case "claim_layout_leader":
         return ipc.current === "main";
+      case "live_window_labels":
+        return [...new Set([ipc.child, ipc.detached, ipc.current])];
       case "get_launch_cwd":
         return null;
       case "get_pty_metadata_snapshot":

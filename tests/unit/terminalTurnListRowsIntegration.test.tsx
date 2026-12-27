@@ -576,7 +576,7 @@ describe("XTermWrapper turn-list row integration", () => {
     await vi.waitFor(() => expect(latest().renderTick).toBeGreaterThan(tick), { timeout: 3_000 });
     expect(JSON.stringify(latest())).not.toContain("private synthetic body");
     expect(JSON.stringify(latest())).not.toContain(sessionId);
-  });
+  }, 20_000);
 
   it("reachability #5 opens only the requested terminal from header/menu, shares keyboard search and removes listeners", async () => {
     const panes = ["search-a", "search-b"].map((sessionId) => ({

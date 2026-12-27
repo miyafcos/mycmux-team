@@ -29,8 +29,10 @@ pub(super) fn starts_with_two_separators(value: &str) -> bool {
 /// Keep a file URL's authority as a UNC prefix so it goes through the same
 /// local-host check as a bare path. Keep the leading slash of a hostless URL
 /// too: another slash (even encoded) can make a UNC path.
-pub(super) fn decode_local_file_target(target: &str) -> Option<String> {
-    let decoded = match target.split_once("://") {
+/// This also accepts trailing prose for the drive check. Validate each
+/// actual path separately before touching the file system.
+pub(crate) fn decode_link_candidate(target: &str) -> String {
+    match target.split_once("://") {
         Some((scheme, path)) if scheme.eq_ignore_ascii_case("file") => {
             let mut decoded = decode_file_uri(path);
             if !path.starts_with('/') {
@@ -42,9 +44,12 @@ pub(super) fn decode_local_file_target(target: &str) -> Option<String> {
             }
             decoded
         }
-        Some(_) => return None,
-        None => decode_file_uri(target),
-    };
+        _ => decode_file_uri(target),
+    }
+}
+
+pub(crate) fn decode_local_file_target(target: &str) -> Option<String> {
+    let decoded = decode_link_candidate(target);
     is_local_file_target(&decoded).then_some(decoded)
 }
 
@@ -93,11 +98,18 @@ fn has_safe_components(path: &Path) -> bool {
 /// Only an explicit file action can use an ordinary Windows share. The server
 /// and share live in the prefix, outside the normal path components.
 pub(super) fn document_share(path: &Path) -> Option<(&str, &str)> {
+    checked_share(path, false)
+}
+
+// Only canonicalization can supply a verbatim UNC identity.
+fn checked_share(path: &Path, canonical: bool) -> Option<(&str, &str)> {
     let Component::Prefix(prefix) = path.components().next()? else {
         return None;
     };
-    let std::path::Prefix::UNC(server, share) = prefix.kind() else {
-        return None;
+    let (server, share) = match prefix.kind() {
+        std::path::Prefix::UNC(server, share) => (server, share),
+        std::path::Prefix::VerbatimUNC(server, share) if canonical => (server, share),
+        _ => return None,
     };
     let (server, share) = (server.to_str()?, share.to_str()?);
     for name in [server, share] {
@@ -118,19 +130,13 @@ pub(super) fn document_share(path: &Path) -> Option<(&str, &str)> {
 }
 
 #[cfg(windows)]
+pub(super) fn resolved_document_share(path: &Path) -> Option<(&str, &str)> {
+    checked_share(path, true)
+}
+
+#[cfg(windows)]
 pub(super) fn same_document_share(original: (&str, &str), resolved: &Path) -> bool {
-    // Windows may add the verbatim prefix while canonicalizing an ordinary UNC
-    // path. Accept it only as an identity, never as a caller-supplied path.
-    let value = resolved.to_string_lossy();
-    let ordinary = if value
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\"))
-    {
-        format!(r"\\{}", &value[8..]).into()
-    } else {
-        value
-    };
-    document_share(Path::new(&*ordinary)).is_some_and(|(server, share)| {
+    resolved_document_share(resolved).is_some_and(|(server, share)| {
         (server.eq_ignore_ascii_case(original.0) || is_wsl_host(server) && is_wsl_host(original.0))
             && share.eq_ignore_ascii_case(original.1)
     })
@@ -282,6 +288,8 @@ mod tests {
     #[test]
     fn preview_targets_reject_hosts_and_encoded_shares() {
         for target in [
+            "https://host/share/a.html",
+            "docs/a.md and https://host/share/a.html",
             "file://host/share/a.html",
             "FILE://%68ost/share/a.md",
             "file://%2Fhost/share/a.pdf",

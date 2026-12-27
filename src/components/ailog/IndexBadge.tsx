@@ -48,7 +48,7 @@ export function IndexBadge() {
     if (mirrorWarning) {
       details.push(mirrorWarning, space(index.status?.mirrorVolume, mirrorLow, mirrorCode?.includes(".tier2_") ? 11 : 4));
       if (mirrorCode === "ailog.mirror.warning.tier2_space_unknown") {
-        details.push("設定 → AI → AI ログの全文の控え で保存先を確認してください。");
+        details.push("設定 → 作業の補助と自動化 → 会話の記録を残す で保存先を確認してください。");
       }
       details.push(`全文の控えは${index.status?.mirrorVerified ?? 0}件を確認済み、${index.status?.mirrorPending ?? 0}件が保留中です。`);
     }

@@ -15,7 +15,10 @@ import { initializeAgentServiceVisibility, normalizeAgentServiceVisibility, type
 import { isMainWindow } from "../lib/windowContext";
 import type { DshRunRef } from "../lib/agentAdapterApi";
 import { DEFAULT_CONVERSATION_HISTORY_MODE, normalizeConversationHistoryMode, type ConversationHistoryMode } from "../lib/conversationHistory";
-import { DEFAULT_DORMANCY_PRESSURE_SETTINGS, normalizeDormancyPressureSettings, type DormancyPressureSettings } from "../lib/agentDormancy";
+import {
+  DEFAULT_DORMANCY_PRESSURE_SETTINGS, normalizeDormancyPressureSettings,
+  type DormancyPressureMode, type DormancyPressureSettings,
+} from "../lib/agentDormancy";
 
 export interface LegacyAiFeatureSettings {
   autoPaneNamingEnabled?: boolean;
@@ -106,6 +109,9 @@ interface SettingsState {
   agentServiceVisibility: Record<string, boolean>;
   /** Diagram-flight animation shown before a grouping layout commit. */
   groupingApplyAnimationEnabled: boolean;
+  /** Tabs side by side and rows in 「種類ごと」, by monitor width and scale. */
+  groupingCapacityByDisplay: Record<string, { count: number; rows: 1 | 2 }>;
+  setGroupingCapacity: (display: string, choice: { count: number; rows: 1 | 2 }) => void;
   /**
    * The sidebar's last-lines peek under each workspace ("Live Tail"). Off by
    * default (owner's decision 2026-12-09): it reads every visible tab's screen
@@ -115,6 +121,7 @@ interface SettingsState {
   /** Opt-in compatibility path: close sweep suggestions without human review. */
   autoSweepCloseWithoutConfirmation: boolean;
   dormancyPressureSettings: DormancyPressureSettings;
+  dormancyPressureMode: DormancyPressureMode | null;
   dormancyAllowUnreadCompletion: boolean;
   dispatchWatchdogEnabled: boolean;
   dispatchWatchdogIntervalMinutes: number;
@@ -171,11 +178,13 @@ interface SettingsState {
   setSidebarLiveTailEnabled: (v: boolean) => void;
   setAutoSweepCloseWithoutConfirmation: (v: boolean) => void;
   setDormancyPressureSettings: (v: Partial<DormancyPressureSettings>) => void;
+  setDormancyPressureMode: (mode: DormancyPressureMode) => void;
   setDormancyAllowUnreadCompletion: (v: boolean) => void;
   setDispatchWatchdogEnabled: (v: boolean) => void;
   setDispatchWatchdogIntervalMinutes: (v: number) => void;
   setDispatchStallMinutes: (v: number) => void;
   setDispatchWatchdogNotify: (v: boolean) => void;
+  setDispatchWatchdogNotifyEnabled: (v: boolean) => void;
   setPaneComposerEnabled: (v: boolean) => void;
   setPresendReadingEnabled: (v: boolean) => void;
   setPresendReadingProvider: (v: PresendReadingProvider) => void;
@@ -242,9 +251,11 @@ export const useSettingsStore = create<SettingsState>()(
       }),
       agentServiceVisibility: {},
       groupingApplyAnimationEnabled: true,
+      groupingCapacityByDisplay: {},
       sidebarLiveTailEnabled: false,
       autoSweepCloseWithoutConfirmation: false,
       dormancyPressureSettings: { ...DEFAULT_DORMANCY_PRESSURE_SETTINGS },
+      dormancyPressureMode: null,
       dormancyAllowUnreadCompletion: true,
       dispatchWatchdogEnabled: true,
       dispatchWatchdogIntervalMinutes: 10,
@@ -326,16 +337,34 @@ export const useSettingsStore = create<SettingsState>()(
           (stored) => initializeAgentServiceVisibility(normalizeAgentServiceVisibility(stored), detection, true));
       },
       setGroupingApplyAnimationEnabled: (v) => set({ groupingApplyAnimationEnabled: v }),
+      // The latest 20 monitors are kept.
+      setGroupingCapacity: (display, choice) => updateSyncedPersistedField(api, "groupingCapacityByDisplay",
+        (stored) => Object.fromEntries([
+          ...Object.entries((stored ?? {}) as SettingsState["groupingCapacityByDisplay"]).filter(([key]) => key !== display),
+          [display, choice],
+        ].slice(-20)), { item: display }),
       setSidebarLiveTailEnabled: (v) => set({ sidebarLiveTailEnabled: v === true }),
       setAutoSweepCloseWithoutConfirmation: (v) => set({ autoSweepCloseWithoutConfirmation: v }),
       setDormancyPressureSettings: (v) => set((state) => ({
         dormancyPressureSettings: normalizeDormancyPressureSettings({ ...state.dormancyPressureSettings, ...v }),
+        ...(v.enabled !== undefined && v.enabled !== state.dormancyPressureSettings.enabled ? { dormancyPressureMode: null } : {}),
+      })),
+      // Keep the old switch in sync for builds that only know about notifications.
+      setDormancyPressureMode: (mode) => set((state) => ({
+        dormancyPressureMode: mode,
+        dormancyPressureSettings: { ...state.dormancyPressureSettings, enabled: mode !== "off" },
       })),
       setDormancyAllowUnreadCompletion: (v) => set({ dormancyAllowUnreadCompletion: v }),
       setDispatchWatchdogEnabled: (v) => set({ dispatchWatchdogEnabled: v }),
       setDispatchWatchdogIntervalMinutes: (v) => set({ dispatchWatchdogIntervalMinutes: v }),
       setDispatchStallMinutes: (v) => set({ dispatchStallMinutes: v }),
       setDispatchWatchdogNotify: (v) => set({ dispatchWatchdogNotify: v }),
+      // Subscribers start a scan immediately, so publish the three switches together.
+      setDispatchWatchdogNotifyEnabled: (v) => set({
+        dispatchWatchdogEnabled: v,
+        dispatchWatchdogNotify: v,
+        ...(v ? { notificationsEnabled: true } : {}),
+      }),
       setPaneComposerEnabled: (v) => set({ paneComposerEnabled: v }),
       setPresendReadingEnabled: (v) => set({ presendReadingEnabled: v === true }),
       setPresendReadingProvider: (v) => set({ presendReadingProvider: normalizePresendProvider(v) }),
@@ -382,7 +411,10 @@ export const useSettingsStore = create<SettingsState>()(
         merged.savedClaudeLaunches = normalizeSavedClaudeLaunches(merged.savedClaudeLaunches);
         merged.agentServiceVisibility = normalizeAgentServiceVisibility(merged.agentServiceVisibility);
         merged.paneFocusMode = normalizePaneFocusMode((persisted as Partial<SettingsState> | undefined)?.paneFocusMode);
+        const mode = (persisted as Partial<SettingsState> | undefined)?.dormancyPressureMode;
+        merged.dormancyPressureMode = mode === "off" || mode === "notify" || mode === "auto" ? mode : null;
         merged.dormancyPressureSettings = normalizeDormancyPressureSettings(merged.dormancyPressureSettings ?? {});
+        if (merged.dormancyPressureMode !== null) merged.dormancyPressureSettings.enabled = merged.dormancyPressureMode !== "off";
         // Older Mac installs carry the Windows-default true field. It is not
         // consent to the Mac experiment; only the new explicit marker is.
         if (typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform)) {

@@ -5191,7 +5191,7 @@ pub fn session_detail(
     let summary = conn
         .query_row(
             "SELECT created_at, model_used, findings, rework_note, cost_note, outcome, confidence, rework_category, prompt_version FROM summary \
-             WHERE kind = ?1 AND session_id = ?2",
+             WHERE kind = ?1 AND session_id = ?2 AND (parse_error IS NULL OR last_ok_at IS NOT NULL)",
             rusqlite::params![kind, session_id],
             |row| {
                 Ok(SummaryRow {
@@ -5659,6 +5659,7 @@ pub fn set_price(conn: &mut Connection, entry: &PriceEntry) -> Result<usize, Str
         .map_err(|err| format!("begin price update: {err}"))?;
     #[cfg(test)]
     super::db::write_checkpoint(&tx, "price");
+    let revision_matched = super::migrate::priced_revision_matches(&tx)?;
     tx.execute(
         "INSERT INTO price (model, input_per_mtok, output_per_mtok, cache_read_per_mtok, \
          cache_write_5m_per_mtok, cache_write_1h_per_mtok, source, updated_at) \
@@ -5688,6 +5689,9 @@ pub fn set_price(conn: &mut Connection, entry: &PriceEntry) -> Result<usize, Str
     .map_err(|err| format!("bump price generation: {err}"))?;
     let prices = PriceTable::load(&tx)?;
     let count = crate::ailog::index::reprice_all_in_transaction(&tx, &prices)?;
+    if revision_matched {
+        super::migrate::record_priced_revision(&tx)?;
+    }
     tx.commit()
         .map_err(|err| format!("commit price update: {err}"))?;
     if let Some(path)=conn.path().filter(|path| !path.is_empty()) {

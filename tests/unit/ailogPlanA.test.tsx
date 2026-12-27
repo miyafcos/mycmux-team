@@ -55,6 +55,28 @@ describe("plan A navigation and retained reports", () => {
     await key("活動時間", "Home"); expect(useAilogStore.getState().activeSection).toBe("breakdown");
     expect(invoke).not.toHaveBeenCalled();
   });
+  it("reserves the full width of the longest daily axis label", async () => {
+    await mount({ metric: "ioTokens", series: series(200_000) });
+    const chart = host.querySelector<SVGElement>("[data-usage-daily] svg[role=group]")!.parentElement!.parentElement!;
+    expect(chart.style.gridTemplateColumns).toBe("max-content minmax(0, 1fr)");
+    expect(chart.textContent).toContain("10.0万 tok");
+    expect(chart.textContent).toContain("20.0万 tok");
+  });
+
+  it("counts only recorded days once, while keeping all 31 bars", async () => {
+    const report = series();
+    const from = report.range.from;
+    const day = 86_400_000;
+    report.range = { ...report.range, to: from + 30 * day };
+    report.buckets = Array.from({ length: 14 }, (_, i) => ({
+      ...report.buckets[0], bucket: from + i * 2 * day,
+    }));
+    await mount({ series: report });
+    const daily = host.querySelector("[data-usage-daily]")!;
+    expect(daily.querySelectorAll("[data-daily-index]")).toHaveLength(31);
+    expect(daily.textContent?.match(/記録のある日 [0-9]+ \/ [0-9]+ 日/g)).toEqual(["記録のある日 14 / 31 日"]);
+  });
+
   it("renders stacked bars with selected-day details, filtering, keyboard movement and numeric rows", async () => {
     const pick = vi.fn(); await mount({ onPickDay: pick });
     expect(host.querySelector('[data-usage-daily] svg rect')).not.toBeNull();

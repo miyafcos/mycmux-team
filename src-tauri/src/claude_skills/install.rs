@@ -237,7 +237,13 @@ pub(super) fn validate_pack(manifest: &Manifest) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn install_at(home: &Path, names: &[String], force: bool) -> InstallResult {
+/// `include_cli` is separate from `names`: the shared tool has a row and a button of its own.
+pub(super) fn install_at(
+    home: &Path,
+    names: &[String],
+    force: bool,
+    include_cli: bool,
+) -> InstallResult {
     let mut result = InstallResult::default();
     let attempt = (|| -> Result<(), String> {
         let manifest = manifest()?;
@@ -287,8 +293,10 @@ pub(super) fn install_at(home: &Path, names: &[String], force: bool) -> InstallR
             }
         }
         let cli = cli_path(home);
-        if let Err(e) = reject_symlinks(home, &cli) {
-            result.errors.push(e);
+        if include_cli {
+            if let Err(e) = reject_symlinks(home, &cli) {
+                result.errors.push(e);
+            }
         }
         if !result.errors.is_empty() {
             return Ok(());
@@ -329,6 +337,9 @@ pub(super) fn install_at(home: &Path, names: &[String], force: bool) -> InstallR
             write(home, &dest.join(MARKER), &bytes)?;
             result.installed.push(entry.name.clone());
         }
+        if !include_cli {
+            return Ok(());
+        }
         if cli_state(home, &manifest)? == "latest" {
             write(home, &cli, PACK_CLI)?;
             result.skipped.push("agent CLI".into());
@@ -361,7 +372,7 @@ mod tests {
             .collect()
     }
     fn install(home: &Path) -> InstallResult {
-        let result = install_at(home, &names(), false);
+        let result = install_at(home, &names(), false, true);
         assert!(result.errors.is_empty(), "{result:?}");
         result
     }
@@ -418,13 +429,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let m = manifest().unwrap();
         let entry = &m.skills[1];
-        install_at(home.path(), &[entry.name.clone()], false);
+        install_at(home.path(), &[entry.name.clone()], false, true);
         let dest = home.path().join(".claude/skills").join(&entry.name);
         let changed = dest.join("SKILL.md");
         fs::write(&changed, b"owner edit\n").unwrap();
         fs::write(cli_path(home.path()), b"old cli\n").unwrap();
         assert_eq!(state(&dest, entry, &m.pack_version), "locally-modified");
-        let result = install_at(home.path(), &names(), false);
+        let result = install_at(home.path(), &names(), false, true);
         assert!(!result.errors.is_empty());
         assert!(result.installed.is_empty() && result.backups.is_empty());
         assert!(!home
@@ -434,7 +445,7 @@ mod tests {
             .exists());
         assert_eq!(read(&cli_path(home.path())).unwrap(), b"old cli\n");
         assert_eq!(read(&changed).unwrap(), b"owner edit\n");
-        let forced = install_at(home.path(), &names(), true);
+        let forced = install_at(home.path(), &names(), true, true);
         assert!(forced.errors.is_empty(), "{forced:?}");
         assert_eq!(forced.backups.len(), 2);
         assert!(forced.backups.iter().all(|p| p.contains(".bak-")));
@@ -460,6 +471,44 @@ mod tests {
         let updated = install(home.path());
         assert_eq!(updated.installed, vec![entry.name.clone()]);
         assert_eq!(updated.backups.len(), 1);
+    }
+    #[test]
+    fn one_skill_leaves_the_shared_tool_and_the_other_skills_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let m = manifest().unwrap();
+        let entry = &m.skills[0];
+        let other = home.path().join(".claude/skills").join(&m.skills[1].name);
+        let one = [entry.name.clone()];
+
+        // Without the shared tool on the machine, one skill does not bring it.
+        let fresh = install_at(home.path(), &one, false, false);
+        assert!(fresh.errors.is_empty(), "{fresh:?}");
+        assert_eq!(fresh.installed, one);
+        assert!(!cli_path(home.path()).exists() && !other.exists());
+
+        install(home.path());
+        let dest = home.path().join(".claude/skills").join(&entry.name);
+        let marker = dest.join(MARKER);
+        let mut value: Value = serde_json::from_slice(&read(&marker).unwrap()).unwrap();
+        value["pack_version"] = json!("0.0.0");
+        fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::write(cli_path(home.path()), b"owner edit\n").unwrap();
+        fs::write(other.join("SKILL.md"), b"owner edit\n").unwrap();
+
+        let updated = install_at(home.path(), &one, false, false);
+        assert!(updated.errors.is_empty(), "{updated:?}");
+        assert_eq!(updated.installed, one);
+        assert!(updated.skipped.is_empty());
+        assert_eq!(updated.backups.len(), 1);
+        assert_eq!(read(&cli_path(home.path())).unwrap(), b"owner edit\n");
+        assert_eq!(read(&other.join("SKILL.md")).unwrap(), b"owner edit\n");
+
+        // Asked for by name, the shared tool is replaced and the edit kept.
+        let tool = install_at(home.path(), &[], false, true);
+        assert!(tool.errors.is_empty(), "{tool:?}");
+        assert_eq!(tool.installed, vec!["agent CLI".to_string()]);
+        assert_eq!(read(Path::new(&tool.backups[0])).unwrap(), b"owner edit\n");
+        assert_eq!(cli_state(home.path(), &m).unwrap(), "latest");
     }
     #[test]
     fn normalization_preserves_binary_and_bom_hash_but_rejects_invalid_text_writes() {
@@ -538,7 +587,7 @@ mod tests {
             vec!["../escape".into()],
             vec![names()[0].clone(), names()[0].clone()],
         ] {
-            assert!(!install_at(home.path(), &selection, true).errors.is_empty());
+            assert!(!install_at(home.path(), &selection, true, true).errors.is_empty());
             assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
         }
     }
@@ -554,7 +603,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), &dest).unwrap();
         for force in [false, true] {
-            let result = install_at(home.path(), &names(), force);
+            let result = install_at(home.path(), &names(), force, true);
             assert!(
                 result.errors.iter().any(|e| e.contains("symlink")),
                 "{result:?}"
@@ -568,7 +617,7 @@ mod tests {
         std::os::windows::fs::symlink_dir(outside.path(), other.path().join(".mycmux")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), other.path().join(".mycmux")).unwrap();
-        assert!(!install_at(other.path(), &names(), false).errors.is_empty());
+        assert!(!install_at(other.path(), &names(), false, true).errors.is_empty());
         assert!(!other.path().join(".claude").exists());
     }
 }

@@ -16,8 +16,10 @@ vi.mock("@tauri-apps/api/core", async original => {
   };
 });
 vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: mocks.send }));
-vi.mock("../../src/components/terminal/XTermWrapper", () => ({ evictTerminalCache: vi.fn() }));
-vi.mock("../../src/lib/focusController", () => ({ focusController: { focusSessionSoon: mocks.focus } }));
+vi.mock("../../src/components/terminal/XTermWrapper", () => ({
+  evictTerminalCache: vi.fn(), hasTerminalBuffer: () => false, getTerminalBufferLines: () => [],
+}));
+vi.mock("../../src/lib/focusController", () => ({ focusController: { focusSessionSoon: mocks.focus, request: vi.fn() } }));
 vi.mock("../../src/stores/toastStore", () => ({ useToastStore: { getState: () => ({ pushToast: mocks.toast }) } }));
 
 import { PaneComposer } from "../../src/components/composer/PaneComposer";
@@ -184,6 +186,32 @@ describe("PaneComposer pre-send reading", () => {
     act(() => useSettingsStore.setState({ presendReadingProvider: "claude" }));
     await wait();
     expect(mocks.request).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the next text with a newly chosen effort and drops the answer of the old one", async () => {
+    const own = (effort: string) => act(() => useAiSettingsStore.getState()
+      .setAiFeatureSet("presend", { provider: "claude-code", model: "haiku", effort }));
+    own("low");
+    type(draft);
+    await wait();
+    expect(host.textContent).toContain(reading.reading);
+    own("high");
+    expect(host.textContent).not.toContain(reading.reading);
+    await wait();
+    expect(mocks.request).toHaveBeenCalledOnce();
+    type(draft + "x");
+    await wait();
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+    act(() => useAiSettingsStore.getState().setAiFeatureSet("presend", null));
+  });
+
+  it("asks to pick the model again when the read was refused for it", async () => {
+    mocks.request.mockResolvedValueOnce({ disposition: "model_unavailable", attempted: true });
+    type(draft);
+    await wait();
+    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("モデルを選び直してください");
+    type(draft + "x");
+    expect(host.querySelector(".cmux-presend-pending")?.textContent).toBe("");
   });
 
   it("will read another edit after a queued request was displaced", async () => {

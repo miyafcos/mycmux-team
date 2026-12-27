@@ -53,104 +53,360 @@ fn prefer_wrapper_bash(shell: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-static CONFIRMED_LOGIN_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+mod macos {
+    use super::confirm_login_path;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{mpsc, LazyLock, Mutex, Once, OnceLock};
+    use std::time::{Duration, Instant};
 
-/// File-only consumers read an observed PATH without waiting for a shell probe.
-#[cfg(target_os = "macos")]
-pub(crate) fn cached_login_shell_path() -> Option<&'static str> {
-    CONFIRMED_LOGIN_PATH.get().map(String::as_str)
-}
+    const PANE_WAIT: Duration = Duration::from_secs(8);
+    const SHELL_LIMIT: Duration = Duration::from_secs(30);
+    const RETRY_AFTER: Duration = Duration::from_secs(60);
+    static LOGIN_PATH: LazyLock<LoginPath> = LazyLock::new(LoginPath::default);
 
-/// The PATH a pane should run with, or `None` when the process already has a
-/// usable one.
-///
-/// A macOS app launched from Finder or the Dock inherits launchd's PATH —
-/// `/usr/bin:/bin:/usr/sbin:/sbin` — instead of the one the user's shell
-/// builds. Every agent lives outside those four directories (Homebrew,
-/// `~/.local/bin`, `~/.cargo/bin`), so the launcher menu drew fine, a pick
-/// exited 127, and the pane fell through to a bare shell that had just fixed
-/// its own PATH from `.zshrc` — which is exactly why it looked like the
-/// launcher did nothing. Windows never saw this: its PATH is inherited by
-/// every process regardless of how the app started.
-///
-/// So ask the login shell once for the PATH it would build. It runs
-/// interactively (`-i`) because a zsh user's PATH usually lives in `.zshrc`,
-/// which a login-only shell never reads.
-/// Only a *successful* answer is remembered. A shell that was slow once (the
-/// probe has an 8-second deadline) or failed once would otherwise leave every
-/// pane for the rest of the run without Homebrew or ~/.local/bin on PATH, with
-/// nothing the operator could do short of restarting the app.
-#[cfg(target_os = "macos")]
-pub(crate) fn login_shell_path(app: &tauri::AppHandle) -> Option<&'static str> {
+    type Notify = Box<dyn FnOnce() + Send>;
+
+    #[derive(Default)]
     struct Probe {
-        path: Option<&'static str>,
-        failed_at: Option<std::time::Instant>,
+        waiters: Vec<mpsc::Sender<bool>>,
+        started_at: Option<Instant>,
+        failed_at: Option<Instant>,
+        notify: Option<Notify>,
     }
-    static PROBE: std::sync::Mutex<Probe> = std::sync::Mutex::new(Probe {
-        path: None,
-        failed_at: None,
-    });
-    /// How long a failure stands before the shell is asked again. Long enough
-    /// that a shell which always fails does not cost every pane the probe's
-    /// deadline, short enough that fixing a shell takes effect within a minute.
-    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
-    let mut probe = PROBE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(path) = probe.path {
-        return Some(path);
+    #[derive(Default)]
+    struct LoginPath {
+        confirmed: OnceLock<String>,
+        probe: Mutex<Probe>,
     }
-    if probe
-        .failed_at
-        .is_some_and(|at| at.elapsed() < RETRY_AFTER)
-    {
-        return None;
-    }
-    match resolve_login_shell_path(app) {
-        Some(path) => {
-            let path: &'static str = Box::leak(path.into_boxed_str());
-            probe.path = Some(path);
-            Some(path)
+
+    impl LoginPath {
+        fn cached(&self) -> Option<&str> {
+            self.confirmed.get().map(String::as_str)
         }
-        None => {
-            probe.failed_at = Some(std::time::Instant::now());
-            None
+
+        fn pane_override(&self, inherited: &str) -> Option<&str> {
+            self.cached().filter(|path| *path != inherited)
+        }
+
+        // All panes share one deadline. Settings can still use a late answer.
+        fn wait_for_pane(&self, notify: Notify, start: impl FnOnce()) {
+            let reply = self.request(false, Some(notify), start);
+            let started = self.probe.lock().unwrap_or_else(|e| e.into_inner()).started_at;
+            if let Some(at) = started {
+                let _ = reply.recv_timeout(PANE_WAIT.saturating_sub(at.elapsed()));
+            }
+        }
+
+        fn request(
+            &self,
+            retry: bool,
+            notify: Option<Notify>,
+            start: impl FnOnce(),
+        ) -> mpsc::Receiver<bool> {
+            let (send, receive) = mpsc::channel();
+            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cached().is_some() {
+                drop(probe);
+                if let Some(notify) = notify {
+                    notify();
+                }
+                let _ = send.send(true);
+            } else if !retry && probe.failed_at.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+                let _ = send.send(false);
+            } else {
+                probe.failed_at = None;
+                if probe.notify.is_none() {
+                    probe.notify = notify;
+                }
+                let first = probe.started_at.is_none();
+                if first {
+                    probe.started_at = Some(Instant::now());
+                }
+                probe.waiters.push(send);
+                drop(probe);
+                if first {
+                    start();
+                }
+            }
+            receive
+        }
+
+        fn finish(&self, reported: Option<String>) {
+            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+            let mut notify = None;
+            if let Some(path) = reported {
+                confirm_login_path(&self.confirmed, &path, || notify = probe.notify.take());
+            }
+            let ready = self.cached().is_some();
+            if !ready {
+                probe.failed_at = Some(Instant::now());
+                probe.notify = None;
+            }
+            probe.started_at = None;
+            let waiters = std::mem::take(&mut probe.waiters);
+            drop(probe);
+            for waiter in waiters {
+                let _ = waiter.send(ready);
+            }
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
+    }
+
+    fn spawn_shell(mut shell: Command) -> std::io::Result<tokio::process::Child> {
+        // Interactive zsh can stop in a background group on the parent's terminal.
+        // setsid also creates a private group for timeout cleanup.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        shell
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        tokio::process::Command::from(shell).kill_on_drop(true).spawn()
+    }
+
+    async fn read_path(child: &mut tokio::process::Child, limit: Duration) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut stdout = child.stdout.take()?;
+        let mut output = String::new();
+        let result = tokio::time::timeout(limit, async {
+            stdout.read_to_string(&mut output).await?;
+            child.wait().await
+        })
+        .await;
+        if let Ok(Ok(status)) = result {
+            return status.success().then_some(output);
+        }
+        if let Some(pid) = child.id() {
+            // The child is still unreaped, so its private group id cannot be reused.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        None
+    }
+
+    async fn resolve_login_shell_path() -> Option<String> {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        if !std::path::Path::new(&shell).exists() {
+            return None;
+        }
+        // Finder inherits launchd's PATH. Interactive mode also loads .zshrc.
+        let mut command = Command::new(shell);
+        command.args(["-l", "-i", "-c", "printf %s \"$PATH\""]);
+        let mut child = spawn_shell(command).ok()?;
+        read_path(&mut child, SHELL_LIMIT).await
+    }
+
+    fn start_probe() {
+        tauri::async_runtime::spawn(async {
+            let started = Instant::now();
+            let reported = resolve_login_shell_path().await;
+            let elapsed = started.elapsed().as_millis();
+            LOGIN_PATH.finish(reported);
+            let ready = LOGIN_PATH.cached().is_some();
+            crate::diag::warn("shell", &format!("login PATH probe: {elapsed} ms, ready={ready}"));
+        });
+    }
+
+    pub(crate) fn cached_login_shell_path() -> Option<&'static str> {
+        LOGIN_PATH.cached()
+    }
+
+    pub(crate) fn login_shell_path(app: &tauri::AppHandle) -> Option<&'static str> {
+        use tauri::Emitter;
+        // Only a pane request should trigger persistence of startup defaults.
+        static ANNOUNCED: Once = Once::new();
+        let app = app.clone();
+        let notify = Box::new(move || {
+            ANNOUNCED.call_once(|| {
+                let _ = app.emit("agent-service-path-ready", ());
+            });
+        });
+        LOGIN_PATH.wait_for_pane(notify, start_probe);
+        LOGIN_PATH.pane_override(&std::env::var("PATH").unwrap_or_default())
+    }
+
+    pub(super) fn ensure_path(retry: bool) -> bool {
+        LOGIN_PATH
+            .request(retry, None, start_probe)
+            .recv()
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc::TryRecvError;
+
+        #[test]
+        fn viewing_settings_confirms_path_without_initializing_defaults() {
+            let path = LoginPath::default();
+            let view = path.request(false, None, || {});
+            assert_eq!(view.try_recv(), Err(TryRecvError::Empty));
+            path.finish(Some("/opt/homebrew/bin:/usr/bin".into()));
+            assert_eq!(view.try_recv(), Ok(true));
+            assert_eq!(path.cached(), Some("/opt/homebrew/bin:/usr/bin"));
+
+            let (send, signal) = mpsc::channel();
+            let pane = path.request(false, Some(Box::new(move || send.send(()).unwrap())), || panic!());
+            assert_eq!(pane.try_recv(), Ok(true));
+            assert_eq!(signal.try_recv(), Ok(()));
+        }
+
+        #[test]
+        fn identical_path_is_ready_without_a_pane_override_or_second_shell() {
+            let path = LoginPath::default();
+            let first = path.request(false, None, || {});
+            path.finish(Some("/usr/bin:/bin".into()));
+            assert_eq!(first.try_recv(), Ok(true));
+            assert_eq!(path.pane_override("/usr/bin:/bin"), None);
+            assert_eq!(path.pane_override("/bin"), Some("/usr/bin:/bin"));
+            assert_eq!(path.request(true, None, || panic!()).try_recv(), Ok(true));
+        }
+
+        #[test]
+        fn manual_retry_bypasses_a_recent_failure_but_automatic_requests_do_not() {
+            let path = LoginPath::default();
+            let first = path.request(false, None, || {});
+            path.finish(Some("invalid".into()));
+            assert_eq!(first.try_recv(), Ok(false));
+            assert_eq!(path.request(false, None, || panic!()).try_recv(), Ok(false));
+
+            let retry = path.request(true, None, || {});
+            path.finish(Some("/bin".into()));
+            assert_eq!(retry.try_recv(), Ok(true));
+        }
+
+        #[tokio::test]
+        async fn probe_leads_its_own_session_and_process_group() {
+            let mut shell = Command::new("/bin/sleep");
+            shell.arg("60");
+            let mut child = spawn_shell(shell).unwrap();
+            let pid = child.id().unwrap() as libc::pid_t;
+            let session = unsafe { libc::getsid(pid) };
+            let group = unsafe { libc::getpgid(pid) };
+            child.kill().await.unwrap();
+            assert_eq!(session, pid);
+            assert_eq!(group, pid);
+        }
+
+        #[tokio::test]
+        async fn interactive_zsh_answers_from_a_terminal_launch() {
+            use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+            const IN_PTY: &str = "MYCMUX_TEST_ZSH_IN_PTY";
+            if std::env::var_os(IN_PTY).is_some() {
+                assert_eq!(unsafe { libc::tcgetpgrp(0) }, unsafe { libc::getpgrp() });
+                assert_eq!(std::env::var("SHELL").unwrap(), "/bin/zsh");
+                let reported = tokio::time::timeout(PANE_WAIT, resolve_login_shell_path())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(super::super::usable_login_path(&reported, "").is_some());
+                return;
+            }
+
+            // Give the probe's parent a controlling terminal even on headless builders.
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join(".zshrc"), r#": > "$ZDOTDIR/probed""#).unwrap();
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+            command.arg("interactive_zsh_answers_from_a_terminal_launch");
+            command.env(IN_PTY, "1");
+            command.env("RUST_BACKTRACE", "0");
+            command.env("SHELL", "/bin/zsh");
+            command.env("HOME", home.path());
+            command.env("ZDOTDIR", home.path());
+            let mut child = pair.slave.spawn_command(command).unwrap();
+            drop(pair.slave);
+            assert!(child.wait().unwrap().success());
+            assert!(home.path().join("probed").is_file());
+        }
+
+        #[test]
+        fn a_second_pane_after_ten_seconds_does_not_restart_the_wait() {
+            let path = LoginPath::default();
+            let view = path.request(false, None, || {});
+            let first = path.request(false, Some(Box::new(|| {})), || panic!());
+            let started = path.probe.lock().unwrap().started_at.unwrap();
+            path.probe.lock().unwrap().started_at = Some(started - Duration::from_secs(10));
+            drop(first);
+
+            let before = Instant::now();
+            path.wait_for_pane(Box::new(|| {}), || panic!("duplicate shell"));
+            assert!(before.elapsed() < Duration::from_secs(1));
+            assert_eq!(view.try_recv(), Err(TryRecvError::Empty));
+            path.finish(Some("/opt/homebrew/bin".into()));
+            assert_eq!(view.try_recv(), Ok(true));
+            assert_eq!(path.cached(), Some("/opt/homebrew/bin"));
+        }
+
+        #[tokio::test]
+        async fn a_slow_shell_is_shared_and_publishes_after_the_pane_deadline() {
+            let path = LoginPath::default();
+            let (send, signal) = mpsc::channel();
+            let view = path.request(false, None, || {});
+            let pane = path.request(false, Some(Box::new(move || send.send(()).unwrap())), || panic!());
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", "/bin/sleep 10; printf /opt/homebrew/bin"]);
+            let mut child = spawn_shell(shell).unwrap();
+            let result = read_path(&mut child, SHELL_LIMIT);
+            tokio::pin!(result);
+            assert!(tokio::time::timeout(PANE_WAIT, &mut result).await.is_err());
+            drop(pane);
+            let retries = [(); 3].map(|_| path.request(true, None, || panic!("duplicate shell")));
+            assert_eq!(signal.try_recv(), Err(TryRecvError::Empty));
+            path.finish(result.await);
+            assert_eq!(signal.try_recv(), Ok(()));
+            assert_eq!(view.try_recv(), Ok(true));
+            for retry in retries {
+                assert_eq!(retry.try_recv(), Ok(true));
+            }
+            assert_eq!(path.cached(), Some("/opt/homebrew/bin"));
+        }
+
+        #[tokio::test]
+        async fn a_stuck_shell_is_killed_and_reaped_before_retry() {
+            assert_eq!(SHELL_LIMIT, Duration::from_secs(30));
+            for _ in 0..3 {
+                let mut shell = Command::new("/bin/sh");
+                shell.args(["-c", "exec /bin/sleep 60"]);
+                let mut child = spawn_shell(shell).unwrap();
+                assert!(read_path(&mut child, Duration::from_millis(100)).await.is_none());
+                assert!(child.id().is_none());
+                assert!(!child.try_wait().unwrap().unwrap().success());
+            }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_login_shell_path(app: &tauri::AppHandle) -> Option<String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    if !std::path::Path::new(&shell).exists() {
-        return None;
+pub(crate) use macos::{cached_login_shell_path, login_shell_path};
+
+#[tauri::command]
+pub async fn ensure_agent_service_path(retry: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::util::task::run_blocking_value("ensure_agent_service_path", move || {
+            macos::ensure_path(retry)
+        }).await
     }
-    // On its own thread with a deadline: a login shell that blocks on some
-    // interactive rc line must not hold up the first pane forever.
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new(&shell)
-            .args(["-l", "-i", "-c", "printf %s \"$PATH\""])
-            .stdin(std::process::Stdio::null())
-            .output();
-        let _ = sender.send(output);
-    });
-    let output = receiver
-        .recv_timeout(std::time::Duration::from_secs(8))
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = retry;
+        true
     }
-    let reported = String::from_utf8(output.stdout).ok()?;
-    // Remember a validated answer even when it equals the process PATH.
-    // Keep the launcher's existing identical-PATH/no-override behavior.
-    confirm_login_path(&CONFIRMED_LOGIN_PATH, &reported, || {
-        use tauri::Emitter;
-        let _ = app.emit("agent-service-path-ready", ());
-    });
-    let path = usable_login_path(&reported, &std::env::var("PATH").unwrap_or_default())?;
-    crate::diag::warn("shell", &format!("resolved login PATH for panes: {path}"));
-    Some(path)
 }
 
 // Publish readiness only after a validated PATH is visible to file-only readers,

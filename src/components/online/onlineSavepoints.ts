@@ -5,6 +5,7 @@ import { useOnlineSavepointStore } from "../../stores/onlineSavepointStore";
 import { useToastStore } from "../../stores/toastStore";
 import { onlineStrings } from "./onlineStrings";
 import { cliAccountSessionErrorMessage } from "../../lib/cliAccounts";
+import { shownName } from "../../lib/autoNameOwnership";
 
 export interface OnlineSavepointEntry {
   bundle_dir: string;
@@ -176,7 +177,8 @@ export function collectOpenAgentSessions(
           terminalSessionId: tab.sessionId,
           tabId: tab.id,
           paneId: pane.id,
-          title: getTabDisplayLabel({ ...tab, cwd }),
+          // The row is about this agent, also while the pane sits in a shell.
+          title: getTabDisplayLabel({ ...tab, agentKind, cwd }, true, {}, {}),
           cwd,
           agentKind,
           agentSessionId: isRunning
@@ -188,7 +190,7 @@ export function collectOpenAgentSessions(
               ?? (agentKind === "claude" ? tab.claudeSessionId : undefined)),
           status: isRunning ? "running" : "dormant",
           workspaceId: workspace.id,
-          workspaceName: workspace.name,
+          workspaceName: workspace.name && shownName(workspace.name),
           gitBranch: isRunning ? metadata?.gitBranch : undefined,
         };
         (isRunning ? running : dormant).push(session);

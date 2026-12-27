@@ -1,11 +1,16 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { ArrowDownToLine, LoaderCircle, Search, X } from "lucide-react";
-import { ArchiveTranscript } from "../dashboard/ArchiveTranscript";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { LoaderCircle, X } from "lucide-react";
+import { ConversationTail, useSentEchoes } from "../dashboard/ConversationTail";
+import { ColumnNavigation } from "../dashboard/DashboardChatNavigation";
 import type { DashboardCardModel } from "../dashboard/dashboardModel";
 const AgentTabConversationControls = lazy(() => import("./AgentTabConversationControls").then(module => ({ default: module.AgentTabConversationControls })));
-const AgentTabOptimisticMessages = lazy(() => import("./AgentTabConversationControls").then(module => ({ default: module.AgentTabOptimisticMessages })));
 import { agentTabStrings } from "./agentTabStrings";
 import { conversationFallback } from "./agentTabConversationModel";
+import { useSearchWordHighlight } from "./useSearchWordHighlight";
+import { useFirstPromptConversation, type FirstPromptSource } from "./useFirstPromptConversation";
+import { useWritingHold } from "./useTerminalVisit";
+import { useAgentTabViewStore } from "../../stores/agentTabViewStore";
+import { noteHumanSent } from "../../lib/humanSent";
 import { useComposerStore } from "../../stores/composerStore";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { focusController } from "../../lib/focusController";
@@ -24,9 +29,11 @@ import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import { TranscriptSearch } from "../../stores/transcriptSearchStore";
 import { TranscriptHistorySearchBar } from "./TranscriptHistorySearchBar";
 import { isPlainTerminalInputEvent } from "./terminalFocusHelpers";
+import { IS_MAC } from "../../lib/keybindings";
 
 const noSubscription = () => () => {};
 const noSnapshot = () => null;
+const NO_HEADER = { header: null };
 
 /**
  * The conversation history, read inside the pane it belongs to.
@@ -52,6 +59,9 @@ export interface TerminalTranscriptPanelProps {
     active: boolean; inputRef: RefObject<HTMLTextAreaElement | null>;
     onEscape: () => void; onVisible: (visible: boolean, focusedInside?: boolean) => void; top?: number;
     onFallbackHeight?: (height: number) => void; composerFocusRequest?: number;
+    /** The conversation came back by itself, so its owner places the keyboard (see useTerminalVisit). */
+    returned?: RefObject<boolean>;
+    firstPrompt?: FirstPromptSource;
   };
 }
 
@@ -95,7 +105,6 @@ export function TerminalTranscriptPanel({
   }, []);
   const live = visible && !dashboardOpen && documentVisible;
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
-  const [navigationTarget, setNavigationTarget] = useState<HTMLDivElement | null>(null);
   const lastFocusRequest = useRef(focusRequest);
   const events = detailEvents ?? listEvents ?? [];
   const detailLoaded = useLiveBriefStore((state) => state.eventsFetchedAtBySession[sessionId] != null);
@@ -138,6 +147,7 @@ export function TerminalTranscriptPanel({
     if (searchState.normalizedQuery && reader?.snapshot.following) reader.setFollowing(false);
   }, [reader, searchState.normalizedQuery]);
   const searchActive = visible && !dashboardOpen && documentVisible && panelFocused;
+  useSearchWordHighlight(panelRef, live ? searchState.normalizedQuery : "");
   useEffect(() => { reader?.setVisible(archiveEnabled && visible && !dashboardOpen && documentVisible); }, [reader, archiveEnabled, visible, dashboardOpen, documentVisible]);
   useLayoutEffect(() => { search.setContext(exactDescriptor, searchActive); }, [search, exactDescriptor, searchActive]);
   useEffect(() => () => search.dispose(), [search]);
@@ -153,7 +163,11 @@ export function TerminalTranscriptPanel({
   useEffect(() => connectBrief ? connectLiveBriefStore() : undefined, [connectBrief]);
 
   const sourceKey = descriptor ? descriptorKey(descriptor) : null;
-  const fallback = fullTab ? conversationFallback({ agentKind, brief, events, archiveEnabled, descriptor, history: readerState }) : null;
+  const launch = fullTab?.card?.tab.launchEnv;
+  const boundId = fullTab?.card?.metadata?.agentSessionId || fullTab?.card?.tab.agentSessionId;
+  const resumedCodexId = launch?.MYCMUX_RESUME === "codex" && (!boundId || boundId === launch.MYCMUX_SESSION_ID)
+    ? launch.MYCMUX_SESSION_ID : undefined;
+  const fallback = fullTab ? conversationFallback({ agentKind, brief, events, archiveEnabled, descriptor, history: readerState, resumedCodexId }) : null;
   const lastReadable = useRef<{ sourceKey: string; state: HistoryState } | null>(null);
   if (!fullTab || !archiveEnabled || sourceKey !== lastReadable.current?.sourceKey) lastReadable.current = null;
   if (fullTab && archiveEnabled && sourceKey && !fallback && readerState) lastReadable.current = { sourceKey, state: readerState };
@@ -168,9 +182,21 @@ export function TerminalTranscriptPanel({
     && readerState.descriptor.ptySessionId === sessionId && readerState.descriptor.tabId === tabId
     && (readerState.status === "frozen" || lastReadable.current?.sourceKey === descriptorKey(readerState.descriptor))
     && readerState.items.length > 0;
-  const displayFallback = holdingPrevious ? null : fullTab && !ordinaryArchive && archiveEnabled
+  const recordFallback = holdingPrevious ? null : fullTab && !ordinaryArchive && archiveEnabled
     ? !fallback || keepWhileLoading ? null : conversationFallback({ agentKind, brief, events, archiveEnabled: false, descriptor, history: readerState })
     : keepWhileLoading ? null : fallback;
+  const firstPrompt = useFirstPromptConversation(fullTab?.firstPrompt, { sessionId, tabId, agentKind, card: fullTab?.card ?? null, fallback: recordFallback, live });
+  const pendingComposerFocus = useRef(false);
+  const writing = useWritingHold(sessionId, Boolean(fullTab && live && (firstPrompt.open || !recordFallback)), firstPrompt.open,
+    fullTab?.composerFocusRequest ?? 0, pendingComposerFocus);
+  // The switch outside this panel offers the conversation while it waits.
+  useLayoutEffect(() => {
+    if (!tabId || !writing) return;
+    useAgentTabViewStore.getState().setConversationWaiting(tabId, true);
+    return () => useAgentTabViewStore.getState().setConversationWaiting(tabId, false);
+  }, [tabId, writing]);
+  const displayFallback = writing ? "empty" : firstPrompt.open ? null : recordFallback;
+  const folder = (fullTab?.card?.metadata?.cwd || fullTab?.card?.tab.cwd || fullTab?.card?.pane.cwd)?.split(/[\\/]/).filter(Boolean).pop();
   // While reading back, the archive can stay on A after this PTY moves to B.
   // The mapping and the live brief arrive independently.
   const displayed = fullTab && archiveEnabled ? readerState?.descriptor : undefined;
@@ -184,8 +210,8 @@ export function TerminalTranscriptPanel({
     fullTab?.onVisible(covered, lastConversationFocus.current);
     return () => fullTab?.onVisible(false, lastConversationFocus.current);
   }, [covered, fullTab?.onVisible]);
-  const pendingComposerFocus = useRef(false);
   const previousActive = useRef(false);
+  const previousCovered = useRef(false);
   useLayoutEffect(() => {
     pendingComposerFocus.current = Boolean(fullTab?.composerFocusRequest);
     if (!fullTab?.composerFocusRequest) return;
@@ -200,14 +226,20 @@ export function TerminalTranscriptPanel({
   useLayoutEffect(() => {
     const activated = Boolean(fullTab?.active && !previousActive.current);
     previousActive.current = Boolean(fullTab?.active);
-    if (!covered || !fullTab?.active || !activated && !pendingComposerFocus.current) return;
+    // The conversation replaces the terminal the keyboard may be in, without anyone asking.
+    const opened = covered && !previousCovered.current;
+    previousCovered.current = covered;
+    if (!covered || !fullTab?.active || !activated && !opened && !pendingComposerFocus.current) return;
+    const asked = activated || pendingComposerFocus.current;
     pendingComposerFocus.current = false;
+    if (fullTab.returned?.current) return;
     const focused = document.activeElement;
     if (focused instanceof Element && focused.closest("[role=dialog],[role=menu],[aria-modal=true]")) return;
+    if (!asked && focused !== document.body && !panelRef.current?.parentElement?.contains(focused)) return;
     if (panelRef.current?.contains(focused) && focused !== panelRef.current) return;
     if (fullTab.inputRef.current && !fullTab.inputRef.current.disabled) fullTab.inputRef.current.focus();
     else panelRef.current?.focus();
-  // Consume only a person's switch/activation, never a record-poll transition.
+  // A record that becomes readable moves the keyboard only from what it covers, never from elsewhere.
   }, [covered, fullTab?.active, fullTab?.composerFocusRequest, sessionId]);
   useLayoutEffect(() => {
     const report = fullTab?.onFallbackHeight;
@@ -235,44 +267,10 @@ export function TerminalTranscriptPanel({
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [onClose, Boolean(fullTab)]);
 
-  const legacyBottom = useRef(true);
-  const [legacyNewTail, setLegacyNewTail] = useState(false);
-  const scrollToLegacyBottom = useRef<(() => void) | null>(null);
-  const onLegacyFollowingChange = useCallback((following: boolean) => {
-    legacyBottom.current = following;
-    if (following) setLegacyNewTail(false);
-  }, []);
-  const previousLegacy = useRef<{ sessionId: string; lastId: string | null; end: number } | null>(null);
-  useEffect(() => {
-    const previous = previousLegacy.current;
-    const last = events[events.length - 1];
-    previousLegacy.current = { sessionId, lastId: last?.eventId ?? null, end: last?.sourceByteEnd ?? 0 };
-    if (!fullTab || archiveEnabled || !live || previous?.sessionId !== sessionId || !previous.lastId) return;
-    const from = events.findIndex(event => event.eventId === previous.lastId);
-    // Grok's reply is one record that grows under the same ID.
-    const grown = from >= 0 && events[from].kind.type === "agentMessage" && events[from].sourceByteEnd > previous.end;
-    const arrived = from >= 0 ? events.slice(grown ? from : from + 1).filter(event => ["agentMessage", "toolStart", "toolEnd"].includes(event.kind.type)) : [];
-    if (!arrived.length) return;
-    if (!legacyBottom.current) { setLegacyNewTail(true); return; }
-    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    if (motion?.matches) return;
-    const log = panelRef.current?.querySelector("[role=log]");
-    const nodes = new Set<HTMLElement>();
-    if (arrived.some(event => event.kind.type === "agentMessage")) {
-      const replies = log?.querySelectorAll<HTMLElement>(".is-agent");
-      if (replies?.length) nodes.add(replies[replies.length - 1]);
-    }
-    if (arrived.some(event => event.kind.type === "toolStart" || event.kind.type === "toolEnd")) {
-      const tools = log?.querySelectorAll<HTMLElement>(".cmux-dashboard-toolfold");
-      if (tools?.length) nodes.add(tools[tools.length - 1]);
-    }
-    nodes.forEach(node => node.setAttribute("data-agent-tab-arrival", "true"));
-    const clear = () => nodes.forEach(node => node.removeAttribute("data-agent-tab-arrival"));
-    const reduce = () => { if (motion?.matches) clear(); };
-    const timer = window.setTimeout(clear, 1500);
-    motion?.addEventListener?.("change", reduce);
-    return () => { window.clearTimeout(timer); clear(); motion?.removeEventListener?.("change", reduce); };
-  }, [events, sessionId, archiveEnabled, live, Boolean(fullTab)]);
+  useSentEchoes(sessionId, fullTab && !archiveEnabled ? events : null);
+  const { workspaceId, paneId } = fullTab?.card ?? {};
+  const linkContext = useMemo(() => workspaceId && paneId ? { workspaceId, paneId, sessionId, canPreviewInternally: true } : undefined,
+    [workspaceId, paneId, sessionId]);
 
   const searchBar = <TranscriptHistorySearchBar search={search} autoFocus={!fullTab || tabSearchOpen} inline={!!fullTab}
     preserveAppShortcuts={!!fullTab} onClose={fullTab ? () => { setTabSearchOpen(false); search.setQuery(""); fullTab.inputRef.current?.focus(); } : finish}
@@ -282,6 +280,8 @@ export function TerminalTranscriptPanel({
     generation: searchState.generation, navigation: searchState.navigation, identity: searchState.identity,
     snapshotEnd: searchState.snapshotEnd, sourceGeneration: searchState.sourceGeneration,
   } : undefined;
+  const tail = fullTab ? <ConversationTail sessionId={sessionId} agentKind={agentKind} visible={live}
+    ended={brief?.telemetryHealth === "ended"} retryDisabled={switchPending} /> : undefined;
   if (fullTab && !live) return null;
   if (fullTab && displayFallback) {
     if (displayFallback === "empty") return <span hidden data-agent-tab-fallback="empty" />;
@@ -294,7 +294,8 @@ export function TerminalTranscriptPanel({
   }
 
   return (
-    <div ref={panelRef} className={`terminal-transcript-panel${fullTab ? " terminal-transcript-panel--tab" : ""}`}
+    <div ref={panelRef} className={`terminal-transcript-panel${fullTab ? " terminal-transcript-panel--tab cmux-conversation" : ""}`}
+      data-conversation-text=""
       tabIndex={fullTab ? -1 : undefined}
       style={fullTab ? { top: fullTab.top ?? 0 } : undefined}
       onPointerDown={fullTab ? () => {
@@ -303,7 +304,10 @@ export function TerminalTranscriptPanel({
       onKeyDown={fullTab ? event => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         const actions = useKeybindingStore.getState().getActionsForEvent(event.nativeEvent);
-        if (!isPlainTerminalInputEvent(event.nativeEvent) && actions.includes("terminal.search")) {
+        // Ctrl+F belongs to the shell in a terminal; a conversation on top of one has nothing else to do with it.
+        const find = retained.current.enabled && event.key.toLowerCase() === "f" && !event.shiftKey && !event.altKey
+          && (IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+        if (find || !isPlainTerminalInputEvent(event.nativeEvent) && actions.includes("terminal.search")) {
           event.preventDefault(); event.stopPropagation(); openTabSearch(); return;
         }
         const target = event.target as Element;
@@ -323,6 +327,7 @@ export function TerminalTranscriptPanel({
           event.preventDefault(); event.stopPropagation(); input.focus();
           const draft = useComposerStore.getState().draftBySession[sessionId] ?? "";
           const start = input.selectionStart ?? draft.length, end = input.selectionEnd ?? start;
+          noteHumanSent(sessionId, displayed?.ptySessionId === sessionId ? displayed.expectedAgentSessionId : brief?.agentSessionId);
           useComposerStore.getState().setDraft(sessionId, draft.slice(0, start) + event.key + draft.slice(end));
           queueMicrotask(() => { if (input.isConnected) input.setSelectionRange(start + event.key.length, start + event.key.length); });
         }
@@ -332,21 +337,11 @@ export function TerminalTranscriptPanel({
         if (fullTab && useUiStore.getState().activePaneId !== sessionId) focusController.request("programmatic", { sessionId, focus: false });
       }}
       onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPanelFocused(false); }}>
-      {fullTab ? <div className="terminal-transcript-panel__head" data-tab-search-open={tabSearchOpen}>
-        <div className="agent-tab-view-switch">
-          <button type="button" aria-pressed="true" aria-label={agentTabStrings.toConversation} onClick={() => fullTab.inputRef.current?.focus()}>
-            <span className="agent-tab-view-full">{agentTabStrings.conversation}</span><span className="agent-tab-view-short">{agentTabStrings.conversationShort}</span>
-          </button>
-          <button type="button" aria-pressed="false" aria-label={agentTabStrings.toTerminal} onClick={onClose}>{agentTabStrings.terminalButton}</button>
-        </div>
-        <div ref={setNavigationTarget} className="agent-tab-navigation" hidden={tabSearchOpen} />
-        {tabSearchOpen ? searchBar : null}
-        {retained.current.enabled ? <button type="button" className="agent-tab-search-toggle" aria-label={tabSearchOpen ? agentTabStrings.closeSearch : agentTabStrings.search}
-          aria-expanded={tabSearchOpen} onClick={() => {
-            if (tabSearchOpen) { search.setQuery(""); fullTab.inputRef.current?.focus(); }
-            setTabSearchOpen(open => !open);
-          }}>{tabSearchOpen ? <X aria-hidden="true" /> : <Search aria-hidden="true" />}</button> : null}
-      </div> : <div className="terminal-transcript-panel__head">
+      {fullTab ? tabSearchOpen ? <div className="terminal-transcript-panel__head" data-tab-search-open="true">
+        {searchBar}
+        <button type="button" className="agent-tab-search-toggle" aria-label={agentTabStrings.closeSearch} title={agentTabStrings.closeSearch}
+          onClick={() => { search.setQuery(""); setTabSearchOpen(false); fullTab.inputRef.current?.focus(); }}><X aria-hidden="true" /></button>
+      </div> : null : <div className="terminal-transcript-panel__head">
         <span className="terminal-transcript-panel__title">{terminalTurnStrings.conversationHistory}</span>
         <span style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-dim)" }}>
           {archiveEnabled ? "会話記録から過去を読む" : terminalTurnStrings.recentHistory}
@@ -372,15 +367,11 @@ export function TerminalTranscriptPanel({
       <div className="terminal-transcript-panel__body">
         {/* Hidden behind the Dashboard, the pane must not claim a turn request
             the Dashboard's own transcript is there to answer. */}
-        {fullTab && archiveEnabled ? <ArchiveTranscript compact tabPresentation navigationTarget={navigationTarget} navigationHidden={tabSearchOpen}
-          descriptor={descriptor} prepared={reader ?? undefined} retainedState={retainedArchiveState}
-          visible={visible && !dashboardOpen} tabId={dashboardOpen || !live ? null : tabId}
-          context={fullTab.card ? { workspaceId: fullTab.card.workspaceId, paneId: fullTab.card.paneId, sessionId, canPreviewInternally: true } : null}
-          onUserMessages={archiveEcho} transcriptSearch={transcriptSearch} onSearchNavigation={search.setNavigationState} /> : <ChatTranscript
-          navigationTarget={fullTab ? navigationTarget : undefined}
-          onFollowingChange={fullTab ? onLegacyFollowingChange : undefined}
-          scrollToBottomRef={fullTab ? scrollToLegacyBottom : undefined}
+        {firstPrompt.open ? <><div className="agent-tab-new-conversation">
+          <strong>{agentTabStrings.newConversation}</strong>{folder ? <span>{folder}</span> : null}
+        </div><div className="cmux-conversation-tail">{tail}</div></> : <ColumnNavigation.Provider value={fullTab ? NO_HEADER : null}><ChatTranscript
           compact={fullTab ? true : undefined}
+          tail={tail}
           events={events}
           sessionId={sessionId}
           tabId={dashboardOpen || fullTab && !live ? null : tabId}
@@ -394,16 +385,15 @@ export function TerminalTranscriptPanel({
           archiveRetainedState={retainedArchiveState}
           archiveVisible={visible && !dashboardOpen}
           onArchiveUserMessages={fullTab ? archiveEcho : undefined}
-          linkContext={fullTab?.card ? { workspaceId: fullTab.card.workspaceId, paneId: fullTab.card.paneId, sessionId, canPreviewInternally: true } : undefined}
+          linkContext={linkContext}
           transcriptSearch={transcriptSearch}
           onSearchNavigation={search.setNavigationState}
-        />}
-        {fullTab ? <Suspense fallback={null}><AgentTabOptimisticMessages sessionId={sessionId} events={events} archiveEnabled={archiveEnabled} switchPending={switchPending} /></Suspense> : null}
+        /></ColumnNavigation.Provider>}
       </div>
-      {fullTab && !archiveEnabled && legacyNewTail ? <button type="button" className="agent-tab-new-records" onClick={() => scrollToLegacyBottom.current?.()}><ArrowDownToLine aria-hidden="true" />{agentTabStrings.newRecords}</button> : null}
-      {fullTab ? <Suspense fallback={null}><AgentTabConversationControls sessionId={sessionId} tabId={tabId} agentKind={agentKind} live={live}
-        displayed={displayed} switchPending={switchPending} brief={brief} events={events} attention={attention}
-        card={fullTab.card} cards={fullTab.cards} inputRef={fullTab.inputRef} active={fullTab.active} onTerminal={onClose} /></Suspense> : null}
+      {fullTab ? <Suspense fallback={null}><AgentTabConversationControls sessionId={sessionId} agentKind={agentKind}
+        displayed={displayed} archived={archiveEnabled} switchPending={switchPending} brief={brief} events={events} attention={attention}
+        card={fullTab.card} cards={fullTab.cards} inputRef={fullTab.inputRef} active={fullTab.active} onTerminal={onClose}
+        beforeSend={firstPrompt.open ? firstPrompt.beforeSend : undefined} /></Suspense> : null}
     </div>
   );
 }

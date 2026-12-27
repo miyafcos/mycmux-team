@@ -16,12 +16,15 @@ import "../dashboard/DashboardView.css";
 import "./AgentTabConversation.css";
 
 /** Reuse the dashboard model and composer without mounting the dashboard. */
-export function AgentTabConversation({ sessionId, tabId, agentKind, visible, active, inputRef, focusRequest, composerFocusRequest, onTerminal, onEscape, onVisible, onFallbackHeight }: {
+export function AgentTabConversation({ sessionId, tabId, agentKind, visible, active, inputRef, focusRequest, composerFocusRequest, returned, onTerminal, onEscape, onVisible, onFallbackHeight, readScreen }: {
   sessionId: string; tabId: string; agentKind: string; visible: boolean; active: boolean;
-  inputRef: RefObject<HTMLTextAreaElement | null>; focusRequest?: number; composerFocusRequest?: number;
+  inputRef: RefObject<HTMLTextAreaElement | null>; focusRequest?: number; composerFocusRequest?: number; returned?: RefObject<boolean>;
   onTerminal: () => void; onEscape: () => void; onVisible: (visible: boolean, focusedInside?: boolean) => void;
   onFallbackHeight?: (height: number) => void;
+  /** The terminal's last rows; without it a tab with no record stays on the terminal. */
+  readScreen?: () => readonly string[];
 }) {
+  const firstPromptLatch = useRef<string | null>(null);
   const dashboardOpen = useDashboardViewStore(s => s.open);
   const [documentVisible, setDocumentVisible] = useState(!document.hidden);
   useEffect(() => {
@@ -48,8 +51,8 @@ export function AgentTabConversation({ sessionId, tabId, agentKind, visible, act
     metadataBySession: s.metadata, volatileMetadataBySession: s.volatileMetadata, lastLogBySession: s.lastLog, lastLogAtBySession: s.lastLogAt,
   })));
   const attention = useSessionAttentionStore(useShallow(s => ({
-    attentionBySession: s.attentionBySession, statusSignalsBySession: s.statusSignalsBySession,
-    dormantCompletionsBySession: s.dormantCompletionsBySession, seenAttentionByTab: s.seenAttentionByTab, doneMarkByTab: s.doneMarkByTab,
+    attentionBySession: s.attentionBySession, statusSignalsBySession: s.statusSignalsBySession, seatBySession: s.seatBySession,
+    dormantCompletionsBySession: s.dormantCompletionsBySession, seenAttentionByTab: s.seenAttentionByTab,
   })));
   const recentBySession = useRecentInputStore(state => state.recentBySession);
   const dashboardSentAtBySession = useComposerStore(s => s.dashboardSentAtBySession);
@@ -65,6 +68,7 @@ export function AgentTabConversation({ sessionId, tabId, agentKind, visible, act
   const card = cards.find(candidate => candidate.tab.id === tabId && candidate.tab.sessionId === sessionId) ?? null;
   return <><span hidden ref={anchor} />{surface && live ? createPortal(<TerminalTranscriptPanel
     sessionId={sessionId} tabId={tabId} agentKind={agentKind} visible={visible} focusRequest={focusRequest} onClose={onTerminal}
-    fullTab={{ card, cards, active, inputRef, composerFocusRequest, onEscape, onVisible, onFallbackHeight, top: surfaceTop }}
+    fullTab={{ card, cards, active, inputRef, composerFocusRequest, returned, onEscape, onVisible, onFallbackHeight, top: surfaceTop,
+      firstPrompt: readScreen ? { latch: firstPromptLatch, readScreen } : undefined }}
   />, surface) : null}</>;
 }

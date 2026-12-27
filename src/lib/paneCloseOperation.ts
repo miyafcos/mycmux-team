@@ -20,8 +20,9 @@ import { evictTerminalCache } from "../components/terminal/terminalCache";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../stores/workspaceLayoutStore";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
+import { windowLabel } from "./windowContext";
 import { useComposerStore } from "../stores/composerStore";
-import { pushClosedTab, withClosedPaneOrder } from "../stores/closedPaneStore";
+import { cliKindAtClose, closeContext, pushClosedTab, trackBatchClose, withClosedPaneOrder, type CloseContext } from "../stores/closedPaneStore";
 import { beforePaneClose } from "./paneCloseLifecycle";
 import { useToastStore } from "../stores/toastStore";
 import { useUiStore } from "../stores/uiStore";
@@ -31,6 +32,7 @@ import { paneKindCapabilities, tabNeedsCloseConfirmation } from "./paneKindCapab
 
 export const PANE_CLOSE_TIMEOUT_MS = 10_000;
 export type PaneCloseSource = "ui" | "cli";
+type KeepReason = "visible" | "unsaved" | "changed";
 export interface PaneCloseOptions {
   // Bulk callers retain the existing capability to publish their layout mutation.
   commitBulkLayout?: (workspaces: Workspace[]) => void;
@@ -38,15 +40,23 @@ export interface PaneCloseOptions {
   force?: boolean;
   /** Automatic cleanup must never close a repurposed launcher or an editor. */
   launcherSessionId?: string;
+  /** A login notice must not close a replacement in the same tab. */
+  loginSessionId?: string;
   /** The caller's question already said that the unsent drafts go with the tab. */
   draftsAccepted?: boolean;
+  /** Where the close was asked for; filled in by `closePaneOperation`. */
+  closed?: CloseContext;
+  /** A new draft matters even after the terminal stops, but simply showing its tab does not. */
+  keeps?: (phase: "beforeStop" | "afterStop") => KeepReason | undefined;
 }
 export interface PaneCloseResult {
   status: "closed" | "needs_confirmation" | "refused" | "cancelled" | "failed" | "pending";
-  reason?: "last" | "missing" | "busy" | "unsaved" | "unsaved_artifact_draft";
+  reason?: "last" | "missing" | "busy" | KeepReason | "unsaved_artifact_draft";
   error?: unknown;
   summary?: MutationSummary;
   closedTabIds?: string[];
+  /** A sweep still needs the outcome when the terminal stops after its deadline. */
+  settled?: Promise<PaneCloseResult>;
 }
 interface CloseOperation {
   target: PaneCloseTarget;
@@ -61,18 +71,23 @@ interface CloseOperation {
 }
 const operations = new Map<string, CloseOperation>();
 // Keep acknowledged kills only while their tabs remain visible after a partial failure.
-const terminatedSessions = new Set<string>();
+const terminatedSessions = new Map<string, string | null | undefined>();
 
 // The caller may time out while killSession is still running. Only the
 // operation's own completion releases its editors, including on failure.
 function syncClosingSessions(): void {
-  const closingSessions = new Set([...operations.values()]
+  const closingSessions = [...operations.values()]
     .filter(op => op.phase === "terminating")
-    .flatMap(op => op.owners.map(owner => owner.tab.sessionId)));
-  useComposerStore.setState({ closingSessions });
+    .flatMap(op => op.owners.map(owner => owner.tab.sessionId));
+  useComposerStore.getState().setWindowClosing(windowLabel(), closingSessions);
 }
 
 function markTerminating(op: CloseOperation): void {
+  // Termination invalidates the live CLI before the close can commit. Keep successful stops across a retry.
+  const beforeStop = new Map(op.owners.map(({ tab: { sessionId } }) => [
+    sessionId, terminatedSessions.has(sessionId) ? terminatedSessions.get(sessionId) : cliKindAtClose(sessionId),
+  ] as const));
+  op.options.closed = { from: "button", ...op.options.closed, beforeStop };
   op.phase = "terminating";
   syncClosingSessions();
   op.startTermination();
@@ -99,6 +114,13 @@ function readPlan(target: PaneCloseTarget, own?: CloseOperation) {
   const projectedPlan = preflightPaneClose(projected, target);
   if (!projectedPlan.ok) return projectedPlan;
   const live = preflightPaneClose(useWorkspaceListStore.getState().workspaces, target);
+  const login = own?.options.loginSessionId;
+  if (live.ok && login !== undefined) {
+    const tab = live.owners[0]?.tab;
+    if (live.owners.length !== 1 || !tab?.ephemeral || tab.sessionId !== login) {
+      return { ok: false, reason: "missing" } as const;
+    }
+  }
   const launcher = own?.options.launcherSessionId;
   if (live.ok && launcher !== undefined) {
     const tab = live.owners[0]?.tab;
@@ -116,28 +138,27 @@ function readPlan(target: PaneCloseTarget, own?: CloseOperation) {
   }
   return live;
 }
-function fingerprint(plan: Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>): string {
-  const metadata = usePaneMetadataStore.getState();
-  return JSON.stringify({
+type ClosePlan = Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>;
+function closeCheck(plan: ClosePlan, approvedProcesses?: ReadonlySet<string>) {
+  const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
+  return {
     targets: plan.owners.map(({ workspace, pane, tab }) => [workspace.id, pane.id, tab.id, tab.sessionId, tab.type, tab.lifecycle, tab.isDirty]),
-    victims: collectPaneCloseVictims(plan.panes, metadata.metadata, metadata.volatileMetadata),
-  });
+    victims: collectPaneCloseVictims(plan.panes, metadata, volatileMetadata)
+      .filter(({ sessionId }) => !approvedProcesses?.has(sessionId)),
+  };
 }
 
-type ClosePlan = Extract<ReturnType<typeof preflightPaneClose>, { ok: true }>;
 function unsentDrafts(plan: ClosePlan): string[] {
   return sessionsWithUnsentDrafts(plan.owners.map(owner => owner.tab.sessionId), useComposerStore.getState());
 }
 interface TrialCloseCheck { targets: string; victims: Map<string, PaneCloseVictim["reason"]> }
 /** What a trial close would stop, not what it is called (C3 R0): a rename or a new title while the
- * dialog is open must not refuse the close the person agreed to. The default close keeps
- * `fingerprint` as v0.90.17 had it (DESIGN-C3 section 12). */
-function trialCloseCheck(plan: ClosePlan): TrialCloseCheck {
-  const metadata = usePaneMetadataStore.getState();
+ * dialog is open must not refuse the close the person agreed to. The default close still compares names. */
+function trialCloseCheck(plan: ClosePlan, approvedProcesses?: ReadonlySet<string>): TrialCloseCheck {
+  const { targets, victims } = closeCheck(plan, approvedProcesses);
   return {
-    targets: JSON.stringify(plan.owners.map(({ workspace, pane, tab }) => [workspace.id, pane.id, tab.id, tab.sessionId, tab.type, tab.lifecycle, tab.isDirty])),
-    victims: new Map(collectPaneCloseVictims(plan.panes, metadata.metadata, metadata.volatileMetadata)
-      .map(({ sessionId, reason }) => [sessionId, reason])),
+    targets: JSON.stringify(targets),
+    victims: new Map(victims.map(({ sessionId, reason }) => [sessionId, reason])),
   };
 }
 /** The close grew while the dialog was open: another tab to close, a new session to stop, or an agent
@@ -155,7 +176,8 @@ function ownsPty({ tab }: PaneCloseOwner): boolean {
   return paneKindCapabilities(tab).closeEffect === "kill" && !isDeclaredTab(tab);
 }
 function showFailure(op: CloseOperation, pending: boolean): void {
-  if (op.toastId) return;
+  // A sweep reports these together. Retrying one here would bypass its next review.
+  if (op.toastId || op.options.closed?.from === "sweep") return;
   op.toastId = useToastStore.getState().pushToast(pending
     ? "\u7d42\u4e86\u306e\u5fdc\u7b54\u3092\u5f85\u3063\u3066\u3044\u307e\u3059\u3002\u30bf\u30d6\u306f\u7d50\u679c\u304c\u5c4a\u304f\u307e\u3067\u6b8b\u3057\u307e\u3059\u3002"
     : "\u7d42\u4e86\u3067\u304d\u306a\u304b\u3063\u305f\u305f\u3081\u3001\u30bf\u30d6\u3092\u6b8b\u3057\u307e\u3057\u305f\u3002\u3082\u3046\u4e00\u5ea6\u9589\u3058\u308b\u3053\u3068\u304c\u3067\u304d\u307e\u3059\u3002",
@@ -197,27 +219,31 @@ async function execute(op: CloseOperation): Promise<PaneCloseResult> {
     op.owners = plan.owners;
     const refusal = automationRefusal(op, plan.owners);
     if (refusal) return refusal;
-    const before = fingerprint(plan);
+    const before = JSON.stringify(closeCheck(plan));
+    const approvedProcesses = new Set<string>();
     const warnedDrafts = unsentDrafts(plan);
     if (op.source === "ui") {
-      if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane", { targetKind: op.target.kind, draftsAccepted })) return { status: "cancelled" };
+      if (!await confirmPaneClose(plan.panes, op.target.kind === "tab" ? "tab" : "pane",
+        { targetKind: op.target.kind, draftsAccepted }, approvedProcesses)) return { status: "cancelled" };
       if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
     if (!current.ok) return { status: "refused", reason: current.reason };
     // Only a draft that appeared while asking needs a new answer; one that was sent does not.
     const newDraft = op.source === "ui" && unsentDrafts(current).some(id => !warnedDrafts.includes(id));
-    if (fingerprint(current) === before && !newDraft) { plan = current; break; }
+    if (!newDraft && JSON.stringify(closeCheck(current, approvedProcesses)) === before) { plan = current; break; }
     draftsAccepted = false;
     plan = current;
   }
   op.owners = plan.owners;
+  const keep = op.options.keeps?.("beforeStop");
+  if (keep) return { status: "refused", reason: keep };
   markTerminating(op);
   const sessions = [...new Set(plan.owners.filter(ownsPty).map(owner => owner.tab.sessionId))];
   const results = await Promise.allSettled(sessions.map(async sessionId => {
     if (!terminatedSessions.has(sessionId)) {
       await killSession(sessionId);
-      terminatedSessions.add(sessionId);
+      terminatedSessions.set(sessionId, op.options.closed?.beforeStop?.get(sessionId));
     }
   }));
   const failure = results.find(result => result.status === "rejected");
@@ -235,6 +261,11 @@ function commitStoppedLayout(
 ): PaneCloseResult {
   // No await from here through the layout commit: never remove a newly spawned
   // or moved replacement because it reused a tab/pane id while kills were pending.
+  const keep = op.options.keeps?.("afterStop");
+  if (keep) {
+    for (const { tab } of plan.owners) terminatedSessions.delete(tab.sessionId);
+    return { status: "refused", reason: keep, closedTabIds: [] };
+  }
   if (op.options.launcherSessionId !== undefined) {
     const current = readPlan(op.target, op);
     if (!current.ok) return { status: "refused", reason: current.reason };
@@ -260,13 +291,13 @@ function commitStoppedLayout(
     const mutation = applyLayoutMutation(live, { kind: "close-tabs", operationId: crypto.randomUUID(), tabIds: closedTabIds }, 0);
     summary = mutation.summary;
     summary.skipped = [...new Set(target.tabIds)].filter(id => !closedTabIds.includes(id));
-    if (recordUndo) for (const owner of closing) recordTab(owner);
+    if (recordUndo) for (const owner of closing) recordTab(owner, op.options.closed);
     op.options.commitBulkLayout!(mutation.workspaces);
   } else {
     const wholePane = target.kind === "pane" && live.find(w => w.id === target.workspaceId)?.panes.find(p => p.id === target.paneId);
     if (wholePane && wholePane.tabs.every(tab => closedTabIds.includes(tab.id))
       && live.find(w => w.id === target.workspaceId)!.panes.length > 1) {
-      beforePaneClose(wholePane);
+      beforePaneClose(wholePane, op.options.closed ?? { from: "button" });
       layout.removePaneFromWorkspace(target.workspaceId, target.paneId);
     } else {
       for (const owner of closing) {
@@ -277,7 +308,7 @@ function commitStoppedLayout(
           showFailure(op, false);
           return { status: "failed", error: new Error("Close target changed while termination was pending") };
         }
-        if (recordUndo) recordTab(owner);
+        if (recordUndo) recordTab(owner, op.options.closed);
         layout.removeTabFromPane(owner.workspace.id, owner.pane.id, owner.tab.id);
       }
     }
@@ -314,8 +345,8 @@ function notifyKeptEdits(): void {
   useToastStore.getState().pushToast("終了を待つ間に編集された資料のタブを残しました。", "warning");
 }
 
-function recordTab({ workspace, pane, tab }: PaneCloseOwner): void {
-  if (tab.type === undefined || tab.type === "terminal") pushClosedTab(pane, tab, { workspaceId: workspace.id, workspaceName: workspace.name });
+function recordTab({ workspace, pane, tab }: PaneCloseOwner, closed?: CloseContext): void {
+  if (tab.type === undefined || tab.type === "terminal") pushClosedTab(pane, tab, { workspaceId: workspace.id, workspaceName: workspace.name }, closed);
 }
 
 async function observe(op: CloseOperation): Promise<PaneCloseResult> {
@@ -324,7 +355,11 @@ async function observe(op: CloseOperation): Promise<PaneCloseResult> {
   const timeout = new Promise<PaneCloseResult>(resolve => {
     void op.started.then(() => {
       timer = setTimeout(() => {
-        showFailure(op, true); resolve({ status: "pending" });
+        if (op.options.closed?.from === "sweep") resolve({ status: "pending", settled: op.promise });
+        else {
+          showFailure(op, true);
+          resolve({ status: "pending" });
+        }
       }, PANE_CLOSE_TIMEOUT_MS);
     });
   });
@@ -350,34 +385,50 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
     const current = readPlan(target, op);
     return current.ok && current.owners.length === 1 && current.owners[0].tab === single
       && getCurrentSessionEpoch(single.sessionId) === epoch;
-  }));
+  }), op.options.closed?.from);
   let active = prepared;
   let confirmed = false;
   const approved: ArtifactDiscardConsent = new Set();
   try {
     const agreed = trialCloseCheck(plan);
+    const approvedProcesses = new Set<string>();
     const warnedDrafts = unsentDrafts(plan);
     if (op.source === "ui") {
       const presentation = target.kind === "pane" && prepared.trialTargets?.length
         ? trialClosePresentation(prepared, useWorkspaceListStore.getState().workspaces, scope)
         : { panes: plan.panes, targetLabels: undefined };
       if (!await confirmPaneClose(presentation.panes, target.kind === "tab" ? "tab" : "pane",
-        { targetKind: target.kind, targetLabels: presentation.targetLabels, draftsAccepted: op.options.draftsAccepted })) return { status: "cancelled" };
+        { targetKind: target.kind, targetLabels: presentation.targetLabels, draftsAccepted: op.options.draftsAccepted },
+        approvedProcesses)) return { status: "cancelled" };
       if (!await approveDocumentDiscards(plan.owners, approved)) return { status: "cancelled" };
     }
     const current = readPlan(op.target, op);
-    if (!current.ok || trialCloseGrew(agreed, trialCloseCheck(current))) return { status: "refused", reason: "busy" };
+    if (!current.ok || trialCloseGrew(agreed, trialCloseCheck(current, approvedProcesses))) return { status: "refused", reason: "busy" };
     // A draft that appeared while asking was not part of the answer.
     if (op.source === "ui" && unsentDrafts(current).some(id => !warnedDrafts.includes(id))) return { status: "refused", reason: "busy" };
     const changed = automationRefusal(op, current.owners);
     if (changed) return changed;
+    let keep = op.options.keeps?.("beforeStop");
+    if (keep) return { status: "refused", reason: keep };
     markTerminating(op);
     let owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
-    const receipt = await confirmFreshTrialClose(prepared, tabs,
-      () => prepareTrialClose(scope, tabs(), op.source === "cli"), fresh => {
-        active = fresh;
-        owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
-      });
+    // Read for the confirm request, the last step before anything stops.
+    const stopTabs = () => {
+      keep = op.options.keeps?.("beforeStop");
+      if (keep) throw new Error(keep);
+      return tabs();
+    };
+    let receipt: Awaited<ReturnType<typeof confirmFreshTrialClose>>;
+    try {
+      receipt = await confirmFreshTrialClose(prepared, stopTabs,
+        () => prepareTrialClose(scope, tabs(), op.source === "cli", undefined, op.options.closed?.from), fresh => {
+          active = fresh;
+          owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+        });
+    } catch (error) {
+      if (keep) return { status: "refused", reason: keep };
+      throw error;
+    }
     confirmed = true;
     const stopped = stoppedTrialCloseOwners(receipt, useWorkspaceListStore.getState().workspaces, owners);
     const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length;
@@ -386,7 +437,10 @@ async function executeTrial(op: CloseOperation): Promise<PaneCloseResult> {
       ? withClosedPaneOrder(receipt.normalCloseOrder, () => commitStoppedLayout(op, { ...plan, owners: stopped }, approved, true, complete))
       : undefined;
     if (complete) {
-      await finalizeTrialClose(active.operation);
+      // The tabs are stopped and gone from the layout: clearing up afterwards cannot make this a failed close.
+      await finalizeTrialClose(active.operation)
+        .catch(() => finalizeTrialClose(active.operation))
+        .catch(error => console.warn("[mycmux] a finished close was not cleared up:", error));
       return next ?? { status: "closed", closedTabIds: [] };
     }
     if (terminal) {
@@ -435,6 +489,8 @@ async function closeTrialPaneOperation(
 export async function closePaneOperation(target: PaneCloseTarget, source: PaneCloseSource, options: PaneCloseOptions = {}): Promise<PaneCloseResult> {
   const launcherCleanup = options.launcherSessionId !== undefined;
   if (launcherCleanup && (source !== "ui" || target.kind !== "tab")) return { status: "refused", reason: "missing" };
+  const keys = target.kind === "tabs" ? target.tabIds : [target.kind === "tab" ? target.tabId : target.paneId];
+  options = { ...options, closed: options.closed ?? closeContext(keys, source === "cli" ? "command" : "button") };
   if (!launcherCleanup && agentWireTrialBoot()) return closeTrialPaneOperation(target, source, options);
   if (isPreparingLayoutQuit()) return { status: "refused", reason: "busy" };
   const key = keyOf(target);
@@ -472,6 +528,7 @@ export async function closePaneOperation(target: PaneCloseTarget, source: PaneCl
     finally { release(); }
   }
   op.promise = execute(op).catch(failed).finally(release);
+  if (options.closed?.batch) trackBatchClose(options.closed.batch, op.promise);
   return observe(op);
 }
 

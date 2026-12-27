@@ -37,6 +37,54 @@ async function sweep(screen: string[]) {
   return report.tabs[0];
 }
 
+// The frame is a captured Grok 1.0.116 screen; the running rows are written from the wording of its
+// user guide ("Still-Running Status Line"), not captured.
+describe("tab sweep: work Grok left running", () => {
+  const done = screens.grok_done;
+  const offerAt = done.findIndex(row => row.startsWith("Help improve Grok"));
+  const boxAt = done.findIndex(row => row.startsWith("\u250c"));
+  const insert = (at: number, ...rows: string[]) => [...done.slice(0, at), ...rows, ...done.slice(at)];
+  const STATUS = "\u25ce  1 command \u00b7 2 monitors \u00b7 1 loop \u00b7 1 subagent still running";
+  const shown = STATUS.replace(/\s+/g, " ");
+
+  it.each([
+    ["a command", insert(offerAt, "\u25ce  1 command still running"), "\u25ce 1 command still running"],
+    ["every kind", insert(offerAt, STATUS), shown],
+    ["a monitor and a blank row", insert(offerAt, "  \u25ce  1 monitor still running", ""), "\u25ce 1 monitor still running"],
+    ["a loop", insert(offerAt, "\u25ce  1 loop still running"), "\u25ce 1 loop still running"],
+    ["a subagent the turn waits on", insert(offerAt, "\u25ce  1 subagent still running \u00b7 send a message to interrupt"), "\u25ce 1 subagent still running"],
+    ["a wrapped row", insert(offerAt, "\u25ce  1 command \u00b7 2 monitors \u00b7 1 loop \u00b7 1 subagent still", "running"), shown],
+    ["a row under the offer", insert(boxAt, "\u25ce  1 command still running"), "\u25ce 1 command still running"],
+    ["the newest Worked for row", done.map(row => row.startsWith("Worked for") ? "Worked for 2.0s \u00b7 1 command still running" : row), "Worked for 2.0s \u00b7 1 command still running"],
+    ["a Worked for row under the offer", insert(boxAt, "Worked for 2s · 1 command still running"), "Worked for 2s · 1 command still running"],
+    ["a wrapped Worked for row", insert(offerAt, "Worked for 2s · 1 command still", "running"), "Worked for 2s · 1 command still running"],
+    // The symbol moves with time. The "Worked for" row of this screen carries no count, so only the status row can tell.
+    ...["\u25cb", "\u25c9", "\u00b7", "\u2022"].map((symbol): [string, string[], string] =>
+      [`the status row drawn with ${symbol}`, insert(offerAt, `${symbol}  1 command still running`), "\u25ce 1 command still running"]),
+    ["a wrapped row going on with a middle dot, fewer symbols", insert(offerAt, "\u00b7  1 command \u00b7 2 monitors", "\u00b7 1 loop \u00b7 1 subagent still running"), shown],
+    ["a wrapped row going on with a middle dot", insert(offerAt, "\u25c9  1 command \u00b7 2 monitors", "\u00b7 1 loop \u00b7 1 subagent still running"), shown],
+    ["a row wrapped twice", insert(offerAt, "\u25cb  1 command \u00b7 2 monitors", "\u00b7 1 loop \u00b7 1 subagent", "still running"), shown],
+  ])("does not offer a tab with %s", async (_name, screen, line) => {
+    expect(hasIdlePrompt(screen)).toBe(false);
+    expect(await sweep(screen)).toMatchObject({ category: "LOCKED", lockReasons: ["background_work"], runningLine: line });
+  });
+
+  it.each([
+    ["the status words quoted in the reply", insert(offerAt - 6, "\u25ce  1 command still running")],
+    ["the marker words quoted in the reply", insert(offerAt - 6, "Worked for 2.0s \u00b7 1 command still running")],
+    ["a standalone marker followed only by more prose", insert(offerAt, "Worked for 2s · 1 command still running", "The reply continues here.")],
+    ["the status words quoted with another symbol", insert(offerAt - 6, "\u2022  1 command still running")],
+    ["the words inside a sentence", insert(offerAt, "\u753b\u9762\u306b\u306f \u25ce 1 command still running \u3068\u51fa\u307e\u3059")],
+  ])("still offers a tab with %s", async (_name, screen) => {
+    expect(await sweep(screen)).toMatchObject({ category: "CANDIDATE", lockReasons: [] });
+  });
+
+  it("keeps the unsent draft as a second reason", async () => {
+    const screen = insert(offerAt, "\u25ce  1 command still running").map(row => /^\u2502 > /.test(row) ? "\u2502 > next \u2502" : row);
+    expect(await sweep(screen)).toMatchObject({ lockReasons: ["background_work", "queued_input"] });
+  });
+});
+
 describe("tab sweep: idle prompts of each CLI", () => {
   it.each(["codex_done", "claude_done", "agy_idle", "agy_done", "grok_done", "grok_suggestion"])("offers the waiting %s screen", name => {
     expect(hasQueuedInput(tail(name))).toBe(false);

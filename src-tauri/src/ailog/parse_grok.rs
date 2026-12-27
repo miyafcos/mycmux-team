@@ -285,6 +285,18 @@ fn close_message(material: &mut GrokMaterial, message: Option<OpenMessage>) {
     }
 }
 
+pub(crate) fn reported_cost_usd(usage: &Value) -> Option<f64> {
+    usage
+        .get("costUsdTicks")
+        .and_then(number)
+        .or_else(|| {
+            first_object_value(usage.get("modelUsage")?)
+                .and_then(|value| value.get("costUsdTicks"))
+                .and_then(number)
+        })
+        .map(|ticks| ticks as f64 * GROK_USD_PER_TICK)
+}
+
 fn handle_turn_completed(
     session: &mut SessionChunk,
     update: &Value,
@@ -298,15 +310,6 @@ fn handle_turn_completed(
     let model = first_object_key(model_usage)
         .map(str::to_string)
         .or_else(|| fallback_model.map(str::to_string));
-    let reported_cost_usd = usage
-        .get("costUsdTicks")
-        .and_then(number)
-        .or_else(|| {
-            first_object_value(model_usage)
-                .and_then(|value| value.get("costUsdTicks"))
-                .and_then(number)
-        })
-        .map(|ticks| ticks as f64 * GROK_USD_PER_TICK);
     let input_total = number_field(usage, "inputTokens");
     let cached = number_field(usage, "cachedReadTokens");
     let turn = TurnRow {
@@ -323,7 +326,7 @@ fn handle_turn_completed(
         cache_write_5m_tokens: number_field(usage, "cacheCreationTokens"),
         cache_write_1h_tokens: 0,
         reasoning_tokens: number_field(usage, "reasoningTokens"),
-        reported_cost_usd,
+        reported_cost_usd: reported_cost_usd(usage),
         duration_ms: number_field(usage, "apiDurationMs").checked_into_option(),
         tool_calls: pending_tool_calls.remove(&session.session_id).unwrap_or(0),
         tool_errors: 0,

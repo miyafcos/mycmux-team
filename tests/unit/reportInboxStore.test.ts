@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { LiveSessionBrief, SemanticEventEnvelope } from "../../src/lib/livebrief";
 import type { SessionStatusChangedPayload } from "../../src/lib/ipc";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { createBatch, sealBatch } from "../../src/lib/dispatchBatch";
 import { logicalSessionId } from "../../src/lib/logicalSessionId";
 import {
@@ -143,13 +144,44 @@ describe("reportInboxStore", () => {
       status: {
         session_epoch: 1,
         lifecycle: "alive",
-        attention: { attention_id: "error-1", kind: "error", detail: "接続を確認してください", state_since: 3_000 },
-        ui_state: "error",
+        attention: { attention_id: "error-1", kind: "done", detail: "接続を確認してください", state_since: 3_000 },
+        ui_state: "done",
+        seat: sampleSeat("error"),
       },
     }));
 
     const cards = useReportInboxStore.getState().cardIds.map((id) => useReportInboxStore.getState().cardsById[id]);
     expect(cards.map((card) => card.state)).toEqual(["needsReview", "stopped"]);
+  });
+
+  it.each(["cut", "error", "limit"] as const)("reports %s for review even when the terminal just exited", (kind) => {
+    registerBatch("interrupted");
+    const event = status();
+    event.status.lifecycle = "exited";
+    event.status.seat = sampleSeat(kind);
+    useReportInboxStore.getState().ingestStatusEvent(event);
+    const { cardsById, cardIds, dispatchBatchesById } = useReportInboxStore.getState();
+    expect(cardIds).toHaveLength(1);
+    expect(cardsById[cardIds[0]]).toMatchObject({ state: "needsReview", detail: "状態の確認が必要です" });
+    expect(reportBatchCoverage(dispatchBatchesById.interrupted!, NOW).received).toBe(0);
+  });
+
+  it("uses the ended seat alone for status receipts when old attention disagrees", () => {
+    registerBatch("receipt");
+    const report = () => useReportInboxStore.getState().dispatchBatchesById.receipt!;
+    const stale = status();
+    stale.status.attention.kind = "done";
+    stale.status.seat = sampleSeat("unknown");
+    useReportInboxStore.getState().ingestStatusEvent(stale);
+    expect(useReportInboxStore.getState().cardIds).toEqual([]);
+    expect(reportBatchCoverage(report(), NOW).received).toBe(0);
+
+    const ended = status({ seq: 2, session_revision: 2 });
+    ended.status.seat = sampleSeat("ended", { since: 2_000 });
+    useReportInboxStore.getState().ingestStatusEvent(ended);
+    const { cardsById, cardIds } = useReportInboxStore.getState();
+    expect(cardsById[cardIds[0]]).toMatchObject({ state: "waiting", observedAt: 2_000 });
+    expect(reportBatchCoverage(report(), NOW).received).toBe(1);
   });
 
   it("projects every coverage number from the sealed batch, never from delivery confirmation", () => {
@@ -216,6 +248,25 @@ describe("reportInboxStore", () => {
       ],
     });
     expect(useReportInboxStore.getState().dispatchBatchesById["batch-ambiguous"]).toBeUndefined();
+  });
+
+  it("routes the next ended turn to its own dispatch and ignores a late copy of the previous turn", () => {
+    const inbox = useReportInboxStore.getState();
+    const first = registerBatch("first");
+    inbox.ingestLiveBriefs([brief({ operationalState: "ended" })]);
+    const second = registerBatch("second");
+    const report = () => useReportInboxStore.getState().dispatchBatchesById[second.id]!;
+    const sent = report().membersByAssignmentId[second.assignments[0].id].cycle.startedAt;
+
+    inbox.ingestLiveBriefs([brief({ operationalState: "ended", briefRevision: 2, updatedAt: sent + 1, lastEventAt: sent - 1 })]);
+    expect(reportBatchCoverage(report()).received).toBe(0);
+    const ended = status({ session_revision: 3 });
+    ended.status.seat = sampleSeat("ended", { since: sent + 2, turn_ended_at: sent + 2 });
+    inbox.ingestStatusEvent(ended);
+    expect(reportBatchCoverage(report())).toMatchObject({ received: 1, needsJudgment: 0 });
+    expect(report().batch.assignments[0].evidenceRefs).toEqual(["status:server-1:pty-1:3"]);
+    expect(useReportInboxStore.getState().dispatchBatchesById[first.id]!.batch.assignments[0].evidenceRefs)
+      .toEqual(["livebrief-ended:epoch-1:pty-1:1"]);
   });
 
   it("keeps ambiguous cross-batch evidence out of receipts and records the visible review count", () => {

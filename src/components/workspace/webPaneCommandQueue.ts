@@ -2,6 +2,7 @@ export interface WebPaneCommandContext {
   command: string;
   receivedAt: number;
   deadline: number;
+  claudeReplyBy?: number;
 }
 
 export function webPaneCommandContext(command: string): WebPaneCommandContext {

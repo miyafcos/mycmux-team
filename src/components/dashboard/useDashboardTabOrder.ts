@@ -1,8 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { WindowTabIndex } from "../../lib/ipc";
+import { foldedChildren, screenAcrossWindows } from "../../lib/finishedChildWatch";
 import { readDashboardParents } from "../../lib/groupingParents";
+import { onHumanSentChanged } from "../../lib/humanSent";
 import type { PaneProject, ProjectRegistration } from "../../lib/paneIdentity";
 import { useLauncherDirsStore } from "../../stores/launcherDirsStore";
-import type { DashboardCardModel, DashboardDisplayState } from "./dashboardModel";
+import { cardWords, isUnstartedCard, type DashboardCardModel, type DashboardDisplayState } from "./dashboardModel";
 import {
   activitySections, orderSource, projectHierarchy, tabRole, type DashboardListMode,
   type OrderSection, type OrderSource, type TabHierarchy,
@@ -138,17 +141,39 @@ export interface DashboardListRow {
   card: DashboardCardModel;
   depth: number;
   parentLabel?: string;
+  registeredProject?: string;
   childAnswers: number;
 }
 export interface DashboardListSection {
   key: string;
   title: string;
   rows: DashboardListRow[];
+  /** Finished children, folded under one line at the end of the heading. */
+  finished?: DashboardListRow[];
+  finishedOpen?: boolean;
+}
+
+const nothingFolded: ReadonlySet<string> = new Set();
+
+/** Where Up and down stop: a row, or a "finished children" line (by its section). */
+export type DashboardListStop = { id: string; line?: undefined } | { line: string; id?: undefined };
+
+/** The tab ids the list folds away as finished children. */
+export function useFoldedChildren(
+  cards: readonly DashboardCardModel[], columns: readonly string[],
+  windows: readonly WindowTabIndex[], now: number,
+): ReadonlySet<string> {
+  const [sentChanges, setSentChanges] = useState(0);
+  useEffect(() => onHumanSentChanged(() => setSentChanges(n => n + 1)), []);
+  return useMemo(() => foldedChildren(cards, screenAcrossWindows(columns, windows.map(w => w.window_label)), now),
+    [cards, columns, windows, now, sentChanges]);
 }
 
 export function useDashboardTabOrder(
   cards: readonly DashboardCardModel[], filtered: readonly DashboardCardModel[],
-  states: ReadonlyMap<string, DashboardDisplayState>, frozen: boolean,
+  states: ReadonlyMap<string, DashboardDisplayState>, holdProject: boolean,
+  folded: ReadonlySet<string> = nothingFolded, searching = false,
+  pointerHeld = holdProject,
 ) {
   const [mode, setMode] = useState<DashboardListMode>("project");
   // Keep the structural snapshot small. Do not serialize entire cards or
@@ -157,8 +182,9 @@ export function useDashboardTabOrder(
   const source = useMemo<OrderSource>(() => JSON.parse(evidence), [evidence]);
   const hierarchy = useTabHierarchy(source);
   const live = useMemo(() => mode === "project" ? hierarchy.sections
-    : activitySections(source, states, new Set(cards.filter(c => c.neverStarted).map(c => c.tab.id))),
-  [mode, hierarchy, source, states, cards]);
+    : activitySections(source, new Map(cards.map(c => [c.tab.id, cardWords(c)?.section ?? null])),
+      new Set(cards.filter(isUnstartedCard).map(c => c.tab.id))),
+  [mode, hierarchy, source, cards]);
   const last = useRef<{ mode: DashboardListMode; sections: OrderSection[] } | null>(null);
   const byId = new Map(cards.map(c => [c.tab.id, c]));
   const [launches, setLaunches] = useState<LaunchSlot[]>([]);
@@ -174,6 +200,8 @@ export function useDashboardTabOrder(
     return (state === "idle" || state === "unknown")
       && (!project?.startsWith("project:") || project === slot.projectKey);
   });
+  // Keyboard focus holds project links, but activity follows the latest state on pointer leave.
+  const frozen = mode === "activity" ? pointerHeld : holdProject;
   const prior = last.current;
   let ordered = live;
   if (frozen && prior?.mode === mode) {
@@ -181,8 +209,18 @@ export function useDashboardTabOrder(
   } else {
     for (const slot of held) if (slot.mode === mode) ordered = keepLaunchSlot(ordered, slot);
   }
+  const lastFold = useRef(folded);
+  const keptFold = pointerHeld && prior?.mode === mode ? lastFold.current : folded;
+  const hidden = searching ? nothingFolded : keptFold;
+  const [openFinished, setOpenFinished] = useState<ReadonlySet<string>>(nothingFolded);
+  const toggleFinished = (key: string) => setOpenFinished(open => {
+    const next = new Set(open);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   useLayoutEffect(() => {
     last.current = { mode, sections: ordered };
+    lastFold.current = keptFold;
     if (held.length !== launches.length) setLaunches(held);
   });
 
@@ -205,19 +243,30 @@ export function useDashboardTabOrder(
     }
   }
   const sections: DashboardListSection[] = [];
-  const visibleCards: DashboardCardModel[] = [];
+  const stops: DashboardListStop[] = [];
   for (const section of ordered) {
     const rows: DashboardListRow[] = [];
+    const finished: DashboardListRow[] = [];
     for (const row of section.rows) {
       const card = shown.get(row.id);
       if (!card) continue;
-      const parent = row.parentId && byId.get(row.parentId);
-      const parentLabel = parent && (row.depth === 0 || row.depth > 3 || !shown.has(parent.tab.id)) ? parent.label : undefined;
-      rows.push({ card, depth: Math.min(3, row.depth), parentLabel, childAnswers: answers.get(row.id) ?? 0 });
-      visibleCards.push(card);
+      const fold = hidden.has(row.id);
+      const parent = row.parentId ? byId.get(row.parentId) : undefined;
+      // Away from its place a row has to say where it came from.
+      const apart = fold || row.depth === 0 || row.depth > 3
+        || (parent && (!shown.has(parent.tab.id) || hidden.has(parent.tab.id)));
+      (fold ? finished : rows).push({ card, depth: fold ? 1 : Math.min(3, row.depth),
+        registeredProject: row.registeredProject,
+        parentLabel: apart ? parent?.label : undefined, childAnswers: answers.get(row.id) ?? 0 });
     }
-    if (rows.length) sections.push({ key: section.key, title: section.title, rows });
+    if (!rows.length && !finished.length) continue;
+    const finishedOpen = openFinished.has(section.key);
+    sections.push({ key: section.key, title: section.title, rows, finished, finishedOpen });
+    // The line is a stop too: with an answer waiting, Tab goes to that, and no other key would reach it.
+    stops.push(...rows.map(row => ({ id: row.card.tab.id })),
+      ...(finished.length ? [{ line: section.key }] : []),
+      ...(finishedOpen ? finished.map(row => ({ id: row.card.tab.id })) : []));
   }
   const launcherBefore = (id: string | null) => frozen ? launches.find(slot => slot.to === id)?.from : undefined;
-  return { mode, changeMode: setMode, sections, visibleCards, onLauncherReplaced, launcherBefore };
+  return { mode, changeMode: setMode, sections, stops, onLauncherReplaced, launcherBefore, toggleFinished };
 }

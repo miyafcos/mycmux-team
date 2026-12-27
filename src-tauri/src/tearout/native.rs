@@ -1,6 +1,6 @@
 use super::geometry::{self, ReceiverCandidate, Rect};
 use super::performance::{claim_follower_tick, follower_should_stop, FollowerConditions};
-use super::{unix_ms, Approval, MoveMode, MoveState, Reveal, TearoutState, WindowGeometry};
+use super::{unix_ms, Approval, BuildInput, MoveMode, MoveState, Reveal, TearoutState, WindowGeometry};
 use super::release::{ReleaseFrame, ReleaseMethod, ReleasePoint};
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -18,16 +18,17 @@ use windows::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::HiDpi::GetDpiForWindow,
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON},
+        Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, GetLastInputInfo, SetFocus, LASTINPUTINFO, VK_ESCAPE, VK_LBUTTON},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            CallNextHookEx, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
-            GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+            CallNextHookEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
+            GetGUIThreadInfo, GUITHREADINFO, GetTopWindow, GetWindow, GetWindowLongPtrW,
+            GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
             PostMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowsHookExW,
             ShowWindow, UnhookWindowsHookEx, GWL_EXSTYLE, GW_HWNDNEXT, HHOOK, LWA_ALPHA,
             GetWindowPlacement, SetWindowPlacement, SetWindowPos, SW_MAXIMIZE, SW_SHOWNORMAL,
             SWP_NOACTIVATE, SWP_NOZORDER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, GetClientRect, IsZoomed,
-            WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, HCBT_ACTIVATE, WH_CBT, WH_KEYBOARD, WM_CANCELMODE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+            WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, GA_ROOT, HCBT_ACTIVATE, HCBT_SETFOCUS, WH_CBT, WH_KEYBOARD, WM_CANCELMODE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
             WM_KEYDOWN, WM_NCDESTROY, WS_EX_LAYERED, WH_MOUSE, MOUSEHOOKSTRUCT, WM_LBUTTONUP, WM_NCLBUTTONUP,
         },
     },
@@ -50,6 +51,36 @@ pub fn cursor() -> Result<POINT, String> {
         return Err(error.to_string());
     }
     Ok(p)
+}
+
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+}
+
+fn tick_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    unsafe { GetTickCount() }
+}
+
+fn another_app_in_front() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(front_window(), Some(&mut pid)) };
+    pid != 0 && pid != std::process::id()
+}
+
+pub(super) fn input_active(state: &TearoutState) -> bool {
+    let away = state.background_ready(another_app_in_front(), Instant::now());
+    left_button_down() || !away && {
+        let last = last_input_tick();
+        super::recent_input(tick_count(), last)
+    }
 }
 
 pub fn left_button_down() -> bool {
@@ -194,6 +225,185 @@ fn start_follower(app: &AppHandle, label: &str, handle: usize, width: f64, offse
 
 thread_local! {
     static QUIET_SHOW_TARGET: Cell<usize> = const { Cell::new(0) };
+    static BUILD_INPUT: Cell<Option<BuildInput>> = const { Cell::new(None) };
+    // Other child windows can be built while the spare is still hidden.
+    static LATE_INPUT: RefCell<HashMap<usize, BuildInput>> = RefCell::new(HashMap::new());
+}
+
+/// The hidden desktop of a test profile never has a foreground window. The UI thread's active
+/// window stands in for it there, so the same decisions can be checked.
+fn front_window() -> HWND {
+    let front = unsafe { GetForegroundWindow() };
+    if front.0.is_null() && crate::test_profile::is_active() {
+        return unsafe { GetActiveWindow() };
+    }
+    front
+}
+
+pub(super) fn may_focus_after_settle(app: &AppHandle) -> bool {
+    let handles = mycmux_handles(app);
+    super::allow_settle_focus(front_window().0 as usize, &handles)
+}
+
+// Activating the frame may leave the WebView without a keyboard target.
+pub(super) fn focus_content_if_needed(window: &tauri::Window) {
+    let Ok(handle) = window.hwnd() else { return };
+    let owner = HWND(handle.0);
+    if front_window() != owner || focused_view().is_some_and(|view| {
+        view != owner && (unsafe { GetAncestor(view, GA_ROOT) }) == owner
+    }) { return; }
+    if let Some(primary) = window.app_handle().get_webview(window.label()) {
+        if front_window() == owner { let _ = primary.set_focus(); }
+    }
+}
+
+pub(super) struct InputWatch {
+    hook: Option<HHOOK>,
+    previous: Option<BuildInput>,
+}
+
+impl Drop for InputWatch {
+    fn drop(&mut self) {
+        BUILD_INPUT.set(self.previous);
+        if let Some(hook) = self.hook {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+}
+
+// WebView2 must be allowed to take focus or wry will abandon the entire build.
+unsafe extern "system" fn observe_build_focus(code: i32, target: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HCBT_SETFOCUS as i32 {
+        if let Some(mut input) = BUILD_INPUT.get() {
+            let view = |handle| (handle, unsafe { GetAncestor(hwnd_from(handle), GA_ROOT) }.0 as usize);
+            input.observe(view(data.0 as usize), view(target.0));
+            BUILD_INPUT.set(Some(input));
+        }
+    }
+    unsafe { CallNextHookEx(None, code, target, data) }
+}
+
+fn hwnd_from(value: usize) -> HWND { HWND(value as *mut std::ffi::c_void) }
+
+/// WebView2's views belong to another process but share this thread's input queue.
+fn focused_view() -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.ok()?;
+    (!info.hwndFocus.0.is_null()).then_some(info.hwndFocus)
+}
+
+pub(super) fn input_before_build(app: &AppHandle) -> Option<InputWatch> {
+    let owner = front_window();
+    if !super::allow_settle_focus(owner.0 as usize, &mycmux_handles(app)) {
+        return None;
+    }
+    let receiver = focused_view()?;
+    if unsafe { GetAncestor(receiver, GA_ROOT) } != owner { return None; }
+    let owner = owner.0 as usize;
+    let previous = BUILD_INPUT.replace(Some(BuildInput { owner, receiver: receiver.0 as usize }));
+    let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(observe_build_focus), None, GetCurrentThreadId()) }.ok();
+    Some(InputWatch { hook, previous })
+}
+
+impl BuildInput {
+    // Build pumps messages, so the old target may have closed or moved.
+    fn restore_if_taken_by(self, app: &AppHandle, hidden: usize) {
+        let (owner, receiver) = (hwnd_from(self.owner), hwnd_from(self.receiver));
+        let Some(current) = focused_view() else { return };
+        unsafe {
+            let root = GetAncestor(current, GA_ROOT);
+            if IsWindowVisible(hwnd_from(hidden)).as_bool() || root != hwnd_from(hidden) { return; }
+            if !super::spare_took_input(self.owner, hidden, front_window().0 as usize, root.0 as usize)
+                || IsIconic(owner).as_bool() || !IsWindowVisible(owner).as_bool()
+            {
+                // Clear only our hidden view's focus. Never activate a window over another app.
+                let _ = SetFocus(HWND::default());
+                return;
+            }
+            if receiver != owner && IsWindowVisible(receiver).as_bool() && GetAncestor(receiver, GA_ROOT) == owner {
+                let _ = SetFocus(receiver);
+                return;
+            }
+        }
+        // The user may have returned before the visible window's view got focus.
+        if let Some((label, _)) = app.windows().into_iter()
+            .find(|(_, window)| window.hwnd().is_ok_and(|hwnd| hwnd.0 == owner.0))
+        {
+            if let Some(primary) = app.get_webview(&label) {
+                let front = front_window();
+                if front == owner || front == hwnd_from(hidden) { let _ = primary.set_focus(); }
+            }
+        }
+    }
+}
+
+fn remember_visible_input(owner: usize) {
+    if LATE_INPUT.with(|all| all.borrow().is_empty()) { return; }
+    let receiver = focused_view().filter(|view| (unsafe { GetAncestor(*view, GA_ROOT) }) == hwnd_from(owner))
+        .map_or(0, |view| view.0 as usize);
+    LATE_INPUT.with(|all| {
+        for input in all.borrow_mut().values_mut() {
+            if input.owner != owner || receiver != 0 { *input = BuildInput { owner, receiver }; }
+        }
+    });
+}
+
+/// Main thread only. Stop watching on first reveal or destruction.
+fn settle_late_input(app: &AppHandle, hidden: usize) -> bool {
+    let Some(input) = LATE_INPUT.with(|all| all.borrow().get(&hidden).copied()) else { return false };
+    if unsafe { !IsWindow(hwnd_from(hidden)).as_bool() || IsWindowVisible(hwnd_from(hidden)).as_bool() } {
+        LATE_INPUT.with(|all| all.borrow_mut().remove(&hidden));
+        return false;
+    }
+    let foreground = front_window().0 as usize;
+    let focused = focused_view().map(|view| {
+        (view.0 as usize, unsafe { GetAncestor(view, GA_ROOT) }.0 as usize)
+    }).unwrap_or_default();
+    let next = input.follow_late_focus(hidden, foreground, focused, |owner| {
+        let window = hwnd_from(owner);
+        super::allow_settle_focus(owner, &mycmux_handles(app))
+            && unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() }
+    });
+    LATE_INPUT.with(|all| all.borrow_mut().insert(hidden, next));
+    if focused.1 == hidden { next.restore_if_taken_by(app, hidden); }
+    true
+}
+
+pub(super) fn hand_back_input(app: &AppHandle, window: &tauri::WebviewWindow, watch: Option<InputWatch>) {
+    let input = watch.as_ref().and_then(|_| BUILD_INPUT.get()).unwrap_or_default();
+    drop(watch);
+    let Ok(hidden) = window.hwnd() else { return };
+    let hidden = hidden.0 as usize;
+    LATE_INPUT.with(|all| all.borrow_mut().insert(hidden, input));
+    if !settle_late_input(app, hidden) { return; }
+    let follower = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Await each UI check so a stalled message loop cannot exhaust the budget.
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !matches!(super::on_ui(&follower, move |app| Ok(settle_late_input(&app, hidden))).await, Ok(true)) {
+                break;
+            }
+        }
+    });
+    let app = app.clone();
+    let _ = window.with_webview(move |platform| {
+        let taken = webview2_com::FocusChangedEventHandler::create(Box::new(move |_, _| {
+            if LATE_INPUT.with(|all| all.borrow().contains_key(&hidden)) {
+                // Post from outside WebView2's callback even after the last scheduled check.
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = super::on_ui(&app, move |app| Ok(settle_late_input(&app, hidden))).await;
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        let _ = unsafe { platform.controller().add_GotFocus(&taken, &mut token) };
+    });
 }
 
 unsafe extern "system" fn quiet_activation(code: i32, target: WPARAM, data: LPARAM) -> LRESULT {
@@ -247,6 +457,7 @@ pub(super) fn quiet_show(window: &tauri::Window, maximized: bool) -> Result<(), 
     if !unsafe { IsWindowVisible(handle) }.as_bool() {
         return Err("Window did not become visible".into());
     }
+    LATE_INPUT.with(|all| all.borrow_mut().remove(&(handle.0 as usize)));
     Ok(())
 }
 
@@ -319,8 +530,8 @@ fn read_normal_insets(handle: HWND) -> Result<(i32, i32), String> {
 }
 
 /// Keep actual normal-frame insets across OS maximize, resize and DPI changes.
-/// The event handler reads geometry only; it never changes a window attribute.
-pub(super) fn watch_normal_insets(window: &tauri::Window) -> Result<(), String> {
+/// Window events also track foreground changes between idle checks.
+pub(crate) fn watch_normal_insets(window: &tauri::Window) -> Result<(), String> {
     let handle = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
     let cache = NORMAL_INSETS.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -328,8 +539,16 @@ pub(super) fn watch_normal_insets(window: &tauri::Window) -> Result<(), String> 
         if cache.contains_key(&handle) { return Ok(()); }
         cache.insert(handle, read_normal_insets(HWND(handle as *mut _))?);
     }
+    let app = window.app_handle().clone();
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+        if let tauri::WindowEvent::Focused(focused) = event {
+            // A brief return between refill checks must restart the background wait.
+            app.state::<TearoutState>().background_ready(!*focused && another_app_in_front(), Instant::now());
+            if *focused && front_window() == hwnd_from(handle) && unsafe { IsWindowVisible(hwnd_from(handle)) }.as_bool() {
+                remember_visible_input(handle);
+            }
+        } else if matches!(event, tauri::WindowEvent::Destroyed) {
+            LATE_INPUT.with(|all| all.borrow_mut().remove(&handle));
             if let Ok(mut cache) = cache.lock() { cache.remove(&handle); }
         } else if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }) {
             let hwnd = HWND(handle as *mut _);

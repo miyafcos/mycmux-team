@@ -18,12 +18,15 @@ interface UiState {
   zoomedPaneId: string | null;
   requestedSettingsTab: SettingsTabId | null;
   requestedSettingsTabSeq: number;
+  requestedJevApiKey: boolean;
   requestedAccountProvider: CliProvider | null;
   requestedAccountProfileId: string | null;
   requestedAccountManagementId: string | null;
   requestSettingsTab: (tab: SettingsTabId, provider?: CliProvider, profileId?: string, managementRequestId?: string) => void;
   clearRequestedSettingsTab: () => void;
   workspaceSetupVisible: boolean;
+  /** When it last came up (`Date.now()`). */
+  workspaceSetupOpenedAt: number;
   setWorkspaceSetupVisible: (visible: boolean) => void;
 
   toggleSidebar: () => void;
@@ -44,11 +47,13 @@ export const useUiStore = create<UiState>((set) => ({
   zoomedPaneId: null,
   requestedSettingsTab: null,
   requestedSettingsTabSeq: 0,
+  requestedJevApiKey: false,
   requestedAccountProvider: null,
   requestedAccountProfileId: null,
   requestedAccountManagementId: null,
   requestSettingsTab: (tab, provider, profileId, managementRequestId) => set((state) => ({
     requestedSettingsTab: tab,
+    requestedJevApiKey: false,
     requestedSettingsTabSeq: state.requestedSettingsTabSeq + 1,
     requestedAccountProvider: provider ?? null,
     requestedAccountProfileId: profileId ?? null,
@@ -59,7 +64,11 @@ export const useUiStore = create<UiState>((set) => ({
     requestedAccountManagementId: null,
   }),
   workspaceSetupVisible: false,
-  setWorkspaceSetupVisible: (visible) => set({ workspaceSetupVisible: visible }),
+  workspaceSetupOpenedAt: 0,
+  setWorkspaceSetupVisible: (visible) => set((state) => ({
+    workspaceSetupVisible: visible,
+    ...(visible && !state.workspaceSetupVisible ? { workspaceSetupOpenedAt: Date.now() } : {}),
+  })),
 
   toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
   setSidebarWidth: (width) => set({ sidebarWidth: clampSidebarWidth(width) }),

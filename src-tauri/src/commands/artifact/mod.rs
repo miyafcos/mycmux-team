@@ -1,3 +1,4 @@
+pub(crate) mod asset;
 mod local_path;
 mod markdown;
 mod markdown_preview;
@@ -11,19 +12,18 @@ use chrono::Local;
 use kuchikiki::{NodeData, NodeRef};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use zip::{ZipArchive, ZipWriter};
 
-pub(crate) use local_path::has_local_prefix;
+pub(crate) use local_path::{decode_link_candidate, decode_local_file_target, has_local_prefix};
 pub(crate) use path_resolve::artifact_path_from_uri;
 use markdown::html_fragment_to_markdown;
 use markdown_preview::markdown_to_static_html;
-use office::{
-    docx_to_html, html_fragment_to_docx_document_xml, read_zip_text_entry,
-    unsupported_docx_editing_feature,
-};
+#[cfg(test)]
+use office::docx_to_html;
+use office::{editable_docx_html, html_fragment_to_docx_document_xml};
 use path_resolve::preview_path_for_artifact;
 use text_preview::text_to_static_html;
 
@@ -49,6 +49,9 @@ pub struct EditableArtifactSource {
     pub raw_content: Option<String>,
     pub source_mtime_ms: Option<u64>,
     pub source_revision: u64,
+    /// The file this path led to when it was read. The draft hands it back on
+    /// save, because a drive letter can be assigned to another share meanwhile.
+    pub source_identity: String,
 }
 
 #[derive(serde::Serialize)]
@@ -190,6 +193,12 @@ fn checked_artifact_source<'a>(path: &'a Path, canonical: &'a Path) -> Result<&'
         return Ok(path);
     }
     require_artifact_path(path, false)?;
+    // A selected drive may resolve to a share. Use the drive for access and
+    // the canonical name for the save gate shared with UNC aliases.
+    #[cfg(windows)]
+    if path.is_absolute() && local_path::resolved_document_share(canonical).is_some() {
+        return Ok(path);
+    }
     require_artifact_path(canonical, false)?;
     Ok(canonical)
 }
@@ -259,6 +268,14 @@ fn save_identity(canonical: PathBuf) -> PathBuf {
         }
     }
     canonical
+}
+
+/// Whether a path that led to `opened` now leads to a different file, with a
+/// share on either side. Local files keep their own checks: a renamed folder
+/// must not stop their save.
+fn leads_to_another_share(opened: &str, now: &Path) -> bool {
+    let share = |path: &Path| local_path::document_share(path).is_some();
+    (share(Path::new(opened)) || share(now)) && !now.to_string_lossy().eq_ignore_ascii_case(opened)
 }
 
 fn is_editable_word_artifact(path: &Path) -> bool {
@@ -342,6 +359,27 @@ fn preview_artifact_uri_for_session_v2_inner(
     preview_info_for_artifact(&session_id, &path, true)
 }
 
+// Only a click can disambiguate two filenames on a share. Never scan the directory to repair spaces.
+#[tauri::command]
+pub async fn clicked_file_exists(
+    _trusted: crate::ipc_caller::TrustedAppCaller,
+    path: String,
+) -> Result<bool, String> {
+    run_blocking("clicked_file_exists", move || {
+        let path = Path::new(&path);
+        require_artifact_path(path, true)?;
+        if !path.is_absolute() {
+            return Err("Artifact path must be absolute".to_string());
+        }
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn preview_artifact_uri_for_session_v2(
     session_id: String,
@@ -356,7 +394,25 @@ pub async fn preview_artifact_uri_for_session_v2(
 // Drafts live in separate windows for the lifetime of this process. Keep one
 // counter per save target, even between saves on a coarse or missing clock.
 // Looking at a preview alone must not add a path to this table.
-type SaveGate = Arc<Mutex<u64>>;
+#[derive(Default)]
+struct SavedSource {
+    revision: u64,
+    word_lines: Vec<Option<usize>>,
+    word_notes: Option<office::WordNotes>,
+    mtime_ms: Option<u64>,
+}
+
+impl SavedSource {
+    fn lines_at(&self, mtime_ms: Option<u64>) -> &[Option<usize>] {
+        if self.mtime_ms == mtime_ms {
+            &self.word_lines
+        } else {
+            &[]
+        }
+    }
+}
+
+type SaveGate = Arc<Mutex<SavedSource>>;
 static SAVE_GATES: LazyLock<Mutex<HashMap<PathBuf, SaveGate>>> = LazyLock::new(Default::default);
 
 fn save_gate(identity: PathBuf) -> SaveGate {
@@ -376,8 +432,8 @@ fn observed_revision(identity: &Path) -> u64 {
         .get(identity)
         .cloned();
     let Some(gate) = gate else { return 0 };
-    let revision = gate.lock().unwrap_or_else(|error| error.into_inner());
-    *revision
+    let state = gate.lock().unwrap_or_else(|error| error.into_inner());
+    state.revision
 }
 
 fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactSource, String> {
@@ -387,7 +443,13 @@ fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactS
         identity,
     } = validate_editable_artifact_path(&source_path)?;
     // A save racing this read must never label old content with its new revision.
-    let source_revision = observed_revision(&identity);
+    let word_gate = (source_kind == "office").then(|| save_gate(identity.clone()));
+    let word = word_gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+    let source_revision = word
+        .as_ref()
+        .map_or_else(|| observed_revision(&identity), |state| state.revision);
     let source_mtime_ms = file_mtime_ms(&path);
     let mut raw_content = None;
     let content = match source_kind.as_str() {
@@ -411,7 +473,8 @@ fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactS
         }
         "office" => {
             ensure_artifact_file_within_read_limit(&path, "read")?;
-            docx_to_html(&path)?
+            let lines = word.as_ref().unwrap().lines_at(source_mtime_ms);
+            editable_docx_html(&path, (!lines.is_empty()).then_some(lines))?
         }
         _ => return Err("Unsupported editable artifact source kind".to_string()),
     };
@@ -422,6 +485,7 @@ fn read_editable_artifact_inner(source_path: String) -> Result<EditableArtifactS
         raw_content,
         source_mtime_ms,
         source_revision,
+        source_identity: identity.to_string_lossy().into_owned(),
     })
 }
 
@@ -433,40 +497,89 @@ pub async fn read_editable_artifact(source_path: String) -> Result<EditableArtif
     .await
 }
 
+const BACKUP_STAMP: &str = "%Y%m%d-%H%M%S";
+const BACKUP_LIMIT: usize = 20;
+
+fn backup_dir(identity: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(identity.as_os_str().as_encoded_bytes());
+    Ok(crate::test_profile::runtime_dir()
+        .map_err(io::Error::other)?
+        .join("artifact-backups")
+        .join(hex::encode(key)))
+}
+
+/// Copy `original` aside. The second value lists the older copies that the
+/// caller may remove once the file itself has been replaced.
 fn write_backup(
-    path: &Path,
+    identity: &Path,
     original: &[u8],
     timestamp: impl std::fmt::Display,
-) -> Result<PathBuf, String> {
-    let file_name = path
+) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+    let dir = backup_dir(identity)?;
+    std::fs::create_dir_all(&dir)?;
+    let name = identity
         .file_name()
-        .and_then(|file_name| file_name.to_str())
-        .ok_or_else(|| "Editable artifact file name is invalid".to_string())?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Editable artifact parent directory not found".to_string())?;
-    let base = format!("{file_name}.bak-{timestamp}");
-    for index in 1..100 {
-        let candidate = if index == 1 {
-            parent.join(&base)
-        } else {
-            parent.join(format!("{base}-{index}"))
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("Editable artifact file name is invalid"))?;
+    let prefix = format!("{name}.bak-");
+    // Keep save order even when timestamps repeat or the clock moves back.
+    let mut previous = Vec::new();
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some((date, number)) = file
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|suffix| suffix.rsplit_once('-'))
+        else {
+            continue;
         };
-        let mut file = match File::options()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let Ok(index) = number.parse::<u64>() else { continue };
+        if chrono::NaiveDateTime::parse_from_str(date, BACKUP_STAMP).is_ok()
+            && entry.file_type()?.is_file()
         {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("Failed to create artifact backup: {error}")),
-        };
-        file.write_all(original)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("Failed to write artifact backup: {error}"))?;
-        return Ok(candidate);
+            previous.push((index, entry.path()));
+        }
     }
-    Err("Failed to allocate backup path".to_string())
+    previous.sort_unstable();
+    let displaced = |older: Vec<(u64, PathBuf)>| {
+        older.into_iter().rev().skip(BACKUP_LIMIT - 1).map(|(_, path)| path).collect()
+    };
+    // A save that failed left a copy of the file as it still is. Use it again,
+    // so that repeated failures do not push out copies with other contents.
+    if let Some((_, newest)) =
+        previous.pop_if(|(_, path)| std::fs::read(path).is_ok_and(|bytes| bytes == original))
+    {
+        return Ok((newest, displaced(previous)));
+    }
+    let mut index = previous.last().map_or(0, |entry| entry.0);
+
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(original)?;
+    file.as_file().sync_all()?;
+    let backup = loop {
+        index = index.checked_add(1).ok_or_else(|| io::Error::other("Backup index exhausted"))?;
+        let candidate = dir.join(format!("{prefix}{timestamp}-{index}"));
+        match file.persist_noclobber(&candidate) {
+            Ok(_) => break candidate,
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => file = error.file,
+            Err(error) => return Err(error.error),
+        }
+    };
+    Ok((backup, displaced(previous)))
+}
+
+fn remove_backups(outdated: Vec<PathBuf>) {
+    #[cfg(test)]
+    use self::save_tests::remove_old_backup;
+    #[cfg(not(test))]
+    use std::fs::remove_file as remove_old_backup;
+
+    // A locked copy will be retried on the next save.
+    for old in outdated {
+        let _ = remove_old_backup(old);
+    }
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -531,6 +644,7 @@ pub enum MarkdownInput {
 struct SaveOptions {
     expected_mtime_ms: Option<u64>,
     expected_source_revision: Option<u64>,
+    expected_source_identity: Option<String>,
     markdown_input: Option<MarkdownInput>,
     preview_path: Option<String>,
 }
@@ -539,22 +653,18 @@ struct SaveOptions {
 // caller-supplied file name is never opened or used as a write destination.
 fn preview_session_for_save(previous: Option<&str>) -> Result<String, String> {
     let sessions = crate::test_profile::runtime_dir()?.join("sessions");
-    let owner = previous
-        .map(Path::new)
-        .and_then(Path::parent)
-        .and_then(|dir| dir.strip_prefix(sessions).ok())
-        .and_then(|dir| {
-            let mut parts = dir.iter();
-            let id = parts.next()?.to_str()?;
-            (is_safe_session_id(id)
-                && matches!(
-                    Path::new(id).components().next(),
-                    Some(std::path::Component::Normal(_))
-                )
-                && parts.as_path() == Path::new("artifacts/previews"))
-            .then_some(id)
-        });
+    let owner = previous.and_then(|path| preview_session(Path::new(path), &sessions));
     Ok(owner.unwrap_or("editor").to_owned())
+}
+
+fn preview_session<'a>(path: &'a Path, sessions: &Path) -> Option<&'a str> {
+    let dir = path.parent()?.strip_prefix(sessions).ok()?;
+    let mut parts = dir.iter();
+    let id = parts.next()?.to_str()?;
+    (is_safe_session_id(id)
+        && matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(_)))
+        && parts.as_path() == Path::new("artifacts/previews"))
+    .then_some(id)
 }
 
 fn save_editable_artifact_inner(
@@ -574,36 +684,52 @@ fn save_editable_artifact_inner(
     if source_kind != actual_kind {
         return Err("Editable artifact source kind does not match file extension".to_string());
     }
+    // A confirmed overwrite drops the two checks below, but never this one: the
+    // question is about a changed original, not about another share's file.
+    if options.expected_source_identity.as_deref().is_some_and(|opened| leads_to_another_share(opened, &identity)) {
+        return Err("ドライブの割り当て先が、編集を始めたときと違うため、保存しませんでした。元の共有先に割り当て直してから、もう一度保存してください。".into());
+    }
 
     // All windows share this gate, including confirmed overwrites. The revision
     // covers our own saves. The mtime check still catches changes from outside.
-    let gate = save_gate(identity);
-    let mut revision = gate.lock().unwrap_or_else(|error| error.into_inner());
+    let gate = save_gate(identity.clone());
+    let mut state = gate.lock().unwrap_or_else(|error| error.into_inner());
     ensure_artifact_file_within_read_limit(&path, "save")?;
+    let current_mtime = file_mtime_ms(&path);
     if options
         .expected_source_revision
-        .is_some_and(|expected| expected != *revision)
+        .is_some_and(|expected| expected != state.revision)
         || options
             .expected_mtime_ms
-            .is_some_and(|expected| file_mtime_ms(&path) != Some(expected))
+            .is_some_and(|expected| current_mtime != Some(expected))
     {
         return Err("原本が変わった".into());
     }
-    let backup_path = {
+    let next_xml = (actual_kind == "office")
+        .then(|| {
+            // Confirmed overwrites come from a different document version.
+            let lines = options
+                .expected_source_revision
+                .map(|_| state.lines_at(current_mtime));
+            // The live editor still shows the notes from its last save.
+            let notes = state
+                .word_notes
+                .as_ref()
+                .filter(|_| state.mtime_ms == current_mtime);
+            html_fragment_to_docx_document_xml(&path, &content, lines, notes)
+        })
+        .transpose()?;
+    let (backup_path, outdated) = {
         let original = std::fs::read(&path)
             .map_err(|error| format!("Failed to read original artifact before save: {error}"))?;
-        write_backup(&path, &original, Local::now().format("%Y%m%d-%H%M%S"))?
+        write_backup(&identity, &original, Local::now().format(BACKUP_STAMP))
+            .map_err(|error| format!("Failed to write artifact backup: {error}"))?
     };
 
-    if actual_kind == "office" {
-        let original_xml = read_zip_text_entry(&path, "word/document.xml")?;
-        if let Some(feature) = unsupported_docx_editing_feature(&original_xml) {
-            return Err(format!(
-                "This Word document contains {feature}. Open it in Word for editing to avoid losing formatting."
-            ));
-        }
-        let next_xml = html_fragment_to_docx_document_xml(&content, &original_xml);
+    if let Some((next_xml, lines, notes)) = next_xml {
         write_docx_document_xml_atomic(&path, &next_xml)?;
+        state.word_lines = lines;
+        state.word_notes = Some(notes);
     } else {
         let next_content = match (actual_kind.as_str(), options.markdown_input) {
             ("markdown", Some(MarkdownInput::HtmlFragment)) => html_fragment_to_markdown(&content),
@@ -611,8 +737,10 @@ fn save_editable_artifact_inner(
         };
         write_atomic(&path, next_content.as_bytes())?;
     }
-    *revision += 1;
+    remove_backups(outdated);
+    state.revision += 1;
     let source_mtime_ms = file_mtime_ms(&path);
+    state.mtime_ms = source_mtime_ms;
     // The source and backup have already been committed. A preview failure
     // must not invite another save of the same revision and another backup.
     let preview = if actual_kind == "html" {
@@ -630,7 +758,7 @@ fn save_editable_artifact_inner(
         backup_path: backup_path.to_string_lossy().to_string(),
         preview_path,
         source_mtime_ms,
-        source_revision: *revision,
+        source_revision: state.revision,
     })
 }
 
@@ -644,6 +772,7 @@ pub async fn save_editable_artifact(
     preview_path: Option<String>,
     expected_mtime_ms: Option<u64>,
     expected_source_revision: Option<u64>,
+    expected_source_identity: Option<String>,
 ) -> Result<SaveEditableArtifactResult, String> {
     run_blocking("save_editable_artifact", move || {
         save_editable_artifact_inner(
@@ -655,6 +784,7 @@ pub async fn save_editable_artifact(
                 preview_path,
                 expected_mtime_ms,
                 expected_source_revision,
+                expected_source_identity,
             },
         )
     })
@@ -668,7 +798,7 @@ mod save_tests;
 mod tests {
     use super::markdown_preview::markdown_to_static_html;
     use super::office::{
-        docx_xml_to_html, office_to_static_html, pptx_slide_xml_to_paragraphs,
+        docx_xml_to_html, office_to_static_html, pptx_slide_xml_to_paragraphs, read_zip_text_entry,
         xlsx_shared_strings_xml_to_vec, xlsx_sheet_xml_to_html,
     };
     use super::path_resolve::{
@@ -685,6 +815,20 @@ mod tests {
             assert_eq!(artifact_source_kind(path), Some("pdf"));
             assert!(is_previewable_artifact(path));
         }
+    }
+
+    #[tokio::test]
+    async fn clicked_file_checks_the_exact_name_without_repairing_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("product-1.2 notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        let check = |path: &Path| clicked_file_exists(
+            crate::ipc_caller::TrustedAppCaller, path.to_string_lossy().into_owned(),
+        );
+        assert!(check(&file).await.unwrap());
+        assert!(!check(&dir.path().join("product-1.2  notes.md")).await.unwrap());
+        assert!(!check(dir.path()).await.unwrap());
+        assert!(check(Path::new("notes.md")).await.is_err());
     }
 
     #[test]
@@ -848,6 +992,21 @@ mod tests {
     }
 
     #[test]
+    fn docx_tab_stops_add_no_spaces_to_the_text() {
+        let html = docx_xml_to_html(
+            r#"<w:document xmlns:w="w"><w:body>
+                <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="840"/><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr><w:r><w:t>Name</w:t><w:tab/><w:t>Score</w:t></w:r></w:p>
+                <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="840"/></w:tabs></w:pPr></w:p>
+                <w:tbl><w:tr><w:tc><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="840"/></w:tabs></w:pPr><w:r><w:t>A1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+            </w:body></w:document>"#,
+        );
+
+        assert!(html.contains("<p>Name Score</p>"), "{html}");
+        assert!(html.contains("<p><br></p>"), "{html}");
+        assert!(html.contains("<td>A1</td>"), "{html}");
+    }
+
+    #[test]
     fn docx_xml_preview_renders_word_formatting() {
         let html = docx_xml_to_html(
             r#"<w:document xmlns:w="w" xmlns:m="m"><w:body>
@@ -884,6 +1043,127 @@ mod tests {
         assert!(html.contains("background-color:#fff2cc"));
         assert!(html.contains("vertical-align:super"));
         assert!(html.contains("<p><br></p>"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_office_scope_only_allows_the_selected_sessions_preview_directory() {
+        use tauri::Manager;
+
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tauri.conf.json")).unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.security.asset_protocol =
+            serde_json::from_value(config["app"]["security"]["assetProtocol"].clone()).unwrap();
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        let scope = app.asset_protocol_scope();
+
+        // Keep the test home visible so only the runtime directory starts with a dot.
+        let home = tempfile::Builder::new().prefix("office-scope-").tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&home);
+        let [workbook, deck] = desktop_office_samples(home.path());
+        let preview_for = |session: &str, source: &Path| {
+            let root = sidetab_session_dir(session).unwrap();
+            assert!(root.starts_with(home.path()));
+            let info = preview_artifact_uri_for_session_v2_inner(
+                session.to_owned(), source.to_str().unwrap().to_owned(),
+            ).unwrap();
+            PathBuf::from(info.preview_path)
+        };
+        let sheet = preview_for("selected", &workbook);
+        let slides = preview_for("selected", &deck);
+        let peer = preview_for("other", &workbook);
+        let previews = sheet.parent().unwrap();
+        let adjacent = previews.parent().unwrap().join("other.html");
+        std::fs::write(&adjacent, "OtherSample").unwrap();
+        for path in [&sheet, &slides, &peer, &adjacent] {
+            assert!(!scope.is_allowed(path));
+        }
+        let nested = previews.join("subfolder/other.html");
+        let outside = home.path().join(".mycmux-foreign/sessions/selected/artifacts/previews/other.html");
+        let unsafe_id = crate::test_profile::runtime_dir().unwrap()
+            .join(r"sessions/not\one/artifacts/previews/other.html");
+        for path in [&nested, &outside, &unsafe_id] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "Not a preview").unwrap();
+        }
+        let linked = previews.join("link.html");
+        std::os::unix::fs::symlink(&adjacent, &linked).unwrap();
+        let initial = asset::sample_request(&sheet).uri().to_string().parse().unwrap();
+        let selected = asset::Client::preview(&initial);
+        for path in [&sheet, &slides] {
+            let request = asset::sample_request(path);
+            let folder_url = request.uri().to_string().replace("%2F", "/")
+                .replacen("localhost//", "localhost/%2F", 1);
+            // No preliminary fetch or grant on a restored window or a reload.
+            for (label, url) in [
+                ("main", request.uri().to_string()),
+                ("mycmux-w2", folder_url.clone()),
+                ("main", folder_url.clone()),
+                ("main", format!("{folder_url}?mycmux_preview_reload=1")),
+            ] {
+                let client = asset::Client::for_view(label, app.config()).unwrap();
+                let get = tauri::http::Request::builder().uri(url).body(Vec::new()).unwrap();
+                let response = client.response(&get, &scope);
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-type"], "text/html");
+                let html = std::str::from_utf8(response.body()).unwrap();
+                let (_, body) = html.split_once(r#"<main class="office-preview">"#).unwrap();
+                assert!(body.contains("OfficeSample42"));
+                assert!(!scope.is_allowed(path));
+            }
+            assert_eq!(selected.response(&request, &scope).status(), 200);
+        }
+        let primary = asset::Client::for_view("main", app.config()).unwrap();
+        for path in [&adjacent, &nested, &outside, &unsafe_id, &linked] {
+            let request = asset::sample_request(path);
+            assert_eq!(primary.response(&request, &scope).status(), 403, "{path:?}");
+            assert_eq!(selected.response(&request, &scope).status(), 403, "{path:?}");
+        }
+        assert_eq!(selected.response(&asset::sample_request(&peer), &scope).status(), 403);
+        assert!(!scope.is_allowed(&peer));
+        scope.forbid_file(&sheet).unwrap();
+        assert_eq!(primary.response(&asset::sample_request(&sheet), &scope).status(), 403);
+    }
+
+    fn desktop_office_samples(home: &Path) -> [PathBuf; 2] {
+        let desktop = home.join("Desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        [
+            (
+                "preview-sample.xlsx",
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData><row><c t="inlineStr"><is><t>OfficeSample42</t></is></c></row></sheetData></worksheet>"#,
+            ),
+            (
+                "preview-sample.pptx",
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree><a:p><a:r><a:t>OfficeSample42</a:t></a:r></a:p></p:spTree></p:cSld></p:sld>"#,
+            ),
+        ].map(|(source, part, xml)| {
+            let path = desktop.join(source);
+            let mut writer = ZipWriter::new(File::create(&path).unwrap());
+            writer.start_file(part, SimpleFileOptions::default()).unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+            writer.finish().unwrap();
+            path
+        })
+    }
+
+    #[test]
+    fn desktop_spreadsheets_and_slides_keep_the_test_word_in_the_session_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let previews = sidetab_session_dir("office-test").unwrap().join("artifacts").join("previews");
+        for path in desktop_office_samples(dir.path()) {
+            let source = path.display();
+            let info = preview_info_for_artifact("office-test", &path, true).unwrap();
+            assert_eq!(info.source_kind, "office");
+            assert_eq!(Path::new(&info.preview_path).parent(), Some(previews.as_path()));
+            let html = std::fs::read_to_string(&info.preview_path).unwrap();
+            let (_, body) = html.split_once(r#"<main class="office-preview">"#).unwrap();
+            assert!(body.contains("OfficeSample42"), "{source}");
+        }
     }
 
     #[test]
@@ -981,6 +1261,7 @@ mod tests {
     #[test]
     fn save_editable_artifact_creates_backup_before_overwrite() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
         let html_path = dir.path().join("report.html");
         std::fs::write(&html_path, "<h1>old</h1>").unwrap();
 
@@ -1002,6 +1283,10 @@ mod tests {
             "<h1>old</h1>"
         );
         assert!(result.backup_path.contains("report.html.bak-"));
+        let root = crate::test_profile::runtime_dir().unwrap().join("artifact-backups");
+        assert!(Path::new(&result.backup_path).starts_with(root));
+        assert!(!dir.path().read_dir().unwrap().any(|entry|
+            entry.unwrap().file_name().to_string_lossy().contains(".bak-")));
     }
 
     #[test]
@@ -1086,6 +1371,60 @@ mod tests {
             SaveOptions::default(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn word_save_keeps_line_markers_with_the_revision_across_live_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("revision.docx");
+        let source_path = path.to_string_lossy().into_owned();
+        write_test_docx(
+            &path,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:spacing w:line="360"/></w:pPr><w:r><w:t>一行目の文です。</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>最後の行です。</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let read = || read_editable_artifact_inner(source_path.clone()).unwrap();
+        let save = |revision, html: String| {
+            save_editable_artifact_inner(
+                source_path.clone(),
+                "office".to_owned(),
+                html,
+                SaveOptions {
+                    expected_source_revision: Some(revision),
+                    ..Default::default()
+                },
+            )
+        };
+        let initial = read();
+        assert_eq!(initial.content.matches("data-mycmux-line").count(), 3);
+        assert!(initial.content.contains(r#"<table data-mycmux-line="1">"#));
+        assert!(!office_to_static_html(&path).contains("data-mycmux-line"));
+        let edited = initial.content.replace(
+            "一行目の文です。",
+            r#"一行目</p><p data-mycmux-line="0">の文です。"#,
+        );
+        let first = save(initial.source_revision, edited.clone()).unwrap();
+        let reopened = read();
+        assert_eq!(reopened.source_revision, first.source_revision);
+        assert_eq!(
+            reopened.content.matches(r#"data-mycmux-line="0""#).count(),
+            2
+        );
+        assert!(reopened.content.contains(r#"<table data-mycmux-line="1">"#));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(save(initial.source_revision, initial.content), Err(msg) if msg == "原本が変わった")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let next = edited
+            .replace("の文です。", "の文章です。")
+            .replace("最後の行です。", "末尾です。");
+        let second = save(first.source_revision, next).unwrap();
+        let saved = read_zip_text_entry(&path, "word/document.xml").unwrap();
+        assert_eq!(saved.matches("w:spacing").count(), 2);
+        assert!(saved.contains("の文章です。") && saved.contains("末尾です。"));
+        assert!(!saved.contains("data-mycmux-line"));
+        assert_eq!(read().source_revision, second.source_revision);
     }
 
     #[test]
@@ -1194,7 +1533,7 @@ mod tests {
             Ok(_) => panic!("complex Word document should be rejected"),
             Err(error) => error,
         };
-        assert!(error.contains("images or drawings"));
+        assert!(error.contains("画像") && error.contains("既定のアプリで開く"));
         let saved_xml = read_zip_text_entry(&docx_path, "word/document.xml").unwrap();
         assert!(saved_xml.contains("<w:drawing/>"));
         assert!(!saved_xml.contains("Edited"));
@@ -1490,6 +1829,7 @@ mod tests {
         );
         assert_eq!(result.err().as_deref(), Some("原本が変わった"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "other writer");
+        assert!(!crate::test_profile::runtime_dir().unwrap().join("artifact-backups").exists());
         assert!(!dir.path().read_dir().unwrap().any(|entry|
             entry.unwrap().file_name().to_string_lossy().contains(".bak-")));
     }
@@ -1551,6 +1891,70 @@ mod tests {
         ] {
             assert_eq!(checked_artifact_source(path, canonical).unwrap(), path);
             assert_eq!(artifact_source_kind(path), Some("html"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_documents_keep_the_selected_drive_and_share_the_unc_save_identity() {
+        for ext in ["html", "md", "docx", "xlsx", "pdf"] {
+            let unc = PathBuf::from(format!(r"\\server\docs\file.{ext}"));
+            let canonical = PathBuf::from(format!(r"\\?\UNC\server\docs\file.{ext}"));
+            for drive in [r"X:\", "x:/", r"\\?\X:\"] {
+                let path = PathBuf::from(format!("{drive}file.{ext}"));
+                assert!(is_previewable_artifact(&path));
+                for resolved in [&canonical, &unc] {
+                    assert_eq!(checked_artifact_source(&path, resolved).unwrap(), path);
+                }
+            }
+            let selected = save_identity(unc);
+            let mapped = save_identity(canonical);
+            assert_eq!(selected, mapped);
+            assert_eq!(backup_dir(&selected).unwrap(), backup_dir(&mapped).unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_assigned_to_another_share_leads_to_another_file() {
+        let opened = r"\\server\docs\plan.md";
+        for now in [opened, r"\\server\docs\Plan.md"] {
+            assert!(!leads_to_another_share(opened, Path::new(now)), "{now}");
+        }
+        for (from, now) in [
+            (opened, r"\\other\docs\plan.md"),
+            (opened, r"\\server\other\plan.md"),
+            (opened, r"\\server\docs\team\plan.md"),
+            (opened, r"X:\plan.md"),
+            (r"X:\plan.md", opened),
+        ] {
+            assert!(leads_to_another_share(from, Path::new(now)), "{from} -> {now}");
+        }
+        // Windows spells a mapped drive's file this way. The saved spelling must
+        // still be read as a share, or the check would pass everything.
+        let saved = |path: &str| save_identity(PathBuf::from(path));
+        let opened = saved(r"\\?\UNC\Server\Docs\plan.md");
+        assert!(!leads_to_another_share(&opened.to_string_lossy(), &saved(r"\\server\docs\plan.md")));
+        assert!(leads_to_another_share(&opened.to_string_lossy(), &saved(r"\\?\UNC\other\docs\plan.md")));
+        // A folder renamed on a local drive keeps the checks it had.
+        assert!(!leads_to_another_share(r"C:\docs\plan.md", Path::new(r"C:\archive\plan.md")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapped_documents_still_reject_unsafe_sources_and_targets() {
+        let selected = Path::new(r"X:\docs\file.md");
+        for resolved in [
+            r"\\?\UNC\server\pipe\file.md",
+            r"\\?\UNC\server\docs\AUX.md",
+            r"\\?\UNC\server\docs\file:stream.md",
+            r"\\.\pipe\file.md",
+        ] {
+            assert!(checked_artifact_source(selected, Path::new(resolved)).is_err());
+        }
+        let resolved = Path::new(r"\\?\UNC\server\docs\file.md");
+        for path in [r"X:file.md", r"X:\NUL.md", r"X:\file:stream.md", r"\\?\UNC\server\docs\file.md"] {
+            assert!(checked_artifact_source(Path::new(path), resolved).is_err());
         }
     }
 

@@ -238,3 +238,100 @@ Copyright 2025 Zed Industries, Inc. and contributors
 ```
 
 - 使用許諾の全文は、上の「OpenAI Codex の app-server の schema」の節にある Apache License 2.0 と同じです。
+
+## Tauri (Apache License 2.0)
+
+- 出どころ: https://github.com/tauri-apps/tauri (2.11.6 の `crates/tauri/src/protocol/asset.rs`)
+- 元にして書き直したコード: `src-tauri/src/commands/artifact/asset.rs` (資料のタブにファイルの中身を渡す所。範囲を指定した読み取りの答え方)
+- 著作権の表示:
+
+```text
+Copyright 2019-2024 Tauri Programme within The Commons Conservancy
+```
+
+- 使用許諾の全文は、上の「OpenAI Codex の app-server の schema」の節にある Apache License 2.0 と同じです。
+
+## tao (Apache License 2.0)
+
+- 出どころ: https://github.com/tauri-apps/tao (0.35.3)
+- 同梱しているコード: `src-tauri/vendor/tao-0.35.3` (Windows で入力が止まる不具合の直しを足したもの。変えた所は `docs/tao-maintenance.md`)
+- 著作権の表示:
+
+```text
+Copyright 2014-2021 The winit contributors
+Copyright 2021-2023 Tauri Programme within The Commons Conservancy
+```
+
+- 使用許諾の全文は、上の「OpenAI Codex の app-server の schema」の節にある Apache License 2.0 と同じです。
+
+## portable-pty (MIT License)
+
+- 出どころ: https://github.com/wez/wezterm (portable-pty 0.8.1)
+- 同梱しているコード: `src-tauri/vendor/portable-pty-0.8.1` (理由は `docs/portable-pty-maintenance.md`)
+
+```text
+MIT License
+
+Copyright (c) 2018 Wez Furlong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Python (PSF License Agreement)
+
+- 出どころ: https://www.python.org/ (3.14.11)。macOS の版は https://github.com/astral-sh/python-build-standalone のビルドです
+- 使っている場所: ポケット (スマホ用のサーバー) を動かすために同梱しています。Windows の版はそのままで、macOS の版は、使わない部品 (IDLE・Tk・pip など) を外しています
+- 著作権の表示と使用許諾の全文は、同梱している Python のフォルダにあります
+  - Windows の版: `LICENSE.txt` (python.org が配布に付けている物で、部品の分も載っています)
+  - macOS の版: Python の分は `lib/python3.14/LICENSE.txt`、中に入っている部品 (OpenSSL など) の分は `LICENSE.parts.txt`
+
+## ポケット (スマホ用のサーバー・MIT License)
+
+- 出どころ: https://github.com/miyafcos/pocket-mycmux-oss (使う版は `scripts/fetch_pocket_bundle.py` で固定)
+- 著作権の表示と使用許諾の全文は、同梱している `pocket/server/LICENSE` にあります
+- 中の `scripts/mycmux_agent_cli_v088.py` は mycmux のコマンドで、GPL-3.0 です (`pocket/server/THIRD_PARTY_NOTICES.md`)
+
+## lobe-icons (MIT License)
+
+- 出どころ: https://github.com/lobehub/lobe-icons
+- 使った場所: `src/components/icons/AgentIcons.tsx` の OpenAI (ChatGPT・ChatGPT dots)・NotebookLM・Claude のアイコン (SVG の path を写した)。それぞれの標識は、各社の商標です
+
+```text
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

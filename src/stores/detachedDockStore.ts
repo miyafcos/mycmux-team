@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { listen, emitTo } from "@tauri-apps/api/event";
-import { getCurrentWindow, getAllWindows } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { liveWindowLabels } from "../lib/liveWindows";
 import { useWorkspaceListStore } from "./workspaceListStore";
 import { paneHeaderInsertionIndex, resolvePaneHeaderTarget, resolvePaneDropZone } from "../lib/paneHandoff";
 import type { DetachedReturnTarget } from "../lib/detachedPane";
@@ -227,8 +228,8 @@ export function listenForDetachedDock(): () => void {
     const current = generation;
     const active = useDetachedDockStore.getState().active;
     if (!active) return;
-    void getAllWindows().then((windows) => {
-      if (!disposed && current === generation && !windows.some((window) => window.label === active.label)) clear();
+    void liveWindowLabels().then((windows) => {
+      if (!disposed && current === generation && !windows.includes(active.label)) clear();
     }).catch((error) => console.warn("[detached-dock] Failed to check child:", error));
   });
   return () => {

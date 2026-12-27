@@ -42,7 +42,6 @@ function webCard(): DashboardCardModel {
     stallsBySession: {},
     lastLogBySession: {},
     lastLogAtBySession: {},
-    doneMarkByTab: new Map(),
     hasTerminalBuffer: () => false,
     now: NOW,
   });

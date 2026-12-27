@@ -1,34 +1,53 @@
 ﻿import type { ILink, Terminal } from "@xterm/xterm";
 import { homeDir } from "@tauri-apps/api/path";
-import { resolveLocalPathLinks, type ResolvedLocalPathLink } from "../../lib/ipc";
+import { clickedFileExists, isDirectory, resolveLocalPathLinks, type ResolvedLocalPathLink as CheckedLink } from "../../lib/ipc";
+import { isSharedDocumentPath, localDrivesForPaths } from "../../lib/sharedDocumentPath";
 import { getTerminalWriteCounter } from "./terminalCache";
 import { ARTIFACT_EXTENSION_PATTERN } from "../../lib/artifactSourceKind";
 
 export const HTTP_LINK_REGEX = /https?:\/\/[^\s"'<>+\uFF0B\u2026]+[^\s"'<>+\uFF0B\u2026.,!?;:)}\]]/i;
 const GENERIC_FILE_EXTENSION_PATTERN = String.raw`[A-Za-z0-9][A-Za-z0-9_~-]{0,9}`;
 const GENERIC_FILE_EXTENSION_SUFFIX_PATTERN = String.raw`${GENERIC_FILE_EXTENSION_PATTERN}(?:\.${GENERIC_FILE_EXTENSION_PATTERN})*`;
-const ARTIFACT_LINK_TERMINATOR_PATTERN = String.raw`(?=$|[\s\x60"'<>+\uFF0B.,!?;:)}\]\uFF08\uFF09\u30FB\u3002\u3001\uFF0C])`;
-const MSYS_DRIVE_PREFIX_PATTERN = String.raw`(?<![A-Za-z0-9._\\/:])\/[A-Za-z]\/`;
+const ARTIFACT_LINK_TERMINATOR_PATTERN = String.raw`(?=$|[\s\x60"'<>+\uFF0B.,!?;:)}\]\uFF08\uFF09\u30FB\u3002\u3001\uFF0C\u300D])`;
+// Only known document extensions can run straight into Japanese prose.
+// A later slash or suffix in the same word still belongs to the path.
+const UNPROBED_NAME_CHAR = String.raw`[^\s\\/\x60"'<>、。，！？：；）】「」]`;
+const BEFORE_JAPANESE_PROSE = String.raw`(?<=\.(?:${ARTIFACT_EXTENSION_PATTERN}))(?=[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}])(?!${UNPROBED_NAME_CHAR}*(?:[\\/]|\.[a-z0-9]))`;
+// A version followed by more of the document name is not its extension.
+// A particle standing alone ("0.91.5 の CHANGELOG.md") belongs to a sentence.
+const VERSIONED_DOCUMENT_TAIL = String.raw`(?<=\.(?:v|ver|rev|r)?\d+)(?![ \t]+\p{Script=Hiragana}{1,3}[ \t])(?:[ \t]+${UNPROBED_NAME_CHAR}+?)+?\.(?:${GENERIC_FILE_EXTENSION_PATTERN})(?!\.\w)(?:${ARTIFACT_LINK_TERMINATOR_PATTERN}|${BEFORE_JAPANESE_PROSE})`;
+const VERSIONED_DOCUMENT_TAIL_REGEX = new RegExp(VERSIONED_DOCUMENT_TAIL, "iu");
+const UNPROBED_FILE_TERMINATOR_PATTERN = String.raw`(?:${ARTIFACT_LINK_TERMINATOR_PATTERN}(?!\s+${UNPROBED_NAME_CHAR}+[\\/]|${VERSIONED_DOCUMENT_TAIL})|${BEFORE_JAPANESE_PROSE})`;
+const POSIX_PATH_PREFIX_PATTERN = String.raw`(?<![A-Za-z0-9._\\/:])\/(?:[A-Za-z]|Volumes)\/`;
 const WINDOWS_DRIVE_PREFIX_PATTERN = String.raw`(?:\\\\\?\\)?[A-Za-z]:[\\/]`;
 // A share is clickable without the background existence checks used for local paths.
-const UNC_DOCUMENT_PREFIX = String.raw`\\\\(?!\.{1,2}[\\/])[^\s\\/:*?"<>|]+[\\/][^\\/:*?"<>|\r\n]+[\\/]`;
+const UNC_DOCUMENT_PREFIX = String.raw`(?:\\\\|//)(?!\.{1,2}[\\/])[^\s\\/:*?"<>|]+[\\/][^\\/:*?"<>|\r\n]+[\\/]`;
 export const WINDOWS_ABSOLUTE_PATH_REGEX = new RegExp(`^(?:${WINDOWS_DRIVE_PREFIX_PATTERN}|${UNC_DOCUMENT_PREFIX})`);
 const UNC_DOCUMENT_DELIMITER = String.raw`[^\p{L}\p{N}._\\/:]`;
 // Check for a new UNC prefix after each character. A bare share can consume
 // the first backslash of the next path as its own separator.
-const UNC_DOCUMENT_TAIL = String.raw`(?:[^\r\n\x60"'<>:*?|](?<!${UNC_DOCUMENT_DELIMITER}\\\\))+?`;
-const UNC_DOCUMENT_REGEX = new RegExp(
-  String.raw`(?<=^|${UNC_DOCUMENT_DELIMITER})${UNC_DOCUMENT_PREFIX}${UNC_DOCUMENT_TAIL}\.(?:${ARTIFACT_EXTENSION_PATTERN})(?!\.\w)${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
-  "giu",
-);
+const UNC_DOCUMENT_TAIL = String.raw`(?:[^\r\n\x60"'<>:*?|](?<!${UNC_DOCUMENT_DELIMITER}(?:\\\\|//)))+?`;
+function uncLinkPattern(extensions: string): RegExp {
+  return new RegExp(
+    String.raw`(?<=^|${UNC_DOCUMENT_DELIMITER})${UNC_DOCUMENT_PREFIX}${UNC_DOCUMENT_TAIL}\.(?:${extensions})(?!\.\w)${UNPROBED_FILE_TERMINATOR_PATTERN}`,
+    "giu",
+  );
+}
+const UNC_DOCUMENT_REGEX = uncLinkPattern(ARTIFACT_EXTENSION_PATTERN);
+const UNC_FILE_REGEX = uncLinkPattern(GENERIC_FILE_EXTENSION_SUFFIX_PATTERN);
 const ARTIFACT_LINK_REGEX = new RegExp(
-  String.raw`(?:file:\/\/\/[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${MSYS_DRIVE_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|file:\/\/\/[^\r\n"'<>+\uFF0B]*?[\\/]|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])(?:[^\r\n"'<>+\uFF0B]*?[\\/])?|${MSYS_DRIVE_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?[\\/])${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
+  String.raw`(?:file:\/\/\/[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|${POSIX_PATH_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})|file:\/\/\/[^\r\n"'<>+\uFF0B]*?[\\/]|${WINDOWS_DRIVE_PREFIX_PATTERN}(?![\\/])(?:[^\r\n"'<>+\uFF0B]*?[\\/])?|${POSIX_PATH_PREFIX_PATTERN}[^\r\n"'<>+\uFF0B]*?[\\/])${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
   "gi",
 );
 const PREVIEW_ARTIFACT_EXTENSION_REGEX = new RegExp(
   String.raw`\.(?:${ARTIFACT_EXTENSION_PATTERN})${ARTIFACT_LINK_TERMINATOR_PATTERN}`,
   "i",
 );
+const UNPROBED_FILE_END = new RegExp(
+  String.raw`\.(?:${GENERIC_FILE_EXTENSION_SUFFIX_PATTERN})(?!\.\w)${UNPROBED_FILE_TERMINATOR_PATTERN}`,
+  "iu",
+);
+const COMMON_DOMAIN_END = /\.(?:com|org|net|edu|gov|jp|io|ai|dev|info|biz|test|example|invalid|localhost)$/i;
 const ARTIFACT_LINK_CONTEXT_LINES = 16;
 const ARTIFACT_LINK_CONTEXT_CHARS = 4096;
 const ARTIFACT_LINK_MAX_WRAPPED_LINES = 64;
@@ -46,17 +65,19 @@ const LOCAL_PATH_PREWARM_DEBOUNCE_MS = 250;
 const LOCAL_PATH_PREWARM_CONTEXT_LINES = 8;
 const LOCAL_PATH_PREWARM_MAX_CANDIDATES = 64;
 const ARTIFACT_LINK_CANDIDATE_PREFIX_REGEX = new RegExp(
-  String.raw`(?:file:\/\/\/|${WINDOWS_DRIVE_PREFIX_PATTERN}|${MSYS_DRIVE_PREFIX_PATTERN})`,
+  String.raw`(?:file:\/\/\/|${WINDOWS_DRIVE_PREFIX_PATTERN}|${POSIX_PATH_PREFIX_PATTERN})`,
   "i",
 );
 const BARE_LOCAL_PATH_PREFIX_REGEX = new RegExp(
-  String.raw`file:\/\/\/|(?<![A-Za-z0-9._\\/:])${WINDOWS_DRIVE_PREFIX_PATTERN}|${MSYS_DRIVE_PREFIX_PATTERN}`,
+  String.raw`file:\/\/\/|(?<![A-Za-z0-9._\\/:])${WINDOWS_DRIVE_PREFIX_PATTERN}|${POSIX_PATH_PREFIX_PATTERN}`,
   "gi",
 );
 const RELATIVE_LOCAL_PATH_PREFIX_REGEX =
   /(?<![\p{L}\p{N}._\\/:])(?:~[\\/]|\.{1,2}[\\/]|[\p{L}\p{N}._~-]+[\\/])/giu;
-const BARE_LOCAL_FILE_PREFIX_REGEX =
-  /(?<![\p{L}\p{N}._\\/:])[\p{L}\p{N}._~-]+\.[A-Za-z0-9][A-Za-z0-9_~-]{0,9}(?=$|[\s\x60"'<>+.,!?;:)}\]])/giu;
+const BARE_LOCAL_FILE_PREFIX_REGEX = new RegExp(
+  String.raw`(?<![\p{L}\p{N}._\\/:])[\p{L}\p{N}._~-]+\.${GENERIC_FILE_EXTENSION_PATTERN}(?:${VERSIONED_DOCUMENT_TAIL}|${ARTIFACT_LINK_TERMINATOR_PATTERN})`,
+  "giu",
+);
 const BARE_LOCAL_PATH_HARD_STOP_REGEX = /[\r\n\x60"'<>+\uFF0B\uFF08\uFF09\u300C\u300D]/;
 
 type ArtifactLinkPart = {
@@ -75,7 +96,11 @@ export type LocalFilePathLinkMatch = {
 
 export type ResolvedLocalPathLinkMatch = LocalFilePathLinkMatch & {
   activationUri: string;
+  checkDirectoryOnClick?: boolean;
+  fallbackName?: string;
 };
+
+type ResolvedLocalPathLink = CheckedLink & { unprobed?: "file" | "unknown" };
 
 type LocalPathResolutionCacheEntry = {
   value: ResolvedLocalPathLink | null;
@@ -133,6 +158,69 @@ function rememberLocalPathResolution(
   }
 }
 
+function linkWithoutProbe(path: string): ResolvedLocalPathLink | null {
+  const end = UNPROBED_FILE_END.exec(path);
+  if (end) {
+    return { existingPrefix: path.slice(0, end.index + end[0].length), isDir: false, unprobed: "file" };
+  }
+  // Keep spaces in parent folders. Only the final component has an uncertain end.
+  const start = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+  const name = path.slice(start).split(/[\s.,!?;:)}\]、。，！？：；）】]/u, 1)[0];
+  if (!start) return null;
+  if (!name) return { existingPrefix: path.slice(0, start), isDir: true };
+  return { existingPrefix: path.slice(0, start) + name, isDir: false, unprobed: "unknown" };
+}
+
+// Only an explicit click may ask the filesystem about an ambiguous shared path.
+function pathForClick(uri: string): string | null {
+  let path = uri;
+  if (!/^[\\/]{2}/.test(uri)) {
+    if (/^file:\/\/(?!\/)/i.test(uri)) return null;
+    path = uri.replace(/^file:\/\//i, "");
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      // Keep a literal percent sign in an ordinary path.
+    }
+    // Only literal share paths may refer to another host.
+    if (/^[\\/]{2}/.test(path)) return null;
+    if (typeof navigator !== "undefined" && /^Win/i.test(navigator.platform)) {
+      path = path.replace(/^\/([a-z]:\/)/i, "$1").replace(/^\/([a-z])\//i, "$1:/");
+    }
+  }
+  return path;
+}
+
+export async function resolveVersionedFileOnClick(uri: string, fallbackName: string): Promise<string> {
+  const path = pathForClick(uri);
+  if (!path || await clickedFileExists(path).catch(() => true)) return uri;
+  return uri.slice(0, Math.max(uri.lastIndexOf("/"), uri.lastIndexOf("\\")) + 1) + fallbackName;
+}
+
+export async function resolveDirectoryOnClick(uri: string): Promise<string> {
+  const path = pathForClick(uri);
+  if (!path) return uri;
+  const directory = await isDirectory(path).catch(() => false);
+  return directory ? withTrailingPathSeparator(uri) : uri;
+}
+
+async function resolveLinkBatch(paths: string[]): Promise<Array<ResolvedLocalPathLink | null>> {
+  const lookup = localDrivesForPaths(paths);
+  const drives = lookup ? await lookup : undefined;
+  const local: string[] = [];
+  const results = paths.map((path) => {
+    if (isSharedDocumentPath(path, drives)) {
+      return linkWithoutProbe(path);
+    }
+    local.push(path);
+    return undefined;
+  });
+  if (!local.length) return results.map(value => value ?? null);
+  const resolved = await resolveLocalPathLinks(local);
+  let index = 0;
+  return results.map(value => value === undefined ? resolved[index++] ?? null : value);
+}
+
 function resolveAndCacheLocalPathLookups(lookupTexts: string[]): Promise<void> {
   const pending: Array<Promise<ResolvedLocalPathLink | null>> = [];
   const newLookups: string[] = [];
@@ -148,7 +236,7 @@ function resolveAndCacheLocalPathLookups(lookupTexts: string[]): Promise<void> {
 
   if (newLookups.length > 0) {
     const generation = localPathResolutionCacheGeneration;
-    const batch = resolveLocalPathLinks(newLookups);
+    const batch = resolveLinkBatch(newLookups);
     for (let index = 0; index < newLookups.length; index++) {
       const lookupText = newLookups[index];
       const item = batch
@@ -351,6 +439,7 @@ export function findBareLocalPathCandidates(
   const starts = pathCandidateStarts(text);
 
   const candidates: LocalFilePathLinkMatch[] = [];
+  const names: LocalFilePathLinkMatch[] = [];
   for (let startIndex = 0; startIndex < starts.length; startIndex++) {
     const start = starts[startIndex];
     const index = start.index;
@@ -365,8 +454,15 @@ export function findBareLocalPathCandidates(
     if (occupiedMatches.some((occupied) => rangesOverlap(candidate, occupied))) continue;
     if (candidates.some((existing) => rangesOverlap(candidate, existing))) continue;
     candidates.push(candidate);
+    // "Python 3.12 main.py" is a version and a file. The name after the version stays a
+    // candidate of its own, and the longer one wins only where it exists.
+    const tail = start.isAbsolute || /[\\/]/.test(textCandidate) ? null : VERSIONED_DOCUMENT_TAIL_REGEX.exec(textCandidate);
+    if (!tail) continue;
+    const from = index + tail.index;
+    names.push(...findBareLocalPathCandidates(text.slice(from, candidate.endIndex), []).map((name) => (
+      { text: name.text, index: name.index + from, endIndex: name.endIndex + from })));
   }
-  return candidates;
+  return [...candidates, ...names];
 }
 
 export function isArtifactPreviewUri(uri: string): boolean {
@@ -380,7 +476,7 @@ export function isDirectoryLikeUri(uri: string): boolean {
 
 function hasArtifactLinkCandidate(text: string): boolean {
   return text.includes("file:///")
-    || text.includes("\\\\")
+    || text.includes("\\\\") || text.includes("//")
     || ARTIFACT_LINK_CANDIDATE_PREFIX_REGEX.test(text)
     || new RegExp(RELATIVE_LOCAL_PATH_PREFIX_REGEX.source, "iu").test(text)
     || new RegExp(BARE_LOCAL_FILE_PREFIX_REGEX.source, "iu").test(text);
@@ -433,7 +529,7 @@ type PathCandidateVariant = {
 };
 
 function isAbsoluteLocalPath(text: string): boolean {
-  return /^file:\/\/\//i.test(text) || WINDOWS_ABSOLUTE_PATH_REGEX.test(text) || /^\/[A-Za-z]\//.test(text);
+  return /^file:\/\/\//i.test(text) || WINDOWS_ABSOLUTE_PATH_REGEX.test(text) || /^\/(?:[A-Za-z]|Volumes)\//i.test(text);
 }
 
 function withTrailingPathSeparator(base: string): string {
@@ -552,6 +648,19 @@ function remapResolvedPathLink(
     );
     if (!prefixMatches) return { display: null };
     const suffix = existingPrefix.slice(prepared.lookupBase.length);
+    // A bare file may use the default app. Keep versions, decimals and common domains out.
+    const bare = !prepared.displayBase && !/[\\/]/.test(suffix);
+    // A shorter file ending at the version can also exist in this folder.
+    if (bare && suffix.length < prepared.candidate.text.length) {
+      const tail = VERSIONED_DOCUMENT_TAIL_REGEX.exec(prepared.candidate.text);
+      if (tail && suffix.length < tail.index + tail[0].length) return { display: null };
+    }
+    // Nothing says whether a number and the next word are one name on a shared drive.
+    if (resolved.unprobed && bare && /^v?\d[\d.]*[ \t]/i.test(suffix)) return { display: null };
+    if (resolved.unprobed && (/\.\d+$/.test(suffix)
+      || (bare && (resolved.unprobed !== "file" || /\.v\d+$/i.test(suffix) || COMMON_DOMAIN_END.test(suffix))))) {
+      return { display: null };
+    }
     existingPrefix = `${prepared.displayBase}${suffix}`;
   }
   if (!existingPrefix || !prepared.candidate.text.startsWith(existingPrefix)) {
@@ -564,7 +673,7 @@ function remapResolvedPathLink(
   const sourcePrefix = prepared.sourceCandidate.text.slice(0, sourceLength);
   if (!sourcePrefix) return { display: null };
   return {
-    display: { existingPrefix: sourcePrefix, isDir: resolved.isDir },
+    display: { ...resolved, existingPrefix: sourcePrefix },
     activationPrefix: resolved.existingPrefix,
   };
 }
@@ -575,7 +684,7 @@ export function mergeResolvedPathLinkMatches(
   activationPrefixes: Array<string | undefined> = [],
   resolutionPriorities: number[] = [],
 ): ResolvedLocalPathLinkMatch[] {
-  const matches: Array<{ match: ResolvedLocalPathLinkMatch; priority: number }> = [];
+  const matches: Array<{ match: ResolvedLocalPathLinkMatch; priority: number; sharedFile: boolean }> = [];
   for (let index = 0; index < candidates.length; index++) {
     const candidate = candidates[index];
     const resolved = resolvedLinks[index];
@@ -595,8 +704,10 @@ export function mergeResolvedPathLinkMatches(
           activationPrefixes[index] ?? resolved.existingPrefix,
           resolved,
         ),
+        ...(resolved.unprobed === "unknown" ? { checkDirectoryOnClick: true } : {}),
       },
       priority: resolutionPriorities[index] ?? 0,
+      sharedFile: resolved.unprobed === "file",
     });
   }
 
@@ -605,11 +716,32 @@ export function mergeResolvedPathLinkMatches(
     || left.priority - right.priority
     || left.match.index - right.match.index);
   const merged: ResolvedLocalPathLinkMatch[] = [];
-  for (const { match } of matches) {
-    if (merged.some((existing) => rangesOverlap(match, existing))) continue;
-    merged.push(match);
+  for (const { match, sharedFile } of matches) {
+    const longer = merged.find((existing) => rangesOverlap(match, existing));
+    if (!longer) {
+      merged.push(match);
+    } else if (sharedFile && match.index > longer.index && match.endIndex === longer.endIndex
+      && !/[\\/]/.test(longer.text) && VERSIONED_DOCUMENT_TAIL_REGEX.test(longer.text)) {
+      // A bare version can belong to the filename or to the preceding text.
+      longer.fallbackName ??= match.text;
+    }
   }
   return merged.sort((left, right) => left.index - right.index || left.endIndex - right.endIndex);
+}
+
+const PATH_SCAN_BREAK = /(?<!\S)\d{1,4}\/\d{1,2}(?:\/\d{1,2})?(?![a-z0-9_/\\.-])|\s(?=[a-z]:[\\/]|\\\\|\/|(?:https?|file):\/\/)/gi;
+
+function collectPathCandidates(source: string, sharePattern: RegExp) {
+  // A quote stops all three scanners. Preserve offsets and leave spaces inside folder names alone.
+  const text = source.replace(PATH_SCAN_BREAK, token => '"'.repeat(token.length));
+  const sharedDocuments = Array.from(text.matchAll(sharePattern), match => ({
+    text: match[0], index: match.index, endIndex: match.index + match[0].length,
+  }));
+  // A space inside a share path must not turn its tail into a local candidate.
+  const filePathMatches = findLocalFilePathLinks(text)
+    .filter(match => !sharedDocuments.some(shared => rangesOverlap(match, shared)));
+  const candidates = [...filePathMatches, ...findBareLocalPathCandidates(text, sharedDocuments)];
+  return { sharedDocuments, filePathMatches, candidates };
 }
 
 /**
@@ -621,11 +753,9 @@ export async function resolveTextLocalPathLinks(
   text: string,
   cwd?: string,
 ): Promise<ResolvedLocalPathLinkMatch[]> {
-  const candidates = [
-    ...findLocalFilePathLinks(text),
-    ...findBareLocalPathCandidates(text, []),
-  ];
-  if (!candidates.length) return [];
+  const { candidates, sharedDocuments } = collectPathCandidates(text, UNC_FILE_REGEX);
+  const shared = sharedDocuments.map(match => ({ ...match, activationUri: match.text }));
+  if (!candidates.length) return shared;
 
   const normalizedCwd = cwd?.trim() || undefined;
   const needsHome = candidates.some((candidate) => /^~[\\/]/.test(candidate.text));
@@ -636,7 +766,7 @@ export async function resolveTextLocalPathLinks(
       .filter((candidate): candidate is PreparedPathCandidate => candidate !== null),
     LOCAL_PATH_PREWARM_MAX_CANDIDATES,
   );
-  if (!prepared.length) return [];
+  if (!prepared.length) return shared;
 
   await resolveAndCacheLocalPathLookups(prepared.map((candidate) => candidate.lookupText));
   const remapped = prepared.map((candidate) => {
@@ -648,16 +778,15 @@ export async function resolveTextLocalPathLinks(
     remapped.map((result) => result.display),
     remapped.map((result) => result.activationPrefix),
     prepared.map((candidate) => candidate.resolutionPriority),
-  );
+  ).concat(shared).sort((a, b) => a.index - b.index);
 }
 
 function createLocalPathLink(
   term: Terminal,
   parts: ArtifactLinkPart[],
   bufferLineNumber: number,
-  match: LocalFilePathLinkMatch,
+  match: LocalFilePathLinkMatch & Partial<ResolvedLocalPathLinkMatch>,
   onActivate: (uri: string, event: MouseEvent) => void,
-  activationUri = match.text,
 ): ILink | null {
   const start = mapWrappedStringOffset(term, parts, match.index, false);
   const end = mapWrappedStringOffset(term, parts, match.endIndex, true);
@@ -667,7 +796,16 @@ function createLocalPathLink(
       end: { x: Math.max(1, end.cellX), y: end.lineIndex + 1 },
     },
     text: match.text,
-    activate: (event) => onActivate(activationUri, event),
+    activate: (event) => {
+      const uri = match.activationUri ?? match.text;
+      if (match.fallbackName) {
+        void resolveVersionedFileOnClick(uri, match.fallbackName).then(target => onActivate(target, event));
+      } else if (match.checkDirectoryOnClick) {
+        void resolveDirectoryOnClick(uri).then(target => onActivate(target, event));
+      } else {
+        onActivate(uri, event);
+      }
+    },
   };
   return link.range.start.y <= bufferLineNumber && link.range.end.y >= bufferLineNumber ? link : null;
 }
@@ -842,13 +980,7 @@ export function registerArtifactLinkProvider(
       if (part.hardBoundary) hardBoundaryOffsets.push(partOffset);
       partOffset += part.text.length;
     }
-    const sharedDocuments = Array.from(text.matchAll(UNC_DOCUMENT_REGEX), match => ({
-      text: match[0], index: match.index, endIndex: match.index + match[0].length,
-    }));
-    // A space inside a share path must not turn its tail into a local candidate.
-    const filePathMatches = findLocalFilePathLinks(text)
-      .filter(match => !sharedDocuments.some(shared => rangesOverlap(match, shared)));
-    const candidates = [...filePathMatches, ...findBareLocalPathCandidates(text, sharedDocuments)];
+    const { sharedDocuments, filePathMatches, candidates } = collectPathCandidates(text, UNC_DOCUMENT_REGEX);
     const needsHome = !homeDirSettled
       && candidates.some((candidate) => /^~[\\/]/.test(candidate.text));
     const cwd = getCwd?.()?.trim() || undefined;
@@ -890,7 +1022,6 @@ export function registerArtifactLinkProvider(
         bufferLineNumber,
         match,
         onActivate,
-        match.activationUri,
       ))
       .filter((link): link is ILink => link !== null)
       .concat(sharedLinks)

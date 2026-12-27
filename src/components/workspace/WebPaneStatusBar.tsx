@@ -129,7 +129,7 @@ export default function WebPaneStatusBar({ tabId, presetId }: WebPaneStatusBarPr
 
   const notice = (kind: string, text: string) => (
     <div data-web-pane-notice={kind} role="status" title={text} style={{
-      flexShrink: 0, padding: "5px 8px", fontSize: 12,
+      flexShrink: 0, padding: "5px 8px", fontSize: "var(--cmux-text-12)",
       color: "var(--cmux-text)", background: "var(--cmux-surface)",
       borderBottom: "1px solid var(--cmux-border)",
       whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
@@ -156,7 +156,7 @@ export default function WebPaneStatusBar({ tabId, presetId }: WebPaneStatusBarPr
         borderBottom: "1px solid var(--cmux-border)",
         color: error ? "var(--cmux-red)" : "var(--cmux-text-secondary)",
         background: "var(--cmux-surface)",
-        fontSize: 11,
+        fontSize: "var(--cmux-text-11)",
       }}
     >
       <span>{error ? `${webPaneStrings.signInFailed}: ${error}` : message}</span>
@@ -170,7 +170,7 @@ export default function WebPaneStatusBar({ tabId, presetId }: WebPaneStatusBarPr
             style={{
               flexShrink: 0,
               padding: "1px 8px",
-              fontSize: 11,
+              fontSize: "var(--cmux-text-11)",
               color: "var(--cmux-text)",
               background: "var(--cmux-bg)",
               border: "1px solid var(--cmux-border)",

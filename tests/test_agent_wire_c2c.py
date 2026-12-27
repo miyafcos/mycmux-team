@@ -12,7 +12,7 @@ def source(path):
 class AgentWireC2CEntrances(unittest.TestCase):
     def test_settings_are_an_explicit_separate_slot(self):
         settings = source("src/components/settings/tabs/TabsAndInputTab.tsx")
-        self.assertIn("<TrialConversationSetting", settings)
+        self.assertNotIn("TrialConversationSetting", settings)
         self.assertNotIn("agent_wire_", source("src/stores/settingsStore.ts"))
 
     def test_terminal_projection_uses_the_existing_tab_strip(self):

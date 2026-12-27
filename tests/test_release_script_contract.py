@@ -46,7 +46,7 @@ def test_the_suites_run_under_both_collations() -> None:
     text = script()
     # Once bare, so a hole in the environment operators actually run is seen,
     # and once pinned, so a hole that only shows off UTF-8 is seen too.
-    assert len(re.findall(r'"-m", "pytest", "tests/"', text)) == 2, (
+    assert len(re.findall(r'"-B", "tests/run_release_pytest[.]py"', text)) == 2, (
         "the suite runs exactly twice: once bare, once pinned"
     )
     pinned = text.index('$env:LC_ALL = "C"')

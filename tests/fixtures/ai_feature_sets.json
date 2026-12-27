@@ -1,0 +1,65 @@
+{
+  "codexListed": ["gpt-6.3-astra", "gpt-6.4-astra", "gpt-6.2-luna"],
+  "cases": [
+    {
+      "name": "AI link off",
+      "settings": {
+        "ai_provider": "codex", "ai_model": "gpt-6.3-astra", "ai_enabled": false,
+        "ai_link_enabled": false, "ai_model_family": "astra", "ai_effort": "low",
+        "ai_feature_sets": { "presend": { "provider": "claude-code", "model": "haiku", "family": "haiku", "effort": "low" } }
+      },
+      "expected": {
+        "reply_draft": null, "presend": null, "session_summary": null,
+        "tab_naming": null, "tab_sweep": null, "tab_rearrange": null
+      }
+    },
+    {
+      "name": "one set for all",
+      "settings": {
+        "ai_provider": "codex", "ai_model": "gpt-6.3-astra", "ai_enabled": true,
+        "ai_link_enabled": true, "ai_model_family": "astra", "ai_effort": "medium"
+      },
+      "expected": {
+        "reply_draft": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" },
+        "presend": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" },
+        "session_summary": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" },
+        "tab_naming": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" },
+        "tab_sweep": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" },
+        "tab_rearrange": { "provider": "codex", "model": "gpt-6.4-astra", "effort": "medium" }
+      }
+    },
+    {
+      "name": "own sets",
+      "settings": {
+        "ai_provider": "claude-code", "ai_model": "haiku", "ai_enabled": true,
+        "ai_link_enabled": true, "ai_model_family": "haiku", "ai_effort": "high",
+        "ai_feature_sets": {
+          "presend": { "provider": "codex", "model": "gpt-6-luna", "family": "luna", "effort": "medium" },
+          "tab_naming": { "provider": "claude-code", "model": "sonnet", "family": "sonnet", "effort": "xhigh" },
+          "tab_rearrange": { "provider": "codex", "model": "gpt-9-own", "effort": "max" },
+          "tab_sweep": { "provider": "codex", "model": "gpt-6.1-terra", "family": "terra", "effort": "low" }
+        }
+      },
+      "expected": {
+        "reply_draft": { "provider": "claude-code", "model": "haiku", "effort": "high" },
+        "presend": { "provider": "codex", "model": "gpt-6.2-luna", "effort": "medium" },
+        "session_summary": { "provider": "claude-code", "model": "haiku", "effort": "high" },
+        "tab_naming": { "provider": "claude-code", "model": "sonnet", "effort": "xhigh" },
+        "tab_sweep": { "provider": "codex", "model": "gpt-6.1-terra", "effort": "low" },
+        "tab_rearrange": { "provider": "codex", "model": "gpt-9-own", "effort": "max" }
+      }
+    },
+    {
+      "name": "saved by 0.91.4",
+      "settings": { "ai_provider": "claude-code", "ai_model": "claude-opus-5", "ai_enabled": true },
+      "expected": {
+        "reply_draft": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" },
+        "presend": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" },
+        "session_summary": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" },
+        "tab_naming": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" },
+        "tab_sweep": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" },
+        "tab_rearrange": { "provider": "claude-code", "model": "claude-opus-5", "effort": "low" }
+      }
+    }
+  ]
+}

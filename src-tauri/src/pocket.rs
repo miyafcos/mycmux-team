@@ -29,7 +29,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Path prefix the phone app is served under (`tailscale serve --set-path=/pocket`).
 const POCKET_PATH: &str = "/pocket";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PocketEntry {
     /// URL the phone should open. Empty when no `/pocket` handler exists.
     pub url: String,
@@ -47,6 +47,9 @@ pub struct PocketEntry {
 /// Resolve the phone entry, probing it so the panel can distinguish
 /// lookup failures, "not published", and "published but not answering".
 pub async fn resolve_entry() -> Result<PocketEntry, String> {
+    if crate::test_profile::is_active() {
+        return Ok(PocketEntry::default());
+    }
     let serve = tailscale_serve_status_json().await;
     // This PC's names only matter once a route exists; skip the second CLI
     // call when the first one already says there is nothing to show.
@@ -63,16 +66,18 @@ async fn resolve_entry_from_serve_json(
     dns_name: &str,
 ) -> Result<PocketEntry, String> {
     let json = status_json.ok_or_else(|| "failed to query tailscale serve status".to_string())?;
-    let Some(url) = parse_pocket_url_from_serve(&json, dns_name)? else {
-        return Ok(PocketEntry {
-            url: String::new(),
-            pair_url: String::new(),
-            qr_svg: String::new(),
-            reachable: false,
-        });
+    let Some(url) = parse_pocket_url_from_serve(&json, dns_name)?
+        .filter(|_| !pocket_is_public(&json, dns_name)) else {
+        return Ok(PocketEntry::default());
     };
 
-    let reachable = probe_reachable(&url).await;
+    // The protected server rejects a trip through Serve from this PC.
+    let reachable = match pocket_proxy_from_serve(&json, dns_name) {
+        Some(proxy) if crate::pocket_server::is_keyed_proxy(&proxy) => {
+            crate::pocket_server::proxy_answers(&proxy).await
+        }
+        _ => probe_reachable(&url).await,
+    };
     let pair = pair_url(&url, host_name);
     Ok(PocketEntry {
         qr_svg: svg_qr(&pair),
@@ -221,20 +226,96 @@ pub fn pocket_proxy_from_serve(json: &str, dns_name: &str) -> Option<String> {
     })
 }
 
+/// Only this handler is addressed by the scoped HTTPS off command.
+pub(crate) fn published_proxy_on_443(json: &str, dns_name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if dns_name.is_empty() || scheme_for_port(&value, 443) != "https" {
+        return None;
+    }
+    let (_, spec) = value.get("Web")?.as_object()?.iter().find(|(listen, _)| {
+        split_listen(listen).is_some_and(|(host, port)| port == 443 && host.eq_ignore_ascii_case(dns_name))
+    })?;
+    let handlers = spec.get("Handlers")?.as_object()?;
+    let route = match (handlers.get(POCKET_PATH), handlers.get("/pocket/")) {
+        (Some(route), None) | (None, Some(route)) => route,
+        _ => return None,
+    };
+    Some(route.get("Proxy")?.as_str()?.to_string())
+}
+
+// A foreground Funnel can share a listener with a background Serve route.
+fn serve_configs(config: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let mut configs = vec![config];
+    if let Some(foreground) = config.get("Foreground").and_then(|v| v.as_object()) {
+        configs.extend(foreground.values());
+    }
+    configs
+}
+
+fn public_listeners(configs: &[&serde_json::Value], dns_name: &str) -> Vec<(String, u16)> {
+    configs.iter()
+        .filter_map(|config| config.get("AllowFunnel")?.as_object())
+        .flatten()
+        .filter(|(_, on)| on.as_bool() == Some(true))
+        .filter_map(|(key, _)| split_listen(key))
+        .filter(|(host, _)| dns_name.is_empty() || host.eq_ignore_ascii_case(dns_name))
+        .collect()
+}
+
+/// Every handler on a public listener matters, even when the pairing URL
+/// itself is on a different, private listener.
+pub(crate) fn funnel_reaches_port(json: &str, dns_name: &str, port: u16) -> bool {
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(json) else { return false };
+    let configs = serve_configs(&config);
+    let local = |target: &str| crate::pocket_server::local_port_of_proxy(target) == Some(port);
+    for (host, number) in public_listeners(&configs, dns_name) {
+        for config in &configs {
+            let tcp = config.get("TCP")
+                .and_then(|v| v.get(number.to_string()))
+                .and_then(|v| v.get("TCPForward"))
+                .and_then(|v| v.as_str());
+            if tcp.is_some_and(|addr| local(addr) || local(&format!("http://{addr}"))) {
+                return true;
+            }
+            let Some(web) = config.get("Web").and_then(|v| v.as_object()) else { continue };
+            for (key, spec) in web {
+                let Some((name, listen)) = split_listen(key) else { continue };
+                if listen != number || !host.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                let Some(handlers) = spec.get("Handlers").and_then(|v| v.as_object()) else { continue };
+                if handlers.values().any(|h| h.get("Proxy").and_then(|v| v.as_str()).is_some_and(local)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Screen and pairing requests can finish in either order. Apply the
+/// same check before producing any URL or QR, including for external servers.
+pub(crate) fn pocket_is_public(json: &str, dns_name: &str) -> bool {
+    let Some(proxy) = pocket_proxy_from_serve(json, dns_name) else { return false };
+    if let Some(port) = crate::pocket_server::local_port_of_proxy(&proxy) {
+        return funnel_reaches_port(json, dns_name, port);
+    }
+    let Ok(Some(url)) = parse_pocket_url_from_serve(json, dns_name) else { return false };
+    let Ok(url) = reqwest::Url::parse(&url) else { return false };
+    url.port_or_known_default().is_some_and(|port| funnel_on(json, url.host_str().unwrap_or(dns_name), port))
+}
+
 /// Port 443 of this PC is open to the internet (`tailscale funnel`). A
 /// `tailscale serve` on the same port switches that off.
 pub fn funnel_on_443(json: &str, dns_name: &str) -> bool {
+    funnel_on(json, dns_name, 443)
+}
+
+fn funnel_on(json: &str, dns_name: &str, number: u16) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
     };
-    value.get("AllowFunnel").and_then(|v| v.as_object()).is_some_and(|map| {
-        map.iter().any(|(listen, on)| {
-            on.as_bool() == Some(true)
-                && split_listen(listen).is_some_and(|(host, port)| {
-                    port == 443 && (dns_name.is_empty() || host.eq_ignore_ascii_case(dns_name))
-                })
-        })
-    })
+    public_listeners(&serve_configs(&value), dns_name).iter().any(|(_, port)| *port == number)
 }
 
 /// Parse `tailscale serve status --json` and build the URL of the `/pocket`
@@ -444,7 +525,9 @@ pub(crate) async fn run_tailscale_probe(args: &[&str], limit: Duration) -> Tails
                     first_stdout = stdout;
                 }
             }
-            CmdOutcome::TimedOut | CmdOutcome::CouldNotStart => {}
+            // A slow CLI is installed. Never treat it as permission to start blind.
+            CmdOutcome::TimedOut => ran = true,
+            CmdOutcome::CouldNotStart => {}
         }
     }
     TailscaleProbe {
@@ -497,6 +580,10 @@ async fn run_tailscale_cmd(program: &str, args: &[&str], limit: Duration) -> Cmd
     cmd.args(args);
     // A timed-out `serve` must not linger behind the panel.
     cmd.kill_on_drop(true);
+    // Started from the Dock there is no terminal around us. The executable in
+    // Tailscale's app then acts as the app: an error text with exit status 0.
+    #[cfg(target_os = "macos")]
+    cmd.env("TAILSCALE_BE_CLI", "1");
     #[cfg(windows)]
     {
         // Without this the console subsystem flashes a window every time the
@@ -687,6 +774,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_profile_has_no_pairing_entry() {
+        let _profile = crate::test_profile::preview_for_test();
+        let entry = get_pocket_entry().await.unwrap();
+        assert!(!entry.reachable && entry.url.is_empty() && entry.pair_url.is_empty() && entry.qr_svg.is_empty());
+    }
+
+    #[tokio::test]
     async fn returns_unpublished_entry_only_for_valid_status_without_pocket() {
         let empty = PocketEntry {
             url: String::new(),
@@ -769,6 +863,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_alternate_funnel_to_the_same_server_yields_no_pairing_data() {
+        let status = r#"{
+            "AllowFunnel":{"pc.example.ts.net:10000":true},
+            "Web":{
+                "pc.example.ts.net:443":{"Handlers":{"/pocket":{"Proxy":"http://127.0.0.1:50100/pocket"}}},
+                "pc.example.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://localhost:50100"}}}
+            }
+        }"#;
+        let dns = "pc.example.ts.net";
+        let entry = resolve_entry_from_serve_json(Some(status.into()), "PC", dns).await.unwrap();
+        assert!(entry.qr_svg.is_empty() && entry.url.is_empty() && entry.pair_url.is_empty());
+        assert!(!entry.reachable);
+        assert!(!pocket_is_public(&status.replace("localhost:50100", "localhost:3000"), dns));
+        let remote = status.replace("10000\":true", "443\":true").replace("127.0.0.1", "10.1.2.3");
+        assert!(pocket_is_public(&remote, dns));
+    }
+
+    #[tokio::test]
+    async fn a_private_target_is_probed_locally_but_never_appears_in_the_pairing_data() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = crate::pocket_server::proxy_url(port);
+        let status = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"pc.example.ts.net:443": {"Handlers": {"/pocket": {"Proxy": proxy}}}}
+        });
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+            let expected = format!("GET {}/api/hello ", reqwest::Url::parse(&proxy).unwrap().path());
+            assert!(line.starts_with(expected.as_str()));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"app\":\"pocket-mycmux\"}").await.unwrap();
+        });
+        let entry = resolve_entry_from_serve_json(Some(status.to_string()), "PC", "pc.example.ts.net").await.unwrap();
+        assert!(entry.reachable);
+        server.await.unwrap();
+        assert_eq!(entry.url, "https://pc.example.ts.net/pocket/");
+        assert_eq!(entry.pair_url, pair_url(&entry.url, "PC"));
+        assert_eq!(entry.qr_svg, svg_qr(&entry.pair_url));
+    }
+
+    #[tokio::test]
     async fn a_published_entry_gets_a_pairing_qr_but_keeps_the_plain_url() {
         // Nothing listens on the published address, so reachable is false;
         // the entry still carries both forms.
@@ -805,6 +943,57 @@ mod tests {
         // After a rename the old entry stays behind; nothing reaches it.
         assert_eq!(pocket_proxy_from_serve(json, "renamed.example.ts.net"), None);
         assert_eq!(parse_pocket_url_from_serve(json, "renamed.example.ts.net"), Ok(None));
+    }
+
+    #[test]
+    fn a_funnel_can_reach_the_same_local_port_through_another_path_or_tcp() {
+        let status = r#"{
+            "AllowFunnel":{"PC.example.ts.net:8443":true,"pc.example.ts.net:10000":true,
+                "pc.example.ts.net:443":false,"old.example.ts.net:443":true},
+            "Web":{
+                "pc.example.ts.net:443":{"Handlers":{"/pocket":{"Proxy":"http://127.0.0.1:50101/pocket"}}},
+                "pc.example.ts.net:8443":{"Handlers":{
+                    "/":{"Proxy":"http://localhost:3000"},
+                    "/other":{"Proxy":"https+insecure://127.0.0.1:50101/different"},
+                    "/remote":{"Proxy":"http://10.0.0.5:50103"}}},
+                "old.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:50104"}}}},
+            "TCP":{"10000":{"TCPForward":"[::1]:50102"},"443":{"TCPForward":"localhost:50105"}}
+        }"#;
+        let dns = "pc.example.ts.net";
+        for port in [3000, 50101, 50102] {
+            assert!(funnel_reaches_port(status, dns, port), "{port}");
+        }
+        for port in [50103, 50104, 50105] {
+            assert!(!funnel_reaches_port(status, dns, port), "{port}");
+        }
+        assert!(!funnel_reaches_port(&status.replace(":8443\":true", ":8443\":false"), dns, 50101));
+    }
+
+    #[test]
+    fn foreground_and_background_rules_are_checked_together() {
+        let json = r#"{
+            "Foreground": {"session": {
+                "AllowFunnel":{"pc.example.ts.net:443":true, "pc.example.ts.net:10000":true},
+                "TCP":{"10000":{"TCPForward":"127.0.0.1:51000"}}
+            }},
+            "Web":{"pc.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://localhost:52000/"}}}}
+        }"#;
+        assert!(funnel_on_443(json, "pc.example.ts.net"));
+        assert!(funnel_reaches_port(json, "pc.example.ts.net", 51000));
+        assert!(funnel_reaches_port(json, "pc.example.ts.net", 52000));
+        assert!(!funnel_reaches_port(json, "renamed.example.ts.net", 52000));
+    }
+
+    #[test]
+    fn off_only_targets_the_exact_https_route_the_app_writes() {
+        let dns = "pc.example.ts.net";
+        let status = r#"{"Web":{"pc.example.ts.net:443":{"Handlers":{
+            "/pocket":{"Proxy":"http://127.0.0.1:51000/pocket"}}}}}"#;
+        assert_eq!(published_proxy_on_443(status, dns).as_deref(), Some("http://127.0.0.1:51000/pocket"));
+        assert!(published_proxy_on_443(&status.replace(":443", ":8443"), dns).is_none());
+        assert!(published_proxy_on_443(&status.replace("/pocket\"", "/pocket/files\""), dns).is_none());
+        assert!(published_proxy_on_443(status, "new.example.ts.net").is_none());
+        assert!(published_proxy_on_443(status, "").is_none());
     }
 
     #[test]
@@ -860,6 +1049,13 @@ mod tests {
             }
         );
         assert_eq!(parse_tailscale_status(false, ""), TailscaleInfo::default());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_tailscale_app_is_told_to_act_as_its_cli() {
+        let asked = run_tailscale_cmd("/bin/sh", &["-c", "printf %s \"$TAILSCALE_BE_CLI\""], PROBE_TIMEOUT).await;
+        assert!(matches!(asked, CmdOutcome::Done(true, Some(value)) if value == "1"));
     }
 
     #[test]

@@ -161,6 +161,28 @@ impl LaunchClaim<'static> {
             owners,
         )
     }
+
+    // Check the whole timestamp group against one snapshot. Temporarily claiming
+    // one of two tied conversations could make the other look unique to a peer.
+    pub fn acquire_recent_grok(
+        groups: Vec<Vec<String>>,
+        requester: &str,
+        owners: impl FnMut() -> Vec<Owner>,
+    ) -> Result<Option<(String, Self)>, String> {
+        if groups.iter().all(Vec::is_empty) { return Ok(None); }
+        let table = LAUNCH_CLAIMS.get_or_init(|| Mutex::new(Claims::default()));
+        let (mut claims, live) = current_claims(table, owners)?;
+        for group in groups {
+            let mut free = group.into_iter()
+                .map(|id| Conversation { kind: "grok".into(), agent_session_id: id })
+                .filter(|request| find_conflict(request, requester, &live, &claims.owners).is_none());
+            let Some(request) = free.next() else { continue };
+            if free.any(|other| other != request) { return Ok(None); }
+            let id = request.agent_session_id.clone();
+            return Ok(Some((id, reserve_claim(table, &mut claims, request, requester))));
+        }
+        Ok(None)
+    }
 }
 
 fn acquire_claim<'a>(
@@ -169,29 +191,45 @@ fn acquire_claim<'a>(
     requester: &str,
     owners: impl FnMut() -> Vec<Owner>,
 ) -> Result<LaunchClaim<'a>, String> {
-    let mut owners = owners;
+    let (mut claims, live) = current_claims(table, owners)?;
+    if let Some(conflict) = find_conflict(&request, requester, &live, &claims.owners) {
+        return Err(format!("{CONFLICT_PREFIX}{}", serde_json::to_string(&conflict).unwrap()));
+    }
+    Ok(reserve_claim(table, &mut claims, request, requester))
+}
+
+fn current_claims(
+    table: &ClaimTable,
+    mut owners: impl FnMut() -> Vec<Owner>,
+) -> Result<(std::sync::MutexGuard<'_, Claims>, Vec<Owner>), String> {
     loop {
         let revision = table.lock()
             .map_err(|error| format!("Failed to lock launch claims: {error}"))?.revision;
         // PTY polling and mapping-file reads must never hold LAUNCH_CLAIMS.
         let live_owners = owners();
-        let mut claims = table.lock()
+        let claims = table.lock()
             .map_err(|error| format!("Failed to lock launch claims: {error}"))?;
         if claims.revision != revision {
             // A create may have finished and released its claim since our
             // snapshot. Re-read its now-live PTY before allowing another resume.
             continue;
         }
-        if let Some(conflict) = find_conflict(&request, requester, &live_owners, &claims.owners) {
-            return Err(format!("{CONFLICT_PREFIX}{}", serde_json::to_string(&conflict).unwrap()));
-        }
-        let owns_claim = !claims.owners.contains_key(&request);
-        if owns_claim {
-            claims.owners.insert(request.clone(), requester.to_string());
-            claims.revision = claims.revision.wrapping_add(1);
-        }
-        return Ok(LaunchClaim { table, conversation: request, owns_claim });
+        return Ok((claims, live_owners));
     }
+}
+
+fn reserve_claim<'a>(
+    table: &'a ClaimTable,
+    claims: &mut Claims,
+    request: Conversation,
+    requester: &str,
+) -> LaunchClaim<'a> {
+    let owns_claim = !claims.owners.contains_key(&request);
+    if owns_claim {
+        claims.owners.insert(request.clone(), requester.to_string());
+        claims.revision = claims.revision.wrapping_add(1);
+    }
+    LaunchClaim { table, conversation: request, owns_claim }
 }
 
 impl Drop for LaunchClaim<'_> {

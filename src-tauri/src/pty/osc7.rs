@@ -28,6 +28,8 @@ enum State {
 pub struct Osc7Parser {
     state: State,
     payload: Vec<u8>,
+    /// End of the last local OSC 7 in this read, even if its path cannot be decoded.
+    pub(super) prompt_end: Option<usize>,
 }
 
 impl Default for Osc7Parser {
@@ -41,6 +43,7 @@ impl Osc7Parser {
         Self {
             state: State::Idle,
             payload: Vec::with_capacity(256),
+            prompt_end: None,
         }
     }
 
@@ -48,7 +51,16 @@ impl Osc7Parser {
     /// Partial sequences spanning chunks are preserved in internal state.
     pub fn feed(&mut self, chunk: &[u8]) -> Option<String> {
         let mut last: Option<String> = None;
-        for &b in chunk {
+        self.prompt_end = None;
+        for (i, &b) in chunk.iter().enumerate() {
+            if matches!((self.state, b), (State::InPayload, 0x07) | (State::InPayloadEsc, b'\\')) {
+                if let Some(path) = local_path(&self.payload) {
+                    self.prompt_end = Some(i + 1);
+                    last = decode_path(path).or(last);
+                }
+                self.reset();
+                continue;
+            }
             match self.state {
                 State::Idle => {
                     if b == 0x1B {
@@ -80,12 +92,7 @@ impl Osc7Parser {
                     };
                 }
                 State::InPayload => {
-                    if b == 0x07 {
-                        if let Some(cwd) = parse_payload(&self.payload) {
-                            last = Some(cwd);
-                        }
-                        self.reset();
-                    } else if b == 0x1B {
+                    if b == 0x1B {
                         self.state = State::InPayloadEsc;
                     } else if self.payload.len() >= MAX_PAYLOAD {
                         self.reset();
@@ -94,20 +101,13 @@ impl Osc7Parser {
                     }
                 }
                 State::InPayloadEsc => {
-                    if b == b'\\' {
-                        if let Some(cwd) = parse_payload(&self.payload) {
-                            last = Some(cwd);
-                        }
+                    // A non-terminating ESC belongs to the payload.
+                    if self.payload.len() + 2 >= MAX_PAYLOAD {
                         self.reset();
                     } else {
-                        // ESC was not followed by \; treat as literal inside payload.
-                        if self.payload.len() + 2 >= MAX_PAYLOAD {
-                            self.reset();
-                        } else {
-                            self.payload.push(0x1B);
-                            self.payload.push(b);
-                            self.state = State::InPayload;
-                        }
+                        self.payload.push(0x1B);
+                        self.payload.push(b);
+                        self.state = State::InPayload;
                     }
                 }
             }
@@ -121,24 +121,20 @@ impl Osc7Parser {
     }
 }
 
-fn parse_payload(payload: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(payload).ok()?;
-    let rest = s.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let host = &rest[..slash];
-    let path = &rest[slash..];
-    if !host_is_allowed(host) {
-        return None;
-    }
-    let decoded = percent_decode(path)?;
+fn local_path(payload: &[u8]) -> Option<&[u8]> {
+    let rest = payload.strip_prefix(b"file://")?;
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    let host = std::str::from_utf8(&rest[..slash]).ok()?;
+    host_is_allowed(host).then_some(&rest[slash..])
+}
+
+fn decode_path(path: &[u8]) -> Option<String> {
+    let decoded = percent_decode(std::str::from_utf8(path).ok()?)?;
     if decoded.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }
     let normalized = posix_drive_to_windows(&decoded);
-    if normalized.is_empty() {
-        return None;
-    }
-    Some(normalized)
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn host_is_allowed(host: &str) -> bool {
@@ -286,6 +282,20 @@ mod tests {
     fn picks_latest_cwd_when_multiple() {
         let seq = b"\x1b]7;file:///home/a\x07prompt\x1b]7;file:///home/b\x07prompt";
         assert_eq!(parse_all(seq).as_deref(), Some("/home/b"));
+    }
+
+    #[test]
+    fn a_local_prompt_can_finish_without_changing_the_directory() {
+        let mut p = Osc7Parser::new();
+        let both = b"\x1b]7;file:///tmp/ok\x07\x1b]7;file:///tmp/50%off\x07$ ";
+        assert_eq!(p.feed(both).as_deref(), Some("/tmp/ok"));
+        assert_eq!(p.prompt_end, Some(both.len() - 2));
+        assert_eq!(p.feed(b"\x1b]7;file://remote.invalid/tmp/100%\x07"), None);
+        assert_eq!(p.prompt_end, None);
+        assert_eq!(p.feed(b"\x1b]7;file://localhost/tmp/100%\x1b"), None);
+        assert_eq!(p.prompt_end, None);
+        assert_eq!(p.feed(b"\\"), None);
+        assert_eq!(p.prompt_end, Some(1));
     }
 
     #[test]

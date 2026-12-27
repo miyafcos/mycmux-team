@@ -80,15 +80,16 @@ describe("live tail crop: agy screens", () => {
 });
 
 describe("live tail crop: Codex composer", () => {
-  it("drops the composer and its new footer lines from the body", () => {
-    const body = liveTailBodyRows(screens.codex_done, "codex", 8);
+  it.each(["\u203a", "\u00bb"])("drops the composer (%s) and its new footer lines from the body", marker => {
+    const screen = screens.codex_done.map(row => row.replace("\u203a Ask", `${marker} Ask`));
+    const body = liveTailBodyRows(screen, "codex", 8);
     expect(body[body.length - 1]).toMatch(/^Worked for 9s/);
     for (const row of body) expect(row).not.toMatch(chrome);
-    expect(cropLiveTail(screens.codex_done, "codex")).toMatchObject({ state: "done", doneElapsedSec: 9 });
+    expect(cropLiveTail(screen, "codex")).toMatchObject({ state: "done", doneElapsedSec: 9 });
   });
 
-  it("keeps a multiline draft private", () => {
-    const rows = ["\u2022 answer", "\u2500".repeat(40), "\u203a first", "  private second line", "\u2500".repeat(40), "Context 2% used \u00b7 x"];
+  it.each(["\u203a", "\u00bb"])("keeps a multiline draft (%s) private", marker => {
+    const rows = ["\u2022 answer", "\u2500".repeat(40), `${marker} first`, "  private second line", "\u2500".repeat(40), "Context 2% used \u00b7 x"];
     expect(liveTailBodyRows(rows, "codex", 8)).toEqual(["\u2022 answer"]);
   });
 

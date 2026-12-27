@@ -29,7 +29,7 @@ PANE_SESSION_ID = "11112222-3333-4444-5555-666677778888"
 def isolate_cli_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # These are all MYCMUX_* keys read from os.environ by this CLI.
     # Tests needing a caller or runtime directory must set it explicitly.
-    for name in ("MYCMUX_PANE_SESSION_ID", "MYCMUX_RUNTIME_DIR"):
+    for name in ("MYCMUX_PANE_SESSION_ID", "MYCMUX_RUNTIME_DIR", "MYCMUX_COLLAB"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -260,13 +260,13 @@ def test_rename_routes_label_and_preserves_empty_reset() -> None:
         ["--session", PANE_SESSION_ID, "--label", "人が読める名前"]
     ) == (
         "pane.rename_tab",
-        {"sessionId": PANE_SESSION_ID, "label": "人が読める名前"},
+        {"sessionId": PANE_SESSION_ID, "label": "人が読める名前", "source": "ai"},
     )
     assert request_for_rename(
         ["--session", PANE_SESSION_ID, "--label", ""]
     ) == (
         "pane.rename_tab",
-        {"sessionId": PANE_SESSION_ID, "label": ""},
+        {"sessionId": PANE_SESSION_ID, "label": "", "source": "ai"},
     )
 
 
@@ -364,6 +364,23 @@ def test_restore_activation_rejects_non_object_token(value: str) -> None:
         )
 
 
+@pytest.mark.parametrize("command, extra, method", [
+    ("spawn", [], "pane.spawn_tab"),
+    ("spawn", ["--split"], "pane.spawn"),
+    ("spawn-tab", [], "pane.spawn_tab"),
+])
+def test_launch_title_uses_the_existing_label_field(
+    monkeypatch: pytest.MonkeyPatch, command: str, extra: list[str], method: str,
+) -> None:
+    monkeypatch.setenv("MYCMUX_PANE_SESSION_ID", PANE_SESSION_ID)
+    args = [command, *extra, "--target", "codex"]
+    title = cli.request_for(cli.build_parser().parse_args([*args, "--title", "国語の動画直し"]))
+    label = cli.request_for(cli.build_parser().parse_args([*args, "--label", "国語の動画直し"]))
+    assert title == label
+    assert title[0] == method
+    assert title[1]["label"] == "国語の動画直し"
+
+
 def test_env_and_no_placement_options_routes_to_same_pane_tab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -373,6 +390,90 @@ def test_env_and_no_placement_options_routes_to_same_pane_tab(
     assert args["anchorSessionId"] == PANE_SESSION_ID
     assert args["target"] == "codex"
     assert args["activate"] is False
+
+
+@pytest.mark.parametrize("command, options", [
+    ("spawn", []),
+    ("spawn", ["--split"]),
+    ("spawn-tab", ["--prompt-file", "child.md"]),
+    ("spawn-tab", ["--detach", "--handoff-from-session", PANE_SESSION_ID]),
+])
+def test_new_claude_inherits_only_the_parent_collaboration_tools(
+    monkeypatch: pytest.MonkeyPatch, command: str, options: list[str],
+) -> None:
+    monkeypatch.setenv("MYCMUX_PANE_SESSION_ID", PANE_SESSION_ID)
+    namespace = cli.build_parser().parse_args([command, "--target", "claude", *options])
+    _, baseline = cli.request_for(namespace)
+    monkeypatch.setenv("MYCMUX_COLLAB", "codex,agy")
+    monkeypatch.setenv("MYCMUX_COLLAB_CODEX_MODELS", "parent-model")
+    monkeypatch.setenv("MYCMUX_COLLAB_CODEX_EFFORT", "high")
+    monkeypatch.setenv("MYCMUX_SUBAGENT_MODELS", "sonnet")
+    monkeypatch.setenv("MYCMUX_LAUNCH_MODEL", "opus")
+    monkeypatch.setenv("MYCMUX_LAUNCH_EFFORT", "max")
+    monkeypatch.setenv("MYCMUX_LAUNCH_PROFILE", '{"permissionMode":"plan"}')
+    monkeypatch.setenv("MYCMUX_HANDOFF_PROMPT_FILE", "parent.md")
+    monkeypatch.setenv("MYCMUX_HANDOFF_PROMPT_TEXT", "parent prompt")
+
+    _, args = cli.request_for(namespace)
+    assert args == {**baseline, "collab": "codex,agy"}
+    assert cli.required_capabilities(namespace) == ("spawn.claude_launch_profile.v1",)
+
+
+@pytest.mark.parametrize("route", [
+    ["--target", "codex"],
+    ["--target", "claude-codex"],
+    ["--target", "claude", "--resume-session", PANE_SESSION_ID],
+    ["--", "claude"],
+])
+def test_collaboration_is_not_inherited_outside_new_claude(
+    monkeypatch: pytest.MonkeyPatch, route: list[str],
+) -> None:
+    monkeypatch.setenv("MYCMUX_COLLAB", "codex")
+    _, args = request_for_spawn_tab(route)
+    assert "collab" not in args
+
+
+@pytest.mark.parametrize("parent", ["codex,unknown", "codex,codex", "agy,"])
+def test_invalid_inherited_collaboration_stops_before_spawn(
+    monkeypatch: pytest.MonkeyPatch, parent: str,
+) -> None:
+    monkeypatch.setenv("MYCMUX_COLLAB", parent)
+    with pytest.raises(RuntimeError, match="MYCMUX_COLLAB.*--collab none"):
+        request_for_spawn_tab(["--target", "claude"])
+
+
+@pytest.mark.parametrize("parent, explicit, inherited", [
+    ("codex", None, True),
+    ("codex", "none", False),
+    ("codex", "agy", False),
+    ("invalid", "none", False),
+    ("none", None, False),
+    ("  ", None, False),
+])
+def test_spawn_reports_inherited_collaboration_only_when_used(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    parent: str, explicit: str | None, inherited: bool,
+) -> None:
+    monkeypatch.setenv("MYCMUX_PANE_SESSION_ID", PANE_SESSION_ID)
+    monkeypatch.setenv("MYCMUX_COLLAB", parent)
+
+    def respond(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+        if cmd == "system.version":
+            return {"capabilities": ["spawn.claude_launch_profile.v1"]}
+        assert cmd == "pane.spawn_tab"
+        assert args.get("collab") == (parent if inherited else explicit)
+        return {"sessionId": "child"}
+
+    monkeypatch.setattr(cli, "send_request", respond)
+    options = ["--collab", explicit] if explicit is not None else []
+    assert cli.main(["spawn-tab", "--target", "claude", *options]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["placement"] == "tab"
+    if inherited:
+        assert result["collabInherited"] is True
+        assert result["collab"] == parent
+    else:
+        assert not result.get("collabInherited")
 
 
 def test_grok_target_routes_to_same_pane_tab(

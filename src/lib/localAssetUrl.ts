@@ -22,7 +22,13 @@ export function folderAwareAssetUrl(path: string, convert: (path: string) => str
   let normalized: string;
   if (/^[A-Za-z]:[\\/]/.test(unprefixed)) normalized = unprefixed.replace(/\\/g, "/");
   else if (/^\/(?!\/)/.test(path)) normalized = path;
-  else return convert(path);
+  else {
+    // Keep the share root in one segment so it cannot become the URL host.
+    const unc = /^\/\/([^/\s?:*"<>|]+)\/([^/?:*"<>|]+)\/(.*)$/.exec(path.replace(/\\/g, "/"));
+    if (!unc || /^\.+$/.test(unc[1]) || /^(?:\.+|pipe|mailslot|ipc\$)$/i.test(unc[2])) return convert(path);
+    const share = encodeURIComponent("//" + unc[1] + "/" + unc[2]);
+    return prefix + share + "/" + unc[3].split("/").map(encodeURIComponent).join("/");
+  }
   // A POSIX path starts with an empty segment: write it as %2F so the URL has no "//" after the host.
   const encoded = normalized.split("/").map(encodeURIComponent).join("/");
   return prefix + (encoded.startsWith("/") ? "%2F" + encoded.slice(1) : encoded);

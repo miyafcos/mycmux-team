@@ -13,6 +13,7 @@ import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { LIVE_TAIL_TEST_NOW as now, liveTailFixtureScene } from "../fixtures/liveTailList";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 vi.mock("../../src/lib/ipc");
 
@@ -62,7 +63,9 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function renderStates() {
+async function renderStates(seat: ReturnType<typeof sampleSeat>) {
+  const seatBySession = { [id]: seat };
+  useSessionAttentionStore.setState({ seatBySession });
   const workspace = useWorkspaceListStore.getState().workspaces[0];
   const pane = workspace.panes[0];
   const { metadata: metadataBySession, volatileMetadata: volatileMetadataBySession } = usePaneMetadataStore.getState();
@@ -76,8 +79,8 @@ async function renderStates() {
   const briefsBySession = { [id]: brief };
   useLiveBriefStore.setState({ briefsBySession });
   const [card] = buildDashboardCards([workspace], {
-    metadataBySession, volatileMetadataBySession, attentionBySession, statusSignalsBySession, briefsBySession,
-    lastLogBySession: {}, lastLogAtBySession: {}, seenAttentionByTab: new Map(), doneMarkByTab: new Map(),
+    metadataBySession, volatileMetadataBySession, attentionBySession, statusSignalsBySession, briefsBySession, seatBySession,
+    lastLogBySession: {}, lastLogAtBySession: {}, seenAttentionByTab: new Map(),
     stallsBySession: {}, now, hasTerminalBuffer: () => true,
   });
   await act(async () => root.render(<>
@@ -101,7 +104,7 @@ describe("F-07 conversation identity", () => {
     await hydrateLiveAgents([id]);
     expect(usePaneMetadataStore.getState().volatileMetadata[id]?.liveAgentSessionId).toBe(conversation);
     expect(usePaneMetadataStore.getState().metadata[id]?.agentSessionId).toBeUndefined();
-    expect(await renderStates()).toEqual({ dashboard: "running", header: "running", tail: "progress" });
+    expect(await renderStates(sampleSeat("working", { turn_active: true }))).toEqual({ dashboard: "running", header: "running", tail: "progress" });
   });
 
   it("accepts a trusted claude-codex conversation observed in its Claude process", async () => {
@@ -109,20 +112,20 @@ describe("F-07 conversation identity", () => {
     expect(usePaneMetadataStore.getState().volatileMetadata[id]?.liveAgentSessionId).toBe(conversation);
     expect.soft(usePaneMetadataStore.getState().metadata[id]?.agentSessionId).toBe(conversation);
     expect.soft(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0].agentSessionId).toBe(conversation);
-    expect(await renderStates()).toEqual({ dashboard: "running", header: "running", tail: "progress" });
+    expect(await renderStates(sampleSeat("working", { turn_active: true }))).toEqual({ dashboard: "running", header: "running", tail: "progress" });
   });
 
   it("keeps the established identity path when both kinds are claude-codex", async () => {
     applyPtyMetadata({ ...monitor, live_agent_kind: "claude-codex" });
     expect(usePaneMetadataStore.getState().metadata[id]?.agentSessionId).toBe(conversation);
-    expect(await renderStates()).toEqual({ dashboard: "running", header: "running", tail: "progress" });
+    expect(await renderStates(sampleSeat("working", { turn_active: true }))).toEqual({ dashboard: "running", header: "running", tail: "progress" });
   });
 
   it("rejects the previous brief when the live conversation changed before the saved ID", async () => {
     scene.workspace.panes[0].tabs[0].agentSessionId = conversation;
     vi.mocked(getPtyMetadataSnapshot).mockResolvedValue({ [id]: { ...monitor, agent_session_id: other } });
     await hydrateLiveAgents([id]);
-    expect(await renderStates()).toEqual({ dashboard: "unknown", header: "unknown", tail: "neutral" });
+    expect(await renderStates(sampleSeat("unknown"))).toEqual({ dashboard: "unknown", header: "unknown", tail: "neutral" });
   });
 
   it("ignores an ID still cached after the process observation became unknown", async () => {
@@ -132,7 +135,7 @@ describe("F-07 conversation identity", () => {
     expect(usePaneMetadataStore.getState().volatileMetadata[id]).toMatchObject({
       liveAgentObservationKnown: false, liveAgentSessionId: conversation,
     });
-    expect(await renderStates()).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
+    expect(await renderStates(sampleSeat("ended", { review: true }))).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
   });
 
   it("does not match a live ID from a different provider", async () => {
@@ -140,12 +143,12 @@ describe("F-07 conversation identity", () => {
       [id]: { ...monitor, agent_kind: "codex", live_agent_kind: "codex", process_name: "codex.exe" },
     });
     await hydrateLiveAgents([id]);
-    expect(await renderStates()).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
+    expect(await renderStates(sampleSeat("ended", { review: true }))).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
   });
 
   it("does not treat an untrusted transcript scan as a live conversation ID", async () => {
     applyPtyMetadata({ ...monitor, agent_session_trusted: false });
     expect(usePaneMetadataStore.getState().volatileMetadata[id]?.liveAgentSessionId).toBeUndefined();
-    expect(await renderStates()).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
+    expect(await renderStates(sampleSeat("ended", { review: true }))).toEqual({ dashboard: "done", header: "done", tail: "neutral" });
   });
 });

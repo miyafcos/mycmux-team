@@ -72,12 +72,15 @@ describe("W-1 account-switch warnings", () => {
 });
 
 describe("E-1/E-2 coded account errors", () => {
-  it.each(["cli_account.error.launch_token_missing", "cli_account.error.launch_token_expired", "cli_account.error.home_not_ready", "launch_account_not_found"])("translates %s with a next action", key => {
+  it.each(["cli_account.error.launch_token_missing", "cli_account.error.launch_token_expired", "cli_account.error.home_not_ready"])("translates %s with a next action", key => {
     const message = cliAccountLaunchErrorMessage(new Error(key))!;
     expect(message).toContain("原因:");
     expect(message).toContain("設定のアカウントで、タブ用のトークンかログインを済ませてから、タブを開き直してください");
     expect(message).not.toContain("cli_account.error.");
-    expect(message).not.toContain("launch_account_not_found");
+  });
+  it("says only that a removed account is gone", () => {
+    expect(cliAccountLaunchErrorMessage(new Error("launch_account_not_found")))
+      .toBe(cliAccountMessage("cli_account.error.launch_account_not_found"));
   });
   it("hides unknown coded errors and preserves the other terminal error paths", () => {
     expect(cliAccountLaunchErrorMessage("cli_account.error.future_code")).toContain(cliAccountMessage("unknown"));

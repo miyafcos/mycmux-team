@@ -22,6 +22,7 @@ beforeEach(()=>{
   useThemeStore.getState().hydrateSettings({themeId:"hanabi",themeTweaks:{background:{...DEFAULT_THEME_BACKGROUND,mode:"scene",sceneId:"winter-night"}}});
   host=document.createElement("div");document.body.append(host);root=createRoot(host);
   act(()=>root.render(<Harness/>));
+  act(()=>[...host.querySelectorAll("button")].find(node=>node.textContent?.startsWith("選ぶ"))!.click());
 });
 afterEach(()=>{act(()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 describe("thumbnail choices in the actual background panel",()=>{
@@ -38,14 +39,16 @@ describe("thumbnail choices in the actual background panel",()=>{
     for(const [index,card] of cards.entries()){
       act(()=>card.click());
       expect(useThemeStore.getState().themeTweaks.background).toMatchObject({mode:"scene",sceneId:HANABI_SCENES[index].id});
-      expect(card.getAttribute("aria-checked")).toBe("true");
+      expect(card.getAttribute("aria-pressed")).toBe("true");
+      expect(cards.filter(c=>c.getAttribute("aria-pressed")==="true")).toEqual([card]);
       expect(cards.filter(c=>c.tabIndex===0)).toHaveLength(1);
     }
   });
   it("selects by arrows and Home/End without changing opacity or fireworks",()=>{
     act(()=>useThemeStore.getState().setThemeBackground({terminalOpacity:0.25,panelOpacity:0.55,completionFireworks:false}));
-    const group=host.querySelector<HTMLElement>('[aria-label="場面"]')!;
-    const cards=[...group.querySelectorAll<HTMLButtonElement>('[role=radio]')];
+    expect(host.querySelector('[role=radio],[role=radiogroup],input[type=radio]')).toBeNull();
+    const group=host.querySelector<HTMLElement>('[role=group][aria-label="動く景色"]')!;
+    const cards=[...group.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')];
     act(()=>{cards[0].focus();cards[0].dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}));});
     expect(document.activeElement).toBe(cards[1]);
     expect(useThemeStore.getState().themeTweaks.background.sceneId).toBe("summer-seaside");
@@ -66,21 +69,20 @@ describe("thumbnail choices in the actual background panel",()=>{
     expect(document.activeElement).toBe(cards[0]);
     expect(useThemeStore.getState().themeTweaks.background).toMatchObject({terminalOpacity:0.25,panelOpacity:0.55,completionFireworks:false});
   });
-  it("selects all three surface illustrations and removes the long legend",()=>{
-    const group=host.querySelector<HTMLElement>('[aria-label="背景の見え方"]')!;
-    expect(group.querySelectorAll('[data-surface-thumbnail]')).toHaveLength(3);
-    const click=(id:string)=>{
-      const card=group.querySelector<HTMLElement>(`[data-surface-thumbnail=${id}]`)!.closest('label')!;
-      act(()=>card.click());
-      expect(card.querySelector<HTMLInputElement>('input[type="radio"]')!.checked).toBe(true);
+  it("picks how strongly the scene is covered and removes the long legend",()=>{
+    const group=host.querySelector<HTMLElement>('[aria-label="文字の後ろの濃さ"]')!;
+    const click=(label:string)=>{
+      const choice=[...group.querySelectorAll("button")].find(node=>node.textContent===label)!;
+      act(()=>choice.click());
+      expect(choice.getAttribute("aria-pressed")).toBe("true");
     };
-    click("clear");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.25,terminalOpacity:0.15});
-    click("solid");expect(useThemeStore.getState().themeTweaks.background.solidSurfaces).toBe(true);
+    click("透かす");expect(useThemeStore.getState().themeTweaks.background).toMatchObject({solidSurfaces:false,panelOpacity:0.25,terminalOpacity:0.15});
+    click("絵を隠す");expect(useThemeStore.getState().themeTweaks.background.solidSurfaces).toBe(true);
     // Preserve the visible 07 standard for Hanabi, including its contrast floors.
-    click("frosted");
+    click("標準");
     const standard = useThemeStore.getState().themeTweaks.background;
     expect(standard).toMatchObject({ solidSurfaces: false, surfacePolicy: "direct-v2", panelOpacity: 0.9, terminalOpacity: 0.95 });
-    click("frosted");
+    click("標準");
     expect(useThemeStore.getState().themeTweaks.background).toEqual(standard);
     expect(host.textContent).not.toContain("塗りつぶし: 壁紙を隠す");
   });

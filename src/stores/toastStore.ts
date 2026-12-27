@@ -15,6 +15,7 @@ export interface Toast {
   kind: ToastKind;
   category: ToastCategory;
   createdAt: number;
+  persistent?: boolean;
   action?: ToastAction;
   actions?: ToastAction[];
 }
@@ -29,6 +30,7 @@ interface ToastState {
     kind?: ToastKind,
     action?: ToastAction,
     actions?: ToastAction[],
+    /** Infinity keeps the notice until explicitly dismissed. */
     durationMs?: number,
     category?: ToastCategory,
   ) => string;
@@ -115,13 +117,16 @@ export const useToastStore = create<ToastState>((set, get) => ({
       actions: actions?.slice(0, 2),
     };
 
+    if (existing?.persistent || dismissAt === Infinity) toast.persistent = true;
+
     set((state) => {
       const nextToasts = existing
         ? state.toasts.map((item) => item.id === id ? toast : item)
         : [...state.toasts, toast];
-      while (nextToasts.length > TOAST_LIMIT) {
-        const withoutActions = nextToasts.findIndex((item) => getToastActions(item).length === 0);
-        nextToasts.splice(withoutActions === -1 ? 0 : withoutActions, 1);
+      // A persistent failure must neither evict an undo nor vanish behind it.
+      while (nextToasts.filter((item) => !item.persistent).length > TOAST_LIMIT) {
+        const withoutActions = nextToasts.findIndex((item) => !item.persistent && getToastActions(item).length === 0);
+        nextToasts.splice(withoutActions === -1 ? nextToasts.findIndex((item) => !item.persistent) : withoutActions, 1);
       }
       const visibleIds = new Set(nextToasts.map((item) => item.id));
       for (const previous of state.toasts) {
@@ -135,6 +140,7 @@ export const useToastStore = create<ToastState>((set, get) => ({
     // An incoming plain notice can itself be evicted when all three visible notices have actions.
     if (get().toasts.some((item) => item.id === id)) {
       clearToastTimer(id);
+      if (toast.persistent) return id;
       const timer = globalThis.setTimeout(() => {
         get().dismissToast(id);
       }, dismissAt - Date.now());

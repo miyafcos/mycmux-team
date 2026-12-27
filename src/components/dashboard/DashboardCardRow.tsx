@@ -7,18 +7,20 @@ import { BackgroundWorkBadge } from "./BackgroundWorkBadge";
 import type { CSSProperties, RefObject } from "react";
 
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
-import { dormantAgentDescription } from "../../lib/agentDormancy";
+import { AGENT_DORMANT_LABEL, dormantAgentDescription } from "../../lib/agentDormancy";
 import { useRecentInputStore } from "../../stores/recentInputStore";
 import { dashboardStrings } from "./dashboardStrings";
 import { dashboardActivity } from "./dashboardActivity";
 import { firstLine } from "./attentionModel";
 import { instrumentSlotsFromTelemetry } from "./instrumentLine";
-import { isAgentCard, resolveDisplayState, type DashboardCardModel, type DashboardDisplayState } from "./dashboardModel";
+import { cardWords, resolveDisplayState, type DashboardCardModel, type DashboardDisplayState } from "./dashboardModel";
 import { latestInstruction as latestInstructionFromEvents } from "./liveTimelineModel";
 import { stateLabels } from "./stateLabels";
 import { tabRole } from "./dashboardTabOrder";
 import { AgentKindIcon } from "../icons/AgentIcons";
+import TabNameText from "../common/TabNameText";
 import "./DashboardCardRow.css";
+import { shownName } from "../../lib/autoNameOwnership";
 
 export function displayStateLabel(state: DashboardDisplayState): string {
   return stateLabels(state).primary;
@@ -50,8 +52,11 @@ export function statePillStyle(color: string): CSSProperties {
   };
 }
 
-function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJump, listPin, depth = 0, parentLabel, childAnswers }: {
+function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJump, listPin, depth = 0, parentLabel, childAnswers, heading, registeredProject }: {
   depth?: number;
+  /** The heading the row is listed under. */
+  heading?: string;
+  registeredProject?: string;
   parentLabel?: string;
   childAnswers?: number;
   card: DashboardCardModel;
@@ -81,7 +86,7 @@ function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJu
     ?? firstLine(card.task)
     ?? firstLine(card.lastLog)
     ?? firstLine(card.metadata?.cwd);
-  const labels = stateLabels(state, isAgentCard(card));
+  const words = cardWords(card);
   const elapsedMinutes = card.noUpdateMinutes ?? activityAgeMinutes(card.lastActivityAt, now);
   const agentColor = card.mark?.color.fg ?? "var(--cmux-text-tertiary)";
   const tone = state === "needsHuman" ? " is-ask" : state === "error" || state === "noUpdate" ? " is-error" : "";
@@ -90,7 +95,7 @@ function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJu
     .filter(slot => slot.kind === "model" || slot.kind === "context");
   const instrumentTitle = instrumentSlots.map(slot => slot.text).join(" · ");
 
-  const title = [card.label, card.mark?.label, roleLabel ?? labels.tooltip, childAnswers ? dashboardStrings.childAnswers(childAnswers) : null, card.windowLabel && card.windowLabel !== windowLabel() ? dashboardStrings.peerWindow : null].filter(Boolean).join(" · ");
+  const title = [card.label, card.mark?.label, roleLabel ?? words?.label, childAnswers ? dashboardStrings.childAnswers(childAnswers) : null, card.windowLabel && card.windowLabel !== windowLabel() ? dashboardStrings.peerWindow : null, words?.hint].filter(Boolean).join(" · ");
 
   return <div
     className={`cmux-dash-row${tone}${selected ? " is-selected" : ""}${open && !selected ? " is-open" : ""}`}
@@ -115,21 +120,22 @@ function CardRow({ card, selected, open, now, hideWorkspaceBadge, onSelect, onJu
   >
     <span className="cmux-dash-row-agent" aria-hidden="true" style={{ background: agentColor }} />
     <span className="cmux-dash-row-body">
-      <button type="button" className="cmux-dash-row-title" aria-pressed={selected} aria-label={title}>
-        {card.mark ? <AgentKindIcon kind={card.mark.kind} size={12} chip={false} /> : null}
-        <strong>{card.label}</strong>
+      <button type="button" className="cmux-dash-row-title" aria-pressed={selected} aria-label={title} title={title}>
+        {card.mark ? <AgentKindIcon kind={card.mark.icon ?? card.mark.kind} size={12} chip={false} /> : null}
+        <strong><TabNameText tab={card.tab} label={card.label} besides={[heading, registeredProject, shownName(card.workspace.name)]} /></strong>
         {childAnswers ? <span className="cmux-dash-child-answers" title={dashboardStrings.childAnswers(childAnswers)}>
           {dashboardStrings.stateNeedsAnswer} {childAnswers}
         </span> : null}
         {card.windowLabel && card.windowLabel !== windowLabel() ? <DashboardGlyph icon={PanelsTopLeft} label={dashboardStrings.peerWindow} className="cmux-dashboard-peer-window" /> : null}
-        {hideWorkspaceBadge ? null : <span className="cmux-dash-row-workspace">{card.workspace.name}</span>}
+        {hideWorkspaceBadge ? null : <span className="cmux-dash-row-workspace">{shownName(card.workspace.name)}</span>}
       </button>
       {parentLabel && <span className="cmux-dash-row-preview" title={dashboardStrings.delegatedTo(parentLabel)}>{dashboardStrings.delegatedTo(parentLabel)}</span>}
-      {preview && preview !== dashboardStrings.stateRunning ? <span className="cmux-dash-row-preview" title={preview}>{preview === dashboardStrings.modelResponseWait ? <DashboardStatusMark state="running" label={preview} /> : preview === dashboardStrings.turnStateUnknown ? <DashboardStatusMark state="unknown" label={preview} /> : preview === dashboardStrings.stateDelegationUnknown ? <DashboardStatusMark state="delegationUnknown" label={preview} /> : preview}</span> : null}
+      {preview && preview !== dashboardStrings.stateRunning ? <span className="cmux-dash-row-preview" title={preview}>{preview === dashboardStrings.modelResponseWait ? <DashboardStatusMark state="running" label={preview} /> : preview}</span> : null}
       <span className="cmux-dash-row-status">
-        {roleLabel ?? <DashboardStatusMark state={card.neverStarted ? "notStarted" : state} label={card.neverStarted ? dashboardStrings.stateNotStarted : labels.tooltip} hasElapsed={elapsedMinutes !== null} />}
+        {roleLabel ?? (words ? <DashboardStatusMark showUnknown state={words.mark} label={words.label} title={words.hint ?? undefined} hasElapsed={elapsedMinutes !== null} /> : null)}
+        {card.seat?.kind === "working" && card.stall?.reason === "silent" ? <DashboardStatusMark state="noUpdate" label={dashboardStrings.stallNoOutput} /> : null}
         <BackgroundWorkBadge card={card} listPin={listPin} />
-        {dormantDescription ? <DashboardStatusMark state="dormant" label={dormantDescription} /> : null}
+        {dormantDescription && words && words.section !== "dormant" ? <DashboardStatusMark state="dormant" label={AGENT_DORMANT_LABEL} title={dormantDescription} /> : null}
         {elapsedMinutes === null ? null : <span className="cmux-dash-row-elapsed">{card.telemetryHealth === "live" ? dashboardStrings.lastActivityAgo(elapsedMinutes) : dashboardStrings.elapsed(elapsedMinutes)}</span>}
       </span>
       {instrumentSlots.length ? <span className="cmux-dash-row-instrument" data-dashboard-instrument={card.tab.id} title={instrumentTitle}>

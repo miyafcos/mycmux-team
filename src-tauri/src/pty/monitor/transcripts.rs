@@ -1,4 +1,5 @@
 use super::*;
+use crate::pty::session::CodexSubmission;
 
 pub(super) fn created_at_or_after(
     metadata: &std::fs::Metadata,
@@ -362,9 +363,35 @@ pub(super) fn successor_scan_floor(
 
 pub(super) use super::super::path_norm::normalize_cwd_key;
 
-/// The ID and folder of a conversation a pane may show, and whether the CLI
-/// itself wrote it rather than an editor or desktop client.
-pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, String, bool)> {
+pub(super) fn codex_child_or_exec(payload: &serde_json::Value) -> bool {
+    // Newer child/exec rollouts may share the main pane's CWD. They are not
+    // interactive pane identities, even when their mtime wins the scan.
+    let source = payload.get("source");
+    let child_or_exec_source = source.is_some_and(|source| {
+        matches!(source.as_str(), Some("subagent" | "exec"))
+            || source
+                .as_object()
+                .is_some_and(|source| source.contains_key("subagent"))
+    });
+    child_or_exec_source
+        || payload
+            .get("parent_thread_id")
+            .is_some_and(|parent| !parent.is_null())
+        || payload
+            .get("thread_source")
+            .and_then(|source| source.as_str())
+            == Some("subagent")
+        || payload.get("originator").and_then(|v| v.as_str()) == Some("codex_exec")
+}
+
+struct CodexHeader {
+    id: String,
+    cwd: String,
+    from_cli: bool,
+    excluded: bool,
+}
+
+fn codex_header(path: &std::path::Path) -> Option<CodexHeader> {
     let file = match crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path) {
         Ok(file) => file,
         Err(_) => return None,
@@ -379,34 +406,20 @@ pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, Stri
         return None;
     };
     let payload = value.get("payload")?;
-    // Newer child/exec rollouts may share the main pane's CWD. They are not
-    // interactive pane identities, even when their mtime wins the scan.
-    let source = payload.get("source");
-    let child_or_exec_source = source.is_some_and(|source| {
-        matches!(source.as_str(), Some("subagent" | "exec"))
-            || source
-                .as_object()
-                .is_some_and(|source| source.contains_key("subagent"))
-    });
-    if child_or_exec_source
-        || payload
-            .get("parent_thread_id")
-            .is_some_and(|parent| !parent.is_null())
-        || payload
-            .get("thread_source")
-            .and_then(|source| source.as_str())
-            == Some("subagent")
-        || matches!(payload.get("originator").and_then(|value| value.as_str()), Some("codex_exec" | "mycmux"))
-    {
-        return None;
-    }
+    let excluded = codex_child_or_exec(payload)
+        || payload.get("originator").and_then(|v| v.as_str()) == Some("mycmux");
     let id = payload.get("id").and_then(|id| id.as_str())?;
     let cwd = payload.get("cwd").and_then(|cwd| cwd.as_str())?;
     if id.trim().is_empty() {
         return None;
     }
-    let from_cli = source.and_then(|source| source.as_str()) == Some("cli");
-    Some((id.to_string(), cwd.to_string(), from_cli))
+    let from_cli = payload.get("source").and_then(|s| s.as_str()) == Some("cli");
+    Some(CodexHeader { id: id.to_string(), cwd: cwd.to_string(), from_cli, excluded })
+}
+
+pub(super) fn codex_session_meta(path: &std::path::Path) -> Option<(String, String, bool)> {
+    let header = codex_header(path)?;
+    (!header.excluded).then_some((header.id, header.cwd, header.from_cli))
 }
 
 pub(super) fn codex_session_id_for_cwd(
@@ -422,13 +435,95 @@ pub(super) fn codex_session_id_for_cwd(
     }
 }
 
+/// Since 0.172 the completed user item may be written long after the turn began.
+/// Only a retry after an unresolved edit can use a later turn.
+pub(super) fn codex_input_matches(
+    path: &std::path::Path,
+    submitted: Option<CodexSubmission>,
+    args: &[std::ffi::OsString],
+) -> bool {
+    use std::io::Read;
+    let Ok(file) = crate::transcript_io::TranscriptFile::open("pty.monitor.transcripts", path) else {
+        return false;
+    };
+    // Bound the read even if the first message is missing or the writer stalled. What Codex
+    // tells its model about the tools and the folder comes first, and can take over a megabyte.
+    let mut reader = std::io::BufReader::new(file.take(16 * 1_048_576));
+    let mut line = String::new();
+    let mut begun = None;
+    let mut task_at = None;
+    let mut first = true;
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 || !line.ends_with('\n') { break; }
+        // The type of a row comes before its contents.
+        let event = line.len() < 65_536 || line.as_bytes()[..200].windows(11).any(|word| word == b"\"event_msg\"");
+        if event {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(&line) else { break };
+            let payload = &row["payload"];
+            let timestamp = || row["timestamp"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|t| u64::try_from(t.timestamp_millis()).ok());
+            let text = match (row["type"].as_str(), payload["type"].as_str()) {
+                (Some("event_msg"), Some("task_started")) => {
+                    let start = payload["started_at"].as_u64().map(|at| at.saturating_mul(1_000));
+                    // The original digest match uses the end of the whole second.
+                    begun = start.map(|at| at.saturating_add(999));
+                    task_at = start.or_else(timestamp);
+                    None
+                }
+                (Some("event_msg"), Some("user_message")) => payload["message"].as_str().map(str::to_owned),
+                (Some("event_msg"), Some("item_completed")) if payload["item"]["type"] == "UserMessage" => {
+                    payload["item"]["content"].as_array()
+                        .map(|parts| parts.iter().filter_map(|part| part["text"].as_str()).collect())
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
+                let written = timestamp();
+                if first && written.is_some() && !text.trim().is_empty()
+                    && args.iter().skip(1).any(|arg| arg.to_str() == Some(text.as_str())) {
+                    return true;
+                }
+                let Some(sent) = submitted else { return false };
+                let matched = if sent.edited() {
+                    [task_at, written].into_iter().flatten().any(|at| sent.matches(&text, at))
+                } else {
+                    written.is_some_and(|at| sent.matches(&text, begun.map_or(at, |start| at.min(start))))
+                };
+                if matched || !sent.retry { return matched; }
+                first = false;
+                begun = None;
+                task_at = None;
+            }
+        }
+        line.clear();
+    }
+    false
+}
+
+#[cfg(test)]
 pub(super) fn visit_codex_sessions_dir(
     dir: &std::path::Path,
     cwd_key: &str,
     min_created: Option<std::time::SystemTime>,
     cli_only: bool,
     excluded_session_ids: &HashSet<String>,
+    submitted: Option<CodexSubmission>,
     found: &mut HashSet<String>,
+) {
+    visit_codex_files(dir, cwd_key, min_created, cli_only, &mut |path, id, _, eligible| {
+        if eligible && !excluded_session_ids.contains(&id)
+            && (submitted.is_none() || codex_input_matches(&path, submitted, &[])) {
+            found.insert(id);
+        }
+    });
+}
+
+pub(super) fn visit_codex_files(
+    dir: &std::path::Path,
+    cwd_key: &str,
+    min_created: Option<std::time::SystemTime>,
+    cli_only: bool,
+    visit: &mut impl FnMut(std::path::PathBuf, String, &std::fs::Metadata, bool),
 ) {
     if !crate::agent_home_roots::record_path_allowed(dir) { return; }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -442,14 +537,7 @@ pub(super) fn visit_codex_sessions_dir(
             if is_codex_date_dir_before_min(&path, min_created) {
                 continue;
             }
-            visit_codex_sessions_dir(
-                &path,
-                cwd_key,
-                min_created,
-                cli_only,
-                excluded_session_ids,
-                found,
-            );
+            visit_codex_files(&path, cwd_key, min_created, cli_only, visit);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -461,19 +549,16 @@ pub(super) fn visit_codex_sessions_dir(
         if !created_at_or_after(&metadata, min_created) {
             continue;
         }
-        let Some(session_id) = codex_session_id_for_cwd(&path, cwd_key, cli_only) else {
-            continue;
-        };
-        if excluded_session_ids.contains(&session_id) {
-            continue;
+        let Some(header) = codex_header(&path) else { continue; };
+        if normalize_cwd_key(&header.cwd) == cwd_key && (header.excluded || !cli_only || header.from_cli) {
+            visit(path, header.id, &metadata, !header.excluded);
         }
-        found.insert(session_id);
     }
 }
 
 /// Two conversations of one folder cannot be told apart by age: the newest one
 /// may belong to a Codex outside this pane. Bind only an unambiguous one.
-fn sole_conversation(found: HashSet<String>) -> Option<String> {
+pub(super) fn sole_conversation(found: HashSet<String>) -> Option<String> {
     let mut found = found.into_iter();
     found.next().filter(|_| found.next().is_none())
 }
@@ -541,43 +626,30 @@ pub(super) fn is_codex_date_dir_before_min(
     false
 }
 
-pub(super) fn detect_codex_session_id(
-    session_id: &str,
-    cwd: &str,
-    min_created: Option<std::time::SystemTime>,
-    excluded_session_ids: &HashSet<String>,
-) -> Option<String> {
-    if crate::test_profile::is_active() {
-        return None;
-    }
-    let roots = crate::agent_home_roots::for_session(crate::cli_accounts::CliProvider::Codex, session_id).ok()?;
-    detect_codex_in_roots(&roots, cwd, min_created, false, excluded_session_ids)
-}
-
-/// A pane follows /new only to a record its own kind of client writes. Those of
-/// an editor or desktop app name a folder that no process has to be in.
-pub(super) fn detect_codex_successor_id(
-    session_id: &str,
-    cwd: &str,
-    min_created: Option<std::time::SystemTime>,
-    excluded_session_ids: &HashSet<String>,
-) -> Option<String> {
-    if crate::test_profile::is_active() {
-        return None;
-    }
-    let roots = crate::agent_home_roots::for_session(crate::cli_accounts::CliProvider::Codex, session_id).ok()?;
-    detect_codex_in_roots(&roots, cwd, min_created, true, excluded_session_ids)
-}
-
+#[cfg(test)]
 fn detect_codex_in_roots(roots: &[crate::agent_home_roots::RecordRoot], cwd: &str,
     min_created: Option<std::time::SystemTime>, cli_only: bool,
     excluded_session_ids: &HashSet<String>) -> Option<String> {
+    find_codex_record(roots, cwd, min_created, cli_only, excluded_session_ids, None)
+}
+
+#[cfg(test)]
+pub(super) fn find_codex_record(roots: &[crate::agent_home_roots::RecordRoot], cwd: &str,
+    min_created: Option<std::time::SystemTime>, cli_only: bool,
+    excluded_session_ids: &HashSet<String>, submitted: Option<CodexSubmission>) -> Option<String> {
+    sole_conversation(find_codex_records(roots, cwd, min_created, cli_only, excluded_session_ids, submitted))
+}
+
+#[cfg(test)]
+pub(super) fn find_codex_records(roots: &[crate::agent_home_roots::RecordRoot], cwd: &str,
+    min_created: Option<std::time::SystemTime>, cli_only: bool,
+    excluded_session_ids: &HashSet<String>, submitted: Option<CodexSubmission>) -> HashSet<String> {
     let cwd_key = normalize_cwd_key(cwd);
     let mut found = HashSet::new();
     for root in roots {
-        visit_codex_sessions_dir(&root.path, &cwd_key, min_created, cli_only, excluded_session_ids, &mut found);
+        visit_codex_sessions_dir(&root.path, &cwd_key, min_created, cli_only, excluded_session_ids, submitted, &mut found);
     }
-    sole_conversation(found)
+    found
 }
 
 #[cfg(test)]
@@ -632,7 +704,7 @@ mod codex_identity_tests {
         let key = normalize_cwd_key("c:/work/");
         let scan = |excluded| {
             let mut found = HashSet::new();
-            visit_codex_sessions_dir(dir.path(), &key, Some(floor), false, &excluded, &mut found);
+            visit_codex_sessions_dir(dir.path(), &key, Some(floor), false, &excluded, None, &mut found);
             sole_conversation(found)
         };
         // Same cwd, no mapping yet, both headers within the time window.
@@ -707,7 +779,7 @@ mod codex_identity_tests {
         }
         let cwd_key = normalize_cwd_key(r"c:/work/");
         let mut found = HashSet::new();
-        visit_codex_sessions_dir(dir.path(), &cwd_key, None, false, &HashSet::new(), &mut found);
+        visit_codex_sessions_dir(dir.path(), &cwd_key, None, false, &HashSet::new(), None, &mut found);
         assert_eq!(sole_conversation(found).as_deref(), Some("main"));
 
         let mut excluded = HashSet::new();
@@ -717,6 +789,7 @@ mod codex_identity_tests {
             None,
             false,
             &HashSet::from(["main".to_string()]),
+            None,
             &mut excluded,
         );
         assert!(excluded.is_empty());
@@ -740,6 +813,7 @@ mod codex_identity_tests {
             None,
             false,
             &HashSet::new(),
+            None,
             &mut found,
         );
         assert!(found.is_empty());
@@ -764,7 +838,7 @@ mod codex_identity_tests {
         let cwd_key = normalize_cwd_key(r"C:\work");
         let scan = |floor, excluded: HashSet<String>| {
             let mut found = HashSet::new();
-            visit_codex_sessions_dir(dir.path(), &cwd_key, floor, false, &excluded, &mut found);
+            visit_codex_sessions_dir(dir.path(), &cwd_key, floor, false, &excluded, None, &mut found);
             found
         };
         assert_eq!(

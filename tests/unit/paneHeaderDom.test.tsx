@@ -4,8 +4,13 @@ import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { emit } from "@tauri-apps/api/event";
 const drag = vi.hoisted(() => ({ begin: vi.fn() }));
 vi.mock("../../src/lib/ipc");
+vi.mock("@tauri-apps/api/event", async original => {
+  const events = await original<typeof import("@tauri-apps/api/event")>();
+  return { ...events, emit: vi.fn(events.emit) };
+});
 vi.mock("../../src/lib/appConfirmation", () => ({ confirm: vi.fn(async () => true) }));
 vi.mock("../../src/hooks/usePaneDragSource", () => ({
   usePaneDragSource: () => ({ beginPointerDrag: drag.begin, shouldSuppressClick: () => false }),
@@ -13,7 +18,7 @@ vi.mock("../../src/hooks/usePaneDragSource", () => ({
 import { DashboardButton } from "../../src/components/dashboard/DashboardButton";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
-import { isManualDoneMarkValid, buildDashboardCards, resolveDisplayState, type DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
+import { buildDashboardCards, resolveDisplayState } from "../../src/components/dashboard/dashboardModel";
 import PaneTabBar from "../../src/components/workspace/PaneTabBar";
 import { paneToolbarStrings, terminalPaneStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -23,6 +28,7 @@ import { useSessionAttentionStore, type SessionAttention } from "../../src/store
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAgentTabViewStore } from "../../src/stores/agentTabViewStore";
 import { agentTabStrings } from "../../src/components/terminal/agentTabStrings";
+import { DetachedContentSwitch } from "../../src/components/terminal/ContentSwitch";
 import { TERMINAL_SEARCH_EVENT } from "../../src/components/terminal/terminalSearchEvents";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
@@ -30,19 +36,22 @@ import { focusController } from "../../src/lib/focusController";
 import { formatShortcutLabel } from "../../src/lib/keybindings";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
 import { confirm } from "../../src/lib/appConfirmation";
-import { killSession, readAgentSessionMappings, onSavepointPublishProgress, crsmListSessions, getWindowFragments, getPtyMetadataSnapshot, getSessionOutputSnapshot, readClaudeLaunchProfile } from "../../src/lib/ipc";
+import { killSession, reloadCurrentWindow, readAgentSessionMappings, onSavepointPublishProgress, crsmListSessions, getWindowFragments, getPtyMetadataSnapshot, getSessionOutputSnapshot, readClaudeLaunchProfile } from "../../src/lib/ipc";
 import { closePaneOperation, resetPaneCloseOperationsForTests } from "../../src/lib/paneCloseOperation";
 import { popClosedPane, peekClosedPane, getClosedPaneCount } from "../../src/stores/closedPaneStore";
 import { persistentLayoutProjection } from "../../src/lib/persistentLayoutProjection";
 import { resolvePaneHeaderTarget } from "../../src/lib/paneHandoff";
 import { beginTearoutOperation, endTearoutOperation } from "../../src/lib/tearout/operation";
-import { presentSessionState, SESSION_STATE_LABELS } from "../../src/lib/sessionStatePresentation";
 import { handleSocketCommand } from "../../src/components/layout/socketCommands";
 import type { Pane, PaneTab, Workspace } from "../../src/types";
 import { openMainDashboard } from "../../src/lib/ipc";
 import { mountDetachedDashboardHost } from "../../src/lib/dashboardHost";
 import { useToastStore, __resetToastStoreForTests } from "../../src/stores/toastStore";
 import { tearoutStrings } from "../../src/components/layout/tearoutStrings";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { useTabNameStore } from "../../src/lib/tabNameStore";
+import { PRESS_EVENT } from "../../src/lib/tabNames";
 
 let root: Root;
 let host: HTMLDivElement;
@@ -85,6 +94,9 @@ async function click(element: HTMLElement | null) {
 }
 async function menu() { await click(host.querySelector(`button[aria-label="${terminalPaneStrings.paneActions}"]`)); }
 function item(id: string) { return host.querySelector<HTMLButtonElement>(`[data-pane-action="${id}"]`); }
+// The two-word switch on the right of the heading, read as [terminal, conversation].
+function segments() { return [...host.querySelectorAll<HTMLButtonElement>(".pane-agent-content-switch > button")]; }
+const pressed = () => segments().map(button => button.getAttribute("aria-pressed"));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -100,7 +112,7 @@ beforeEach(() => {
   });
   vi.spyOn(focusController, "request").mockImplementation(() => {});
   useSettingsStore.setState({ agentTabContent: "terminal", showTerminalHistoryButton: false, showSplitRightButton: true, showSplitDownButton: true, declaredLaunchEnabled: true });
-  useAgentTabViewStore.setState({ views: {}, conversationTabs: {} });
+  useAgentTabViewStore.setState({ views: {}, visits: {}, conversationTabs: {} });
   usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {} });
   useSessionAttentionStore.getState().resetForTests();
   useLiveBriefStore.getState().reset();
@@ -124,14 +136,99 @@ afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
 });
 
+describe("DetachedContentSwitch", () => {
+  it.each(["claude", "claude-codex", "codex", "grok"] as const)(
+    "switches a detached %s tab between its terminal and conversation",
+    async agentKind => {
+      const tab = pane(1, { agentKind }).tabs[0];
+      await act(async () => root.render(<DetachedContentSwitch tab={tab} />));
+      expect(segments().map(button => button.textContent)).toEqual(["端末", "会話"]);
+      expect(pressed()).toEqual(["true", "false"]);
+
+      await click(segments()[1]);
+      expect(useAgentTabViewStore.getState().views[tab.id]).toBe("conversation");
+      expect(pressed()).toEqual(["true", "false"]);
+      expect(segments()[1].dataset.waiting).toBe("true");
+      expect(segments()[1].title).toBe(agentTabStrings.contentSwitchWaiting);
+      expect(segments()[1].getAttribute("aria-description")).toBe(segments()[1].title);
+      await act(async () => useAgentTabViewStore.getState().setConversationVisible(tab.id, true));
+      expect(pressed()).toEqual(["false", "true"]);
+      expect(segments()[1].dataset.waiting).toBeUndefined();
+      await click(segments()[0]);
+      expect(useAgentTabViewStore.getState().views[tab.id]).toBe("terminal");
+      expect(pressed()).toEqual(["false", "true"]);
+      await act(async () => useAgentTabViewStore.getState().setConversationVisible(tab.id, false));
+      expect(pressed()).toEqual(["true", "false"]);
+    },
+  );
+
+  it("shows the terminal of a visit as the terminal, and a press on it stays there", async () => {
+    useSettingsStore.setState({ agentTabContent: "conversation" });
+    const tab = pane(1, { agentKind: "claude" }).tabs[0];
+    await act(async () => useAgentTabViewStore.getState().setVisit(tab.id, { turn: null, asked: true }));
+    await act(async () => root.render(<DetachedContentSwitch tab={tab} />));
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(segments()[1].disabled).toBe(false);
+    expect(segments()[1].dataset.waiting).toBeUndefined();
+    await click(segments()[0]);
+    expect(useAgentTabViewStore.getState().views[tab.id]).toBe("terminal");
+    expect(useAgentTabViewStore.getState().visits).toEqual({});
+    await act(async () => useAgentTabViewStore.setState({ views: {}, visits: { [tab.id]: { turn: null, asked: true } } }));
+    await click(segments()[1]);
+    expect(useAgentTabViewStore.getState().views[tab.id]).toBe("conversation");
+    expect(useAgentTabViewStore.getState().visits).toEqual({});
+  });
+
+  it.each(["pane", "detached"])("lets the %s heading cancel a pending default before a record exists", async place => {
+    useSettingsStore.setState({ agentTabContent: "conversation" });
+    const target = pane(1, { agentKind: "codex" });
+    if (place === "pane") await mount(target);
+    else await act(async () => root.render(<DetachedContentSwitch tab={target.tabs[0]} />));
+
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(segments()[0].dataset.waiting).toBeUndefined();
+    expect(segments()[1].dataset.waiting).toBe("true");
+    expect(segments()[1].title).toBe(agentTabStrings.contentSwitchUnavailable);
+    expect(segments()[1].getAttribute("aria-description")).toBe(segments()[1].title);
+    await click(segments()[0]);
+    expect(useAgentTabViewStore.getState().views.t0).toBe("terminal");
+    expect(pressed()).toEqual(["true", "false"]);
+    expect(segments()[1].dataset.waiting).toBeUndefined();
+    expect(segments()[1].getAttribute("title")).toBeNull();
+    expect(segments()[1].getAttribute("aria-description")).toBeNull();
+    expect(segments()[1].disabled).toBe(false);
+  });
+
+  it("shows the detached switch only while the terminal runs a supported agent", async () => {
+    const tab = pane().tabs[0];
+    await act(async () => root.render(<DetachedContentSwitch tab={tab} />));
+    expect(host.childElementCount).toBe(0);
+    const observe = (liveAgentKind: string | null) => act(async () => {
+      usePaneMetadataStore.setState({ volatileMetadata: { [tab.sessionId]: { ptyAlive: true, liveAgentKind } } });
+    });
+    await observe("codex");
+    expect(pressed()).toEqual(["true", "false"]);
+    await observe("agy");
+    expect(host.childElementCount).toBe(0);
+    await observe(null);
+    expect(host.childElementCount).toBe(0);
+  });
+
+  it("hides the detached switch for a web tab with a supported agent mark", async () => {
+    const tab = pane(1, { type: "web", presetId: "grok" }).tabs[0];
+    await act(async () => root.render(<DetachedContentSwitch tab={tab} />));
+    expect(host.childElementCount).toBe(0);
+  });
+});
+
 describe("Stage 2a single heading", () => {
-  it.each([120, 181, 209, 210, 237, 238, 244, 249, 250, 359, 360, 559, 560, 720])("replaces the former magnifier with the Claude switch at width %i", async value => {
+  it.each([120, 181, 209, 210, 237, 238, 244, 249, 250, 359, 360, 559, 560, 720])("replaces the former magnifier with the two-word switch at width %i", async value => {
     width = value;
     useSettingsStore.setState({ agentTabContent: "conversation" });
     // This harness mounts only the header; model the renderer painting a conversation explicitly.
     useAgentTabViewStore.setState({ views: {}, conversationTabs: { t0: true } });
     await mount(pane(4, { agentId: "claude", agentKind: "claude", agentSessionId: "fixture-agent" }));
-    expect(Boolean(host.querySelector(".pane-agent-content-switch"))).toBe(value >= 210);
+    expect(Boolean(host.querySelector(".pane-agent-content-switch"))).toBe(value >= 360);
     expect(host.querySelector(".pane-heading-row [data-terminal-magnifier]")).toBeNull();
     if (value === 181) expect(host.querySelectorAll(".pane-heading-row button, .pane-active-heading-name")).toHaveLength(4);
     await menu();
@@ -144,21 +241,43 @@ describe("Stage 2a single heading", () => {
     await click(item("agent-tab-content"));
     expect(useAgentTabViewStore.getState().views.t0).toBe("conversation");
   });
-  it("keeps the former magnifier width hysteresis and switches directly from the heading", async () => {
+  it("names the group and both words, and changes the view only from the other word", async () => {
+    await mount(pane(1, { agentKind: "claude" }));
+    const group = host.querySelector(".pane-agent-content-switch")!;
+    expect(group.getAttribute("role")).toBe("group");
+    expect(group.getAttribute("aria-label")).toBe("タブの中身");
+    expect(segments().map(button => button.textContent)).toEqual(["端末", "会話"]);
+    expect(pressed()).toEqual(["true", "false"]);
+    await click(segments()[0]);
+    expect(useAgentTabViewStore.getState().views.t0).toBeUndefined();
+    await click(segments()[1]);
+    expect(useAgentTabViewStore.getState().views.t0).toBe("conversation");
+    await act(async () => useAgentTabViewStore.getState().setConversationVisible("t0", true));
+    expect(pressed()).toEqual(["false", "true"]);
+    await click(segments()[0]);
+    expect(useAgentTabViewStore.getState().views.t0).toBe("terminal");
+  });
+  it("folds the switch before the other controls and leaves the menu entry", async () => {
+    width = 359;
+    await mount(pane(1, { agentKind: "claude" }));
+    expect(host.querySelector(".pane-agent-content-switch")).toBeNull();
+    expect(host.querySelector(".pane-tabbar-zoom")).not.toBeNull();
+    await menu(); expect(item("agent-tab-content")?.textContent).toBe(agentTabStrings.toConversation);
+  });
+  it("keeps the width hysteresis of the down split and switches directly from the heading", async () => {
     useSettingsStore.setState({ agentTabContent: "conversation" });
     useAgentTabViewStore.setState({ views: {}, conversationTabs: { t0: true } });
     await mount(pane(1, { agentId: "claude", agentKind: "claude" }));
-    for (const [nextWidth, visible] of [[800, true], [560, true], [360, true], [250, true], [210, true],
-      [209, false], [210, false], [237, false], [238, true], [129, false], [158, false], [198, false],
-      [237, false], [238, true], [290, true], [400, true], [600, true]] as const) {
+    for (const [nextWidth, visible] of [[800, true], [560, true], [360, true], [359, false], [399, false],
+      [400, true], [250, false], [129, false], [290, false], [360, false], [400, true], [600, true]] as const) {
       await act(async () => { width = nextWidth; resizeBar(); });
       expect(Boolean(host.querySelector(".pane-agent-content-switch")), String(nextWidth)).toBe(visible);
       expect(host.querySelector(".pane-heading-row [data-terminal-magnifier]")).toBeNull();
     }
-    await click(host.querySelector(`button[aria-label="${agentTabStrings.toTerminal}"]`));
+    await click(segments()[0]);
     expect(useAgentTabViewStore.getState().views.t0).toBe("terminal");
     await act(async () => useAgentTabViewStore.getState().setConversationVisible("t0", false));
-    await click(host.querySelector(`button[aria-label="${agentTabStrings.toConversation}"]`));
+    await click(segments()[1]);
     expect(useAgentTabViewStore.getState().views.t0).toBe("conversation");
   });
   it.each(["terminal", "web"] as const)("keeps unsupported %s headings free of both controls", async type => {
@@ -191,10 +310,26 @@ describe("Stage 2a single heading", () => {
     expect(host.querySelector(".pane-agent-content-switch")).toBeNull();
     await menu(); expect(item("agent-tab-content")).toBeNull();
   });
-  it("leaves the existing terminal and shell headings without content controls", async () => {
-    await mount(pane(4, { agentId: "codex", agentKind: "codex" }));
+  it.each(["claude", "claude-codex", "codex", "grok"] as const)("offers both switches for %s while the setting stays on the terminal", async agentKind => {
+    await mount(pane(1, { agentKind }));
+    expect(pressed()).toEqual(["true", "false"]);
+    await menu(); expect(item("agent-tab-content")?.textContent).toBe(agentTabStrings.toConversation);
+    await click(item("agent-tab-content"));
+    expect(useAgentTabViewStore.getState().views).toMatchObject({ t0: "conversation" });
+  });
+  it.each(["agy", "shell"])("offers neither switch for %s", async agentKind => {
+    useSettingsStore.setState({ agentTabContent: "conversation" });
+    await mount(pane(1, agentKind === "shell" ? {} : { agentKind: agentKind as PaneTab["agentKind"] }));
     expect(host.querySelector(".pane-agent-content-switch")).toBeNull();
     await menu(); expect(item("agent-tab-content")).toBeNull();
+  });
+  it.each(["terminal", "conversation"] as const)("treats an untouched tab as the %s setting", async agentTabContent => {
+    useSettingsStore.setState({ agentTabContent });
+    await mount(pane(1, { agentKind: "codex" }));
+    // Nothing is painted in this harness, so a conversation default reads as "chosen, not readable yet".
+    expect(segments()[1].disabled).toBe(agentTabContent === "conversation");
+    expect(segments()[0].disabled).toBe(false);
+    expect(useAgentTabViewStore.getState().views.t0).toBeUndefined();
   });
   it.each(["missing", "reject"])("opens a real detached dormant heading locally without selecting or launching when main is %s", async mode => {
     vi.useFakeTimers(); __resetToastStoreForTests();
@@ -262,7 +397,7 @@ describe("Stage 2a single heading", () => {
     width = value;
     await mount(pane(4));
     const count = host.querySelector<HTMLButtonElement>(".pane-hidden-tabs")!;
-    expect(count.textContent).toBe(value < 210 ? "+3" : "裏 3");
+    expect(count.textContent).toBe(value < 210 ? "+3" : "ほか 3");
     expect(host.querySelectorAll("[data-tab-id]")).toHaveLength(1);
     const operations = host.querySelectorAll(".pane-heading-row button, .pane-active-heading-name").length;
     expect(Boolean(host.querySelector(".pane-place-close"))).toBe(value >= 250);
@@ -275,21 +410,63 @@ describe("Stage 2a single heading", () => {
     expect(host.querySelector('[data-menu-tab-id="t0"]')?.getAttribute("style")).toContain("--cmux-selected");
   });
 
+  it("gives dormant names a full line before the service and restore badges", async () => {
+    const current = pane(3);
+    const names = ["請求書の控え探し", "議事録の下書き"];
+    names.forEach((displayName, i) => {
+      current.tabs[i + 1] = { ...current.tabs[i + 1], agentKind: "claude", agentSessionId: `saved-${i}`,
+        label: undefined, displayName, displayNameSource: "auto" };
+    });
+    await act(async () => root.render(<PaneTabBar pane={current} workspaceId="w" hasTerminalBuffer={() => false} />));
+    await click(host.querySelector(".pane-hidden-tabs"));
+    names.forEach((name, i) => {
+      const row = host.querySelector<HTMLElement>(`[data-menu-tab-id="t${i + 1}"]`)!;
+      const label = row.querySelector<HTMLElement>(".pane-tab-menu-name")!;
+      expect(label.textContent).toBe(name);
+      expect(label.style.width).toBe("100%");
+      expect(label.parentElement!.style.flexWrap).toBe("wrap");
+      expect(label.parentElement!.querySelector(".agent-kind-badge")?.textContent).toContain("休止中");
+      expect(label.parentElement!.querySelector(".pane-tab-restore-badge")?.textContent).toBe("未復元");
+    });
+  });
+
+  it("uses the saved mark and colour until the CLI starts, then removes them when it exits", async () => {
+    const shell = { ptyAlive: true, liveAgentKind: null };
+    usePaneMetadataStore.setState({ volatileMetadata: { "pty-0": shell } });
+    await mount(pane(1, { agentKind: "claude", agentSessionId: "saved" }));
+    const heading = () => host.querySelector<HTMLElement>(".pane-active-heading")!;
+    expect(heading().dataset.markKind).toBe("claude");
+    expect(heading().classList.contains("has-agent-kind")).toBe(true);
+    expect(heading().style.getPropertyValue("--agent-kind-color")).toBeTruthy();
+    await act(async () => usePaneMetadataStore.setState({ volatileMetadata: {
+      "pty-0": { ...shell, liveAgentKind: "claude", liveAgentSeen: true },
+    } }));
+    expect(heading().dataset.markKind).toBe("claude");
+    await act(async () => usePaneMetadataStore.setState({ volatileMetadata: {
+      "pty-0": { ...shell, liveAgentSeen: true },
+    } }));
+    expect(heading().dataset.markKind).toBe("");
+    expect(heading().classList.contains("has-agent-kind")).toBe(false);
+  });
+
   it("aggregates hidden severity and keeps active attention out of the count", async () => {
     const attention: SessionAttention = { sessionId: "pty-2", sessionEpoch: 1, attentionId: "error-2", kind: "error",
       detail: "synthetic error", sessionRevision: 1, uiState: "waiting", stateSince: 1, occurrenceOrder: 1 };
     usePaneMetadataStore.setState({ metadata: { "pty-1": { processIsShell: false }, "pty-3": { agentStatus: "waiting" } },
       volatileMetadata: { "pty-1": { outputActive: true } } });
-    useSessionAttentionStore.setState({ attentionBySession: { "pty-2": attention } });
+    useSessionAttentionStore.setState({ attentionBySession: { "pty-2": attention },
+      seatBySession: { "pty-1": sampleSeat("working"), "pty-3": sampleSeat("needs_answer") } });
     await mount(pane(4));
     const count = () => host.querySelector<HTMLButtonElement>(".pane-hidden-tabs")!;
     expect(count().dataset.hiddenStatus).toBe("error");
     expect(count().style.color).toContain("--status-error");
     await act(async () => useSessionAttentionStore.getState().markSeen("t2", "error-2"));
     expect(count().dataset.hiddenStatus).toBe("waiting");
-    await act(async () => usePaneMetadataStore.setState({ metadata: { "pty-0": { agentStatus: "waiting" }, "pty-1": { processIsShell: false } } }));
+    await act(async () => useSessionAttentionStore.setState({
+      seatBySession: { "pty-0": sampleSeat("needs_answer"), "pty-1": sampleSeat("working") },
+    }));
     expect(count().dataset.hiddenStatus).toBe("working");
-    await act(async () => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+    await act(async () => useSessionAttentionStore.setState({ seatBySession: { "pty-1": sampleSeat("ended") } }));
     expect(count().dataset.hiddenStatus).toBe("idle");
   });
 
@@ -319,11 +496,46 @@ describe("Stage 2a single heading", () => {
     await mount(pane(3), true);
     await menu();
     expect([...host.querySelectorAll(".pane-actions-menu [data-pane-action]")].map((node) => node.getAttribute("data-pane-action")))
-      .toEqual(["new-tab", "rename", "reset-name", "repaint-display", "search", "publish", "dashboard", "history", "duplicate", "split-right", "split-down", "zoom", "reopen", "close-pane"]);
+      .toEqual(["agent-tab-content", "new-tab", "rename", "reset-name", "repaint-display", "reload-ui", "search", "publish", "dashboard", "history", "duplicate", "split-right", "split-down", "zoom", "reopen", "closed-list", "close-pane"]);
     expect(readAgentSessionMappings).toHaveBeenCalledWith(["pty-0"]);
     await vi.waitFor(() => expect(host.querySelector(".pane-actions-menu [data-terminal-magnifier]")?.getAttribute("aria-disabled")).toBe("true"), { timeout: 10_000 });
-    expect(item("close-pane")?.title).toBe(paneToolbarStrings.reopenActiveOnly);
+    expect(item("close-pane")?.title).toBe(paneToolbarStrings.reopenTerminals);
     expect(item("duplicate")?.getAttribute("aria-disabled")).toBe("false");
+  });
+
+  it("requests a reload of just the calling window without closing any terminals", async () => {
+    vi.mocked(reloadCurrentWindow).mockResolvedValueOnce("reloaded");
+    await mount(pane(2), true);
+    await menu();
+    expect(item("reload-ui")?.textContent).toBe("この画面を読み直す");
+    await click(item("reload-ui"));
+    expect(host.querySelector(".pane-actions-menu")).toBeNull();
+    expect(reloadCurrentWindow).toHaveBeenCalledExactlyOnceWith(false);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(killSession).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("requires explicit confirmation to discard unsaved changes (accept=%s)", async accepted => {
+    vi.mocked(reloadCurrentWindow).mockResolvedValue("reloaded").mockResolvedValueOnce("unsaved");
+    vi.mocked(confirm).mockResolvedValueOnce(accepted);
+    await mount();
+    await menu();
+    await click(item("reload-ui"));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(vi.mocked(reloadCurrentWindow).mock.calls).toEqual(accepted ? [[false], [true]] : [[false]]);
+    expect(killSession).not.toHaveBeenCalled();
+  });
+
+  it("never offers to discard a failed layout", async () => {
+    __resetToastStoreForTests();
+    vi.mocked(reloadCurrentWindow).mockResolvedValueOnce("layout");
+    await mount();
+    await menu();
+    await click(item("reload-ui"));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(reloadCurrentWindow).toHaveBeenCalledExactlyOnceWith(false);
+    expect(useToastStore.getState().toasts.at(-1)?.message).toContain("タブの配置");
+    __resetToastStoreForTests();
   });
 
   it("applies menu gates and resets the active name without selecting it", async () => {
@@ -508,7 +720,7 @@ describe("Stage 2a single heading", () => {
     await menu();
     expect(item("close-pane")?.getAttribute("aria-disabled")).toBe("true");
     expect(item("close-pane")?.title).toContain(paneToolbarStrings.lastPaneCloseUnavailable);
-    expect(item("close-pane")?.title).toContain(paneToolbarStrings.reopenActiveOnly);
+    expect(item("close-pane")?.title).toContain(paneToolbarStrings.reopenTerminals);
     await click(item("close-pane")); expect(close).not.toHaveBeenCalled();
   });
 
@@ -533,20 +745,20 @@ describe("Stage 2a single heading", () => {
     }
   });
 
-  it("closes a whole multi-session pane from the menu and records only its active session for reopening", async () => {
+  it("closes a whole multi-session pane from the menu and records every tab for reopening", async () => {
     usePaneMetadataStore.setState({ metadata: { "pty-0": { processIsShell: false, cwd: "/synthetic" } } });
     await mount(pane(3), true);
     let pending: Promise<unknown> | undefined;
     close.mockImplementation(() => { pending = closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p" }, "ui"); });
     await menu();
-    expect(item("close-pane")?.textContent).toBe("このタブと裏のタブ 2 個を閉じる");
-    expect(item("close-pane")?.title).toBe(paneToolbarStrings.reopenActiveOnly);
+    expect(item("close-pane")?.textContent).toBe("この場所のタブ 3 個を閉じる");
+    expect(item("close-pane")?.title).toBe(paneToolbarStrings.reopenTerminals);
     await click(item("close-pane"));
     await act(async () => { expect(await pending).toMatchObject({ status: "closed" }); });
-    expect(vi.mocked(confirm).mock.calls[0][1]?.title).toBe("このタブと裏のタブ 2 個を閉じます");
+    expect(vi.mocked(confirm).mock.calls[0][1]?.title).toBe("この場所のタブ 3 個を閉じます");
     expect(vi.mocked(killSession).mock.calls.map(([sessionId]) => sessionId)).toEqual(["pty-0", "pty-1", "pty-2"]);
     expect(remove).not.toHaveBeenCalled();
-    expect(getClosedPaneCount()).toBe(1);
+    expect(getClosedPaneCount()).toBe(3);
     expect(peekClosedPane()?.paneSessionId).toBe("pty-0");
     expect(useWorkspaceListStore.getState().workspaces[0].splitColumns).toEqual([["neighbor"]]);
     expect(useUiStore.getState().activePaneId).toBe("pty-neighbor");
@@ -556,7 +768,7 @@ describe("Stage 2a single heading", () => {
     await mount(pane(3), true);
     const tabClose = host.querySelector<HTMLButtonElement>(".pane-heading-content > .pane-header-close")!;
     const place = host.querySelector<HTMLButtonElement>(".pane-heading-row > .pane-place-close")!;
-    expect(place.title).toBe(`${paneToolbarStrings.closePaneWithHidden(2)}。${paneToolbarStrings.reopenActiveOnly}`);
+    expect(place.title).toBe(`${paneToolbarStrings.closePaneWithHidden(2)}。${paneToolbarStrings.reopenTerminals}`);
     expect(place.getAttribute("aria-label")).toBe(place.title);
     await act(async () => tabClose.dispatchEvent(new MouseEvent("pointerdown", { button: 0, bubbles: true })));
     expect(drag.begin).not.toHaveBeenCalled();
@@ -576,7 +788,7 @@ describe("Stage 2a single heading", () => {
     close.mockImplementation(() => { pending = closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p" }, "ui"); });
     await click(host.querySelector(".pane-place-close"));
     await act(async () => { expect(await pending).toMatchObject({ status: "closed" }); });
-    expect(vi.mocked(confirm).mock.calls[0][1]?.title).toBe("このタブと裏のタブ 2 個を閉じます");
+    expect(vi.mocked(confirm).mock.calls[0][1]?.title).toBe("この場所のタブ 3 個を閉じます");
     expect(vi.mocked(killSession).mock.calls.map(([sessionId]) => sessionId)).toEqual(["pty-0", "pty-1", "pty-2"]);
     expect(remove).not.toHaveBeenCalled();
     expect(useWorkspaceListStore.getState().workspaces[0].splitColumns).toEqual([["neighbor"]]);
@@ -669,8 +881,8 @@ describe("review fixes 3 and 4: rendered session state", () => {
     sessionId: "pty-0", sessionEpoch: 3, sessionRevision: 4, attentionId: "attention", kind, uiState,
     detail: null, stateSince: now - 10_000, occurrenceOrder: 1,
   });
-  const publish = (kind: SessionAttention["kind"] = "input", uiState: SessionAttention["uiState"] = "waiting") => {
-    useSessionAttentionStore.setState({ attentionBySession: { "pty-0": canonical(kind, uiState) },
+  const publish = (seat = sampleSeat("needs_answer"), kind: SessionAttention["kind"] = "input", uiState: SessionAttention["uiState"] = "waiting") => {
+    useSessionAttentionStore.setState({ seatBySession: { "pty-0": seat }, attentionBySession: { "pty-0": canonical(kind, uiState) },
       statusSignalsBySession: { "pty-0": { health: "fresh", activity: "idle", lastEvidenceAt: Date.now(),
         lastMonitorAt: Date.now(), lastOutputAt: now, processStartedAt: 1 } } });
   };
@@ -681,7 +893,7 @@ describe("review fixes 3 and 4: rendered session state", () => {
   const stateText = () => host.querySelector(".pane-session-state")?.textContent;
   it.each(["paused", "first-subscription-paused", "between-ticks"])("review read-proof freshness keeps the real header current: %s", async scenario => {
     const at = Date.now() + 180_000;
-    vi.useFakeTimers(); vi.setSystemTime(at); publish("none", "working");
+    vi.useFakeTimers(); vi.setSystemTime(at); publish(sampleSeat("working", { turn_active: true }), "none", "working");
     useSessionAttentionStore.setState(state => ({ statusSignalsBySession: { "pty-0": { ...state.statusSignalsBySession["pty-0"], health: "stale" } } }));
     const current = { ...brief(at - 20_000), lastSuccessfulReadAt: at, operationalState: "running" as const,
       autonomy: { ...brief(at - 20_000).autonomy!, turnState: "active" as const } };
@@ -695,28 +907,20 @@ describe("review fixes 3 and 4: rendered session state", () => {
         agentSessionId: "conversation", serviceEpoch: "service", lastSuccessfulReadAt: Date.now() };
       await act(async () => useLiveBriefStore.getState().applyObservations([observation], new Set(["pty-0"])));
       if (scenario === "first-subscription-paused") await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-      expect(presentSessionState({ brief: current, observation, now: at })).toBe("running");
-      expect(presentSessionState({ brief: current, observation, now: at - 16_000 })).toBe("unknown");
-      expect(presentSessionState({ brief: current, observation, now: Date.now() })).toBe("running");
-      expect(stateText()).toBe(SESSION_STATE_LABELS.running);
+      expect(stateText()).toBe("作業中");
     } finally { act(() => endTearoutOperation()); }
   });
   it.each(["paused", "first-subscription-paused", "between-ticks"])("review freshness keeps the real header current: %s", async scenario => {
     const at = Date.now() + 120_000;
-    vi.useFakeTimers(); vi.setSystemTime(at); publish("none", "working");
+    vi.useFakeTimers(); vi.setSystemTime(at); publish(sampleSeat("idle"), "none", "working");
     await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
     try {
       if (scenario === "first-subscription-paused") await act(async () => root.render(null));
       if (scenario !== "between-ticks") act(() => { expect(beginTearoutOperation()).toBe(true); });
       vi.setSystemTime(at + (scenario === "between-ticks" ? 500 : 1_500));
-      await act(async () => publish("none", "working"));
+      await act(async () => publish(sampleSeat("idle"), "none", "working"));
       if (scenario === "first-subscription-paused") await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-      const feed = useSessionAttentionStore.getState();
-      const evidence = { attention: feed.attentionBySession["pty-0"], signals: feed.statusSignalsBySession["pty-0"] };
-      expect(presentSessionState({ ...evidence, now: at })).toBe("running");
-      expect(presentSessionState({ ...evidence, now: at - 16_000 })).toBe("unknown");
-      expect(presentSessionState({ ...evidence, now: Date.now() })).toBe("running");
-      expect(stateText()).toBe(SESSION_STATE_LABELS.idle);
+      expect(stateText()).toBe("待機");
     } finally { act(() => endTearoutOperation()); }
   });
   it("keeps a quiet question, rejects a stopped sender, then recovers without the removed button", async () => {
@@ -726,7 +930,7 @@ describe("review fixes 3 and 4: rendered session state", () => {
     expect(stateText()).toBe("要回答"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
     expect(stateText()).toBe("要回答");
-    await act(async () => useSessionAttentionStore.setState(state => ({ statusSignalsBySession: {
+    await act(async () => useSessionAttentionStore.setState(state => ({ seatBySession: { "pty-0": sampleSeat("unknown") }, statusSignalsBySession: {
       "pty-0": { ...state.statusSignalsBySession["pty-0"], health: "stale" },
     } })));
     expect(stateText()).toBe("状態確認不能"); expect(host.querySelector(".cmux-your-turn")).toBeNull();
@@ -754,37 +958,8 @@ describe("review fixes 3 and 4: rendered session state", () => {
     expect(cleared).toHaveBeenCalledWith(lastTick);
   });
 
-  it("does not resurrect an old manual completion after a newer turn ends", async () => {
-    vi.useFakeTimers(); vi.setSystemTime(now); publish("done", "done");
-    const original = brief(now - 20_000);
-    useLiveBriefStore.setState({ briefsBySession: { "pty-0": original } });
-    useSessionAttentionStore.getState().markDone("t0", now - 5_000);
-    await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-    expect(stateText()).toBe("完了");
-    await act(async () => { publish("none", "working"); useLiveBriefStore.setState({ briefsBySession: {
-      "pty-0": { ...original, autonomy: { ...original.autonomy!, turnState: "active", turnStartedAt: now - 2_000 } } } }); });
-    expect(stateText()).toBe("作業中");
-    await act(async () => { publish("done", "done"); useLiveBriefStore.setState({ briefsBySession: { "pty-0": brief(now - 2_000) } }); });
-    expect(stateText()).toBe("返答終了");
-    expect(isManualDoneMarkValid({ brief: brief(now - 2_000), lastActivityAt: 0, attention: canonical("done", "done") } as DashboardCardModel, now - 5_000)).toBe(false);
-  });
-
-  it("keeps same-turn completion through output/read refresh and invalidates legacy new log activity", async () => {
-    vi.useFakeTimers(); vi.setSystemTime(now); publish("done", "done");
-    const original = brief(now - 20_000);
-    useLiveBriefStore.setState({ briefsBySession: { "pty-0": original } });
-    useSessionAttentionStore.getState().markDone("t0", now - 5_000);
-    await mount(pane(1, { agentKind: "codex" }));
-    await act(async () => {
-      usePaneMetadataStore.setState({ lastLogAt: { "pty-0": now }, metadata: { "pty-0": { screenStatusAt: now } } });
-      useLiveBriefStore.setState({ briefsBySession: { "pty-0": { ...original, lastSuccessfulReadAt: now + 1, updatedAt: now + 1 } } });
-    });
-    expect(stateText()).toBe("完了");
-    await act(async () => useLiveBriefStore.setState({ briefsBySession: {} }));
-    expect(stateText()).toBe("返答終了");
-  });
   it.each(["needsHuman", "running"] as const)("renders a fresh same-owner %s brief after canonical expiry", async (operationalState) => {
-    vi.useFakeTimers(); vi.setSystemTime(now); publish("none", "working");
+    vi.useFakeTimers(); vi.setSystemTime(now); publish(sampleSeat(operationalState === "needsHuman" ? "needs_answer" : "idle"), "none", "working");
     const current = { ...brief(now - 20_000), operationalState, autonomy: null };
     useLiveBriefStore.setState({ briefsBySession: { "pty-0": current } });
     useSessionAttentionStore.setState((state) => ({ statusSignalsBySession: {
@@ -796,22 +971,62 @@ describe("review fixes 3 and 4: rendered session state", () => {
     const [card] = buildDashboardCards([workspace], { metadataBySession: {}, volatileMetadataBySession: {},
       lastLogBySession: {}, lastLogAtBySession: {}, attentionBySession: useSessionAttentionStore.getState().attentionBySession,
       statusSignalsBySession: useSessionAttentionStore.getState().statusSignalsBySession,
-      briefsBySession: { "pty-0": current }, seenAttentionByTab: new Map(), doneMarkByTab: new Map(),
+      seatBySession: useSessionAttentionStore.getState().seatBySession,
+      briefsBySession: { "pty-0": current }, seenAttentionByTab: new Map(),
       stallsBySession: {}, now, hasTerminalBuffer: () => true });
     expect(resolveDisplayState(card)).toBe(operationalState === "needsHuman" ? "needsHuman" : "idle");
   });
+});
 
-  it.each([
-    ["input", "waiting", "要回答"],
-    ["none", "working", "完了"],
-    ["error", "waiting", "エラー"],
-  ] as const)("keeps canonical %s priority over same-turn manual completion", async (kind, uiState, label) => {
-    vi.useFakeTimers(); vi.setSystemTime(now); publish("done", "done");
-    useLiveBriefStore.setState({ briefsBySession: { "pty-0": brief(now - 20_000) } });
-    useSessionAttentionStore.getState().markDone("t0", now - 5_000);
-    await mount(pane(1, { agentKind: "codex", agentSessionId: "conversation" }));
-    expect(stateText()).toBe("完了");
-    await act(async () => publish(kind, uiState));
-    expect(stateText()).toBe(label);
+describe("asking for a new tab name", () => {
+  const press = () => useTabNameStore.getState().presses;
+  beforeEach(() => {
+    useAiSettingsStore.setState({ aiEnabled: true, tabNamingAiEnabled: null });
+    useTabNameStore.setState({ names: {}, presses: {} });
+  });
+
+  it("offers it on a conversation, and says why the last one failed", async () => {
+    await mount(pane(1, { agentId: "claude", agentKind: "claude", label: undefined }));
+    await menu();
+    expect(item("reset-name")).toBeNull();
+    vi.mocked(emit).mockResolvedValueOnce(undefined);
+    await click(item("rename-ai"));
+    expect(emit).toHaveBeenCalledWith(PRESS_EVENT, { tabId: "t0", shown: expect.any(String) });
+    expect(press().t0).toEqual({ state: "waiting", reason: "" });
+    await act(async () => useTabNameStore.setState({ presses: { t0: { state: "failed", reason: "AI を呼べなかった" } } }));
+    await menu();
+    expect(item("rename-ai")?.textContent).toBe("名前を付け直す名前を付けられなかった: AI を呼べなかった");
+  });
+
+  it("lets the person retry when the request could not reach the naming window", async () => {
+    const shown = "国語の動画直し";
+    await mount(pane(1, { agentId: "claude", agentKind: "claude", label: undefined, displayName: shown, displayNameSource: "auto" }));
+    await menu();
+    vi.mocked(emit).mockRejectedValueOnce(new Error("offline"));
+    await click(item("rename-ai"));
+    expect(emit).toHaveBeenCalledWith(PRESS_EVENT, { tabId: "t0", shown });
+    expect(press().t0).toEqual({ state: "failed", reason: "もう一度押してください" });
+    await menu();
+    expect(item("rename-ai")?.textContent).toContain("もう一度押してください");
+    vi.mocked(emit).mockClear().mockResolvedValueOnce(undefined);
+    await click(item("rename-ai"));
+    expect(emit).toHaveBeenCalledWith(PRESS_EVENT, { tabId: "t0", shown });
+    expect(press().t0).toEqual({ state: "waiting", reason: "" });
+  });
+
+  it("keeps the way back to automatic names on a tab a person named", async () => {
+    await mount(pane(1, { agentId: "claude", agentKind: "claude", label: "私の名前", labelSource: "user" }));
+    await menu();
+    expect(item("rename-ai")).toBeNull();
+    expect(item("reset-name")?.getAttribute("aria-disabled")).toBe("false");
+  });
+
+  it("hides the rename action on the same unnamed conversation when naming is switched off", async () => {
+    await mount(pane(1, { agentId: "claude", agentKind: "claude", agentSessionId: "conversation", label: undefined }));
+    await menu();
+    expect(item("rename-ai")).not.toBeNull();
+    await act(async () => { useAiSettingsStore.setState({ tabNamingAiEnabled: false }); });
+    expect(item("rename-ai")).toBeNull();
+    expect(item("reset-name")).not.toBeNull();
   });
 });

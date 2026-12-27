@@ -1,6 +1,8 @@
 import { create } from "zustand";
 
-import { structuralUndoSignature, type GroupingStateSnapshot, type Sha256 } from "../components/layout/tabGroupingEngine";
+import {
+  structuralUndoSignature, type GroupingSelectionState, type GroupingStateSnapshot, type Sha256,
+} from "../components/layout/tabGroupingEngine";
 import { PersistentLayoutValidationError } from "../lib/persistentLayoutProjection";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
 import type { PersistOutcome } from "../lib/workspacePersistenceCoordinator";
@@ -45,6 +47,20 @@ export interface GroupingUndoRecord {
   expectedStructuralSignature: Sha256;
   committedLayoutRevision: number;
   createdAt: number;
+  /** Launch menus the apply closed; the only tabs that may be missing on undo. */
+  closedTabIds?: string[];
+  /** Automatic names the apply set, so that undo can take them back. */
+  appliedNames?: Record<string, string>;
+  /** The tabs the apply put in front, which undo does not carry back. */
+  appliedFrontTabIds?: string[];
+  /** The tab in use before the apply. The snapshot has none when the dashboard was in front. */
+  usedSessionId?: string | null;
+  /** What the apply showed. Undo goes back to the earlier screen unless something else was opened since. */
+  appliedView?: GroupingSelectionState;
+  /** Workspaces someone opened since. What they show is a choice then, even where the apply had put it in front. */
+  openedWorkspaceIds?: string[];
+  /** A plan by kind, which also moves pinned tabs inside their workspace. */
+  byKind?: true;
   status: "available" | "expired";
   expireReason: string | null;
 }
@@ -451,9 +467,24 @@ function updateStoredUndo(next: GroupingUndoRecord | null): void {
   synchronizeUndoInvalidationWatcher();
 }
 
+/** An apply, an undo and a rollback change the workspace on screen too, but nobody opened it. */
+export function isRearranging(): boolean {
+  const { operation, transitionDepth } = useGroupingRuntimeStore.getState();
+  return operation !== null || transitionDepth > 0;
+}
+
+function noteWorkspaceOpened(id: string | null): void {
+  const { undo } = useGroupingRuntimeStore.getState();
+  if (!id || !undo || isRearranging() || undo.openedWorkspaceIds?.includes(id)) return;
+  useGroupingRuntimeStore.setState({
+    undo: Object.freeze({ ...undo, openedWorkspaceIds: Object.freeze([...undo.openedWorkspaceIds ?? [], id]) as string[] }),
+  });
+}
+
 export function installGroupingUndoInvalidationWatcher(): void {
   if (uninstallUndoInvalidationWatcher) return;
   uninstallUndoInvalidationWatcher = useWorkspaceListStore.subscribe((state, previous) => {
+    if (state.activeWorkspaceId !== previous.activeWorkspaceId) noteWorkspaceOpened(state.activeWorkspaceId);
     if (state.layoutRevision === previous.layoutRevision) return;
     if (useGroupingRuntimeStore.getState().transitionDepth > 0) {
       deferredUndoInvalidation = true;

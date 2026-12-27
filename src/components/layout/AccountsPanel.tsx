@@ -133,13 +133,8 @@ export function AccountsPanel({
             {ticketHeader}
           </span>
         )}
-        <span
-          style={{
-            fontSize: "var(--cmux-font-size-xs)",
-            color: "var(--cmux-text-tertiary)",
-          }}
-        >
-          一覧取得 {formatUpdatedAt(generatedAt)}
+        <span style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>
+          一覧取得時刻：{generatedAt ? formatUpdatedAt(generatedAt) : "不明"}
         </span>
       </header>
 

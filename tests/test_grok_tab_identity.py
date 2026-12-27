@@ -61,10 +61,29 @@ foreach ($argument in @(Get-MycmuxGrokLaunchArgs -AgentArgs @($env:TEST_ARGS -sp
 
 
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_new_conversation_takes_the_tab_id(shell: str, tmp_path: Path) -> None:
-    arguments, mapping = run(shell, ["--no-alt-screen", "fix the build"], tmp_path)
-    assert arguments == ["--session-id", TAB_ID, "--no-alt-screen", "fix the build"]
+@pytest.mark.parametrize("arguments", [
+    ["--no-alt-screen", "fix the build"], ["--no-alt-screen", "--permission-mode", "auto"],
+])
+def test_new_conversation_takes_the_tab_id(shell: str, arguments: list[str], tmp_path: Path) -> None:
+    actual, mapping = run(shell, arguments, tmp_path)
+    assert actual == ["--session-id", TAB_ID, *arguments]
     assert mapping == f"grok:{TAB_ID}"
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+def test_fresh_launch_uses_the_backend_id_and_rechecks_collisions(shell: str, tmp_path: Path) -> None:
+    chosen = "2498e866-7898-4482-b3be-accc9b4c66f5"
+    account = tmp_path / "account"
+    (tmp_path / "home" / ".grok" / "sessions" / "other" / chosen).mkdir(parents=True)
+    extra = dict(MYCMUX_LAUNCH_TARGET="grok", MYCMUX_SESSION_ID=chosen, GROK_HOME=account.as_posix())
+    arguments = ["--no-alt-screen", "--permission-mode", "auto"]
+    actual, mapping = run(shell, arguments, tmp_path, **extra)
+    assert actual == ["--session-id", chosen, *arguments]
+    assert mapping == f"grok:{chosen}"
+    (account / "sessions" / "other" / chosen).mkdir(parents=True)
+    actual, mapping = run(shell, arguments, tmp_path, **extra)
+    assert actual[1] != chosen and actual[2:] == arguments
+    assert mapping == f"grok:{actual[1]}"
 
 
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
@@ -85,7 +104,7 @@ def test_used_id_is_not_handed_out_again(shell: str, where: str, tmp_path: Path)
 
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
 @pytest.mark.parametrize("arguments", [
-    ["--resume", "saved"], ["--continue"], ["-rsaved"], ["--session-id=given"], ["-p", "question"],
+    ["--resume", "saved"], ["--continue"], ["-c"], ["-rsaved"], ["--session-id=given"], ["-p", "question"],
     ["--fork"], ["--version"], ["mcp", "list"], ["sessions"], ["v"], ["disk-usage"], ["du"],
 ])
 def test_other_launches_are_left_alone(shell: str, arguments: list[str], tmp_path: Path) -> None:
@@ -94,10 +113,15 @@ def test_other_launches_are_left_alone(shell: str, arguments: list[str], tmp_pat
     assert mapping == ""
 
 
-@pytest.mark.parametrize(("path", "lines"), [(SH, 4), (PS, 3), (ROOT / "src/lib/terminalLaunchArgs.ts", 1)])
-def test_resumed_grok_chooses_no_permission_mode(path: Path, lines: int) -> None:
-    resumes = [line for line in path.read_text(encoding="utf-8-sig").splitlines()
-               if "--no-alt-screen" in line and ("--resume" in line or "--continue" in line)]
-    assert len(resumes) >= lines
-    for line in resumes:
-        assert "--permission-mode" not in line, line
+@pytest.mark.parametrize("path", [SH, PS])
+def test_managed_grok_uses_auto_once_and_never_resumes_without_an_id(path: Path) -> None:
+    launches = [line for line in path.read_text(encoding="utf-8-sig").splitlines()
+                if "grok" in line and "--no-alt-screen" in line]
+    assert any("--session-id" in line for line in launches)
+    assert any("--resume" in line for line in launches)
+    assert not any("--continue" in line for line in launches)
+    for line in launches:
+        assert line.count("--permission-mode") == 1, line
+        assert re.search(r'--permission-mode[" ,]+auto\b', line), line
+        if "--resume" in line:
+            assert re.search(r'--resume[" ,]+\$(?:env:)?MYCMUX_SESSION_ID\b', line), line

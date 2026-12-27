@@ -1,4 +1,4 @@
-import { getTabDisplayLabel } from "./tabDisplayLabel";
+import { getTabConfigLabel } from "./tabDisplayLabel";
 import { canTransferTab, paneTabKind } from "./paneKindCapabilities";
 import type { DetachedPaneOrigin, PaneConfig, PaneTabConfig, WorkspaceConfig } from "./ipc";
 import type { PaneDropZone } from "../stores/paneDragStore";
@@ -192,7 +192,7 @@ export function detachedWorkspaceConfig(
     ...config,
     ...(config.id === origin.workspace_id ? {} : {
       name_source: tab.label_source === "user" ? undefined : "auto",
-      name: getTabDisplayLabel({ label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined, displayName: tab.display_name ?? undefined, agentId: tab.agent_id, cwd: tab.cwd ?? undefined }),
+      name: getTabConfigLabel(tab),
     }),
     grid_template_id: "1x1",
     panes: [{ ...pane, active_tab_id: tab.tab_id, tabs: [tab] }],

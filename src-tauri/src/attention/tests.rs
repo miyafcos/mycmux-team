@@ -377,6 +377,7 @@ fn feed(id: &str, epoch: Option<u64>, revision: u64, lifecycle: Lifecycle) -> Fe
         session_id: id.into(), session_revision: revision,
         status: SessionStatus {
             hook_turn_active_at: None,
+            seat: None,
             session_epoch: epoch, lifecycle, activity: Activity::Idle,
             attention: Default::default(), health: Health::Fresh, process: None,
             last_evidence_at: 0, last_monitor_at: 0, last_output_at: 0, ui_state: UiSessionState::Idle,

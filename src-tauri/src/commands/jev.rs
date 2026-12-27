@@ -258,7 +258,7 @@ pub async fn test_jev_connection(app: tauri::AppHandle, model: String, api_key: 
 #[tauri::command]
 pub async fn run_jev_grouping_judge(app: tauri::AppHandle, prompt: String, request_id: String) -> Result<String, TabSweepJudgeError> {
     let fail = |code: &str| TabSweepJudgeError::new("jev_error", code);
-    if !crate::ai::resolve(&app).enabled { return Err(TabSweepJudgeError::new("ai_disabled", "ai_disabled")); }
+    if crate::ai::resolve(&app, crate::ai::AiFeature::TabRearrange).is_none() { return Err(TabSweepJudgeError::new("ai_disabled", "ai_disabled")); }
     if prompt.len() > 4_000_000 { return Err(fail("invalid_request")); }
     #[derive(Deserialize)] struct Input { requests: Vec<DecisionRequest> }
     let input: Input = serde_json::from_str(&prompt).map_err(|_| fail("invalid_request"))?;

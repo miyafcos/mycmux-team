@@ -2,6 +2,29 @@ import { IMAGE_PATH_LINE } from "../../lib/composerMessageMatch";
 import { useComposerStore } from "../../stores/composerStore";
 import { useToastStore } from "../../stores/toastStore";
 
+// A tab may change windows while the partial paste stays on its PTY.
+// Share only the PTY generation. Never put the pasted text in this marker.
+const codexPartialDrafts = new Map<string, number>();
+const partialDraftKey = (id: string) => "mycmux.codexPartialDraft.v1:" + id;
+
+export function partialDraftEpoch(id: string): number | undefined {
+  try {
+    const value = localStorage.getItem(partialDraftKey(id));
+    return value === null ? codexPartialDrafts.get(id) : Number(value);
+  } catch { return codexPartialDrafts.get(id); }
+}
+
+export function markPartialDraft(id: string, epoch?: number): void {
+  if (epoch === undefined) codexPartialDrafts.delete(id);
+  else codexPartialDrafts.set(id, epoch);
+  try {
+    if (epoch === undefined) localStorage.removeItem(partialDraftKey(id));
+    else localStorage.setItem(partialDraftKey(id), String(epoch));
+  } catch { /* A window without storage still guards its own PTY. */ }
+}
+
+export const CODEX_DRAFT_REMAINING = "端末に文が残っています。端末の入力欄を空にしてから、もう一度送ってください。";
+
 /** Files carried by a paste without text. A paste that has text stays a text paste. */
 export function pastedFiles(data: DataTransfer | null): File[] {
   if (!data || data.getData?.("text/plain")) return [];
@@ -15,13 +38,14 @@ const attachedPaths = new Set<string>();
 // Saved pastes are still recognized after a reload has emptied the set.
 const SAVED_ATTACHMENT = /[\\/]\.mycmux[^\\/]*[\\/]attachments[\\/]/;
 
+export function isAttachedImagePath(path: string): boolean {
+  return IMAGE_PATH_LINE.test(path) && (attachedPaths.has(path) || SAVED_ATTACHMENT.test(path));
+}
+
 /** A send waits only for the image paths at its end, so attached ones move there. */
 export function attachedImagesLast(draft: string): string {
   const lines = draft.split("\n");
-  const attached = (line: string): boolean => {
-    const path = line.trimEnd();
-    return IMAGE_PATH_LINE.test(path) && (attachedPaths.has(path) || SAVED_ATTACHMENT.test(path));
-  };
+  const attached = (line: string): boolean => isAttachedImagePath(line.trimEnd());
   const images = lines.filter(attached);
   if (!images.length) return draft;
   const text = lines.filter(line => !attached(line)).join("\n").replace(/^\n+/, "").trimEnd();

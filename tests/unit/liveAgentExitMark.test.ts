@@ -4,8 +4,11 @@ import type { PtyMetadata } from "../../src/lib/ipc";
 import { applyPtyMetadata, connectLiveAgentHydration } from "../../src/lib/liveAgentMetadata";
 import { invalidateCodexRestoreNotice, publishCodexRestoreNoticeEpoch } from "../../src/lib/codexRestoreLifecycle";
 import { resolveComposerTarget } from "../../src/lib/composerSend";
-import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { exitedCli, usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { holdDormantSessions, isTearoutSessionDormant } from "../../src/lib/tearout/sessionAttachment";
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
@@ -74,6 +77,25 @@ describe("the exited-CLI mark belongs to one PTY generation", () => {
     expect(shape(id)).toBe("codex");
   });
 
+  it.each([
+    ["launcher only", 8, null, false],
+    ["old PTY", 7, 1500, false],
+    ["old process", 8, 900, false],
+    ["current process", 8, 1500, true],
+  ] as const)("checks the turn before allowing a shell after Grok (%s)", (mode, epoch, turn, hadConversation) => {
+    const id = "grok-exit-" + mode;
+    applyPtyMetadata(metadata(id, 8, "grok", {
+      agent_kind: "grok", agent_session_id: "requested", agent_session_trusted: true, agent_started_at: 1000, observed_at: 1200,
+    }));
+    useSessionAttentionStore.setState({ attentionBySession: {
+      [id]: { sessionId: id, sessionEpoch: epoch, sessionRevision: 1, attentionId: null, kind: "none",
+        detail: null, uiState: "idle", stateSince: 1, occurrenceOrder: 1, seat: sampleSeat("idle", { turn_started_at: turn }) },
+    } });
+    applyPtyMetadata(metadata(id, 8, null, { observed_at: 2000 }));
+    expect(exitedCli(id)).toMatchObject({ kind: "grok", hadConversation });
+    useSessionAttentionStore.getState().resetForTests();
+  });
+
   it("stays a shell when the same PTY is published again after its CLI exited", async () => {
     const id = "own-reattach-exited";
     own(id);
@@ -96,4 +118,15 @@ describe("the exited-CLI mark belongs to one PTY generation", () => {
     applyPtyMetadata(metadata(id, 1, null));
     expect(shape(id)).toBe("shell");
   });
+});
+
+it("takes the start button away once something else starts the session", async () => {
+  const id = "held-behind-button";
+  own(id);
+  await connect();
+  holdDormantSessions([id]);
+  events.get("codex-restore-invalidated")!({ payload: { session_id: id } });
+  expect(isTearoutSessionDormant(id)).toBe(true);
+  events.get("codex-restore-published")!({ payload: { session_id: id, session_epoch: 3 } });
+  expect(isTearoutSessionDormant(id)).toBe(false);
 });

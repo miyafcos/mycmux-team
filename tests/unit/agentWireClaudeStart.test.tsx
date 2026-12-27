@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
 // Fake window and notices only. The tests never start an agent or read a login.
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { TrialConversationSetting } from "../../src/components/settings/tabs/TrialConversationSetting";
 import { confirm } from "../../src/lib/appConfirmation";
 import { trialStartEntries, trialTabName } from "../../src/lib/agentWireProduct";
 import {
@@ -19,37 +17,6 @@ afterEach(cleanup);
 
 const enabled = bootOf({ agents: { gemini: false, grok: false, claude: true }, available: ["codex", "claude"] });
 const tab = projectionOf("claude", "claude-tab");
-
-it.each([false, true])("keeps the Claude setting off until chosen for the next boot (global switch %s)", async runningEnabled => {
-  const switches = { gemini: false, grok: true, claude: false };
-  const status = { runningEnabled, nextEnabled: runningEnabled, nextRevision: "0",
-    agents: { running: { ...switches, codex: true }, next: switches, readReason: "read" } };
-  native.listen.mockResolvedValue(() => {});
-  native.invoke.mockImplementation((async (name: string) => name === "agent_wire_status" ? status : {
-    ...status, nextRevision: "1", agents: { ...status.agents, next: { ...switches, claude: true } },
-  }) as never);
-  const element = document.createElement("div");
-  const root = createRoot(element);
-  try {
-    await act(async () => root.render(<TrialConversationSetting />));
-    const choice = element.querySelector<HTMLInputElement>('[data-trial-agent-setting="claude"]');
-    if (!runningEnabled) {
-      expect(choice).toBeNull();
-      expect(element.textContent).not.toContain("Claude");
-      expect(native.invoke.mock.calls).toEqual([["agent_wire_status"]]);
-      return;
-    }
-    expect(choice?.checked).toBe(false);
-    await act(async () => choice!.click());
-    expect(native.invoke.mock.calls).toEqual([
-      ["agent_wire_status"], ["agent_wire_set_agent_enabled", { agent: "claude", enabled: true }],
-    ]);
-    expect(choice?.checked).toBe(true);
-    expect(choice?.closest("label")?.textContent).toContain("現在はオフ");
-  } finally {
-    await act(async () => root.unmount());
-  }
-});
 
 it.each(["global", "individual", "port", "cli"] as const)("does not start or probe Claude when blocked by %s", async block => {
   const boot = block === "global" ? undefined

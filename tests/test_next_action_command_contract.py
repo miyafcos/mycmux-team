@@ -14,7 +14,7 @@ def test_next_action_command_is_async_and_wired() -> None:
     command = read("src-tauri/src/commands/next_action.rs")
     assert "pub async fn run_next_action_judge" in command
     assert "pub async fn abort_next_action_judge" in command
-    assert "crate::ai::resolve(&app)" in command
+    assert "crate::ai::resolve(&app, crate::ai::AiFeature::ReplyDraft)" in command
     assert "crate::ai::build_command(&cfg, std::env::vars())" in command
     assert "EXCERPT_CHAR_LIMIT" in command
     assert "ACTION_LIMIT" in command
@@ -31,15 +31,14 @@ def test_next_action_command_is_async_and_wired() -> None:
 
 def test_scheduler_is_event_driven_and_has_no_react_startup_call() -> None:
     scheduler = read("src/lib/backgroundAiScheduler.ts")
-    assert "useReportInboxStore.subscribe" in scheduler
-    assert "card.source !== \"status\"" in scheduler
     assert "DEBOUNCE_MS = 1_500" in scheduler
     assert "setTimeout" in scheduler
     assert "setInterval" not in scheduler
     assert "run_next_action_judge" in scheduler
     assert "abort_next_action_judge" in scheduler
-    assert "REPORT_SUMMARY_PURPOSE = \"report-summary\"" in scheduler
-    assert "reportBatchAiContext" in scheduler
+    # The AI is no longer asked to summarize report batches.
+    assert "report-summary" not in scheduler
+    assert "reportBatchAiContext" not in scheduler
     dashboard = read("src/components/dashboard/DashboardView.tsx")
     assert "scheduleFromStatusCard" not in dashboard
     assert "run_next_action_judge" not in dashboard

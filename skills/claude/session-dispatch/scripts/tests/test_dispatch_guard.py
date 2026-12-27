@@ -64,6 +64,97 @@ def test_union_of_manual_tabs_and_active_ledger(tmp_path):
     guard, _, _, _ = setup(tmp_path, bridge)
     assert set(guard.cycle()["targets"]) == {"s", "manual"}
 
+def test_cycle_defers_slow_child_sends_and_rotates_after_a_single_tab_check(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dg.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge()
+    guard, actions, path, _ = setup(tmp_path, bridge, now=lambda: clock[0])
+    monkeypatch.setattr(dg.dispatch_status, "dispatch_activity", lambda *a, **kw: Activity("UNKNOWN"))
+    monkeypatch.setattr(dg, "transcript_path", lambda *a: None)
+    for index in range(1, 45):
+        sid = f"s{index:02d}"
+        bridge.tabs.append({"session_id": sid, "agent_kind": "claude"})
+        ledger.append_record(path, {"slug": f"260908-child-{index}", "status": "open",
+                                   "tab_session_id": sid})
+    saved = {"counters": {"idle_no_done": 1}, "session_epoch": 10,
+             "terminal": {"cls": "login_required", "action": "block", "at": 997}}
+    guard.state["targets"]["s02"] = copy.deepcopy(saved)
+    sent = []
+
+    def slow_send(sid, verdict, obs, child):
+        assert obs.is_dispatch_child and child.tab_session_id == sid
+        sent.append(sid)
+        clock[0] += 10
+        return {"action": "nudge"}
+
+    monkeypatch.setattr(dg, "classify", lambda obs: dg.Verdict("idle_no_done", "nudge", "", [], {}))
+    monkeypatch.setattr(actions, "execute", slow_send)
+    state = guard.cycle()
+    assert sent == ["s", "s01"]
+    assert state["cycle_duration_sec"] <= 30 and state["cycle_epoch"] == clock[0]
+    assert state["targets"]["s02"] == saved
+    guard.dry_run = True
+    guard.cycle(session="s44")
+    guard.dry_run = False
+    for _ in range(22):
+        before = clock[0]
+        guard.cycle()
+        assert clock[0] - before <= 30
+    assert sent[:45] == [tab["session_id"] for tab in bridge.tabs]
+
+
+def test_slow_read_defers_the_send_without_using_an_attempt(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dg.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge()
+    guard, actions, _, _ = setup(tmp_path, bridge)
+    sent = []
+    monkeypatch.setattr(dg, "classify", lambda obs: dg.Verdict("idle_no_done", "nudge", "", [], {}))
+    monkeypatch.setattr(actions, "execute", lambda sid, *args: sent.append(sid) or {})
+    def slow_read(_):
+        clock[0] += 21
+    bridge.mutate_on_status = slow_read
+    assert "s" not in guard.cycle()["targets"]
+    assert not sent
+    bridge.mutate_on_status = None
+    assert guard.cycle()["targets"]["s"]["counters"]["idle_no_done"] == 1
+    assert sent == ["s"]
+
+
+def test_slow_first_tab_cannot_keep_the_other_tabs_from_running(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dg.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge()
+    bridge.tabs.append({"session_id": "t", "agent_kind": "codex"})
+    guard, actions, _, _ = setup(tmp_path, bridge)
+    calls = []
+
+    def read(session, lines):
+        if session == "s":
+            clock[0] += 21
+        return {"lines": [">"]}
+
+    bridge.read = read
+    monkeypatch.setattr(dg, "classify", lambda obs: dg.Verdict("idle_no_done", "nudge", "", [], {}))
+    monkeypatch.setattr(actions, "execute", lambda sid, *args: calls.append(sid) or {})
+    for _ in range(3):
+        guard.cycle()
+    assert calls == ["t"]
+
+
+def test_cycle_skips_the_ask_process_if_inventory_used_the_budget(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dg.time, "monotonic", lambda: clock[0])
+    bridge = FakeBridge()
+    guard, _, _, _ = setup(tmp_path, bridge)
+    def inventory():
+        clock[0] += 27
+        return {"sessions": bridge.tabs}
+    bridge.list_tabs = inventory
+    guard.asks = lambda: pytest.fail("the ask process could run for another ten seconds")
+    assert guard.cycle()["cycle_duration_sec"] <= 30
+
+
 def test_absent_tab_two_cycles_lost_and_not_closed(tmp_path):
     bridge = FakeBridge()
     bridge.tabs = []
@@ -350,6 +441,145 @@ def test_corrupted_claude_draft_clears_and_bracket_pastes_with_four_guards(tmp_p
     assert bridge.writes[-1]["key"] == "enter"
     assert not pending_by_session(tmp_path)
 
+
+def test_guard_stops_retrying_a_refused_pending_enter(tmp_path):
+    reason = "target_changed"
+    bridge = FakeBridge(["> hello"])
+    clock = [1000]
+    guard, _, _, _ = setup(tmp_path, bridge, now=lambda: clock[0])
+
+    def request(command, args):
+        assert command == "pane.send_text" and args["key"] == "enter"
+        assert args["expectedAgentSessionId"] == "child"
+        bridge.writes.append(args)
+        return {"sent": False, "reason": reason, "textWritten": False, "enterWritten": False}
+
+    bridge.request = request
+    register_pending("s", "hello", root=tmp_path, input_revision_after=2, session_epoch=10,
+                     expected_conversation="child")
+    guard.cycle()
+    clock[0] += 61
+    outcome = guard.cycle()["targets"]["s"]["result"]
+    assert reason in outcome["error"]
+    clock[0] += 61
+    guard.cycle()
+    assert len(bridge.writes) == 1 and not pending_by_session(tmp_path)
+    assert bridge.lines == ["> hello"] and bridge.state["input_revision"] == 2
+
+
+@pytest.mark.parametrize("reason, conversation", [
+    ("target_changed", None), ("still_pasting", None), ("still_pasting", "child"),
+])
+def test_guard_rechecks_a_refused_draft_before_retrying_only_enter(tmp_path, reason, conversation):
+    bridge = FakeBridge(["> hello"])
+    clock = [1000]
+    guard, _, _, _ = setup(tmp_path, bridge, now=lambda: clock[0])
+    original = bridge.request
+
+    def request(command, args):
+        if not bridge.writes:
+            assert command == "pane.send_text"
+            bridge.writes.append(args)
+            return {"sent": False, "reason": reason, "textWritten": False, "enterWritten": False}
+        return original(command, args)
+
+    bridge.request = request
+    pending = register_pending("s", "hello", root=tmp_path, input_revision_after=2, session_epoch=10,
+                               expected_conversation=conversation)
+    guard.cycle()
+    clock[0] += 61
+    assert reason in guard.cycle()["targets"]["s"]["result"]["error"]
+    assert pending_by_session(tmp_path)["s"] == pending
+    assert len(bridge.writes) == 1 and bridge.state["input_revision"] == 2
+    bridge.submit = True
+    clock[0] += 61
+    assert guard.cycle()["targets"]["s"]["result"]["delivered_confirmed"]
+    assert len(bridge.writes) == 2 and not pending_by_session(tmp_path)
+    for write in bridge.writes:
+        assert write["key"] == "enter" and not write["text"]
+        assert write["expectedInputRevision"] == 2 and write["expectedSessionEpoch"] == 10
+        if conversation is None:
+            assert "expectedAgentSessionId" not in write
+        else:
+            assert write["expectedAgentSessionId"] == conversation
+
+
+@pytest.mark.parametrize("conversation", [None, "child"])
+@pytest.mark.parametrize("agent", ["claude", "codex", "grok"])
+def test_corrupted_draft_timeout_keeps_the_repasted_revision_for_next_cycle(tmp_path, monkeypatch, agent, conversation):
+    from types import SimpleNamespace
+    import guard_actions
+
+    clock = [1000.0]
+    def advance(seconds):
+        clock[0] += seconds
+    def now():
+        return clock[0]
+
+    monkeypatch.setattr(dg.time, "monotonic", now)
+    monkeypatch.setattr(guard_actions, "time", SimpleNamespace(monotonic=now, time=now, sleep=advance))
+    monkeypatch.setattr(dg, "transcript_path", lambda *args: None)
+    monkeypatch.setattr(dg.dispatch_status, "dispatch_activity", lambda *a, **kw: Activity("UNKNOWN"))
+    bridge = FakeBridge(["> hello[13;2u world"])
+    bridge.tabs[0]["agent_kind"] = agent
+    bridge.state["view"]["attention"] = {"kind": "none", "attention_id": None}
+    guard, actions, _, _ = setup(tmp_path, bridge, now=now)
+    original = bridge.request
+
+    def request(command, args):
+        if command == "pane.list_all":
+            return {"panes": [dict(id="p", workspaceId="w", tabs=[
+                dict(id="tab", type="terminal", sessionId="s", agentKind=agent)])]}
+        if command == "session.state_view":
+            return {"sessions": [bridge.status("s")]}
+        if command == "pane.read":
+            return {"sessionId": "s", "lines": bridge.lines}
+        result = original(command, args)
+        if args.get("text") == "\x15":
+            bridge.lines = [">"]
+        elif args.get("key") == "enter":
+            bridge.lines = [">"]
+            bridge.state["view"]["session_revision"] += 1
+        else:
+            if agent == "claude":
+                clock[0] = actions.deadline
+            return {"queuedBytes": len(args["text"]), "unverified": True}
+        return result
+
+    def check_deadline(_bridge):
+        if actions.send_deadline is not None and now() >= actions.deadline:
+            raise TimeoutError("Read after paste expired")
+
+    bridge.request = request
+    bridge.mutate_on_status = check_deadline
+    initial = register_pending("s", "hello world", root=tmp_path, input_revision_after=2, session_epoch=10,
+                               expected_conversation=conversation)
+    advance(61)
+    outcome = guard.cycle()["targets"]["s"]["result"]
+    assert now() == pytest.approx(1071)
+    paste = "\x1b[200~hello world\x1b[201~" if agent == "claude" else "hello world"
+    assert [write["text"] for write in bridge.writes] == ["\x15", paste]
+    pending = pending_by_session(tmp_path)["s"]
+    assert pending["input_revision_after"] == bridge.state["input_revision"] == 4
+    if agent == "claude":
+        assert "TimeoutError" in outcome["error"]
+        assert pending["id"] == initial["id"]
+    else:
+        assert outcome["write"]["guard_pending"]
+        assert pending["id"] != initial["id"]
+
+    bridge.lines = ["> hello world"]
+    advance(61)
+    assert guard.cycle()["targets"]["s"]["result"]["delivered_confirmed"]
+    assert len(bridge.writes) == 3 and bridge.writes[-1]["key"] == "enter"
+    if conversation is None:
+        assert "expected_conversation" not in pending
+        assert all("expectedAgentSessionId" not in write for write in bridge.writes)
+    else:
+        assert pending["expected_conversation"] == conversation
+        assert all(write["expectedAgentSessionId"] == conversation for write in bridge.writes)
+    assert not pending_by_session(tmp_path)
+
 def test_corrupt_draft_human_interference_after_clear_never_repasted(tmp_path, monkeypatch):
     import guard_actions
     monkeypatch.setattr(guard_actions.time, "sleep", lambda s: None)
@@ -368,6 +598,130 @@ def test_corrupt_draft_human_interference_after_clear_never_repasted(tmp_path, m
     clock[0] += 61
     guard.cycle()
     assert len(bridge.writes) == 1 and bridge.writes[0]["text"] == "\x15"
+    assert pending_by_session(tmp_path)["s"]["input_revision_after"] == 3
+
+
+@pytest.mark.parametrize("reply", [
+    {"ok": True, "confirmed": True},
+    {"ok": False, "textWritten": False, "enterWritten": True},
+])
+def test_pending_enter_does_not_claim_a_later_human_edit(tmp_path, monkeypatch, reply):
+    clock = [1000.0]
+    monkeypatch.setattr(dg.time, "monotonic", lambda: clock[0])
+    def advance(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(dg.time, "sleep", advance)
+    bridge = FakeBridge(["> hello"])
+    original = bridge.request
+    def request(command, args):
+        original(command, args)
+        bridge.state["input_revision"] += 1
+        bridge.lines = ["> hello from a person"]
+        return reply
+    bridge.request = request
+    guard, _, _, _ = setup(tmp_path, bridge, now=lambda: clock[0])
+    register_pending("s", "hello", root=tmp_path, input_revision_after=2, session_epoch=10)
+    guard.cycle()
+    clock[0] += 61
+    guard.cycle()
+    assert pending_by_session(tmp_path)["s"]["input_revision_after"] == 3
+    assert bridge.state["input_revision"] == 4
+    assert guard.cycle()["targets"]["s"]["verdict"]["cls"] == "human_draft"
+    assert len(bridge.writes) == 1
+
+
+def test_running_guard_refreshes_its_lease_before_a_slow_inventory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    clock = [1000.0]
+    calls = []
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def request(command, args, deadline):
+        calls.append(clock[0])
+        assert deadline == clock[0] + 29
+        assert len(calls) <= 2
+        if len(calls) == 2:
+            advance(20)
+            assert dg.held(tmp_path)
+            state = dg.read_json(tmp_path / "state.json")
+            dg.atomic_json(tmp_path / "state.json", dict(state, stop_requested=True))
+        return {"sessions": []}
+
+    guard = dg.Guard
+    monkeypatch.setenv("DISPATCH_GUARD_DIR", str(tmp_path))
+    monkeypatch.setenv("DISPATCH_LEDGER", str(tmp_path / "ledger.jsonl"))
+    monkeypatch.setattr(dg, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0], sleep=advance))
+    monkeypatch.setattr(dg, "Guard", lambda *a, **kw: guard(*a, now=lambda: clock[0], **kw))
+    monkeypatch.setattr(dg, "process_alive", lambda pid: True)
+    monkeypatch.setattr(dg, "load_agent_cli", lambda: SimpleNamespace(send_request_until=request))
+    monkeypatch.setattr(dg, "load_bridge", lambda: SimpleNamespace(
+        Bridge=lambda req: SimpleNamespace(list_tabs=lambda: req("pane.list_all", {}))))
+    assert dg.main(["run", "--dry-run"]) == 0
+    assert calls == [1000, 1015]
+
+
+@pytest.mark.parametrize("command", ["ensure", "run", "once"])
+def test_guard_skips_start_commands_only_with_a_local_disabled_file(tmp_path, monkeypatch, capsys, command):
+    calls = []
+    monkeypatch.setenv("DISPATCH_GUARD_DIR", str(tmp_path))
+    monkeypatch.setattr(dg, "held", lambda _: False)
+    monkeypatch.setattr(dg, "ensure", lambda **kw: calls.append("ensure") or {"alive": True})
+    monkeypatch.setattr(dg, "run", lambda args: calls.append(args.command) or 0)
+
+    assert dg.main([command]) == 0
+    assert calls == [command]
+    capsys.readouterr()
+    flag = tmp_path / "DISABLED"
+    flag.touch()
+    assert dg.main([command]) == 0
+    assert calls == [command]
+    assert json.loads(capsys.readouterr().out) == {"disabled": True, "command": command, "flag": str(flag)}
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_preflight_uses_the_same_guard_startup_check(tmp_path, monkeypatch, disabled):
+    from types import SimpleNamespace
+    import dispatch_preflight
+
+    monkeypatch.setenv("DISPATCH_GUARD_DIR", str(tmp_path))
+    if disabled:
+        (tmp_path / "DISABLED").touch()
+    requested, started = [], []
+
+    def launch(argv, **kwargs):
+        requested.append(argv[4])
+        assert dg.main(argv[4:]) == 0
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(dispatch_preflight, "prepare_project", lambda *_: None)
+    monkeypatch.setattr(dg.subprocess, "Popen", launch)
+    monkeypatch.setattr(dg, "run", lambda args: started.append(args.command) or 0)
+    dispatch_preflight.preflight(str(tmp_path), home=tmp_path, doctor_fn=lambda: (0, ""))
+    assert requested == ["run"]
+    assert started == ([] if disabled else ["run"])
+
+
+def test_guard_disabled_file_still_allows_inspection_and_stop(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DISPATCH_GUARD_DIR", str(tmp_path))
+    (tmp_path / "DISABLED").touch()
+    assert dg.main(["doctor"]) == 0
+    assert json.loads(capsys.readouterr().out)["alive"] is False
+    assert dg.main(["stop"]) == 0
+    assert json.loads(capsys.readouterr().out)["stop_requested"] is True
+    assert dg.read_json(tmp_path / "state.json")["stop_requested"] is True
+
+
+@pytest.mark.parametrize("name", ["SKILL.md", "references/dispatch-guide.md"])
+def test_dispatch_instructions_describe_the_local_guard_startup_switch(name):
+    text = (Path(__file__).resolve().parents[2] / name).read_text(encoding="utf-8")
+    section = text.split("## 監視 (dispatch_guard.py)", 1)[1].split("\n## ", 1)[0]
+    assert "から停止中" not in section
+    assert "~/.claude/dispatch/guard/DISABLED" in section and "DISPATCH_GUARD_DIR" in section
+    assert "起動前" in section and "がない PC" in section and "がある PC" in section
+    assert all(word in section for word in ("ensure", "run", "once", "doctor", "stop"))
+
 
 def test_once_dry_run_never_sends(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
@@ -438,6 +792,35 @@ def test_append_only_files_have_a_ceiling(tmp_path):
     # Below the ceiling nothing is moved.
     rotate_if_large(log)
     assert len(list(json_rows(log))) == 1
+
+def test_guard_alert_timeout_uses_the_rest_of_the_cycle_and_keeps_the_card(tmp_path, monkeypatch):
+    import guard_actions
+    current = [100.0]
+    monkeypatch.setattr(guard_actions.time, "monotonic", lambda: current[0])
+    _, actions, _, _ = setup(tmp_path, FakeBridge())
+    actions.cycle_deadline = 102.0
+    actions.alert = None
+    actions.escalate("s", "login_required", "Check login")
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 2
+        current[0] += kwargs["timeout"]
+        raise guard_actions.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(guard_actions.subprocess, "run", run)
+    result = actions.flush_escalations()
+    assert not result["result"]["toast"] and current[0] == 102
+    assert len(list(json_rows(tmp_path / "undelivered.jsonl"))) == 1
+
+
+def test_guard_asks_keep_their_own_waits(tmp_path, monkeypatch):
+    _, actions, _, _ = setup(tmp_path, FakeBridge())
+    actions.cycle_deadline = dg.time.monotonic() + 29
+    seen = []
+    monkeypatch.setattr(actions, "answer_verified_ask", lambda session: seen.append(actions.deadline) or {})
+    actions.execute("s", dg.Verdict("ask_dialog", "answer_ask", ""), Observation())
+    assert seen == [actions.cycle_deadline]
+
 
 def test_rejected_escalation_is_spooled_instead_of_lost(tmp_path):
     """A card the ops entry gate refuses must stay visible.
@@ -572,6 +955,49 @@ def test_permission_denies_with_one_digit_then_sends_required_instruction(tmp_pa
     assert len(bridge.writes) == 1 and bridge.writes[0]["text"] == "3"
     assert not bridge.writes[0].get("key") and bridge.writes[0]["enter"] is False
     assert instructions == [DENY_TEXT]
+
+
+@pytest.mark.parametrize("mode", ["clears", "busy", "timeout"])
+def test_permission_denial_polls_only_the_target_with_backoff(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    import guard_actions
+
+    now = [100.0]
+    sleeps = []
+    reads = []
+    instructions = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(guard_actions, "time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0], sleep=sleep))
+    bridge = FakeBridge(["Do you want to proceed?", "  3. No"])
+    _, actions, _, _ = setup(tmp_path, bridge)
+
+    def read_screen(session, lines):
+        assert session == "s" and lines == 40 and len(bridge.writes) == 1
+        reads.append(now[0])
+        if mode == "timeout" and len(reads) == 5:
+            now[0] = actions.deadline
+            raise RuntimeError("socket request timed out")
+        return {"lines": [">"] if mode == "clears" and len(reads) >= 5 else bridge.lines}
+
+    bridge._read_screen = read_screen
+    actions.send_text = lambda sid, text: instructions.append((sid, text)) or {}
+    obs = Observation(screen_lines=bridge.lines, state_view=dict(bridge.state["view"], input_revision=2))
+    verdict = dg.Verdict("permission_prompt", "deny_permission", "", params={"digit": "3"})
+    result = actions.execute("s", verdict, obs)
+    assert [w["text"] for w in bridge.writes] == ["3"]
+    assert sleeps[:4] == pytest.approx([0.2, 0.4, 0.8, 1.0])
+    assert max(sleeps) == 1 and max(reads) < 110
+    if mode == "clears":
+        assert len(reads) == 5 and instructions == [("s", guard_actions.DENY_TEXT)]
+    else:
+        assert now[0] == pytest.approx(110)
+        assert not instructions and result["instruction_pending"] is True
+
 
 def test_single_ask_without_a_transcript_is_escalated(tmp_path):
     fixture = Path(__file__).parent / "fixtures" / "screens" / "ask_single.txt"
@@ -854,6 +1280,16 @@ def _mother_then_child_confirmed_later(path, *, mother_status="open", child_kind
     ledger.append_record(path, {"slug": "261207-child", "ts": CHILD_SPAWN, "spawn_ts": CHILD_SPAWN,
                                 "status": "open", "kind": child_kind, "cwd": str(path.parent), "dir": str(path.parent)})
     ledger.update_record(path, slug="261207-child", spawn_ts=CHILD_SPAWN, tab_session_id="s", status=confirm_status)
+
+
+def test_guard_escalates_a_shared_tab_when_the_parent_is_registered_last(tmp_path):
+    bridge = FakeBridge(_ask_screen())
+    guard, _, path, alerts = setup(tmp_path, bridge)
+    ledger.append_record(path, {"slug": "261207-parent", "kind": "bokan", "status": "open",
+                                "tab_session_id": "s"})
+    target = guard.cycle()["targets"]["s"]
+    assert target["slug"] is None and target["verdict"]["action"] == "escalate"
+    assert len(alerts) == 1 and not bridge.writes
 
 
 def test_sk_r4_03_a_child_confirmed_later_on_an_open_mothership_tab_is_not_a_child(tmp_path):

@@ -1,45 +1,80 @@
-import { ConversationGallery } from "./ConversationGallery";
-import { ImageViewer, RecordedThumbnail } from "./AttachmentImages";
+import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronUp, ExternalLink, Images, Info, RotateCcw, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type UIEvent, type WheelEvent } from "react";
+import { sameWithoutSpaces } from "../../lib/wrappedRows";
 import type { RecordedImage } from "../../lib/attachmentPreviews";
-import { PASTE_END, visibleUserText, readReceiptText } from "./archiveUserMessage";
-import { useComposerStore } from "../../stores/composerStore";
-import { ConversationActions, LatestRow, useDashboardSend } from "./DashboardChatNavigation";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
-import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronUp, ExternalLink, FileText, Images, Info, LoaderCircle, RotateCcw, X } from "lucide-react";
+import { expandCodexTabs, normalizeComposerText } from "../../lib/composerSend";
 import type { ArchiveItem, TranscriptDescriptor } from "../../lib/livebrief";
+import { useComposerStore } from "../../stores/composerStore";
+import { useDashboardViewStore } from "../../stores/dashboardViewStore";
+import { useLiveBriefStore } from "../../stores/liveBriefStore";
+import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
+import { TranscriptHistoryReader, descriptorKey, isArchiveTool, type HistoryState } from "../../stores/transcriptHistoryStore";
+import { matchesTranscriptQuery, TRANSCRIPT_SEARCH_WAIT_MS } from "../../stores/transcriptSearchStore";
+import { labelsMatch } from "../terminal/terminalTurnChipState";
+import { explain } from "./archiveReasons";
+import { ArchiveBody, ArchiveEmpty, ArchiveRow, ConversationRow } from "./ArchiveRow";
+import { readReceiptText, visibleUserText } from "./archiveUserMessage";
+import { ArchiveHeights, anchoredScrollTop, archiveLayout, archiveWindow, indexAt, type ArchiveAnchor } from "./archiveWindow";
+import { ImageViewer } from "./AttachmentImages";
+import { ConversationGallery } from "./ConversationGallery";
+import { useConversationPreparation } from "./conversationPreparation";
+import { endsWithOpenQuestion, omitPendingQuestion, questionAnswers } from "./conversationRows";
+import { ConversationActions, ConversationJumps, useConversationBottom, useDashboardSend } from "./DashboardChatNavigation";
+import type { DashboardLinkContext } from "./DashboardLinkedText";
 import { DashboardGlyph, DashboardIconButton, DashboardStatusMark, DashboardUiScope } from "./DashboardUi";
 import { dashboardStrings } from "./dashboardStrings";
-import { TranscriptHistoryReader, descriptorKey, type HistoryState } from "../../stores/transcriptHistoryStore";
-import { useDashboardViewStore } from "../../stores/dashboardViewStore";
-import { labelsMatch } from "../terminal/terminalTurnChipState";
-import { DashboardLinkedText, type DashboardLinkContext } from "./DashboardLinkedText";
-import { tidyToolOutput } from "../../lib/toolOutputTidy";
-import { ToolOutputNote, ToolOutputText } from "./ToolOutputText";
-import { MarkdownBlock, MarkdownView } from "./MarkdownView";
-import { parseMarkdown } from "./markdownModel";
-import { useArchiveReplyBodies, type ReplyBody } from "./useArchiveReplyBodies";
+import { MadeFiles } from "./MadeFiles";
+import { QUESTION_CARD_WAIT_MS, useHeldFor } from "./questionCardWait";
+import { TurnLine } from "./TurnLine";
+import { useArchiveReplyBodies } from "./useArchiveReplyBodies";
+import { useConversationRows } from "./useConversationRows";
 import { atTranscriptBottom, useTranscriptScrollIntent } from "./useTranscriptScrollIntent";
 import { useTranscriptHistory } from "./useTranscriptHistory";
-import { ArchiveHeights, archiveLayout, archiveWindow, anchoredScrollTop, archiveBodyBlocks, indexAt, type ArchiveAnchor } from "./archiveWindow";
-import { agentTabStrings } from "../terminal/agentTabStrings";
-import { matchesTranscriptQuery, TRANSCRIPT_SEARCH_WAIT_MS } from "../../stores/transcriptSearchStore";
-import { useConversationPreparation } from "./conversationPreparation";
+import "./Conversation.css";
 
-const explanations: Record<string,string> = {
-  unlinked:"会話の記録はまだ関連付けられていません", recordMissing:"この会話の記録はまだ見つかりません",
-  permissionDenied:"この会話の記録を読み取れません", ambiguousSource:"同じ会話の記録が複数あり、開けません",
-  identityMismatch:"この会話の記録だと確認できませんでした", sourceChanged:"記録が変更されました。表示中の内容を保持しています",
-  cursorExpired:"この位置から続きを読めません。履歴に「もう一度開く」が表示されたら押してください", bindingChanged:"以前の会話を表示しています。新しい発言の表示は停止しています",
-  readerBusy:"記録の読み取りが混み合っています。少し待ってからもう一度お試しください", unsupportedAgent:"この種類のエージェントは会話履歴の表示に対応していません",
-  locatingRecord:"この会話の記録を探しています", incompleteRecord:"記録の書き込みが終わるのを待っています",
-  contextPending:"会話の記録を読み込んでいます", searching:"前の会話を検索しています", targetMissing:"指定した発言は記録に見つかりませんでした",
-  searchPaused:"検索を一時停止しました。再試行できます", selectionPaused:"選択を解除すると検索できます",
-  ambiguousTarget:"該当する発言が複数あり、移動先を特定できません",
-  anchorPaused:"読んでいる位置を保つため、読み込みを止めました。別のページまでスクロールしてから、もう一度お試しください",
-};
-const explain=(code:string)=>explanations[code]??"会話を読み取れませんでした。再試行できます";
 const last=<T,>(items:readonly T[]):T|undefined=>items[items.length-1];
+
+/** Everything a conversation shows. Tool work stays in the history panel. */
+const SPOKEN: ReadonlySet<ArchiveItem["kind"]> = new Set(["user", "assistant", "question", "boundary"]);
+const isRecord = (item: ArchiveItem) => item.kind === "source" || item.kind === "diagnostic";
+const isOwn = (item: ArchiveItem) => item.kind === "user";
+const NO_ANSWERS: ReturnType<typeof questionAnswers> = new Map();
+// ponytail: 10 pages back for the start of the newest exchange; a longer run shows when it was answered instead.
+const FILL_PAGES = 10;
+const EDGE_PX = 72;
+
+const turnLine = (node: HTMLElement, head: string) =>
+  Array.from(node.querySelectorAll<HTMLElement>("[data-turn-line]")).find(line => line.dataset.turnLine === head);
+
+// Keep the whole send in the tail until its preview can be checked.
+function usePendingPreviews(session: string | null, items: readonly ArchiveItem[], claude: boolean, checked: ReadonlySet<string>) {
+  const track = useMemo(() => session && items.some(item => isOwn(item) && item.bodyRef && item.timestamp !== null)
+    ? session : null, [items, session]);
+  const pending = useComposerStore(store => track ? store.dashboardOptimisticMessagesBySession[track] : undefined);
+  const used = useComposerStore(store => track ? store.dashboardEchoesBySession[track] : undefined);
+  return useMemo(() => {
+    if (!pending?.length) return items;
+    const sends = pending.filter(message => message.state !== "failed");
+    const visible = items.filter(item => {
+      const at = item.timestamp;
+      if (!sends.length || !isOwn(item) || !item.bodyRef || at === null
+        || checked.has(item.occurrenceId) || used?.includes(item.occurrenceId)) return true;
+      const hidden = new Set(item.images?.map((image, i) => image.index ?? i));
+      const prefix = (claude ? visibleUserText(item, hidden) : item.text).replace(/\r\n?/g, "\n").trimStart();
+      if (!prefix) return true;
+      const index = sends.findIndex(message => {
+        if (message.createdAt > at) return false;
+        const draft = normalizeComposerText(message.text).trimStart();
+        return draft.startsWith(prefix) || expandCodexTabs(draft).startsWith(prefix);
+      });
+      if (index < 0) return true;
+      sends.splice(index, 1);
+      return false;
+    });
+    return visible.length === items.length ? items : visible;
+  }, [items, pending, used, checked, claude]);
+}
 
 function archiveContentTop(node: HTMLElement): number {
   return node.getBoundingClientRect().top + node.clientTop + (Number.parseFloat(getComputedStyle(node).paddingTop) || 0);
@@ -49,11 +84,10 @@ export interface ArchiveTranscriptProps {
   descriptor: TranscriptDescriptor | null;
   preparationDeadline?: number | null;
   beforeFirstInstruction?: boolean;
+  /** The conversation as the tab and the dashboard show it. Without it, the whole record. */
   compact?: boolean;
-  /** In-tab layout and grouping; dashboard compact mode keeps its contract. */
-  tabPresentation?: boolean;
-  navigationTarget?: HTMLElement | null;
-  navigationHidden?: boolean;
+  /** Follows the last record: messages on their way, and what the AI is doing. */
+  tail?: ReactNode;
   visible?: boolean;
   prepared?: TranscriptHistoryReader;
   /** Full-tab loading may display its last readable window; never another binding. */
@@ -62,15 +96,18 @@ export interface ArchiveTranscriptProps {
   context?: DashboardLinkContext | null;
   targetEventId?: string | null;
   targetEventRequest?: number;
-  onUserMessages?: (messages: readonly {text:string;occurredAt:number}[]) => void;
+  onUserMessages?: (messages: readonly {text:string;occurredAt:number;codexImageCount?:number}[]) => void;
   transcriptSearch?: { query: string; targetId: string | null; generation: number; navigation: number; identity: string | null; snapshotEnd: string | null; sourceGeneration: string | null };
   onSearchNavigation?: (generation: number, navigation: number, pending: boolean, reason?: string | null) => void;
 }
 export function ArchiveTranscript(props:ArchiveTranscriptProps) {
   const reader=useTranscriptHistory(props.descriptor,props.prepared);
-  const dashboard = Boolean(props.compact) && !props.tabPresentation && !props.navigationTarget;
+  const compact = Boolean(props.compact);
   const preparationActive = useConversationPreparation(props.preparationDeadline);
-  return <DashboardUiScope dashboard={Boolean(props.compact)}>{reader ? <ArchiveReaderView reader={reader} {...props} preparationActive={preparationActive}/> : <ArchiveEmpty beforeFirstInstruction={dashboard && props.beforeFirstInstruction} unavailable pending={dashboard && preparationActive} dashboard={dashboard} reason={explain("unlinked")}/>}</DashboardUiScope>;
+  return <DashboardUiScope dashboard={compact}>{reader ? <ArchiveReaderView reader={reader} {...props} preparationActive={preparationActive}/> : <>
+    <ArchiveEmpty beforeFirstInstruction={compact && props.beforeFirstInstruction} unavailable pending={compact && preparationActive} dashboard={compact} reason={explain("unlinked")}/>
+    {props.tail}
+  </>}</DashboardUiScope>;
 }
 
 /** A cancelled read still drains on the shared connection. Wait for its
@@ -88,25 +125,27 @@ function waitForReaderIdle(reader: TranscriptHistoryReader, signal: AbortSignal)
   });
 }
 
-function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstruction,visible=true,compact=false,tabPresentation=false,navigationTarget=null,navigationHidden=false,tabId,context=null,targetEventId,targetEventRequest=0,onUserMessages,transcriptSearch,onSearchNavigation,retainedState}:ArchiveTranscriptProps&{reader:TranscriptHistoryReader;preparationActive:boolean}) {
-  const dashboard = compact && !tabPresentation && !navigationTarget;
+function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstruction,visible=true,compact=false,tail,tabId,context=null,targetEventId,targetEventRequest=0,onUserMessages,transcriptSearch,onSearchNavigation,retainedState}:ArchiveTranscriptProps&{reader:TranscriptHistoryReader;preparationActive:boolean}) {
   const currentState=useSyncExternalStore(reader.subscribe,reader.getSnapshot,reader.getSnapshot);
   const retaining=!!retainedState && currentState.status==="opening" && !!descriptor
     && descriptorKey(retainedState.descriptor)===descriptorKey(descriptor) && descriptorKey(currentState.descriptor)===descriptorKey(descriptor);
   const state=retaining?retainedState:currentState;
   const claude = state.descriptor.expectedAgentKind === "claude" || state.descriptor.expectedAgentKind === "claude-codex";
-  const emptyConversation = dashboard && beforeFirstInstruction && !state.items.length
+  const emptyConversation = compact && beforeFirstInstruction && !state.items.length
     && (state.error === "recordMissing" || state.error === "unlinked" || (!state.error && !state.notice && !state.continuation));
-  const showBoundaries = !dashboard || state.items.length > 0;
   const preparationReason = !state.error || state.error === "recordMissing" || state.error === "readerBusy";
   const initialReading = !state.error && (!!state.loading || !!state.continuation
     || state.notice === "incompleteRecord" || state.notice === "contextPending" || state.notice === "locatingRecord");
-  const preparing = dashboard && !state.items.length && state.status !== "frozen" && state.status !== "closed"
+  const preparing = compact && !state.items.length && state.status !== "frozen" && state.status !== "closed"
     && preparationReason && (initialReading || (preparationActive && (!state.sourceGeneration || !!state.error)));
+  const [checkedBodies, setCheckedBodies] = useState<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     if (!onUserMessages || state.status !== "ready" || !descriptor || descriptorKey(descriptor) !== descriptorKey(state.descriptor)) return;
     const rows = state.items.filter(item => item.kind === "user" && item.timestamp !== null);
-    const echo = (item: ArchiveItem, text: string) => ({ text, occurredAt: item.timestamp!, occurrenceId: item.occurrenceId, images: item.images });
+    const echo = (item: ArchiveItem, text: string) => ({
+      text, occurredAt: item.timestamp!, occurrenceId: item.occurrenceId, images: item.images,
+      codexImageCount: descriptor.expectedAgentKind === "codex" ? item.codexImageCount : undefined,
+    });
     const complete = rows.filter(item => !item.bodyRef).map(item => echo(item, item.text));
     if (complete.length) onUserMessages(complete);
     const pending = () => useComposerStore.getState().dashboardOptimisticMessagesBySession[descriptor.ptySessionId];
@@ -119,12 +158,18 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
         const used = useComposerStore.getState().dashboardEchoesBySession[descriptor.ptySessionId];
         if (used?.includes(item.occurrenceId)) continue;
         const text = await readReceiptText(reader, item, abort.signal).catch(() => null);
-        if (text !== null && !abort.signal.aborted) onUserMessages([echo(item, text)]);
+        if (text !== null && !abort.signal.aborted) {
+          onUserMessages([echo(item, text)]);
+          // A different ending means both messages must remain visible.
+          setCheckedBodies(previous => previous.has(item.occurrenceId) ? previous
+            : new Set(rows.filter(row => row === item || previous.has(row.occurrenceId)).map(row => row.occurrenceId)));
+        }
       }
     })();
     return () => abort.abort();
   }, [reader, state.items, state.status, state.descriptor, descriptor, onUserMessages]);
   const log=useRef<HTMLDivElement>(null);
+  const tailRef=useRef<HTMLDivElement>(null);
   const heights=useRef(new ArchiveHeights());
   const anchor=useRef<ArchiveAnchor|null>(null);
   const pendingJump=useRef<string|null>(null);
@@ -157,46 +202,77 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   useEffect(()=>{
     if(!visible || (!targetEventId&&!transcriptSearch?.targetId)) setJumpHighlight(null);
   },[visible,targetEventId,transcriptSearch?.targetId,state.sourceGeneration]);
-  const showItem = useCallback((item: ArchiveItem) => {
-    if (item.kind === "source" || item.kind === "diagnostic") return !dashboard && showRecords;
-    return !dashboard || (item.kind !== "toolCall" && item.kind !== "toolResult");
-  }, [dashboard, showRecords]);
-  const recordCount = dashboard ? 0 : state.items.filter(item => item.kind === "source" || item.kind === "diagnostic").length;
-  const projection=useMemo(()=>{
-    const items = state.items.filter(showItem);
-    const rows:ArchiveItem[]=[],groups=new Map<string,ArchiveItem[]>(),heads=new Map<string,string>();
-    let group:ArchiveItem[]|null=null;
-    let hasLongReply = false;
-    for(const item of items) {
-      if (item.kind === "assistant" && item.bodyRef) hasLongReply = true;
-      if(tabPresentation&&(item.kind==="toolCall"||item.kind==="toolResult")) {
-        if(!group) {group=[];rows.push(item);groups.set(item.occurrenceId,group);}
-        group.push(item);heads.set(item.occurrenceId,group[0].occurrenceId);
-      } else {group=null;rows.push(item);}
+  // Only Codex restricts attachment records to images in a user message.
+  const codex = state.descriptor.expectedAgentKind === "codex";
+  const mirrored = useMemo(() => {
+    if (!compact || !codex) return null;
+    // A user row already represents its images even while its text is being verified.
+    let remaining = 0, hidden: Set<string> | undefined;
+    for (const item of state.items) {
+      // Slot zero is a separate record, never an image block of the preceding message.
+      if (item.kind === "attachment" && item.slot > 0 && remaining > 0) {
+        (hidden ??= new Set<string>()).add(item.occurrenceId);
+        remaining--;
+      } else remaining = item.kind === "user" ? item.codexImageCount ?? item.images?.length ?? 0 : 0;
     }
-    return {rows,groups,heads,hasLongReply};
-  },[state.items,showItem,tabPresentation]);
-  const displayItems=projection.rows;
-  const rowId=useCallback((id:string)=>projection.heads.get(id)??id,[projection]);
-  const [arrivals,setArrivals]=useState<ReadonlySet<string>>(()=>new Set());
-  const arrivalCursor=useRef<{source:string;end:bigint}|null>(null);
-  useEffect(()=>{
-    if(!tabPresentation) return;
-    if(!visible||state.status!=="ready") {setArrivals(new Set());return;}
-    const end=state.items.reduce((max,item)=>BigInt(item.sourceEnd)>max?BigInt(item.sourceEnd):max,0n);
-    const source=`${descriptorKey(state.descriptor)}:${state.sourceGeneration}`;
-    const previous=arrivalCursor.current;arrivalCursor.current={source,end};
-    if(!previous||previous.source!==source||!state.following||!state.reachedFence) return;
-    const motion=window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    if(motion?.matches) return;
-    const ids=state.items.filter(item=>BigInt(item.sourceEnd)>previous.end&&["assistant","toolCall","toolResult"].includes(item.kind)).map(item=>item.occurrenceId);
-    if(!ids.length) return;
-    setArrivals(new Set(ids));
-    const clear=()=>setArrivals(new Set());
-    const reduce=()=>{if(motion?.matches)clear();};
-    const timer=setTimeout(clear,1500);motion?.addEventListener?.("change",reduce);
-    return ()=>{clearTimeout(timer);clear();motion?.removeEventListener?.("change",reduce);};
-  },[state.items,state.sourceGeneration,state.status,state.following,state.reachedFence,tabPresentation,visible]);
+    return hidden;
+  }, [compact, codex, state.items]);
+  const showItem = useCallback((item: ArchiveItem) => compact
+    ? SPOKEN.has(item.kind) || (codex && item.kind === "attachment" && !item.tool && !item.callId && !mirrored?.has(item.occurrenceId))
+    : showRecords || !isRecord(item), [compact, codex, mirrored, showRecords]);
+  const recordCount = compact ? 0 : state.items.filter(isRecord).length;
+  const ptySessionId = state.descriptor.ptySessionId;
+  const doing = useSessionAttentionStore(store => {
+    const seat = compact ? store.seatBySession[ptySessionId] : undefined;
+    return seat && !seat.dormant && !seat.done_marked ? seat.kind : null;
+  });
+  const current = !!descriptor && descriptorKey(descriptor) === descriptorKey(state.descriptor);
+  const { rows: conversation, replies, endings, lines, steps, toggle, reveal } = useConversationRows(state.items, {
+    enabled: compact, startLoaded: state.reachedStart, following: state.following,
+    // A page break gives no evidence that the final report was a handoff.
+    active: !state.reachedFence || (current && (doing === "working" || doing === "needs_answer")),
+  });
+  const unfolded = usePendingPreviews(compact && current && tail && onUserMessages ? ptySessionId : null, conversation, claude, checkedBodies);
+  const answers = useMemo(() => compact ? questionAnswers(state.items) : NO_ANSWERS, [compact, state.items]);
+  const latest = compact && current && visible && !retaining && state.reachedFence;
+  const asking = latest && doing === "needs_answer";
+  // A card can come before the session says that it waits.
+  const cardMayShow = asking || latest && endsWithOpenQuestion(unfolded, answers);
+  // What the question card asks: empty while it lists the answers before they go out, null without a card.
+  const [cardPrompt, setCardPrompt] = useState<string | null>(null);
+  const noCardCame = useHeldFor(asking && cardPrompt === null, QUESTION_CARD_WAIT_MS);
+  useLayoutEffect(() => {
+    const node = log.current, column = node?.closest(".cmux-conversation");
+    if (!cardMayShow || !node || !column) { setCardPrompt(null); return; }
+    // The question card mounts separately and may still be waiting for its own data.
+    const readCard = () => {
+      const prompt = column.querySelector<HTMLElement>(".cmux-conversation-ask .cmux-dashboard-qcard-prompt");
+      const card = prompt?.closest<HTMLElement>("[data-dashboard-question]");
+      const session = card?.dataset.dashboardQuestion;
+      setCardPrompt(!prompt || (session && session !== ptySessionId) || prompt.closest('[hidden], [aria-hidden="true"]')
+        || prompt.checkVisibility?.({ visibilityProperty: true }) === false ? null
+        : card?.dataset.askQuestionKind === "review" ? "" : prompt.textContent?.trim() || null);
+    };
+    readCard();
+    const changes = new MutationObserver(records => {
+      if (records.some(record => !node.contains(record.target))) readCard();
+    });
+    changes.observe(column, { childList: true, subtree: true, characterData: true,
+      attributeFilter: ["hidden", "aria-hidden", "style", "data-dashboard-question", "data-ask-question-kind"] });
+    return () => changes.disconnect();
+  }, [cardMayShow, ptySessionId]);
+  const promptId = useLiveBriefStore(store => {
+    const brief = cardPrompt ? store.briefsBySession[ptySessionId] : undefined;
+    return brief && brief.agentSessionId === state.descriptor.expectedAgentSessionId && sameWithoutSpaces(brief.pendingPrompt ?? "", cardPrompt!)
+      && brief.promptEventId?.startsWith("question:") ? brief.promptEventId : null;
+  });
+  const displayItems = useMemo(() => {
+    const rows = unfolded.filter(showItem);
+    return cardPrompt !== null || asking && !noCardCame ? omitPendingQuestion(rows, answers, cardPrompt, promptId) : rows;
+  }, [unfolded, showItem, asking, noCardCame, cardPrompt, promptId, answers]);
+  const hasLongReply = useMemo(() => displayItems.some(item => item.kind === "assistant" && item.bodyRef), [displayItems]);
+  const liveCwd = usePaneMetadataStore(store => compact ? store.metadata[ptySessionId]?.cwd : undefined);
+  const cwd = liveCwd ?? context?.cwd ?? null;
   const [searching,setSearching]=useState(false);
   const navigation=useRef(0);
   const firstRequest = useRef<number | null>(null);
@@ -207,11 +283,11 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   // A replacement page has different rows at the old scroll offset. Pick
   // the destination before mounting Markdown, then refine with measured heights.
   let windowTop = geometry.top;
-  if (dashboard && !selected) {
+  if (compact && !selected) {
     if (state.following && state.reachedFence) windowTop = Math.max(0, layout[displayItems.length] - geometry.height);
     else if (state.reachedStart && (firstRequest.current === navigation.current
       || pendingJump.current === displayItems[0]?.occurrenceId)) windowTop = 0;
-    else if (projection.hasLongReply && anchor.current && !pendingJump.current) {
+    else if (hasLongReply && anchor.current && !pendingJump.current) {
       // ResizeObserver has new heights before geometry has new coordinates.
       // Mount around the anchored row now, or a growing reply above the
       // viewport can unmount and recreate the paragraph under the cursor.
@@ -222,6 +298,8 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   const computedWindowRef=useRef(computedWindow);computedWindowRef.current=computedWindow;
   const windowed=selected&&selectionWindow.current?selectionWindow.current:computedWindow;
   const mounted=displayItems.slice(windowed.start,windowed.end);
+  let newestOwn = -1;
+  if (compact) for (let index = displayItems.length - 1; index >= 0 && newestOwn < 0; index--) if (isOwn(displayItems[index])) newestOwn = index;
   const capture = useCallback(() => {
     const node = log.current;
     if (!node) return false;
@@ -256,32 +334,40 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   }, [reader]);
   const { bodyFor, retry, busy } = useArchiveReplyBodies({
     reader, state, log, capture, selected, syncSelection, items: displayItems, start: windowed.start, end: windowed.end,
-    enabled: dashboard && projection.hasLongReply && visible && !retaining && state.status === "ready" && !!descriptor
-      && (!tabId || tabId === descriptor.tabId) && descriptorKey(descriptor) === descriptorKey(state.descriptor),
+    enabled: compact && hasLongReply && visible && !retaining && state.status === "ready" && current && (!tabId || tabId === descriptor.tabId),
   });
 
+  const loadNearRef = useRef<(direction: "older" | "newer") => void>(() => {});
   const { rememberPosition, readScroll, inputProps } = useTranscriptScrollIntent(follow => {
     if (!visible || selected || retaining) return;
-    const next = follow;
-    if (reader.getSnapshot().following === next) return;
-    if (!next) capture();
-    reader.setFollowing(next);
+    const now = reader.getSnapshot();
+    // The end of what is loaded is not the end of the conversation: read on from there.
+    if (compact && follow && !now.following && !now.reachedFence) { loadNearRef.current("newer"); return; }
+    if (now.following === follow) return;
+    if (!follow) capture();
+    reader.setFollowing(follow);
   });
   useLayoutEffect(() => {
-    reader.setDashboardColumn(dashboard);
+    reader.setDashboardColumn(compact);
     return () => reader.setDashboardColumn(false);
-  }, [reader, dashboard]);
-  useDashboardSend(dashboard && visible && !retaining ? state.descriptor.ptySessionId : null, () => {
+  }, [reader, compact]);
+  useLayoutEffect(() => {
+    reader.setDrawnRows(compact ? showItem : null);
+    return () => reader.setDrawnRows(null);
+  }, [reader, compact, showItem]);
+  useDashboardSend(compact && visible && !retaining ? state.descriptor.ptySessionId : null, () => {
     if (selected || reader.snapshot.status !== "ready") return;
     pendingJump.current = null;
     if (reader.snapshot.reachedFence || reader.snapshot.loading) reader.setFollowing(true);
     else void reader.latest();
   });
 
+  const { atBottom, measureBottom } = useConversationBottom();
   const updateGeometry = useCallback((node: HTMLElement) => {
     // Until the first page arrives keep the current rows; clearing follow
     // intent is not a scroll to an intermediate position on the old page.
-    if (dashboard && firstRequest.current === navigation.current && !state.reachedStart) return;
+    if (compact && firstRequest.current === navigation.current && !state.reachedStart) return;
+    if (compact) measureBottom(node);
     const scrollTop = node.scrollTop, height = node.clientHeight;
     logViewport.current = { top: scrollTop, height };
     const viewport = height || 600;
@@ -294,7 +380,7 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
       top = anchoredScrollTop(anchor.current, displayItems, layout) ?? scrollTop;
     }
     setGeometry(old => old.top === top && old.height === viewport ? old : { top, height: viewport });
-  }, [reader, dashboard, state.reachedStart, state.reachedFence, displayItems, layout]);
+  }, [reader, compact, state.reachedStart, state.reachedFence, displayItems, layout, measureBottom]);
   const pinnedExtent = useRef(0);
   const pinToBottom = useCallback((node: HTMLElement) => {
     pinnedExtent.current = node.scrollHeight;
@@ -304,7 +390,6 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   const restoreAnchor = useCallback((node: HTMLElement) => {
     const saved = anchor.current;
     if (!saved) { capture(); return; }
-    saved.id = rowId(saved.id);
     const row = Array.from(node.children).find(child => (child as HTMLElement).dataset.archiveRow === saved.id);
     const rect = row?.getBoundingClientRect();
     // Mounted rows already have their real heights, even before ResizeObserver
@@ -316,7 +401,7 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
       node.scrollTop = top;
       rememberPosition(node);
     }
-  }, [capture, displayItems, layout, rowId, rememberPosition]);
+  }, [capture, displayItems, layout, rememberPosition]);
 
   useLayoutEffect(() => {
     reader.setBeforeMutation(replacementId => {
@@ -329,17 +414,17 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     const node = log.current;
     if (!node || !visible || selected) return;
     if (pendingJump.current) {
-      const id = rowId(pendingJump.current);
+      const id = pendingJump.current;
       if (displayItems.some(item => item.occurrenceId === id)) {
         if (reader.getSnapshot().following) reader.setFollowing(false);
         anchor.current = { id, offset: 0 };
         reader.setAnchor(id);
         pendingJump.current = null;
-      }
+      } else reveal(id); // Folded away: open its reply, then come back here.
     } else if (state.following && state.reachedFence) {
       pinToBottom(node);
     }
-  }, [reader, rowId, displayItems, layout, state.following, state.reachedFence, visible, selected, pinToBottom]);
+  }, [reader, displayItems, layout, state.following, state.reachedFence, visible, selected, pinToBottom, reveal]);
   useLayoutEffect(() => {
     const node = log.current;
     if (!node || !visible) return;
@@ -353,6 +438,37 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     updateGeometry(node);
   }, [reader, restoreAnchor, windowed.start, windowed.end, state.following, state.reachedFence, visible, selected, capture, pinToBottom, updateGeometry, bodyFor]);
 
+  // The line of a reply moves to its first report and back. Keep it under the pointer, with the keyboard on it.
+  const switched = useRef<{ head: string; open: boolean } | null>(null);
+  const toggleTurn = useCallback((head: string) => {
+    const node = log.current, from = node && turnLine(node, head)?.closest("[data-archive-row]");
+    const moved = from ? toggle(head) : null;
+    if (!node || !from || !moved) return;
+    if (reader.getSnapshot().following) reader.setFollowing(false);
+    anchor.current = { id: moved.row, offset: from.getBoundingClientRect().top - archiveContentTop(node) };
+    reader.setAnchor(moved.row);
+    switched.current = { head, open: moved.open };
+  }, [reader, toggle]);
+  useLayoutEffect(() => {
+    const node = log.current, done = switched.current;
+    if (!node || !done) return;
+    switched.current = null;
+    turnLine(node, done.head)?.querySelector("button")?.focus({ preventScroll: true });
+    if (!done.open && state.reachedFence && atTranscriptBottom(node)) reader.setFollowing(true);
+  }, [reader, displayItems, state.reachedFence]);
+  const copyReply = useCallback(async (head: string) => {
+    const reply = replies.get(head);
+    if (!reply) throw new Error("unreadable");
+    const blocks: string[] = [];
+    const { signal } = new AbortController();
+    for (const item of reply.parts) {
+      const text = item.bodyRef ? await readReceiptText(reader, item, signal) : item.text;
+      if (!text) throw new Error("unreadable");
+      blocks.push(text);
+    }
+    await navigator.clipboard.writeText(blocks.join("\n"));
+  }, [reader, replies]);
+
   useLayoutEffect(() => {
     const node = log.current;
     if (!node || !visible || selected || typeof ResizeObserver === "undefined") return;
@@ -362,10 +478,10 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
         const row = entry.target as HTMLElement;
         if (row.dataset.archiveRow) changed = heights.current.set(row.dataset.archiveRow, row.getBoundingClientRect().height) || changed;
       }
-      const resized = entries.some(entry => entry.target === node);
+      const resized = entries.some(entry => !(entry.target as HTMLElement).dataset.archiveRow);
       if (changed || resized) {
         if (reader.getSnapshot().following && state.reachedFence) {
-          if (changed || tabPresentation || dashboard) pinToBottom(node);
+          if (changed || compact) pinToBottom(node);
         } else restoreAnchor(node);
         updateGeometry(node);
       }
@@ -373,8 +489,9 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     });
     observer.observe(node);
     node.querySelectorAll("[data-archive-row]").forEach(row => observer.observe(row, { box: "border-box" }));
+    if (tailRef.current) observer.observe(tailRef.current);
     return () => observer.disconnect();
-  }, [reader, restoreAnchor, windowed.start, windowed.end, visible, selected, tabPresentation, dashboard, state.reachedFence, pinToBottom, updateGeometry]);
+  }, [reader, restoreAnchor, windowed.start, windowed.end, visible, selected, compact, state.reachedFence, pinToBottom, updateGeometry, displayItems]);
 
   const onBody = useCallback((item: ArchiveItem) => { capture(); setBody(item); }, [capture]);
   useEffect(()=>{
@@ -383,7 +500,7 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     return ()=>{window.removeEventListener("pageshow",visibility);document.removeEventListener("visibilitychange",visibility);document.removeEventListener("selectionchange",syncSelection);reader.setSelection(false);};
   },[reader,visible,syncSelection]);
   useEffect(()=>{setBody(null);setShowRecords(false);},[state.sourceGeneration]);
-  const jump=(item:ArchiveItem)=>{ reader.setFollowing(false); capture(); pendingJump.current=item.occurrenceId; setGeometry((old)=>({...old,top:layout[displayItems.findIndex((i)=>i.occurrenceId===rowId(item.occurrenceId))]??0})); setMeasurement((m)=>m+1); };
+  const jump=(item:ArchiveItem)=>{ reader.setFollowing(false); capture(); pendingJump.current=item.occurrenceId; setGeometry((old)=>({...old,top:layout[displayItems.findIndex((i)=>i.occurrenceId===item.occurrenceId)]??0})); setMeasurement((m)=>m+1); };
   const revealPicture = (item: ArchiveItem) => {
     setGallery(false);
     setViewing(null);
@@ -392,7 +509,13 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     requestAnimationFrame(() => log.current?.focus({ preventScroll: true }));
   };
   const visibleIndex=indexAt(layout,geometry.top);
-  const turns=state.items.filter((i)=>i.kind==="user");
+  const turns=state.items.filter(isOwn);
+  // A conversation does not draw tool work: land on what was said about it.
+  const landing = (id: string): string => {
+    const items = reader.snapshot.items, at = items.findIndex(item => item.occurrenceId === id);
+    if (!compact || at < 0 || showItem(items[at])) return id;
+    return (items.slice(at).find(showItem) ?? last(items.slice(0, at).filter(showItem)))?.occurrenceId ?? id;
+  };
   const currentTurn=last(displayItems.slice(0,visibleIndex+1).filter((i)=>i.kind==="user"))??turns[0];
   const step=async(delta:-1|1)=>{
     reader.setFollowing(false); const current=currentTurn; const index=turns.findIndex((i)=>i.occurrenceId===current?.occurrenceId);
@@ -415,6 +538,8 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     if(!request||!tabId||state.loading||requestBusy.current===request.seq) return;
     const claimed=useDashboardViewStore.getState().claimUserTurnRequest(tabId,request.seq); if(!claimed) return;
     requestBusy.current=request.seq;
+    if (request.kind === "images") { setGallery(true); return; }
+    if (request.kind === "first") { void jumpToFirst(); return; }
     const navigate=async()=>{
       setSearching(true);
       try {
@@ -451,8 +576,9 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
         if (cancelled || abort.signal.aborted) return;
         if (!item) { report(false, reader.snapshot.error ?? reader.snapshot.notice ?? "targetMissing"); return; }
         if(item.kind==="source"||item.kind==="diagnostic")setShowRecords(true);
-        setToolReveal(previous=>({id:item.occurrenceId,request:(previous?.request??0)+1}));
-        pendingJump.current = item.occurrenceId;
+        const place = landing(item.occurrenceId);
+        setToolReveal(previous=>({id:place,request:(previous?.request??0)+1}));
+        pendingJump.current = place;
         setActiveSearchMatch(item.occurrenceId);
         setMeasurement(value => value + 1);
         report(false);
@@ -468,7 +594,7 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
     let cancelled=false;setSearching(true);
     const prefix=`${state.descriptor.expectedAgentKind}:${state.descriptor.expectedAgentSessionId}:${state.sourceGeneration}:`;
     const exact=targetEventId.startsWith(prefix) && /^\d+:\d+$/.test(targetEventId.slice(prefix.length));
-    void reader.find((i)=>exact?i.occurrenceId===targetEventId:i.aliases.includes(targetEventId),{unique:!exact,fromLatest:true}).then((item)=>{if(!cancelled&&item){targetKey.current=key;if(item.kind==="source"||item.kind==="diagnostic")setShowRecords(true);setToolReveal(previous=>({id:item.occurrenceId,request:(previous?.request??0)+1}));pendingJump.current=item.occurrenceId;setMeasurement((m)=>m+1);}}).finally(()=>{if(!cancelled)setSearching(false);});
+    void reader.find((i)=>exact?i.occurrenceId===targetEventId:i.aliases.includes(targetEventId),{unique:!exact,fromLatest:true}).then((item)=>{if(!cancelled&&item){targetKey.current=key;if(item.kind==="source"||item.kind==="diagnostic")setShowRecords(true);const place=landing(item.occurrenceId);setToolReveal(previous=>({id:place,request:(previous?.request??0)+1}));pendingJump.current=place;setMeasurement((m)=>m+1);}}).finally(()=>{if(!cancelled)setSearching(false);});
     return ()=>{cancelled=true;setSearching(false);};
   },[targetEventId,targetEventRequest,targetReady,reader,selected]);
   const different=!!descriptor&&descriptorKey(descriptor)!==descriptorKey(state.descriptor);
@@ -476,13 +602,19 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
   const searchFence = transcriptSearch?.query && transcriptSearch.identity === descriptorKey(state.descriptor)
     && transcriptSearch.sourceGeneration === state.sourceGeneration && transcriptSearch.snapshotEnd !== null ? BigInt(transcriptSearch.snapshotEnd) : null;
   const activeTarget = searchFence !== null && transcriptSearch?.targetId === activeSearchMatch ? activeSearchMatch : null;
-  const tabNoticesInHead=tabPresentation && !!navigationTarget && !navigationHidden;
   const jumpToFirst = async () => {
     const ticket = ++navigation.current;
     firstRequest.current = ticket;
     setSearching(true);
     try {
       if (await reader.first() && ticket === navigation.current) {
+        // A record can open with pages of tool work, which a conversation does not draw.
+        while (reader.visible && !reader.snapshot.reachedFence && !reader.snapshot.items.some(showItem)) {
+          const cursor = reader.snapshot.newerCursor;
+          await reader.load("newer", { navigate: true });
+          if (ticket !== navigation.current) return;
+          if (reader.snapshot.newerCursor === cursor) break;
+        }
         pendingJump.current = reader.snapshot.items.find(showItem)?.occurrenceId ?? null;
         setMeasurement(value => value + 1);
       }
@@ -491,107 +623,124 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
       if (ticket === navigation.current) setSearching(false);
     }
   };
-  const loadEarlier = (node: HTMLElement) => {
-    const snapshot = reader.getSnapshot();
-    if (!dashboard || !visible || selected || retaining || searching || body || transcriptSearch?.query
-      || snapshot.status !== "ready" || snapshot.loading || snapshot.continuation || snapshot.error
-      || snapshot.reachedStart || !snapshot.olderCursor || node.scrollTop > 72) return;
+  const stopSearch = () => { navigation.current++; reader.cancelSearch(); setSearching(false); };
+  // One page at a time, keeping the text under the cursor where it is.
+  const loadNear = (direction: "older" | "newer") => {
+    const node = log.current, now = reader.getSnapshot();
+    if (!compact || !node || !visible || selected || retaining || searching || body || transcriptSearch?.query
+      || now.status !== "ready" || now.loading || now.continuation || now.error) return;
+    if (direction === "older" ? now.reachedStart || !now.olderCursor || node.scrollTop > EDGE_PX
+      : now.reachedFence || !now.newerCursor || node.scrollHeight - node.clientHeight - node.scrollTop > EDGE_PX) return;
     capture();
-    void reader.load("older");
+    void reader.load(direction);
   };
-  const canBrowseImages = state.items.some(item => !!item.images?.length)
-    || (state.descriptor.expectedAgentKind !== "codex" && (!state.reachedStart || !state.reachedFence));
-  const actions = <div className="cmux-archive-actions">
-      <button type="button" aria-label="最初へ" title="最初へ" disabled={!!state.loading||selected||state.status!=="ready"||!state.items.length} onClick={()=>void jumpToFirst()}>{compact?<ArrowUpToLine aria-hidden="true"/>:"最初へ"}</button>
-      {compact?<>
-        <button type="button" aria-label="前の指示へ" title="前の指示へ" disabled={!!state.loading||selected||(!turns.length&&state.reachedStart)} onClick={()=>void step(-1)}><ChevronUp aria-hidden="true"/></button>
-        <button type="button" aria-label="次の指示へ" title="次の指示へ" disabled={!!state.loading||selected||(state.following&&state.reachedFence)} onClick={()=>void step(1)}><ChevronDown aria-hidden="true"/></button>
-      </>:null}
-      {!dashboard && <button type="button" aria-label="最新へ" title="最新へ" disabled={latestDisabled} onClick={()=>void reader.latest()}>{compact?<ArrowDownToLine aria-hidden="true"/>:"最新へ"}</button>}
-      {canBrowseImages && <button type="button" className="cmux-image-gallery-open"
-        aria-label="画像" title="画像" disabled={selected || state.status !== "ready" || !!state.continuation}
-        onClick={() => setGallery(true)}><Images aria-hidden="true" />{!compact && "画像"}</button>}
-      {tabNoticesInHead && state.notice?<DashboardGlyph icon={Info} label={explain(state.notice)} className="agent-tab-archive-status" />:null}
-      {tabNoticesInHead && state.error?<DashboardStatusMark state="error" label={explain(state.error)} className="agent-tab-archive-status" />:null}
-      {searching?<DashboardIconButton icon={X} label="検索を停止" onClick={()=>{navigation.current++;reader.cancelSearch();setSearching(false);}} />:null}
-      {different && !dashboard && !tabPresentation?<DashboardIconButton icon={ExternalLink} label="現在の会話を開く" onClick={()=>reader.reopen(descriptor!)} />:null}
-      {(state.error||state.notice==="readerBusy")&&!preparing&&!emptyConversation?<DashboardIconButton icon={RotateCcw} label="もう一度開く" disabled={latestDisabled} onClick={()=>reader.reopen()} />:null}
-      {!dashboard && recordCount?<button type="button" aria-label={`記録の詳細 ${recordCount}件`} aria-pressed={showRecords} disabled={selected} title={`記録の詳細 ${recordCount}件`} onClick={()=>{capture();setShowRecords((shown)=>!shown);}}>{compact?<FileText aria-hidden="true"/>:`記録の詳細 ${recordCount}件`}</button>:null}
-      {!compact?<DashboardGlyph icon={Info} label="端末の履歴は Shift+ホイール" />:null}
-    </div>;
-  return <div className={`cmux-archive-transcript${compact?" is-conversation":""}`} data-archive-view="true">
-    {dashboard ? <ConversationActions>{actions}</ConversationActions> : compact && navigationTarget ? createPortal(actions, navigationTarget) : actions}
-    {tabNoticesInHead?<div role="status" className="cmux-dashboard-sr-only" data-archive-live="true">{[state.error?explain(state.error):"",state.notice?explain(state.notice):""].filter(Boolean).join(" ")}</div>:null}
-    {!descriptor && state.items.length > 0 && state.error !== "bindingChanged" ?
-      <div role="status" className="cmux-archive-notice">以前の会話を表示しています</div> : null}
-    {(dashboard || tabPresentation) && different ? <div role="status" className="cmux-archive-switch">
-      <span title="新しい会話が始まっています">新しい会話が始まっています</span>
-      <button type="button" aria-label="現在の会話を開く" onClick={() => reader.reopen(descriptor!)}>切り替える</button>
-    </div> : null}
-    {!tabNoticesInHead && !((dashboard || tabPresentation) && different) && state.error && (!dashboard || state.items.length > 0)?<div role="status" className="cmux-archive-notice"><DashboardStatusMark state="error" label={explain(state.error)} /></div>:null}
-    {!tabNoticesInHead && state.notice && (!dashboard || state.items.length > 0)?<div role="status" className="cmux-archive-notice"><DashboardGlyph icon={Info} label={explain(state.notice)} /></div>:null}
-    {!compact?<div className="cmux-archive-nav">
-      <button type="button" aria-label="前の指示へ" disabled={!!state.loading||selected||(!turns.length&&state.reachedStart)} onClick={()=>void step(-1)}>▲</button>
-      <button type="button" aria-label="次の指示へ" disabled={!!state.loading||selected||(state.following&&state.reachedFence)} onClick={()=>void step(1)}>▼</button>
-      {turns.length ? <span>{`${Math.max(1,turns.findIndex((t)=>t.occurrenceId===currentTurn?.occurrenceId)+1)}/${turns.length}（読み込み済み）`}</span> : null}
-      <span className="cmux-dashboard-user-turn-nav-label">{currentTurn?.text}</span>
-    </div>:null}
-    {showBoundaries && !state.reachedStart?<DashboardIconButton icon={ChevronUp} label="前の会話を読む" className="cmux-archive-boundary" disabled={!!state.loading||selected} onClick={()=>void reader.load("older")} />:!compact?<div className="cmux-archive-boundary">会話の最初</div>:null}
-    <div ref={log} className="cmux-dashboard-chat-log cmux-archive-log" role="log" aria-label="会話履歴" tabIndex={0} {...inputProps} onWheel={event => {
-      inputProps.onWheel(event);
-      if (!event.ctrlKey && !event.defaultPrevented && event.deltaY < 0 && event.currentTarget.scrollTop <= 0) loadEarlier(event.currentTarget);
-    }} onScroll={event => {
-      const node = event.currentTarget;
-      if (!visible) return;
-      const previous = logViewport.current;
-      // Full-tab controls may resize the viewport before the observer fires.
-      if (tabPresentation && reader.getSnapshot().following && state.reachedFence && !selected && previous
-        && previous.height !== node.clientHeight
-        && node.scrollTop >= Math.min(previous.top, node.scrollHeight - node.clientHeight) - 1) {
-        pinToBottom(node);
-      } else if (readScroll(node)) {
-        const anchored = capture();
-        if (previous && node.scrollTop < previous.top) loadEarlier(node);
-        if (!anchored) {
-          // A fast drag can land entirely in an old spacer. Keep that logical row
-          // until the next window mounts, then refine its position against the DOM.
-          const index = indexAt(layout, node.scrollTop);
-          const item = displayItems[index];
-          if (item) {
-            anchor.current = { id: item.occurrenceId, offset: layout[index] - node.scrollTop };
-            reader.setAnchor(item.occurrenceId);
-          }
+  loadNearRef.current = loadNear;
+  const onWheel = (event: WheelEvent<HTMLElement>) => {
+    inputProps.onWheel(event);
+    if (!event.ctrlKey && !event.defaultPrevented && event.deltaY < 0 && event.currentTarget.scrollTop <= 0) loadNear("older");
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    inputProps.onKeyDown(event);
+    if (!event.defaultPrevented && event.target === event.currentTarget && event.currentTarget.scrollTop <= 0
+      && ["ArrowUp", "PageUp", "Home"].includes(event.key)) loadNear("older");
+  };
+  const onScroll = (event: UIEvent<HTMLElement>) => {
+    const node = event.currentTarget;
+    if (!visible) return;
+    const previous = logViewport.current;
+    // The controls below may resize the viewport before the observer fires.
+    if (compact && reader.getSnapshot().following && state.reachedFence && !selected && previous
+      && previous.height !== node.clientHeight
+      && node.scrollTop >= Math.min(previous.top, node.scrollHeight - node.clientHeight) - 1) {
+      pinToBottom(node);
+    } else if (readScroll(node)) {
+      const anchored = capture();
+      if (previous && node.scrollTop !== previous.top) loadNear(node.scrollTop < previous.top ? "older" : "newer");
+      if (!anchored) {
+        // A fast drag can land entirely in an old spacer. Keep that logical row
+        // until the next window mounts, then refine its position against the DOM.
+        const index = indexAt(layout, node.scrollTop);
+        const item = displayItems[index];
+        if (item) {
+          anchor.current = { id: item.occurrenceId, offset: layout[index] - node.scrollTop };
+          reader.setAnchor(item.occurrenceId);
         }
       }
-      updateGeometry(node);
-    }}>
-      <div aria-hidden="true" style={{height:windowed.top}}/>
-      {mounted.map((item,index)=>{
-        const reply = dashboard && item.kind === "assistant" && item.bodyRef ? bodyFor(item) : undefined;
-        const group=projection.groups.get(item.occurrenceId);
-        const members=group??[item];
-        const active=members.some(member=>member.occurrenceId===activeTarget);
-        const revealed=members.some(member=>member.occurrenceId===toolReveal?.id);
-        return <div key={item.occurrenceId} data-archive-row={item.occurrenceId} data-dashboard-event={item.occurrenceId}
-        data-kind={item.kind}
-        data-prev-kind={displayItems[windowed.start+index-1]?.kind}
-        data-transcript-jump-active={visible&&members.some(member=>member.occurrenceId===jumpHighlight) ? "true" : undefined}
-        data-agent-tab-arrival={tabPresentation&&members.some(member=>arrivals.has(member.occurrenceId)) ? "true" : undefined}
-        data-transcript-search-match={searchFence !== null && members.some(member=>BigInt(member.sourceStart) < searchFence && BigInt(member.sourceEnd) <= searchFence && matchesTranscriptQuery(member, transcriptSearch!.query)) ? "true" : undefined}
-        data-transcript-search-active={active ? "true" : undefined}
-        className={`cmux-archive-row${active ? " cmux-archive-search-active" : ""}`}>{group ? <ArchiveToolGroup items={group} context={context} bodyDisabled={selected||retaining} revealRequest={revealed?toolReveal!.request:0} onBody={onBody} /> : <ArchiveRow
-          reply={reply} onRetry={reply?.status === "failed" && !busy ? retry : undefined}
-          reader={reader} claude={claude} openPicture={openPicture} item={item} compact={compact} context={context} bodyDisabled={selected||retaining} revealRequest={revealed?toolReveal!.request:0} onBody={onBody}/>}</div>;
-      })}
-      <div aria-hidden="true" style={{height:windowed.bottom}}/>
-      {!dashboard && !displayItems.length && recordCount ? <div className="cmux-archive-notice" role="status"><DashboardGlyph icon={Info} label="この範囲には表示できる会話本文がありません。記録の詳細から内容を確認できます。" /></div> : null}
-      {!state.items.length ? <ArchiveEmpty beforeFirstInstruction={emptyConversation} pending={preparing} dashboard={dashboard} unavailable={state.status!=="ready" || !!state.error || !!state.loading || !!state.continuation || state.notice==="readerBusy"} reason={state.error?explain(state.error):state.notice?explain(state.notice):state.loading?"会話を読み込んでいます":undefined}/> : null}
-      {state.continuation && !preparing?<div className="cmux-archive-pending"><DashboardStatusMark state="running" label="会話の記録を読み込んでいます" /></div>:null}
-    </div>
-    {dashboard && <LatestRow away={(!state.following || state.status === "frozen") && !!state.items.length} unread={state.newTail}
-      disabled={latestDisabled} onLatest={() => void reader.latest()} />}
-    {showBoundaries && !state.reachedFence?<DashboardIconButton icon={ChevronDown} label="後の会話を読む" className="cmux-archive-boundary" disabled={!!state.loading||selected} onClick={()=>void reader.load("newer")} />:null}
-    {!dashboard && state.newTail?<DashboardIconButton icon={ArrowDownToLine} label="新しい記録へ" className={tabPresentation?"agent-tab-new-records":undefined} disabled={latestDisabled} onClick={()=>void reader.latest()} />:null}
+    }
+    updateGeometry(node);
+  };
+  // The newest exchange needs its start, for its time and its files, and a page needs filling.
+  const short = compact && !state.reachedStart && !state.workOnly
+    && (!displayItems.length || !turns.length || layout[displayItems.length] < geometry.height);
+  const [filling, setFilling] = useState(false);
+  const stoppedAt = useRef<string | null>(null);
+  useEffect(() => {
+    if (!short) { stoppedAt.current = null; return; }
+    if (filling || !state.olderCursor || stoppedAt.current === state.olderCursor || !visible || selected
+      || retaining || searching || transcriptSearch?.query || state.status !== "ready" || state.loading
+      || state.continuation || state.error) return;
+    if (reader.full() || (displayItems.length && state.pages.length >= FILL_PAGES)) return;
+    const cursor = state.olderCursor;
+    setFilling(true);
+    void (async () => {
+      await reader.load("older", { fill: true });
+      if (reader.getSnapshot().olderCursor === cursor) stoppedAt.current = cursor;
+      setFilling(false);
+    })();
+  }, [reader, short, filling, displayItems.length, state.pages.length, state.olderCursor, state.status, state.loading, state.continuation, state.error,
+    visible, selected, retaining, searching, transcriptSearch?.query]);
+  const canBrowseImages = state.items.some(item => !!item.images?.length)
+    || (state.descriptor.expectedAgentKind !== "codex" && (!state.reachedStart || !state.reachedFence));
+  const reopenable = (!!state.error || state.notice === "readerBusy") && !preparing && !emptyConversation;
+  const gallerySources = canBrowseImages && <button type="button" className="cmux-image-gallery-open" aria-label="画像" title="画像"
+    disabled={selected || state.status !== "ready" || !!state.continuation} onClick={() => setGallery(true)}>
+    <Images aria-hidden="true" />{!compact && "画像"}</button>;
+  const firstDisabled = !!state.loading || selected || state.status !== "ready" || !state.items.length;
+  const previousDisabled = !!state.loading || selected || (!turns.length && state.reachedStart);
+  const nextDisabled = !!state.loading || selected || (state.following && state.reachedFence);
+  const reopen = <button type="button" disabled={latestDisabled} onClick={() => reader.reopen()}>{dashboardStrings.reopenRecord}</button>;
+  const said = state.error ?? state.notice;
+  const older = <div aria-hidden="true" style={{ height: windowed.top }} />;
+  const newer = <div aria-hidden="true" style={{ height: windowed.bottom }} />;
+  const empty = !state.items.length ? <ArchiveEmpty beforeFirstInstruction={emptyConversation} pending={preparing} dashboard={compact}
+    unavailable={state.status!=="ready" || !!state.error || !!state.loading || !!state.continuation || state.notice==="readerBusy"}
+    reason={state.error?explain(state.error):state.notice?explain(state.notice):state.loading?"会話を読み込んでいます":undefined}
+    action={compact && reopenable ? reopen : undefined} /> : null;
+  const reading = (state.continuation || (!displayItems.length && state.items.length > 0 && state.loading)) && !preparing
+    ? <div className="cmux-archive-pending"><DashboardStatusMark state="running" label="会話の記録を読み込んでいます" /></div> : null;
+  const extra = tail ? <div ref={tailRef} className="cmux-conversation-tail">{tail}</div> : null;
+  const replyText = (item: ArchiveItem) => {
+    const body = item.bodyRef ? bodyFor(item) : undefined;
+    return body?.status === "ready" ? body.text : item.text;
+  };
+  const rowOf = (item: ArchiveItem, index: number) => {
+    const id = item.occurrenceId, active = id === activeTarget;
+    const row = {
+      "data-archive-row": id, "data-dashboard-event": id, "data-kind": item.kind,
+      "data-transcript-jump-active": visible && id === jumpHighlight ? "true" : undefined,
+      "data-transcript-search-match": searchFence !== null && BigInt(item.sourceStart) < searchFence && BigInt(item.sourceEnd) <= searchFence && matchesTranscriptQuery(item, transcriptSearch!.query) ? "true" : undefined,
+      "data-transcript-search-active": active ? "true" : undefined,
+      className: `cmux-archive-row${active ? " cmux-archive-search-active" : ""}`,
+    };
+    const shared = { reader, claude, openPicture, item, context, bodyDisabled: selected || retaining, onBody };
+    if (!compact) return <div key={id} {...row} data-prev-kind={displayItems[index - 1]?.kind}>
+      <ArchiveRow {...shared} revealRequest={id === toolReveal?.id ? toolReveal.request : 0} />
+    </div>;
+    const line = lines.get(id), finished = endings.get(id);
+    const reply = item.kind === "assistant" && item.bodyRef ? bodyFor(item) : undefined;
+    return <div key={id} {...row} data-step={!steps.has(id) ? undefined : steps.has(displayItems[index + 1]?.occurrenceId) ? "" : "last"} data-past={index < newestOwn ? "" : undefined}>
+      {line ? <TurnLine reply={line} open={line.head !== id} onToggle={toggleTurn} onCopy={copyReply} /> : null}
+      <ConversationRow {...shared} reply={reply} onRetry={reply?.status === "failed" && !busy ? retry : undefined} answer={answers.get(id)} />
+      {finished ? <MadeFiles text={finished.parts.map(replyText).join("\n")} written={finished.written}
+        cwd={cwd} since={finished.since} until={finished.at} context={context} /> : null}
+    </div>;
+  };
+  const rows = mounted.map((item, index) => rowOf(item, windowed.start + index));
+  const logProps = {
+    ref: log, className: "cmux-dashboard-chat-log cmux-archive-log", role: "log", "aria-label": "会話履歴", tabIndex: 0,
+    ...inputProps, onWheel, onKeyDown, onScroll,
+  };
+  const overlays = <>
     {gallery && <ConversationGallery reader={reader} onClose={() => setGallery(false)} onJump={revealPicture} />}
     {viewing && <ImageViewer sources={viewing.images} start={viewing.start} onClose={() => setViewing(null)}
       onJump={source => {
@@ -604,140 +753,65 @@ function ArchiveReaderView({reader,descriptor,preparationActive,beforeFirstInstr
         }
       }} />}
     {body?<ArchiveBody key={body.occurrenceId} reader={reader} claude={claude} item={body} onClose={()=>setBody(null)}/>:null}
-  </div>;
-}
-const ArchiveToolGroup=memo(function ArchiveToolGroup({items,context,bodyDisabled,revealRequest,onBody}:{
-  items:readonly ArchiveItem[];context:DashboardLinkContext|null;bodyDisabled:boolean;revealRequest:number;onBody:(item:ArchiveItem)=>void;
-}) {
-  const [open,setOpen]=useState(false),appliedReveal=useRef(0);
-  useEffect(()=>{if(revealRequest&&revealRequest!==appliedReveal.current&&!bodyDisabled){appliedReveal.current=revealRequest;setOpen(true);}},[revealRequest,bodyDisabled]);
-  const count=items.filter(item=>item.kind==="toolCall").length||items.length;
-  const targets=items.filter(item=>item.kind==="toolCall").map(item=>{
-    if(item.target) return item.target;
-    // Codex command arguments may use "cmd", which older archive projections
-    // leave out of target. Read the recorded argument, never invent a label.
-    try {
-      const input=JSON.parse(item.text);
-      if(typeof input?.cmd==="string"&&input.cmd.trim()) return input.cmd as string;
-    } catch { /* A truncated/custom argument still has its original text. */ }
-    return item.text.split("\n")[0]||item.tool;
-  });
-  const target=targets.find(Boolean)??items.find(item=>item.target)?.target??items[0]?.text.split("\n")[0];
-  return <details className="cmux-dashboard-msg cmux-archive-tool agent-tab-tool-group" open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary><span className="cmux-dashboard-tool-name">{agentTabStrings.toolGroup(count)}</span>{target?<span className="cmux-dashboard-tool-target"> · {target}</span>:null}</summary>
-    <div className="cmux-archive-tool-content">{items.map((item,index)=><div key={item.occurrenceId}
-      data-dashboard-event={index?item.occurrenceId:undefined} data-archive-member={item.occurrenceId}>
-      <div className="cmux-dashboard-msg-who"><span>{item.kind==="toolCall"?item.tool??"ツール":"ツール結果"}</span>{item.target?<span>{item.target}</span>:null}</div>
-      <div className="cmux-dashboard-msg-plain">{item.kind==="toolResult"?<ToolOutputText text={item.text} context={context}/>:<DashboardLinkedText text={item.text} context={context}/>}</div>
-      {item.bodyRef?<DashboardIconButton icon={FileText} label="本文の続きを表示" disabled={bodyDisabled} onClick={()=>onBody(item)}/>:null}
-    </div>)}</div>
-  </details>;
-});
-function ArchiveEmpty({unavailable=false,reason,pending=false,dashboard=false,beforeFirstInstruction=false}:{
-  unavailable?:boolean;reason?:string;pending?:boolean;dashboard?:boolean;beforeFirstInstruction?:boolean;
-}) {
-  if (beforeFirstInstruction || (!pending && !unavailable)) {
-    return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="empty" />;
-  }
-  if (pending) return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="loading" role="status" aria-busy="true">
-    <span className="cmux-dashboard-chat-preparing"><LoaderCircle aria-hidden="true" /></span>
-  </div>;
-  return <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="unavailable" role="status">
-    {dashboard ? reason ?? "会話を読み込めませんでした。もう一度お試しください。"
-      : <><div>{dashboardStrings.chatUnavailable}</div><DashboardGlyph icon={Info} label={`${dashboardStrings.telemetryUnavailable}${reason?` (${reason})`:""}`} /></>}
-  </div>;
-}
-interface PictureActions {
-  reader: TranscriptHistoryReader;
-  openPicture: (id: string) => void;
-}
-function IllustratedMessage({ item, context, reader, openPicture, claude }: PictureActions & {
-  item: ArchiveItem; context: DashboardLinkContext | null; claude: boolean;
-}) {
-  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
-  const sources = useMemo(() => item.images!.map(image => ({ image, reader, occurrenceId: item.occurrenceId })), [item, reader]);
-  const hidden = new Set(sources.flatMap(({ image }, i) => failed.has(image.id) ? [] : [image.index ?? i]));
-  const caption = claude ? visibleUserText(item, hidden) : item.text;
-  return <>
-    {caption && <div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={caption} context={context} /></div>}
-    <div className="cmux-image-strip" aria-label="添付画像">
-      {sources.map((source, index) => <div className="cmux-image-cell" key={source.image.id}>
-        <RecordedThumbnail source={source} index={index} open={() => openPicture(source.image.id)}
-          onFailure={() => setFailed(old => old.has(source.image.id) ? old : new Set(old).add(source.image.id))} />
-      </div>)}
-    </div>
   </>;
-}
-
-// Only the preview's blocks need comparison. New blocks mount directly.
-// Include the link destination's context and the parsed list numbering.
-const ReplyBlock = memo(MarkdownBlock, (before, after) => before.context === after.context
-  && before.listStart === after.listStart && JSON.stringify(before.block) === JSON.stringify(after.block));
-
-const ReplyMarkdown = memo(function ReplyMarkdown({ text, context }: { text: string; context: DashboardLinkContext | null }) {
-  const blocks = useMemo(() => parseMarkdown(text), [text]);
-  return <div className="cmux-dashboard-markdown">
-    {blocks.map((block, index) => <ReplyBlock key={index} block={block} context={context} />)}
+  if (compact) return <div className="cmux-archive-transcript is-conversation" data-archive-view="true">
+    <ConversationActions><div className="cmux-archive-actions">
+      <button type="button" aria-label="最初へ" title="最初へ" disabled={firstDisabled} onClick={() => void jumpToFirst()}><ArrowUpToLine aria-hidden="true" /></button>
+      <button type="button" aria-label="前の指示へ" title="前の指示へ" disabled={previousDisabled} onClick={() => void step(-1)}><ChevronUp aria-hidden="true" /></button>
+      <button type="button" aria-label="次の指示へ" title="次の指示へ" disabled={nextDisabled} onClick={() => void step(1)}><ChevronDown aria-hidden="true" /></button>
+      {gallerySources}
+    </div></ConversationActions>
+    {different ? <div role="status" className="cmux-conversation-notice cmux-archive-switch">
+      <span>新しい会話が始まっています</span>
+      <button type="button" aria-label="現在の会話を開く" onClick={() => reader.reopen(descriptor!)}>切り替える</button>
+    </div> : said && state.items.length > 0 ? <div role="status" className="cmux-conversation-notice cmux-archive-notice" data-error={state.error ? "" : undefined}>
+      <span>{explain(said)}</span>{reopenable ? reopen : null}
+    </div> : !descriptor && state.items.length > 0 ? <div role="status" className="cmux-conversation-notice cmux-archive-notice"><span>以前の会話を表示しています</span></div> : null}
+    {searching ? <div role="status" className="cmux-conversation-notice is-finding"><span>{dashboardStrings.findingEarlier}</span>
+      <button type="button" onClick={stopSearch}>{dashboardStrings.stopFinding}</button></div> : null}
+    <div {...logProps}>
+      {older}{rows}{newer}
+      {!displayItems.length && (state.workOnly || state.reachedStart && state.reachedFence && state.items.some(isArchiveTool))
+        ? <div className="cmux-dashboard-chat-empty" data-dashboard-chat-empty="work" role="status">{dashboardStrings.noReplyYet}</div> : null}
+      {empty}{reading}
+      {state.reachedFence || !state.items.length ? extra : null}
+    </div>
+    {state.reachedFence || !state.items.length ? null : extra}
+    <ConversationJumps away={(!state.following || state.status === "frozen") && !filling && !!state.items.length
+      && !(state.reachedFence && atBottom)} unread={state.newTail}
+      disabled={latestDisabled} onLatest={() => void reader.latest()}
+      onPrevious={previousDisabled ? undefined : () => void step(-1)} onNext={nextDisabled ? undefined : () => void step(1)} />
+    {overlays}
   </div>;
-});
-
-const ArchiveRow=memo(function ArchiveRow({reader,claude,openPicture,item,compact,context,onBody,bodyDisabled,revealRequest,reply,onRetry}:PictureActions & {reply?:ReplyBody;onRetry?:(item:ArchiveItem)=>void;claude:boolean;item:ArchiveItem;compact:boolean;context:DashboardLinkContext|null;onBody:(item:ArchiveItem)=>void;bodyDisabled:boolean;revealRequest:number}){
-  const [toolOpen,setToolOpen]=useState(false);
-  const appliedReveal=useRef(0);
-  useEffect(()=>{if(revealRequest&&revealRequest!==appliedReveal.current&&!bodyDisabled){appliedReveal.current=revealRequest;setToolOpen(true);}},[revealRequest,bodyDisabled]);
-  const role=item.kind==="user"?"私":item.kind==="assistant"?"エージェント":item.kind==="toolCall"?item.tool??"ツール":item.kind==="toolResult"?"ツール結果":item.kind==="question"?"記録された質問":item.kind==="boundary"?"会話の区切り":item.kind==="attachment"?"添付資料":"元の記録";
-  const timestamp=item.timestamp===null?null:new Date(item.timestamp);
-  const time=timestamp&&Number.isFinite(timestamp.getTime())?timestamp.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}):null;
-  const more=item.bodyRef && reply?.status !== "ready"?<DashboardIconButton icon={FileText} label={item.kind==="source"||item.kind==="diagnostic"?"元の記録を表示":"本文の続きを表示"} disabled={bodyDisabled} onClick={()=>onBody(item)} />:null;
-  if(item.kind==="toolCall"||item.kind==="toolResult")return <details className="cmux-dashboard-msg cmux-archive-tool" open={toolOpen} onToggle={(event)=>setToolOpen(event.currentTarget.open)}>
-    <summary>{compact?<span className="cmux-dashboard-tool-name">{role}</span>:role}{item.target?<span className="cmux-dashboard-tool-target">{item.target}</span>:null}{time?<span className="cmux-dashboard-tool-time">{time}</span>:null}</summary>
-    <div className="cmux-archive-tool-content"><div className="cmux-dashboard-msg-plain">{item.kind==="toolResult"?<ToolOutputText text={item.text} context={context}/>:<DashboardLinkedText text={item.text} context={context}/>}</div>{more}</div>
-  </details>;
-  const conversation=compact&&(item.kind==="user"||item.kind==="assistant");
-  return <div className={`cmux-dashboard-msg ${item.kind==="assistant"?"is-agent":item.kind==="user"?"is-user":"cmux-archive-evidence"}`} role={conversation?"group":undefined} aria-label={conversation?role:undefined} title={conversation&&time?time:undefined}>
-    {!conversation?<div className="cmux-dashboard-msg-who"><span>{role}</span>{time?<span>{time}</span>:null}</div>:null}
-    {item.target?<div className="cmux-archive-target">{item.target}</div>:null}
-    {reply ? <ReplyMarkdown text={reply.status === "ready" ? reply.text : item.text} context={context} />
-      : item.kind === "assistant" ? <MarkdownView text={item.text} context={context} />
-      : item.kind === "user" && item.images?.length ? <IllustratedMessage claude={claude} item={item} context={context} reader={reader} openPicture={openPicture} />
-      : <div className="cmux-dashboard-msg-plain"><DashboardLinkedText text={claude && item.kind === "user" ? visibleUserText(item) : item.text} context={context} /></div>}
-    {item.kind==="question"?<DashboardGlyph icon={Info} label="回答は端末で行います" />:null}
-    {reply?.status === "loading" && <span role="status">続きを読み込み中…</span>}
-    {reply?.status === "failed" && <span role="status">続きを読み込めませんでした
-      <DashboardIconButton icon={RotateCcw} label="もう一度読み込む" disabled={bodyDisabled || !onRetry} onClick={() => onRetry?.(item)} />
-    </span>}
-    {more}
+  return <div className="cmux-archive-transcript" data-archive-view="true">
+    <div className="cmux-archive-actions">
+      <button type="button" aria-label="最初へ" title="最初へ" disabled={firstDisabled} onClick={() => void jumpToFirst()}>最初へ</button>
+      <button type="button" aria-label="最新へ" title="最新へ" disabled={latestDisabled} onClick={() => void reader.latest()}>最新へ</button>
+      {gallerySources}
+      {searching?<DashboardIconButton icon={X} label="検索を停止" onClick={stopSearch} />:null}
+      {different?<DashboardIconButton icon={ExternalLink} label="現在の会話を開く" onClick={()=>reader.reopen(descriptor!)} />:null}
+      {reopenable?<DashboardIconButton icon={RotateCcw} label={dashboardStrings.reopenRecord} disabled={latestDisabled} onClick={()=>reader.reopen()} />:null}
+      {recordCount?<button type="button" aria-label={`記録の詳細 ${recordCount}件`} aria-pressed={showRecords} disabled={selected} title={`記録の詳細 ${recordCount}件`} onClick={()=>{capture();setShowRecords((shown)=>!shown);}}>{`記録の詳細 ${recordCount}件`}</button>:null}
+      <DashboardGlyph icon={Info} label="端末の履歴は Shift+ホイール" />
+    </div>
+    {!descriptor && state.items.length > 0 && state.error !== "bindingChanged" ?
+      <div role="status" className="cmux-archive-notice">以前の会話を表示しています</div> : null}
+    {state.error?<div role="status" className="cmux-archive-notice"><DashboardStatusMark state="error" label={explain(state.error)} /></div>:null}
+    {state.notice?<div role="status" className="cmux-archive-notice"><DashboardGlyph icon={Info} label={explain(state.notice)} /></div>:null}
+    <div className="cmux-archive-nav">
+      <button type="button" aria-label="前の指示へ" disabled={previousDisabled} onClick={()=>void step(-1)}>▲</button>
+      <button type="button" aria-label="次の指示へ" disabled={nextDisabled} onClick={()=>void step(1)}>▼</button>
+      {turns.length ? <span>{`${Math.max(1,turns.findIndex((t)=>t.occurrenceId===currentTurn?.occurrenceId)+1)}/${turns.length}（読み込み済み）`}</span> : null}
+      <span className="cmux-dashboard-user-turn-nav-label">{currentTurn?.text}</span>
+    </div>
+    {!state.reachedStart?<DashboardIconButton icon={ChevronUp} label="前の会話を読む" className="cmux-archive-boundary" disabled={!!state.loading||selected} onClick={()=>void reader.load("older")} />:<div className="cmux-archive-boundary">会話の最初</div>}
+    <div {...logProps}>
+      {older}{rows}{newer}
+      {!displayItems.length && recordCount ? <div className="cmux-archive-notice" role="status"><DashboardGlyph icon={Info} label="この範囲には表示できる会話本文がありません。記録の詳細から内容を確認できます。" /></div> : null}
+      {empty}{reading}
+    </div>
+    {!state.reachedFence?<DashboardIconButton icon={ChevronDown} label="後の会話を読む" className="cmux-archive-boundary" disabled={!!state.loading||selected} onClick={()=>void reader.load("newer")} />:null}
+    {state.newTail?<DashboardIconButton icon={ArrowDownToLine} label="新しい記録へ" disabled={latestDisabled} onClick={()=>void reader.latest()} />:null}
+    {overlays}
   </div>;
-});
-function ArchiveBody({reader,claude,item,onClose}:{reader:TranscriptHistoryReader;claude:boolean;item:ArchiveItem;onClose:()=>void}) {
-  const [chunk,setChunk]=useState<{text:string;cursor:string|null;sourceText:boolean}|null>(null);
-  const [back,setBack]=useState<(string|null)[]>([]);
-  const [position,setPosition]=useState<string|null>(null);
-  const [error,setError]=useState<string|null>(null);
-  const [loading,setLoading]=useState(false);
-  useEffect(()=>{
-    let disposed=false;const abort=new AbortController();setLoading(true);setError(null);
-    void reader.readBody(item,position,abort.signal).then((p)=>{if(!disposed)setChunk(p);}).catch((e)=>{if(!disposed)setError(explain(String(e).replace(/^Error: /,"")));}).finally(()=>{if(!disposed)setLoading(false);});
-    return ()=>{disposed=true;abort.abort();};
-  },[reader,item,position]);
-  const output = useMemo(() => {
-    if (chunk && item.kind === "toolResult" && !chunk.sourceText) return tidyToolOutput(chunk.text);
-    let text = chunk?.text ?? "";
-    if (claude && chunk && item.kind === "user" && !chunk.sourceText) {
-      if (position === null) {
-        const hidden = new Set(item.images?.map((image, i) => image.index ?? i));
-        text = visibleUserText({ ...item, text, bodyRef: chunk.cursor }, hidden);
-      } else if (item.wrappedPaste && !chunk.cursor) {
-        text = text.replace(PASTE_END, "");
-      }
-    }
-    return { text, lossy: false };
-  }, [chunk, item, position, claude]);
-  return <section className="cmux-archive-body" aria-label="会話の本文"><div className="cmux-archive-actions">
-    <DashboardGlyph icon={Info} label={chunk?.sourceText?"元の記録（読み取り専用）":"本文（読み取り専用）"} />
-    <DashboardIconButton icon={ArrowUpToLine} label="本文の最初へ" disabled={loading||position===null} onClick={()=>{setPosition(null);setBack([]);}} />
-    <DashboardIconButton icon={ChevronUp} label="前へ" disabled={loading||!back.length} onClick={()=>{setPosition(back[back.length-1]);setBack((b)=>b.slice(0,-1));}} />
-    <DashboardIconButton icon={ChevronDown} label="続きへ" disabled={loading||!chunk?.cursor} onClick={()=>{setBack((b)=>[...b,position].slice(-4));setPosition(chunk!.cursor);}} />
-    <DashboardIconButton icon={X} label="本文を閉じる" onClick={onClose} />
-  </div>{error?<div role="status"><DashboardStatusMark state="error" label={error} /></div>:null}{!loading&&output.lossy?<ToolOutputNote/>:null}<pre tabIndex={0}>{loading?<DashboardStatusMark state="running" label="本文を読み取っています" />:archiveBodyBlocks(output.text).map((text,index)=><span key={index} data-archive-body-block="true">{text}</span>)}</pre></section>;
 }

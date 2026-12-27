@@ -47,6 +47,7 @@ export interface CliAccountStoreState {
   fetchError: string | null;
   operationError: string | null;
   loading: boolean;
+  hasLoaded: boolean;
   busyByProvider: BusyByProvider;
   lastSwitchResult: CliSwitchResult | null;
   recentlyAdded: Partial<Record<SwitchableCliProvider, string>>;
@@ -189,6 +190,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
     fetchError: null,
     operationError: null,
     loading: false,
+    hasLoaded: false,
     busyByProvider: EMPTY_BUSY,
     lastSwitchResult: null,
     recentlyAdded: {},
@@ -201,6 +203,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
         const snapshot: CliAccountsSnapshot = await listCliAccounts();
         if (sequence === fetchSeq) {
           set({
+            hasLoaded: true,
             profiles: snapshot.profiles,
             live: snapshot.live,
             active: snapshot.active,
@@ -250,7 +253,7 @@ export const useCliAccountStore = create<CliAccountStoreState>((set, get) => {
       setBusy(provider, profileId);
       try {
         await enqueueMutation(() => removeCliAccount(profileId));
-        await get().fetch();
+        await Promise.all([get().fetch(), useUsageStore.getState().fetch(false, undefined, { afterSwitch: true })]);
         return true;
       } catch (error) {
         set({ operationError: cliAccountMessage(error) });
@@ -320,6 +323,7 @@ export function __resetCliAccountStoreForTests(): void {
     fetchError: null,
     operationError: null,
     loading: false,
+    hasLoaded: false,
     busyByProvider: EMPTY_BUSY,
     lastSwitchResult: null,
     recentlyAdded: {},

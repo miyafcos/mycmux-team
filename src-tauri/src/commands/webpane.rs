@@ -11,6 +11,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 
+use super::artifact::asset::disable_document_scripts;
 use super::webpane_native::input_activity;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder,
@@ -28,7 +29,101 @@ mod operator_focus;
 mod shortcut_proof;
 
 pub(crate) fn listen_for_operator_focus_acceptance(app: &AppHandle) {
+    use tauri::Listener;
     operator_focus::listen_for_acceptance(app);
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ReturnFocus {
+        owner: String,
+        tab_id: String,
+    }
+
+    let handle = app.clone();
+    app.listen_any("mycmux:web-pane-return-focus", move |event| {
+        let Ok(request) = serde_json::from_str::<ReturnFocus>(event.payload()) else { return };
+        let Ok(label) = webview_label(&request.tab_id) else { return };
+        if let Some(child) = handle.get_webview(&label) {
+            if child.window().label() == request.owner {
+                return_web_input(&child);
+            }
+        }
+    });
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn return_owned_input(
+    foreground: bool,
+    child_owns_input: bool,
+    focus_primary: impl FnOnce() -> bool,
+    notify_terminal: impl FnOnce(),
+) {
+    if foreground && child_owns_input && focus_primary() {
+        notify_terminal();
+    }
+}
+
+// Recheck on the UI thread before the child is parked, hidden or destroyed.
+// Only the primary webview may take the keys, never raise or restore a window.
+fn return_web_input(child: &Webview) {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = child;
+    #[cfg(any(windows, target_os = "macos"))]
+    let Some(primary) = child.app_handle().get_webview(child.window().label()) else { return };
+    #[cfg(any(windows, target_os = "macos"))]
+    let restore = move |foreground, owns| {
+        // A shortcut's DOM focus can run before the native handoff completes.
+        return_owned_input(foreground, owns, || primary.set_focus().is_ok(), || {
+            let target = tauri::EventTarget::Webview { label: primary.label().to_owned() };
+            let _ = primary.emit_to(target, "mycmux:web-pane-input-returned", ());
+        });
+    };
+    #[cfg(windows)]
+    let _ = child.with_webview(move |platform| {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetForegroundWindow, GetGUIThreadInfo, IsChild, GA_ROOT, GUITHREADINFO,
+        };
+
+        let mut parent = Default::default();
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // Wry gives each controller its own container. The actual keyboard
+        // receiver can be a descendant on a different GUI thread.
+        unsafe {
+            if platform.controller().ParentWindow(&mut parent).is_err()
+                || GetGUIThreadInfo(0, &mut info).is_err()
+            {
+                return;
+            }
+            let container = HWND(parent.0);
+            let root = GetAncestor(container, GA_ROOT);
+            restore(
+                !root.0.is_null() && root == GetForegroundWindow(),
+                info.hwndFocus == container || IsChild(container, info.hwndFocus).as_bool(),
+            );
+        }
+    });
+    #[cfg(target_os = "macos")]
+    let _ = crate::mac_webview::with_webview(child, move |platform| {
+        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        use objc2_web_kit::WKWebView;
+
+        // The wrapper keeps the view alive for the duration of this callback.
+        unsafe {
+            let view = &*platform.inner().cast::<WKWebView>();
+            let Some(window) = view.window() else { return };
+            let responder: Option<Retained<AnyObject>> = msg_send![&*window, firstResponder];
+            let owns = responder.is_some_and(|current| {
+                let is_view: bool = msg_send![&*current, isKindOfClass: class!(NSView)];
+                is_view && msg_send![&*current, isDescendantOf: view]
+            });
+            let foreground: bool = msg_send![&*window, isKeyWindow];
+            restore(foreground, owns);
+        }
+    });
 }
 
 pub(crate) fn retains_preview_mzopen_href(url: &str) -> bool {
@@ -98,10 +193,12 @@ const WEB_PANE_AUTH_HOSTS: &[&str] = &[
     "twitter.com",
 ];
 
+const BROWSER_LABEL: &str = "ブラウザ";
+
 const WEB_PANE_PRESETS: &[WebPanePreset] = &[
     WebPanePreset {
         id: "browser",
-        label: "Browser",
+        label: BROWSER_LABEL,
         url: "about:blank",
         profile_dir: "ai",
         allowed_hosts: &[],
@@ -247,6 +344,7 @@ const WEB_PANE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WEB_PANE_PARKED_POSITION: (f64, f64) = (-20000.0, -20000.0);
 
 fn park_webview(webview: &tauri::Webview) -> Result<(), String> {
+    return_web_input(webview);
     webview
         .set_position(LogicalPosition::new(
             WEB_PANE_PARKED_POSITION.0,
@@ -269,14 +367,33 @@ const WEB_PANE_PROFILE_RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(target_os = "windows")]
 const WEB_PANE_SIGNIN_LIVENESS_DELAY: Duration = Duration::from_secs(2);
 static WEB_PANE_PUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// webview label -> preset id, so sign-in knows which panes share a profile.
-static WEB_PANE_OPEN_PRESETS: OnceLock<DashMap<String, &'static str>> = OnceLock::new();
+// Keep a concurrent create/destroy from granting a live browser the rights of
+// another view with the same label. Protocol requests never take this lock.
+static WEB_PANE_LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The page title lives only as long as the open webview, never in the saved layout.
+struct OpenPreset {
+    id: &'static str,
+    browser_title: Option<String>,
+}
+
+impl OpenPreset {
+    fn new(id: &'static str) -> Self {
+        Self { id, browser_title: None }
+    }
+}
+
+static WEB_PANE_OPEN_PRESETS: OnceLock<DashMap<String, OpenPreset>> = OnceLock::new();
 // Backend-authoritative shortcut registration; page state is untrusted.
 static WEB_PANE_FORWARDED_SHORTCUTS: OnceLock<DashMap<String, Vec<String>>> = OnceLock::new();
 type ShortcutProofs = DashMap<String, Mutex<shortcut_proof::ShortcutProofGate>>;
 static WEB_PANE_SHORTCUT_PROOFS: OnceLock<ShortcutProofs> = OnceLock::new();
 /// The original file URL, not the current page URL (which a relative link can change).
-static WEB_PANE_PREVIEW_URLS: OnceLock<DashMap<String, Url>> = OnceLock::new();
+#[derive(Clone)]
+struct PreviewDocument {
+    url: Url,
+    scripts_disabled: bool,
+}
+static WEB_PANE_PREVIEW_URLS: OnceLock<DashMap<String, PreviewDocument>> = OnceLock::new();
 static WEB_PANE_PREVIEW_RELOAD_SERIAL: AtomicU64 = AtomicU64::new(0);
 static WEB_PANE_PUSH_RESULTS: OnceLock<
     DashMap<
@@ -317,6 +434,46 @@ pub struct WebPaneReadResult {
     /// Unicode code points in retained turn text.
     chars: usize,
     truncated: bool,
+}
+
+fn browser_tab_name(url: &Url, title: &str) -> String {
+    let Some(host) = url.host_str() else { return BROWSER_LABEL.into() };
+    let title = title.trim();
+    // Untitled pages can report their full address, including a private query.
+    if title.is_empty() || title == "about:blank" || title == url.as_str()
+        || url.as_str().split_once("://").is_some_and(|(_, rest)| title == rest)
+    {
+        return host.into();
+    }
+    title.chars().take(200).collect()
+}
+
+fn remember_browser_title(label: &str, title: &str) {
+    if let Some(mut preset) = open_presets().get_mut(label) {
+        if preset.id == "browser" {
+            preset.browser_title = Some(title.to_owned());
+        }
+    }
+}
+
+// The dashboard polls this projection. A title update must not publish a layout change.
+pub(crate) fn browser_display_name(tab: &serde_json::Value) -> Option<String> {
+    if tab["type"] != "web" || tab["preset_id"] != "browser"
+        || matches!(tab["label_source"].as_str(), Some("user" | "ai"))
+        || !matches!(tab["label"].as_str(), None | Some("" | "Browser" | "browser" | BROWSER_LABEL))
+        || (tab["display_name"].as_str().is_some_and(|name| !name.is_empty()) && tab["display_name_source"] != "auto")
+    {
+        return None;
+    }
+    let label = webview_label(tab["tab_id"].as_str()?).ok()?;
+    open_presets().get(&label)?.browser_title.clone()
+}
+
+fn emit_browser_title(webview: &Webview, tab_id: &str, url: &Url, title: &str) {
+    let title = browser_tab_name(url, title);
+    remember_browser_title(webview.label(), &title);
+    let target = tauri::EventTarget::Webview { label: webview.window().label().to_owned() };
+    let _ = webview.emit_to(target, "web-pane-title", (tab_id, title));
 }
 
 fn initial_webpane_url(preset: WebPanePreset, initial_url: Option<&str>) -> Result<Url, String> {
@@ -555,7 +712,8 @@ fn preset_keeps_url_inside_pane(preset: WebPanePreset, url: &Url) -> bool {
             || url.scheme() == "asset" && url.host_str() == Some("localhost");
     }
     let host = url.host_str().unwrap_or_default();
-    host_matches(host, preset.allowed_hosts) || host_matches(host, WEB_PANE_AUTH_HOSTS)
+    matches!(url.scheme(), "http" | "https")
+        && (host_matches(host, preset.allowed_hosts) || host_matches(host, WEB_PANE_AUTH_HOSTS))
 }
 
 #[cfg(target_os = "macos")]
@@ -602,12 +760,48 @@ fn composer_host(preset: WebPanePreset) -> Result<String, String> {
         .ok_or_else(|| format!("web pane preset {} has no host", preset.id))
 }
 
-fn open_presets() -> &'static DashMap<String, &'static str> {
+fn open_presets() -> &'static DashMap<String, OpenPreset> {
     WEB_PANE_OPEN_PRESETS.get_or_init(DashMap::new)
 }
 
-fn preview_urls() -> &'static DashMap<String, Url> {
+fn preview_urls() -> &'static DashMap<String, PreviewDocument> {
     WEB_PANE_PREVIEW_URLS.get_or_init(DashMap::new)
+}
+
+pub(crate) fn preview_asset_url(label: &str) -> Option<Url> {
+    if open_presets().get(label)?.id != "preview" {
+        return None;
+    }
+    preview_urls().get(label).map(|entry| entry.url.clone())
+}
+
+async fn preview_document(preset: WebPanePreset, url: &Url) -> Option<PreviewDocument> {
+    if preset.id != "preview" {
+        return None;
+    }
+    Some(PreviewDocument { url: url.clone(), scripts_disabled: disable_document_scripts(url).await })
+}
+
+fn create_with_preset<T, E>(
+    label: &str,
+    preset: WebPanePreset,
+    document: Option<PreviewDocument>,
+    create: impl FnOnce(bool) -> Result<T, E>,
+) -> Result<T, E> {
+    let scripts_disabled = document.as_ref().is_some_and(|doc| doc.scripts_disabled);
+    // WKWebView can request the first document from inside add_child.
+    open_presets().insert(label.to_owned(), OpenPreset::new(preset.id));
+    if let Some(document) = document {
+        preview_urls().insert(label.to_owned(), document);
+    } else {
+        preview_urls().remove(label);
+    }
+    let created = create(scripts_disabled);
+    if created.is_err() {
+        open_presets().remove(label);
+        preview_urls().remove(label);
+    }
+    created
 }
 
 fn preview_reload_url(original: &Url) -> Result<Url, String> {
@@ -623,7 +817,7 @@ fn preview_reload_url(original: &Url) -> Result<Url, String> {
 }
 
 fn preset_for_label(label: &str) -> Option<WebPanePreset> {
-    let id = open_presets().get(label).map(|entry| *entry.value())?;
+    let id = open_presets().get(label)?.id;
     preset_by_id(id).ok()
 }
 
@@ -1264,6 +1458,9 @@ pub async fn webpane_create(
     let forwarded_shortcuts = validate_forwarded_shortcuts(forwarded_shortcuts)?;
     let preset = preset_by_id(&preset_id)?;
     let url = initial_webpane_url(preset, initial_url.as_deref())?;
+    // A disconnected volume must not hold up creation or teardown of other panes.
+    let document = preview_document(preset, &url).await;
+    let _lifecycle = WEB_PANE_LIFECYCLE.lock().await;
 
     if let Some(webview) = app.get_webview(&label) {
         if webview.window().label() != window.label() {
@@ -1273,9 +1470,11 @@ pub async fn webpane_create(
         }
         // Re-assert the mapping: a sign-in run drops it while the webview is
         // being torn down, and push needs to know the service either way.
-        open_presets().insert(label.clone(), preset_by_id(&preset_id)?.id);
-        if preset.id == "preview" && url.as_str() != "about:blank" {
-            preview_urls().insert(label.clone(), url.clone());
+        if (preset.id == "preview") != preview_asset_url(&label).is_some() {
+            return Err("changing the web pane type requires a new webview".into());
+        }
+        if open_presets().get(&label).is_none_or(|entry| entry.id != preset.id) {
+            open_presets().insert(label.clone(), OpenPreset::new(preset.id));
         }
         update_shortcut_registration(&webview, forwarded_shortcuts.clone())?;
         if visible == Some(false) {
@@ -1349,14 +1548,7 @@ pub async fn webpane_create(
                 });
                 return false;
             }
-            // Three answers, not two. A service pane follows its own site
-            // wherever it goes, because that is what being signed in to it
-            // means. The browser pane is held to its scheme rules. A preview
-            // is held to the tightest rule of all: the blank page it starts on
-            // and the asset host its own file is served from, and nothing
-            // else -- a link inside a report must not be able to navigate the
-            // pane onto a web site, which would leave a document sitting where
-            // the operator expects their own file.
+            // A preview must stay on its local document even during sign-in redirects.
             if preset.id == "preview" {
                 let click = preview_click_gate.lock().ok().and_then(|mut gate| {
                     gate.consume(url, std::time::Instant::now())
@@ -1378,12 +1570,20 @@ pub async fn webpane_create(
                 return url.as_str() == "about:blank"
                     || preset_keeps_url_inside_pane(preset, url);
             }
-            preset.id != "browser"
-                || url.as_str() == "about:blank"
-                || preset_keeps_url_inside_pane(preset, url)
+            url.as_str() == "about:blank" || allow_site_navigation(
+                preset,
+                url,
+                || open_in_os_browser(&navigation_app, url.as_str()),
+                || report_blocked_link(&navigation_app, &operator_focus_label, url),
+            )
         })
         .on_download(move |_webview, event| handle_download(&download_tab_id, preset, event))
         .initialization_script(shortcut_script);
+    let builder = if preset.id == "preview" {
+        builder
+    } else {
+        builder.initialization_script_for_all_frames(BLOCKED_LINK_SCRIPT)
+    };
     #[cfg(target_os = "macos")]
     let builder = {
         let identifier = macos_data_store_identifier(preset.profile_dir);
@@ -1396,8 +1596,21 @@ pub async fn webpane_create(
         // custom store on macOS 14+ and its default store on older macOS.
         builder.data_store_identifier(identifier)
     };
+    let builder = if preset.id == "browser" {
+        let title_tab_id = tab_id.clone();
+        builder.on_document_title_changed(move |webview, title| {
+            if let Ok(url) = webview.url() {
+                emit_browser_title(&webview, &title_tab_id, &url, &title);
+            }
+        })
+    } else {
+        builder
+    };
     let builder = builder
         .on_page_load(move |webview, payload| {
+            if preset.id == "browser" && matches!(payload.event(), PageLoadEvent::Started) {
+                emit_browser_title(&webview, &page_load_tab_id, payload.url(), "");
+            }
             // Every new document runs creation-time initialization. Reapply the
             // authoritative current set, including blank and preview documents.
             if matches!(payload.event(), PageLoadEvent::Finished) {
@@ -1443,8 +1656,14 @@ pub async fn webpane_create(
             if preset.id == "preview" {
                 return NewWindowResponse::Deny;
             }
+            // Browser popups follow the same link policy as clicks in the current tab.
             if preset.id == "browser" {
-                if preset_keeps_url_inside_pane(preset, &url) {
+                if allow_site_navigation(
+                    preset,
+                    &url,
+                    || open_in_os_browser(&new_window_app, url.as_str()),
+                    || report_blocked_link(&new_window_app, &new_window_label, &url),
+                ) {
                     if let Some(webview) = new_window_app.get_webview(&new_window_label) {
                         let _ = webview.navigate(url);
                     }
@@ -1454,31 +1673,37 @@ pub async fn webpane_create(
             if preset_keeps_url_inside_pane(preset, &url) {
                 return NewWindowResponse::Allow;
             }
-            open_in_os_browser(&new_window_app, url.as_str());
+            if !open_in_os_browser(&new_window_app, url.as_str()) {
+                report_blocked_link(&new_window_app, &new_window_label, &url);
+            }
             NewWindowResponse::Deny
         });
     let creation_start = std::time::Instant::now();
-    let created = window
-        .add_child(
+    let created = create_with_preset(&label, preset, document, |scripts_disabled| {
+        // Both native backends register the app's document-start scripts separately.
+        let builder = if scripts_disabled { builder.disable_javascript() } else { builder };
+        window.add_child(
             builder,
             LogicalPosition::new(bounds.x, bounds.y),
             LogicalSize::new(bounds.width, bounds.height),
-        );
+        )
+    });
     crate::watchdog::record_webview_creation(
         window.label(), &label, creation_start.elapsed(), created.is_ok(),
     );
     let webview = created.map_err(|error| format!("failed to create web pane: {error}"))?;
     #[cfg(windows)]
-    crate::watchdog::register_process_failed(&webview);
+    {
+        crate::watchdog::register_process_failed(&webview);
+        if preset.id != "preview" {
+            watch_frame_navigation(&webview);
+        }
+    }
     #[cfg(target_os = "macos")]
     crate::watchdog::register_mac_process_failed(&webview);
     crate::perf_timeline::mark("webpane.child.created", Some(&tab_id));
     shortcut_proofs().insert(label.clone(), Mutex::new(shortcut_proof::ShortcutProofGate::with_key(shortcut_key)));
     shortcut_registry().insert(label.clone(), forwarded_shortcuts.clone());
-    open_presets().insert(label.clone(), preset.id);
-    if preset.id == "preview" && url.as_str() != "about:blank" {
-        preview_urls().insert(label.clone(), url);
-    }
     if visible == Some(false) {
         park_webview(&webview)?;
         crate::perf_timeline::mark("webpane.child.parked", Some(&tab_id));
@@ -1514,16 +1739,143 @@ fn record_preview_link(kind: &str, target: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn open_in_os_browser(app: &AppHandle, url: &str) {
+// WebView2 can discard file links before either navigation callback runs.
+// Frames relay only a fixed refusal signal, never a destination or an open request.
+const BLOCKED_LINK_HOST: &str = "mycmux-blocked-link.invalid";
+const BLOCKED_LINK_SCRIPT: &str = r#"
+(() => {
+  const main = window === window.top;
+  const notify = kind => window.location.assign("https://mycmux-blocked-link.invalid/" + kind);
+  if (main) {
+    window.addEventListener("message", event => {
+      if (event.data === "mycmux:blocked-file") notify("file");
+      if (event.data === "mycmux:blocked-other") notify("other");
+    }, true);
+  }
+  const check = event => {
+    if (!event.isTrusted || event.defaultPrevented || event.button !== (event.type === "click" ? 0 : 1)) return;
+    const link = event.composedPath().find(node => node.matches?.("a[href], area[href]"));
+    const protocol = link?.protocol;
+    if (!protocol || /^(https?|mailto|about|blob|data|javascript):$/.test(protocol)) return;
+    if (main && protocol !== "file:") return;
+    event.preventDefault();
+    if (main) notify("file");
+    else window.top.postMessage(protocol === "file:" ? "mycmux:blocked-file" : "mycmux:blocked-other", "*");
+  };
+  window.addEventListener("click", check, true);
+  window.addEventListener("auxclick", check, true);
+})();
+"#;
+
+#[cfg(any(windows, test))]
+fn blocked_frame_link(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (!service_navigation_allowed(&url)).then_some(url)
+}
+
+// Wry registers NavigationStarting only for the top-level document. A frame
+// can also navigate via its src or a form, without a click inside it.
+#[cfg(windows)]
+fn watch_frame_navigation(webview: &Webview) {
+    let app = webview.app_handle().clone();
+    let label = webview.label().to_owned();
+    let _ = webview.with_webview(move |platform| {
+        let handler = webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = windows_webview2::core::PWSTR::null();
+            unsafe { args.Uri(&mut uri)? };
+            if let Some(url) = blocked_frame_link(&webview2_com::take_pwstr(uri)) {
+                unsafe { args.SetCancel(true)? };
+                report_blocked_link(&app, &label, &url);
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        let registered = unsafe {
+            platform.controller().CoreWebView2()
+                .and_then(|core| core.add_FrameNavigationStarting(&handler, &mut token))
+        };
+        if registered.is_err() {
+            crate::diag::warn("web-pane-link", "frame listener unavailable");
+        }
+    });
+}
+
+fn allowed_external_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "mailto")
+}
+
+fn service_navigation_allowed(url: &Url) -> bool {
+    // Service redirects can cross hosts. In-document URLs stay in the webview.
+    allowed_external_scheme(url.scheme())
+        || matches!(url.scheme(), "blob" | "data")
+        || (url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
+}
+
+fn allow_site_navigation(
+    preset: WebPanePreset,
+    url: &Url,
+    open_mail: impl FnOnce() -> bool,
+    report_blocked: impl FnOnce(),
+) -> bool {
+    if url.host_str() == Some(BLOCKED_LINK_HOST) {
+        report_blocked();
+        return false;
+    }
+    // Webviews differ in how they handle mail links. Hand them off exactly once.
+    if url.scheme() == "mailto" {
+        if !open_mail() {
+            report_blocked();
+        }
+        return false;
+    }
+    let allowed = if preset.id == "browser" {
+        preset_keeps_url_inside_pane(preset, url)
+    } else {
+        service_navigation_allowed(url)
+    };
+    if !allowed && !allowed_external_scheme(url.scheme()) {
+        report_blocked();
+    }
+    allowed
+}
+
+fn blocked_link_kind(url: &Url) -> &str {
+    if url.host_str() == Some(BLOCKED_LINK_HOST) {
+        return if url.path() == "/file" { "file" } else { "other" };
+    }
+    // A custom scheme can itself contain arbitrary site-provided text.
+    match url.scheme() {
+        kind @ ("http" | "https" | "mailto" | "file" | "ms-settings"
+            | "about" | "blob" | "data" | "javascript") => kind,
+        _ => "other",
+    }
+}
+
+fn report_blocked_link(app: &AppHandle, label: &str, url: &Url) {
+    crate::diag::warn("web-pane-link", &format!("blocked scheme={}", blocked_link_kind(url)));
+    if let Some(pane) = app.get_webview(label) {
+        let target = tauri::EventTarget::Webview { label: pane.window().label().to_owned() };
+        let _ = app.emit_to(target, "web-pane-link-blocked", ());
+    }
+}
+
+fn os_browser_target(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    allowed_external_scheme(url.scheme()).then_some(url)
+}
+
+fn open_in_os_browser(app: &AppHandle, url: &str) -> bool {
     use tauri_plugin_shell::ShellExt;
+    let Some(url) = os_browser_target(url) else {
+        return false;
+    };
     // tauri-plugin-opener is the un-deprecated route, but it is not installed
     // here and one call does not earn a new plugin. The shell plugin already
     // ships with the app and does the same thing.
     #[allow(deprecated)]
-    let opened = app.shell().open(url, None);
-    if let Err(error) = opened {
-        eprintln!("[web-pane] failed to open {url} in the OS browser: {error}");
-    }
+    let opened = app.shell().open(url.as_str(), None);
+    opened.is_ok()
 }
 
 #[tauri::command]
@@ -1549,6 +1901,7 @@ pub async fn webpane_update(
         if park == Some(true) {
             return park_webview(&webview);
         }
+        return_web_input(&webview);
         return webview
             .hide()
             .map_err(|error| format!("failed to hide web pane: {error}"));
@@ -1566,6 +1919,7 @@ pub async fn webpane_update(
 #[tauri::command]
 pub async fn webpane_destroy(app: AppHandle, tab_id: String) -> Result<(), String> {
     let label = webview_label(&tab_id)?;
+    let _lifecycle = WEB_PANE_LIFECYCLE.lock().await;
     open_presets().remove(&label);
     shortcut_registry().remove(&label);
     preview_urls().remove(&label);
@@ -1574,6 +1928,7 @@ pub async fn webpane_destroy(app: AppHandle, tab_id: String) -> Result<(), Strin
         state.reserved.retain(|_, owner| owner != &tab_id);
     }
     if let Some(webview) = app.get_webview(&label) {
+        return_web_input(&webview);
         webview
             .close()
             .map_err(|error| format!("failed to destroy web pane: {error}"))?;
@@ -1637,7 +1992,7 @@ async fn webpane_signin_windows(
     let closing: Vec<(String, String)> = open_presets()
         .iter()
         .filter(|entry| {
-            preset_by_id(entry.value())
+            preset_by_id(entry.id)
                 .map(|other| other.profile_dir == preset.profile_dir)
                 .unwrap_or(false)
         })
@@ -1651,7 +2006,10 @@ async fn webpane_signin_windows(
         open_presets().remove(label);
         shortcut_registry().remove(label);
         // A reused webview still embeds this key. Only new creation replaces it.
-        if app.get_webview(label).is_none_or(|webview| webview.close().is_ok()) {
+        if app.get_webview(label).is_none_or(|webview| {
+            return_web_input(&webview);
+            webview.close().is_ok()
+        }) {
             #[cfg(any(windows, target_os = "macos"))]
             input_activity::forget_webview(label);
         }
@@ -1944,7 +2302,7 @@ pub(crate) fn agent_wire_probe_replies(
     let pressed_at = input_activity::unix_millis();
     let message = format!("{document}\n1\n{pressed_at}\nfixture\nTab\nTab\n0\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse");
     let mac = preview_links::click_mac(&key, &message);
-    open_presets().insert(label.clone(), "chatgpt");
+    open_presets().insert(label.clone(), OpenPreset::new("chatgpt"));
     shortcut_registry().insert(label.clone(), vec!["ctrl+tab".into()]);
     shortcut_proofs().insert(label, Mutex::new(shortcut_proof::ShortcutProofGate::with_key(key)));
     let (send, receive) = std::sync::mpsc::channel();
@@ -2618,7 +2976,12 @@ pub async fn webpane_reload_preview(
         .get(webview.label())
         .map(|entry| entry.value().clone())
         .ok_or_else(|| "webpane.reload_preview has no original file".to_string())?;
-    let url = preview_reload_url(&original)?;
+    // A drive can be remapped. The controller recreates the child when a
+    // reload cannot reuse its creation-time JavaScript setting.
+    if original.scripts_disabled != disable_document_scripts(&original.url).await {
+        return Err("the preview drive changed".into());
+    }
+    let url = preview_reload_url(&original.url)?;
     webview
         .navigate(url)
         .map_err(|error| format!("webpane.reload_preview failed: {error}"))
@@ -2934,6 +3297,14 @@ fn reserve_download_path(
     }
 }
 
+fn download_directory(home: PathBuf, preset: WebPanePreset) -> PathBuf {
+    crate::test_profile::runtime_dir_from(home)
+        .join("handoff")
+        .join("web")
+        .join(preset.id)
+        .join("downloads")
+}
+
 fn handle_download(tab_id: &str, preset: WebPanePreset, event: DownloadEvent<'_>) -> bool {
     let Ok(mut state) = download_state().lock() else {
         return false;
@@ -2943,12 +3314,7 @@ fn handle_download(tab_id: &str, preset: WebPanePreset, event: DownloadEvent<'_>
             let Some(home) = dirs::home_dir() else {
                 return false;
             };
-            let directory = home
-                .join(".mycmux")
-                .join("handoff")
-                .join("web")
-                .join(preset.id)
-                .join("downloads");
+            let directory = download_directory(home, preset);
             let name = destination
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -3207,6 +3573,62 @@ mod tests {
     }
 
     #[test]
+    fn browser_tab_uses_title_then_host_then_the_launcher_name() {
+        let browser = preset_by_id("browser").unwrap();
+        assert_eq!(browser.label, "ブラウザ");
+        let url = Url::parse("https://docs.example.test/guide?q=private").unwrap();
+        assert_eq!(browser_tab_name(&url, "  操作の手引き  "), "操作の手引き");
+        for missing in ["", "  ", url.as_str(), "docs.example.test/guide?q=private"] {
+            assert_eq!(browser_tab_name(&url, missing), "docs.example.test");
+        }
+        let blank = initial_webpane_url(browser, None).unwrap();
+        assert_eq!(browser_tab_name(&blank, "about:blank"), browser.label);
+    }
+
+    #[test]
+    fn browser_titles_change_the_peer_index_without_changing_the_saved_fragment() {
+        use crate::window_registry::{WindowFragment, WindowRegistry};
+        use serde_json::json;
+        let registry = WindowRegistry::new();
+        let label = webview_label("peer-browser").unwrap();
+        let source = json!({ "id": "ws", "panes": [{ "pane_id": "pane", "tabs": [{
+            "tab_id": "peer-browser", "session_id": "s", "type": "web", "preset_id": "browser",
+            "label": "ブラウザ", "display_name": null
+        }] }] });
+        let publish = |workspace| registry.publish_fragment(WindowFragment {
+            window_label: "mycmux-w1".into(), workspaces: vec![workspace], ..Default::default()
+        });
+        let display_name = || {
+            let peers = serde_json::to_value(registry.tab_index("main")).unwrap();
+            peers[0]["workspaces"][0]["panes"][0]["tabs"][0]["display_name"].clone()
+        };
+        publish(source.clone());
+        let revision = registry.revision();
+        let result = create_with_preset(&label, preset_by_id("browser").unwrap(), None, |_| {
+            for title in ["手引き", "次のページ"] {
+                remember_browser_title(&label, title);
+                assert_eq!(display_name(), title);
+                let copy = registry.pane_list_fragments();
+                assert_eq!(copy[0].workspaces[0]["panes"][0]["tabs"][0]["display_name"], title);
+            }
+            assert_eq!(registry.revision(), revision);
+            assert_eq!(registry.fragment("mycmux-w1").unwrap().workspaces, vec![source.clone()]);
+            let mut named = source.clone();
+            named["panes"][0]["tabs"][0]["display_name"] = json!("資料");
+            publish(named);
+            assert_eq!(display_name(), "資料");
+            let mut typed = source.clone();
+            typed["panes"][0]["tabs"][0]["label_source"] = json!("user");
+            publish(typed);
+            assert!(display_name().is_null());
+            Err::<(), _>("close fixture")
+        });
+        assert!(result.is_err());
+        publish(source);
+        assert!(display_name().is_null());
+    }
+
+    #[test]
     fn browser_url_policy_and_profile_do_not_change_service_policies() {
         let browser = preset_by_id("browser").unwrap();
         assert_eq!(browser.profile_dir, "ai");
@@ -3315,6 +3737,21 @@ mod tests {
         ])
         .unwrap_err()
         .contains("25 MB"));
+    }
+
+    #[test]
+    fn profile_downloads_are_reserved_under_the_profile_only() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let preset = WEB_PANE_PRESETS[0];
+        let relative = Path::new("handoff/web").join(preset.id).join("downloads");
+        assert_eq!(download_directory(root.to_path_buf(), preset), root.join(".mycmux").join(&relative));
+        let _profile = crate::test_profile::preview_for_test();
+        let directory = download_directory(root.to_path_buf(), preset);
+        let path = reserve_download_path(&directory, "report.txt", "tab", &mut DownloadState::default()).unwrap();
+        assert_eq!(path, root.join(".mycmux-dev-preview").join(relative).join("report.txt"));
+        assert!(directory.is_dir());
+        assert!(!root.join(".mycmux").exists());
     }
 
     #[test]
@@ -3747,6 +4184,76 @@ assert.match(reply.error, /host changed/);
     /// `convertFileSrc` spells it on Windows.
     const PREVIEW_DOCUMENT: &str = "http://asset.localhost/C%3A%2FUsers%2Fexample%2Freport.html";
 
+    #[tokio::test]
+    async fn only_native_preview_views_can_serve_assets_from_the_first_request() {
+        use crate::commands::artifact::asset::Client;
+        let config = tauri::utils::config::Config::default();
+        let label = webview_label("asset-routing").unwrap();
+        let denied = || {
+            let response = Client::for_view(&label, &config).err().expect("no asset access");
+            assert_eq!(response.status(), 403);
+            assert!(response.body().is_empty());
+        };
+        denied();
+        for &preset in WEB_PANE_PRESETS {
+            let initial = match preset.id {
+                "browser" => "http://127.0.0.1:31000/first",
+                "preview" => "asset://localhost/%2FUsers/demo/report.html",
+                _ => preset.url,
+            };
+            let url = Url::parse(initial).unwrap();
+            let document = preview_document(preset, &url).await;
+            let result = create_with_preset(&label, preset, document, |disabled| {
+                assert!(!disabled);
+                if preset.id == "preview" {
+                    assert_eq!(preview_asset_url(&label).as_ref(), Some(&url));
+                    assert!(Client::for_view(&label, &config).is_ok());
+                } else {
+                    denied();
+                    // Even a stale document URL cannot grant a browser access.
+                    preview_urls().insert(label.clone(), PreviewDocument {
+                        url: PREVIEW_DOCUMENT.parse().unwrap(),
+                        scripts_disabled: false,
+                    });
+                    denied();
+                }
+                Err::<(), _>("creation failed")
+            });
+            assert!(result.is_err());
+            assert!(preview_asset_url(&label).is_none());
+            assert!(!open_presets().contains_key(&label));
+            denied();
+        }
+        assert!(Client::for_view("main", &config).is_ok());
+        assert!(Client::for_view("mycmux-w21", &config).is_ok());
+        assert!(Client::for_view("mycmux-w01", &config).is_err());
+        assert!(Client::for_view("web-pane-main", &config).is_err());
+        assert!(Client::for_view("unknown", &config).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_shared_html_disables_page_scripts_before_preview_creation() {
+        let label = webview_label("preview-script-setting").unwrap();
+        let preset = preset_by_id("preview").unwrap();
+        for (raw, expected) in [
+            ("asset://localhost/%2FVolumes/Team/report.HTML", true),
+            ("asset://localhost/%2FVolumes%2FTeam%2Fdoc.htm?reload=2", true),
+            ("http://asset.localhost/%2F%2Fhost%2Fshare/report.html", true),
+            ("asset://localhost/%2FUsers/demo/Volumes/report.html", false),
+            ("asset://localhost/%2FVolumes/Team/image.png", false),
+            ("asset://localhost/%2FVolumes/Team/report.pdf", false),
+            ("about:blank", false),
+        ] {
+            let url = initial_webpane_url(preset, Some(raw)).unwrap();
+            let document = preview_document(preset, &url).await;
+            let _ = create_with_preset(&label, preset, document, |disabled| {
+                assert_eq!(disabled, expected, "{raw}");
+                assert_eq!(preview_asset_url(&label).as_ref(), Some(&url));
+                Err::<(), _>(())
+            });
+        }
+    }
+
     #[test]
     fn a_preview_only_opens_documents_served_from_the_asset_host() {
         // The Mac spelling of the same document. Without it the preview never
@@ -4011,6 +4518,179 @@ assert.match(reply.error, /host changed/);
         assert!(!host_matches("notchatgpt.com", &["chatgpt.com"]));
         assert!(!host_matches("chatgpt.com.evil.example", &["chatgpt.com"]));
         assert!(!host_matches("", &["chatgpt.com"]));
+    }
+
+    #[test]
+    fn web_input_returns_only_from_the_active_child_of_the_foreground_window() {
+        for (window, foreground, focused) in [
+            ("main", true, "web-pane-source"),
+            ("mycmux-w2", true, "web-pane-source"),
+            ("mycmux-w2", true, "web-pane-sibling"),
+            ("main", true, "main"),
+            ("main", false, "web-pane-source"),
+        ] {
+            let mut input = if foreground { focused } else { "other-app" };
+            return_owned_input(foreground, focused == "web-pane-source", || {
+                input = window;
+                true
+            }, || {});
+            let expected = match (foreground, focused) {
+                (false, _) => "other-app",
+                (true, "web-pane-source") => window,
+                _ => focused,
+            };
+            assert_eq!(input, expected);
+        }
+    }
+
+    #[test]
+    fn web_input_signals_the_terminal_only_after_primary_focus_succeeds() {
+        for (foreground, owns, success) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let focused = std::cell::Cell::new(false);
+            let mut notified = false;
+            return_owned_input(
+                foreground,
+                owns,
+                || { focused.set(true); success },
+                || {
+                    assert!(focused.get());
+                    notified = true;
+                },
+            );
+            assert_eq!(focused.get(), foreground && owns);
+            assert_eq!(notified, foreground && owns && success);
+        }
+    }
+
+    #[test]
+    fn browser_link_signals_only_notify_and_never_navigate_or_open_an_app() {
+        for preset in [preset_by_id("browser").unwrap(), chatgpt()] {
+            for kind in ["file", "other"] {
+                let url = Url::parse(&format!("https://mycmux-blocked-link.invalid/{kind}")).unwrap();
+                let mut notices = 0;
+                assert!(!allow_site_navigation(preset, &url, || panic!("opened"), || notices += 1));
+                assert_eq!(notices, 1);
+                assert_eq!(blocked_link_kind(&url), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_frame_navigation_rejects_external_protocols_without_blocking_embedded_documents() {
+        for raw in ["file:///C:/sample.txt", "ms-settings:display", "other://example.test"] {
+            assert!(blocked_frame_link(raw).is_some(), "{raw}");
+        }
+        for raw in ["https://example.test/", "http://localhost/", "about:blank", "about:srcdoc",
+                    "blob:https://example.test/123", "data:text/plain,hello", "mailto:info@example.test"] {
+            assert!(blocked_frame_link(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn browser_links_notify_on_refusal_and_open_mail_only_once() {
+        let browser = preset_by_id("browser").unwrap();
+        for (raw, mail_ok, navigate, opens, notices) in [
+            ("ms-settings:display", true, false, 0, 1),
+            ("file:///C:/example.txt", true, false, 0, 1),
+            ("custom://accounts.google.com/login", true, false, 0, 1),
+            ("MailTo:contact@example.test", true, false, 1, 0),
+            ("mailto:contact@example.test", false, false, 1, 1),
+            ("https://example.test/", true, true, 0, 0),
+            ("http://localhost:8000/", true, true, 0, 0),
+            ("http://example.test/", true, false, 0, 0),
+        ] {
+            let mut opened = 0;
+            let mut blocked = 0;
+            let follow = allow_site_navigation(
+                browser,
+                &Url::parse(raw).unwrap(),
+                || { opened += 1; mail_ok },
+                || blocked += 1,
+            );
+            assert_eq!((follow, opened, blocked), (navigate, opens, notices), "{raw}");
+        }
+    }
+
+    #[test]
+    fn service_navigation_opens_mail_outside_the_webview() {
+        let service = preset_by_id("chatgpt").unwrap();
+        let mut opened = false;
+        assert!(!allow_site_navigation(
+            service,
+            &Url::parse("mailto:contact@example.test").unwrap(),
+            || { opened = true; true },
+            || panic!("mail was accepted"),
+        ));
+        assert!(opened);
+    }
+
+    #[test]
+    fn os_browser_only_receives_web_and_mail_links() {
+        for raw in [
+            "http://example.test/",
+            "HTTPS://example.test/path?q=one#two",
+            "MailTo:contact@example.test?subject=hello",
+        ] {
+            assert_eq!(os_browser_target(raw), Some(Url::parse(raw).unwrap()));
+        }
+        for raw in [
+            "FiLe:///C:/example.txt",
+            "ms-settings:display",
+            "javascript:void(0)",
+            "data:text/plain,https://example.test/",
+            "https-extra://example.test/",
+            "custom://accounts.google.com/",
+            "about:blank",
+            "https://",
+            "no-scheme",
+        ] {
+            assert_eq!(os_browser_target(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn service_navigation_rejects_external_protocols_even_on_sign_in_hosts() {
+        let service = preset_by_id("chatgpt").unwrap();
+        for raw in [
+            "file:///C:/example.txt",
+            "ms-settings:display",
+            "xyz://chatgpt.com/path",
+            "custom://accounts.google.com/login",
+            "file://accounts.google.com/document",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(!preset_keeps_url_inside_pane(service, &url), "{raw}");
+            assert!(!service_navigation_allowed(&url), "{raw}");
+            assert!(os_browser_target(raw).is_none(), "{raw}");
+        }
+        for raw in [
+            "HTTPS://accounts.google.com/login",
+            "http://example.test/",
+            "mailto:contact@example.test",
+            "about:blank#start",
+            "about:srcdoc",
+            "blob:https://example.test/123",
+            "data:text/plain,hello",
+        ] {
+            assert!(service_navigation_allowed(&Url::parse(raw).unwrap()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn blocked_link_diagnostics_never_include_the_address_or_an_arbitrary_scheme() {
+        for (raw, kind) in [
+            ("FiLe:///C:/private.txt", "file"),
+            ("ms-settings:private", "ms-settings"),
+            ("HTTPS://example.test/private?query=private", "https"),
+            ("private://accounts.google.com/private", "other"),
+        ] {
+            assert_eq!(blocked_link_kind(&Url::parse(raw).unwrap()), kind);
+        }
     }
 
     #[test]

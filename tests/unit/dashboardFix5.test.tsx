@@ -11,6 +11,8 @@ import { DashboardCardRow } from "../../src/components/dashboard/DashboardCardRo
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
 import notificationCases from "../fixtures/livebrief_autonomy/notification-delivery-cases.json";
+import { expectRecordingSeats } from "../helpers/evidenceSeat";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const BASE = 1_800_000_000_000;
@@ -35,11 +37,11 @@ const workspace: Workspace = {
   panes:[{id:"pane", sessionId:"s", agentId:"claude", activeTabId:"tab",
     tabs:[{id:"tab", sessionId:"s", agentId:"claude", type:"terminal", label:"Worker"}]}],
 };
-function card(value: LiveSessionBrief, now: number) {
+function card(value: LiveSessionBrief, now: number, seat = sampleSeat("ended", { review: true, unread: true })) {
   return buildDashboardCards([workspace], {
     metadataBySession:{}, volatileMetadataBySession:{}, lastLogBySession:{}, lastLogAtBySession:{},
-    attentionBySession:{}, seenAttentionByTab:new Map(), doneMarkByTab:new Map(), stallsBySession:{},
-    briefsBySession:{s:value}, now, hasTerminalBuffer:()=>true,
+    attentionBySession:{}, seenAttentionByTab:new Map(), stallsBySession:{},
+    seatBySession: { s: seat }, briefsBySession:{s:value}, now, hasTerminalBuffer:()=>true,
   })[0];
 }
 function checkUndeliveredPolls(scenario: Scenario) {
@@ -59,8 +61,8 @@ function checkUndeliveredPolls(scenario: Scenario) {
       expect(groupCardsByAttentionSection([item]).needsReview).toEqual(poll.display === "done" ? [item] : []);
       expect(buildAttentionFactCards([{sessionId:"s", label:"Worker", brief:value, noUpdateMinutes:Math.floor(poll.elapsedMs / 60_000), now}])).toEqual([]);
       act(() => root.render(<DashboardCardRow card={item} selected={false} open={false} now={now} hideWorkspaceBadge={false} onSelect={() => {}} onJump={() => {}} />));
-      expect(dashboardText(node)).toContain(poll.display === "done" ? "返答終了" : "作業中");
-      expect(node.querySelector('[aria-label="返答終了 · 要確認"]') !== null).toBe(poll.display === "done");
+      expect(dashboardText(node)).toContain(poll.display === "done" ? "要確認" : "作業中");
+      expect(node.querySelector('[aria-label="要確認"]') !== null).toBe(poll.display === "done");
       expect(value.lastEventAt).toBe(anchor);
       expect(value.autonomy!.pendingNotificationCount).toBe(1);
     }
@@ -76,9 +78,7 @@ describe("FIX-5 anonymous notification duplicates", () => {
     expect(scenario.steps.map(step => step.expected.pendingNotificationCount)).toEqual([1,1,2,1,1,1,0,0]);
     for (const step of scenario.steps) {
       const value = brief(step);
-      const item = card(value, value.lastEventAt! + 1000);
-      expect(resolveDisplayState(item)).toBe(step.display);
-      expect(groupCardsByAttentionSection([item]).needsReview).toEqual(step.display === "done" ? [item] : []);
+      expectRecordingSeats(seat => card(value, value.lastEventAt! + 1000, seat));
     }
     const ended = brief(scenario.steps.at(-1)!);
     expect(ended.autonomy).toMatchObject({turnState:"complete", pendingNotificationCount:0});

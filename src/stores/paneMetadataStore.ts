@@ -35,6 +35,7 @@ export type PaneVolatileMetadata = Pick<
   PaneMetadata,
   "processTitle" | "backendLastOutputAt" | "outputActive" | "workingPatternVisible"
 > & {
+  browserTitle?: string;
   liveAgentKind?: string | null;
   /** This PTY has shown a CLI, so a null liveAgentKind means it has exited. */
   liveAgentSeen?: boolean;
@@ -50,7 +51,7 @@ export type PaneVolatileMetadata = Pick<
 
 export interface PaneMetadataState {
   metadata: Record<string, PaneMetadata>;
-  /** High-frequency display-only terminal state. Never participates in persistence. */
+  /** High-frequency display-only state. Never participates in persistence. */
   volatileMetadata: Record<string, PaneVolatileMetadata>;
   lastLog: Record<string, string>;
   /**
@@ -64,7 +65,9 @@ export interface PaneMetadataState {
   lastLogAt: Record<string, number>;
   setMetadata: (sessionId: string, data: Partial<PaneMetadata>) => void;
   setVolatileMetadata: (sessionId: string, data: Partial<PaneVolatileMetadata>) => void;
-  setLiveAgent: (sessionId: string, liveAgentKind: string | null, ptyAlive: boolean, evidence?: { observedAt?: number; agentSessionId?: string; startedAt?: number }) => void;
+  setLiveAgent: (sessionId: string, liveAgentKind: string | null, ptyAlive: boolean, evidence?: {
+    observedAt?: number; agentSessionId?: string; startedAt?: number; turnStartedAt?: number;
+  }) => void;
   clearAgentStatus: (sessionId: string) => void;
   clearClaudeSessionId: (sessionId: string) => void;
   clearAgentSessionId: (sessionId: string) => void;
@@ -94,16 +97,36 @@ function effectiveAgentStatus(metadata?: PaneMetadata): AgentStatus {
 // The PTY generation that last showed a CLI, and whether that CLI has left it. A
 // row cannot hold this: adoption rebuilds it, and another window can restart the
 // PTY while the row still describes the previous one.
-const cliSightings = new Map<string, { generation: number | null | undefined; exited: boolean }>();
+const cliSightings = new Map<string, {
+  generation: number | null | undefined; kind: string; exited: boolean; hadConversation: boolean; exitRequested: boolean;
+}>();
 
-function currentCliSighting(sessionId: string): { exited: boolean } | undefined {
+function currentCliSighting(sessionId: string) {
   const sighting = cliSightings.get(sessionId);
   return sighting && sighting.generation === codexRestoreNoticeEpoch(sessionId) ? sighting : undefined;
+}
+
+// A deliberate exit does not start a turn. Never infer it from a launch ID or a slow failure.
+export function noteCliExitCommand(sessionId: string, line: string): void {
+  if (line !== "/exit" && line !== "/quit") return;
+  const sighting = currentCliSighting(sessionId);
+  if (sighting && !sighting.exited) sighting.exitRequested = true;
+}
+
+/** True once the current PTY has shown a CLI, whether or not it is still there. */
+export function cliHasStarted(sessionId: string): boolean {
+  return currentCliSighting(sessionId) !== undefined;
 }
 
 /** True when the current PTY showed a CLI that has since exited. */
 export function cliHasExited(sessionId: string): boolean {
   return currentCliSighting(sessionId)?.exited === true;
+}
+
+/** The launcher can be cleared from the tab once the shell stays in front. */
+export function exitedCli(sessionId: string): Readonly<{ kind: string; hadConversation: boolean; exitRequested: boolean }> | undefined {
+  const sighting = currentCliSighting(sessionId);
+  return sighting?.exited ? sighting : undefined;
 }
 
 export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
@@ -249,15 +272,30 @@ export const usePaneMetadataStore = create<PaneMetadataState>((set) => ({
     rememberPresendShell(sessionId, generation, liveAgentKind === null);
     // A terminal being handed over has no generation for a moment; its mark stays for the generation it comes back with.
     if (!ptyAlive) { if (generation !== null) cliSightings.delete(sessionId); }
-    else if (liveAgentKind) cliSightings.set(sessionId, { generation, exited: false });
-    const sighting = currentCliSighting(sessionId);
-    if (sighting && !liveAgentKind) sighting.exited = true;
-    const liveAgentSeen = sighting ? true : undefined;
     const agentSessionId = liveAgentKind ? evidence?.agentSessionId : undefined;
     const startedAt = liveAgentKind ? evidence?.startedAt : undefined;
     const processChanged = rolledBack || previous?.liveAgentKind !== liveAgentKind
       || (agentSessionId !== undefined && previous?.liveAgentSessionId !== undefined && agentSessionId !== previous.liveAgentSessionId)
       || (startedAt !== undefined && previous?.liveAgentStartedAt !== undefined && startedAt !== previous.liveAgentStartedAt);
+    if (ptyAlive && liveAgentKind) {
+      const prior = currentCliSighting(sessionId);
+      if (processChanged || !prior || prior.exited) {
+        cliSightings.set(sessionId, {
+          generation, kind: liveAgentKind, exited: false, hadConversation: false, exitRequested: false,
+        });
+      }
+    }
+    const sighting = currentCliSighting(sessionId);
+    if (sighting && !sighting.exited) {
+      // An ID may come from argv before the CLI starts. A turn must belong
+      // to this process, even when it first reaches us on the exit tick.
+      const birth = liveAgentKind ? startedAt : previous?.liveAgentStartedAt;
+      const id = liveAgentKind ? agentSessionId : previous?.liveAgentSessionId;
+      const turn = evidence?.turnStartedAt;
+      if (id && birth && turn && turn >= birth && turn <= at) sighting.hadConversation = true;
+      if (!liveAgentKind) sighting.exited = true;
+    }
+    const liveAgentSeen = sighting ? true : undefined;
     const unchanged = !rolledBack && previous?.liveAgentKind === liveAgentKind && previous?.ptyAlive === ptyAlive
       && previous?.liveAgentObservationKnown === true && previous.liveAgentSessionId === agentSessionId
       && previous.liveAgentStartedAt === startedAt && previous.liveAgentSeen === liveAgentSeen;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  beginTerminalBufferWrite, isTerminalBufferWritePending, isTerminalParsingCurrentOutput,
+  beginTerminalBufferWrite, isTerminalBufferWritePending, isTerminalDrawing, isTerminalParsingCurrentOutput,
   liveTerms, markTerminalBufferReady, pendingTerminalBufferWrites, registerCurrentOutputParser,
   termCache, type CachedTerm,
 } from "../../src/components/terminal/terminalCache";
@@ -40,6 +40,20 @@ describe("read-only pending parse classification", () => {
     done(true);
     expect(isTerminalBufferWritePending(sessionId)).toBe(false);
     expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true);
+  });
+  it("knows whether the application is between the start and the end of a redraw", async () => {
+    const { Terminal } = await import("@xterm/headless");
+    const terminal = new Terminal({ cols: 20, rows: 4, allowProposedApi: true });
+    const write = (text: string) => new Promise<void>(resolve => terminal.write(text, resolve));
+    expect(isTerminalDrawing(sessionId)).toBe(false);
+    liveTerms.set(sessionId, terminal as unknown as CachedTerm["term"]);
+    expect(isTerminalDrawing(sessionId)).toBe(false);
+    await write("\x1b[?2026h\x1b[2;1H\x1b[J");
+    expect(isTerminalDrawing(sessionId)).toBe(true);
+    await write("› 書きかけ\x1b[?2026l");
+    expect(isTerminalDrawing(sessionId)).toBe(false);
+    expect(isTerminalDrawing("missing")).toBe(false);
+    terminal.dispose();
   });
   it.each(["missing", "cached", "unready", "failed", "generation", "unregistered", "parked"])(
     "does not mistake a %s terminal for a temporary parse backlog", reason => {

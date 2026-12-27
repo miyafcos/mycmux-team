@@ -256,7 +256,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut data, tab, session, cwd) = saved(dir.path());
         data.conversations.get_mut(&tab).unwrap().archived = true;
-        data.closed_tabs.insert(tab, ClosedTab { window: "main".into(), tab, order: 1 });
+        data.closed_tabs.insert(tab, ClosedTab { display: None, window: "main".into(), tab, order: 1 });
         assert_eq!(checked(&data, tab, &cwd).unwrap_err(), "trial_conversation_not_found");
         let mut store = Store::open(dir.path()).unwrap();
         store

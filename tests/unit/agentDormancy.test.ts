@@ -5,10 +5,10 @@ import {
   DEFAULT_DORMANCY_PRESSURE_SETTINGS,
   countDormancySeats,
   classifyDormancyNotifications,
+  dormancyPressureModeOf,
   evaluateDormancy,
   normalizeDormancyPressureSettings,
   fingerprintDormancySemanticState,
-  hasFreshAgentWork,
   hasWorkingScreenEvidence,
   isAgentRestProcess,
   isEffectivelyWorking,
@@ -24,6 +24,7 @@ import {
   shouldDormantSession,
   type DormantSessionCandidate,
 } from "../../src/lib/agentDormancy";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { matchesDormancyApproval } from "../../src/stores/agentDormancyStore";
 import type { PaneTab } from "../../src/types";
 
@@ -38,15 +39,13 @@ function candidate(overrides: Partial<DormantSessionCandidate> = {}): DormantSes
   return {
     agentKind: "claude",
     resumeSessionId: "agent-session",
+    seat: sampleSeat("idle"),
     visible: false,
     mounted: false,
     processStatus: "idle",
     processName: null,
     processStatusAt: 1_000,
-    agentStatus: null,
-    agentStatusFresh: false,
     hasAttention: false,
-    rateLimited: false,
     screenWorking: false,
     lastActivityAt: NOW - THRESHOLD_MS,
     thresholdMs: THRESHOLD_MS,
@@ -64,19 +63,59 @@ describe("unread completion dormancy", () => {
   it("the opt-out preserves the old unread-completion protection", () => {
     expect(resolveDormantAction(candidate({ ...complete, allowUnreadCompletion: false, completionTranscriptSaved: true }), NOW)).toBe("none");
   });
-  it.each(["input", "approval", "error", "rate_limited"] as const)("%s remains protected alongside completion", (attentionKind) => {
-    const notificationState = classifyDormancyNotifications({ attentionKind, unseenCompletion: true,
-      notificationCount: 0, workDoneCount: 1, waiting: false, hasQuestion: false });
-    expect(notificationState).toBe("blocking");
-    expect(resolveDormantAction(candidate({ ...complete, notificationState, completionTranscriptSaved: true }), NOW)).toBe("none");
+  it.each(["needs_answer", "error", "cut", "limit", "working", "background"] as const)("%s remains protected alongside completion", (kind) => {
+    expect(resolveDormantAction(candidate({ ...complete, seat: sampleSeat(kind), completionTranscriptSaved: true }), NOW)).toBe("none");
   });
   it.each([{ hasQuestion: true }, { notificationCount: 1 }, { waiting: true }])("questions and unknown notifications remain protected: %j", (guard) => {
     expect(classifyDormancyNotifications({ unseenCompletion: true, notificationCount: 0,
-      workDoneCount: 1, waiting: false, hasQuestion: false, ...guard })).toBe("blocking");
+      waiting: false, hasQuestion: false, ...guard })).toBe("blocking");
   });
 });
 
 describe("tiered dormancy policy", () => {
+  it("preserves all six saved limits and the old opt-out", () => {
+    const limits = { memoryPressureMiB: 2500, severeMemoryMiB: 980, panePressureCount: 43,
+      severePaneCount: 62, pressureIdleMinutes: 17, severeIdleMinutes: 6 };
+    expect(normalizeDormancyPressureSettings(limits)).toEqual({ ...limits, enabled: true });
+    expect(normalizeDormancyPressureSettings({ ...limits, enabled: false })).toEqual({ ...limits, enabled: false });
+    expect(dormancyPressureModeOf(null, true)).toBe("notify");
+    expect(dormancyPressureModeOf(null, false)).toBe("off");
+  });
+  it("uses an explicit pressure choice even when the old switch is stale", () => {
+    const pressure = { availableMemoryMiB: 900, paneCount: 40 };
+    const idle = candidate({ lastActivityAt: NOW - 5 * 60_000 });
+    const disabled = { ...DEFAULT_DORMANCY_PRESSURE_SETTINGS, enabled: false };
+    expect(evaluateDormancy(idle, NOW, pressure, disabled, "auto"))
+      .toMatchObject({ action: "kill", requiresConfirmation: false });
+    expect(evaluateDormancy(idle, NOW, pressure, disabled, "notify"))
+      .toMatchObject({ candidate: true, requiresConfirmation: true });
+    expect(evaluateDormancy(idle, NOW, pressure, DEFAULT_DORMANCY_PRESSURE_SETTINGS, "off"))
+      .toMatchObject({ action: "none", stage: "time_only" });
+  });
+  it("does not stop automatically on a failed measurement even after an hour", () => {
+    expect(evaluateDormancy(candidate(), NOW, { availableMemoryMiB: null, paneCount: 60 }, DEFAULT_DORMANCY_PRESSURE_SETTINGS, "auto").action).toBe("none");
+  });
+  it.each([null, sampleSeat("unknown"), sampleSeat("ended", { work: { count: null, shown: 0, kinds: [] } })])(
+    "only proposes uncertain work for explicit review", (seat) => {
+      expect(resolveDormantAction(candidate({ seat }), NOW)).toBe("none");
+      expect(evaluateDormancy(candidate({ seat }), NOW, { availableMemoryMiB: 900, paneCount: 45 }, DEFAULT_DORMANCY_PRESSURE_SETTINGS, "auto"))
+        .toMatchObject({ candidate: true, requiresConfirmation: true });
+      expect(evaluateDormancy(candidate({ seat }), NOW, { availableMemoryMiB: 3000, paneCount: 30 }, DEFAULT_DORMANCY_PRESSURE_SETTINGS, "auto").action).toBe("none");
+    });
+  it("does not change the displayed work count when checking or expiring a hold", () => {
+    const seat = sampleSeat("ended", { work: { count: 1, shown: 0, kinds: [{ kind: "command", count: 1 }] } });
+    const before = JSON.stringify(seat);
+    expect(resolveDormantAction(candidate({ seat }), NOW)).toBe("none");
+    expect(resolveDormantAction(candidate({ seat, recordWork: "expired" }), NOW)).toBe("kill");
+    expect(JSON.stringify(seat)).toBe(before);
+  });
+  it("an approval cannot silently extend to work that has become unknown", () => {
+    const target = { sessionId: "t", resumeSessionId: "c", agentKind: "codex" as const,
+      lastActivityAt: 1, processStatusAt: 2 };
+    expect(matchesDormancyApproval({ ...target, approvedAt: 3, label: "x", workspaceName: "w", idleMinutes: 5,
+      stage: "severe" }, { ...target, unknownWork: true })).toBe(false);
+  });
+
   it("counts peer windows once and ignores a stale published copy of this workspace", () => {
     const own = [{ id: "own", panes: [{ tabs: [{ id: "local" }] }] }];
     const peer = { id: "peer", name: "peer", grid_template_id: "1x1", created_at: 1,
@@ -109,12 +148,12 @@ describe("tiered dormancy policy", () => {
 
   it.each([
     { processStatus: "working" as const, processName: "compiler" },
-    { agentStatus: "working" as const, agentStatusFresh: true },
-    { agentStatus: "waiting" as const, agentStatusFresh: true },
+    { seat: sampleSeat("working") },
+    { seat: sampleSeat("needs_answer") },
     { hasAttention: true },
     { visible: true },
     { screenWorking: true },
-    { rateLimited: true },
+    { seat: sampleSeat("limit") },
     { resumeSessionId: null },
     { processStatus: null },
     { thresholdMs: 0 },
@@ -152,13 +191,13 @@ describe("dormancy approval binding", () => {
     lastActivityAt: 100, processStatusAt: 200 };
   const approval = { ...target, label: "test", workspaceName: "test", idleMinutes: 15, stage: "pressure" as const, approvedAt: NOW };
   it("accepts a fresh approval for the unchanged conversation", () => {
-    expect(matchesDormancyApproval(approval, target, NOW)).toBe(true);
+    expect(matchesDormancyApproval(approval, target)).toBe(true);
   });
   it.each([{ resumeSessionId: "other" }, { lastActivityAt: 101 }, { processStatusAt: 201 }])("rejects a changed target %j", (change) => {
-    expect(matchesDormancyApproval(approval, { ...target, ...change }, NOW)).toBe(false);
+    expect(matchesDormancyApproval(approval, { ...target, ...change })).toBe(false);
   });
-  it("does not carry an approval into a later sweep", () => {
-    expect(matchesDormancyApproval(approval, target, NOW + 60_001)).toBe(false);
+  it("keeps an approval while it waits its turn", () => {
+    expect(matchesDormancyApproval({ ...approval, approvedAt: NOW - 600_000 }, target)).toBe(true);
   });
 });
 
@@ -197,6 +236,13 @@ describe("agent dormancy threshold", () => {
     });
 
     expect(readDormantThresholdMs()).toBe(THRESHOLD_MS);
+  });
+
+  it("reports a failed timeout write without notifying the sweep", () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", { localStorage: { setItem: () => { throw new Error("blocked"); } }, dispatchEvent });
+    expect(writeDormantMinutes(0)).toBeNull();
+    expect(dispatchEvent).not.toHaveBeenCalled();
   });
 
   it("persists a UI-selected timeout through the existing storage key", () => {
@@ -254,15 +300,14 @@ describe("resolveDormantAction", () => {
     }), NOW)).toBe("none");
   });
 
-  it("protects fresh agent work, working screen evidence, and attention", () => {
+  it("protects a working seat, working screen evidence, and attention", () => {
     expect(resolveDormantAction(candidate({
-      agentStatus: "working",
-      agentStatusFresh: true,
+      seat: sampleSeat("working"),
       lastActivityAt: 0,
     }), NOW + 24 * THRESHOLD_MS)).toBe("none");
     expect(resolveDormantAction(candidate({ screenWorking: true }), NOW)).toBe("none");
     expect(resolveDormantAction(candidate({ hasAttention: true }), NOW)).toBe("none");
-    expect(resolveDormantAction(candidate({ rateLimited: true }), NOW)).toBe("none");
+    expect(resolveDormantAction(candidate({ seat: sampleSeat("limit") }), NOW)).toBe("none");
   });
 
   it("dormants a resting codex MCP process and still respects visibility", () => {
@@ -365,20 +410,11 @@ describe("effective agent work", () => {
     }))).toBe(true);
   });
 
-  it("trusts working and waiting agent status only while screen evidence is fresh", () => {
-    expect(hasFreshAgentWork(candidate({
-      agentStatus: "working",
-      agentStatusFresh: true,
-    }))).toBe(true);
-    expect(hasFreshAgentWork(candidate({
-      agentStatus: "waiting",
-      agentStatusFresh: true,
-    }))).toBe(true);
-    expect(hasFreshAgentWork(candidate({
-      agentStatus: "working",
-      agentStatusFresh: false,
-    }))).toBe(false);
-  });
+  it.each(["subagent", "workflow", "teammate", "cloud_session"] as const)(
+    "keeps a live %s even if an earlier check expired a command with the same count", (kind) => {
+      const seat = sampleSeat("background", { work: { count: 1, shown: 1, kinds: [{ kind, count: 1 }] } });
+      expect(resolveDormantAction(candidate({ seat, recordWork: "expired" }), NOW)).toBe("none");
+    });
 });
 
 describe("dormancy activity observation", () => {
@@ -495,7 +531,6 @@ describe("dormancy screen semantics", () => {
     expect(resolveDormantAction(candidate({
       processStatus: "working",
       processName: "claude.exe",
-      agentStatusFresh: false,
       lastActivityAt: observed.lastActivityAt,
     }), afterHours)).toBe("none");
   });
@@ -663,8 +698,8 @@ describe("Claude input footer dormancy", () => {
   it.each([
     ["visible", { visible: true }],
     ["question/attention", { hasAttention: true }],
-    ["waiting for input", { agentStatus: "waiting" as const, agentStatusFresh: true }],
-    ["rate limited", { rateLimited: true }],
+    ["waiting for input", { seat: sampleSeat("needs_answer") }],
+    ["rate limited", { seat: sampleSeat("limit") }],
   ])("D-T1e protects %s even with a stale clock-only screen", async (_name, protectedState) => {
     const fingerprint = await fingerprintDormancySemanticState(claudeInputScreen());
     const first = observeDormancyActivity(undefined, 0, 100, fingerprint, undefined, NOW);

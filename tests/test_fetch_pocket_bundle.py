@@ -174,12 +174,20 @@ def test_a_matching_hash_builds_the_whole_layout_and_a_manifest(tmp_path: Path, 
     monkeypatch.setattr(fetch, "server_files_from_network", lambda: {"server.py": b"x", "web/a.js": b"y"})
     monkeypatch.setattr(fetch, "SERVER_TREE_SHA256", fetch.tree_hash({"server.py": b"x", "web/a.js": b"y"}))
     out = tmp_path / "out"
+    (out / "bridge").mkdir(parents=True)
+    (out / "bridge" / "earlier.py").write_text("x", encoding="utf-8")
     code = fetch.main(
         ["--target", "windows-x64", "--python-sha256", fetch.sha256_bytes(archive), "--out", str(out)]
     )
     assert code == 0
     assert (out / "server" / "server.py").read_bytes() == b"x"
     assert (out / "python" / "pythonw.exe").is_file()
+    # The server finds the first two by name; the app names the third (pocket_server.rs).
+    assert {path.name: path.read_bytes() for path in (out / "bridge").iterdir()} == {
+        "mycmux_bridge.py": (ROOT / "skills/claude/mycmux-bridge/scripts/mycmux_bridge.py").read_bytes(),
+        "mycmux_bridge_support.py": (ROOT / "skills/claude/mycmux-bridge/scripts/mycmux_bridge_support.py").read_bytes(),
+        "mycmux_agent_cli.py": (ROOT / "scripts/mycmux_agent_cli.py").read_bytes(),
+    }
     manifest = json.loads((out / "BUNDLE.json").read_text(encoding="utf-8"))
     assert manifest["target"] == "windows-x64"
     assert manifest["serverCommit"] == fetch.SERVER_COMMIT
@@ -251,18 +259,21 @@ def test_the_tauri_config_and_ignore_rules_match_the_layout() -> None:
 # ---- macOS ----------------------------------------------------------------
 
 
-def make_mac_tar(name: str = "python/bin/python3", mode: int = 0o755, with_link: bool = False) -> bytes:
+def make_mac_tar(
+    name: str = "python/bin/python3", mode: int = 0o755, more: list[str] | None = None, links: dict[str, str] | None = None
+) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
-        info = tarfile.TarInfo(name)
-        data = b"#!/bin/sh\n"
-        info.size = len(data)
-        info.mode = mode
-        tf.addfile(info, io.BytesIO(data))
-        if with_link:
-            link = tarfile.TarInfo("python/bin/python")
+        for path in [name, *(more or [])]:
+            info = tarfile.TarInfo(path)
+            data = b"#!/bin/sh\n"
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+        for path, target in (links or {}).items():
+            link = tarfile.TarInfo(path)
             link.type = tarfile.SYMTYPE
-            link.linkname = "python3"
+            link.linkname = target
             tf.addfile(link)
     return buffer.getvalue()
 
@@ -287,13 +298,37 @@ def test_a_mac_python_goes_into_its_own_folder_per_cpu_and_the_manifest_keeps_bo
     assert sorted(manifest["pythons"]) == ["macos-arm64", "macos-x64"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no executable bit or symbolic links to keep")
-def test_a_mac_python_keeps_its_executable_bit_and_symbolic_links(tmp_path: Path) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no executable bit and needs a privilege for symbolic links")
+def test_a_mac_python_carries_its_interpreter_once_as_an_executable_file(tmp_path: Path) -> None:
     destination = tmp_path / "python-arm64"
-    fetch.unpack_python(make_mac_tar(with_link=True), "py.tar.gz", "macos-arm64", destination)
+    links = {"python/bin/python3": "python3.14", "python/bin/python": "python3.14"}
+    archive = make_mac_tar("python/bin/python3.14", links=links)
+    fetch.unpack_python(archive, "py.tar.gz", "macos-arm64", destination)
+    assert [path.name for path in (destination / "bin").iterdir()] == ["python3"]
+    assert not (destination / "bin" / "python3").is_symlink()
     assert os.access(destination / "bin" / "python3", os.X_OK)
-    assert (destination / "bin" / "python").is_symlink()
-    assert os.readlink(destination / "bin" / "python") == "python3"
+    assert "===== openssl-3 =====" in (destination / "LICENSE.parts.txt").read_text(encoding="utf-8")
+
+
+def test_a_mac_python_leaves_out_what_the_server_never_loads(tmp_path: Path) -> None:
+    kept = [
+        "bin/python3", "lib/python3.14/LICENSE.txt", "lib/python3.14/lib-dynload/_ssl.cpython-314-darwin.so",
+        "lib/python3.14/os.py",
+    ]
+    dropped = [
+        "bin/pip3", "include/python3.14/Python.h", "share/man/man1/python3.14.1",
+        "lib/itcl4.3.9/itcl.tcl", "lib/libpython3.14.dylib", "lib/libtcl9tk9.0.dylib", "lib/pkgconfig/python3.pc",
+        "lib/tcl9.0/init.tcl", "lib/thread3.0.7/pkgIndex.tcl", "lib/tk9.0/tk.tcl",
+        "lib/python3.14/config-3.14-darwin/Makefile", "lib/python3.14/ensurepip/__init__.py",
+        "lib/python3.14/idlelib/idle.py", "lib/python3.14/lib-dynload/_tkinter.cpython-314-darwin.so",
+        "lib/python3.14/site-packages/pip/__init__.py", "lib/python3.14/tkinter/__init__.py",
+        "lib/python3.14/turtledemo/clock.py",
+    ]
+    destination = tmp_path / "python-arm64"
+    archive = make_mac_tar(more=[f"python/{name}" for name in [*kept[1:], *dropped]])
+    fetch.unpack_python(archive, "py.tar.gz", "macos-arm64", destination)
+    left = sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file())
+    assert left == sorted([*kept, "LICENSE.parts.txt"])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no executable bit")
@@ -326,7 +361,7 @@ def test_a_tar_that_climbs_out_of_its_folder_is_refused(tmp_path: Path) -> None:
 
 def test_clean_removes_only_what_the_script_placed(tmp_path: Path) -> None:
     out = tmp_path / "pocket"
-    for name in ("server", "python", "python-arm64", "python-x64"):
+    for name in ("server", "bridge", "python", "python-arm64", "python-x64"):
         (out / name).mkdir(parents=True)
         (out / name / "f").write_text("x", encoding="utf-8")
     (out / "BUNDLE.json").write_text("{}", encoding="utf-8")

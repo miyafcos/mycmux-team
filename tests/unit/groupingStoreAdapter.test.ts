@@ -610,6 +610,82 @@ describe("Gate 2B fail-closed store boundary", () => {
     });
   });
 
+  it("follows the second column's tab to the front of its new pane after opening the dashboard", async () => {
+    const { groupingBoundary } = await import("../../src/components/layout/groupingBoundary");
+    const current = initialLayout();
+    current[0] = {
+      ...current[0],
+      gridTemplateId: "2x1",
+      panes: [pane("left", [tab("t1")]), pane("right", [tab("t2")])],
+      splitColumns: [["left"], ["right"]],
+      columnWidths: [50, 50],
+      rowHeightsPerCol: [[100], [100]],
+    };
+    const store = modules.workspaceStore.useWorkspaceListStore;
+    const ui = modules.uiStore.useUiStore;
+    store.setState({ workspaces: current });
+    ui.getState().setActivePaneId("session-t2");
+    ui.getState().setActivePaneId(null);
+
+    const plan = planFor(modules);
+    plan.strategy = "kind";
+    plan.groups[0].destination = { kind: "existing_workspace", workspaceId: "ws-b" };
+    plan.groups[0].tabIds = ["t3", "t2"];
+    plan.groups[0].layout = modules.grouping.defaultLayoutForTabs(["t3", "t2"], "作業机");
+    plan.groups[1].tabIds = ["t1"];
+    const context = { ...contextFor(current, "dashboard-second-column"), activeSessionId: ui.getState().lastActivePaneId };
+    const preview = groupingBoundary.preview(plan, context);
+    const prepared = groupingBoundary.prepare(plan, context);
+    if (!prepared.ok) throw new Error(prepared.errors.join(" / "));
+    const { ticket } = prepared;
+    expect(preview).toMatchObject({ ok: true, transaction: ticket.transaction });
+    expect(ticket.transaction.expected).toMatchObject({ focusWorkspaceId: "ws-b", focusTabId: "t2" });
+    expect(ui.getState().activePaneId).toBeNull();
+
+    const live = new Set(baselineOf(current).map((entry) => entry.sessionId));
+    const result = groupingBoundary.commit(plan, ticket, live);
+    expect(result.commit.ok).toBe(true);
+    expect(store.getState().activeWorkspaceId).toBe("ws-b");
+    expect(store.getState().workspaces.find((item) => item.id === "ws-b")?.panes[0].activeTabId).toBe("t2");
+    expect(ui.getState()).toMatchObject({ activePaneId: "session-t2", lastActivePaneId: "session-t2" });
+  });
+
+  it.each([true, false])("undo carries back only a tab opened since the apply, whatever the plan (opened: %s)", (opened) => {
+    const current = initialLayout();
+    const store = modules.workspaceStore.useWorkspaceListStore;
+    const ui = modules.uiStore.useUiStore;
+    store.setState({ activeWorkspaceId: "ws-b" });
+    ui.getState().setActivePaneId("session-t3");
+    // t2 leaves the pane where it sits behind t1.
+    const plan = planFor(modules);
+    plan.groups[0].tabIds = ["t2"];
+    plan.groups[0].layout = modules.grouping.defaultLayoutForTabs(["t2"], "母艦");
+    plan.groups[1].tabIds = ["t1", "t3"];
+    const { ticket } = prepare(modules, current, "undo-front", plan);
+    expect(modules.adapter.commitGroupingAtStoreBoundary(plan, ticket).commit.ok).toBe(true);
+    const newId = ticket.transaction.expected.newWorkspaceIds[0];
+    const look = (workspaceId: string, sessionId: string) => {
+      store.getState().setActiveWorkspace(workspaceId);
+      ui.getState().setActivePaneId(sessionId);
+    };
+    look("ws-b", "session-t3");
+    if (opened) {
+      look(newId, "session-t2");
+      look("ws-b", "session-t3");
+    }
+    ui.getState().setActivePaneId(null);
+    expect(modules.adapter.undoGroupingAtStoreBoundary()).toEqual({ ok: true });
+    expect(store.getState().workspaces.find((item) => item.id === "ws-a")?.panes[0].activeTabId).toBe(opened ? "t2" : "t1");
+    expect(store.getState().activeWorkspaceId).toBe("ws-b");
+  });
+
+  it.each(["session-t3", "closed"])("ignores a remembered session outside the current workspace (%s)", (id) => {
+    modules.uiStore.useUiStore.setState({ activePaneId: null, lastActivePaneId: id });
+    const { ticket } = prepare(modules, initialLayout(), "dashboard-stale-focus");
+    expect(ticket.context.activeSessionId).toBeNull();
+    expect(ticket.transaction.expected.focusTabId).toBe("t1");
+  });
+
   it("restores a null active session while retaining last active and focusRevision", () => {
     const adapter = modules.adapter.getGroupingStoreAdapter();
     const snapshot = adapter.getGroupingState();

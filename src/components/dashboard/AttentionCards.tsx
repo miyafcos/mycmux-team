@@ -16,6 +16,7 @@ import {
 } from "./attentionModel";
 import { isInitialQuestionReadFailure, QuestionCard } from "./QuestionCard";
 import "./AttentionCards.css";
+import TabNameText from "../common/TabNameText";
 
 export interface AttentionCardActions {
   sessionLabel: (card: AttentionCard) => string;
@@ -106,7 +107,7 @@ function AttentionFactCardItem({
   >
     <div className="cmux-attention-card-head">
       <div className="cmux-attention-card-head-main">
-        <button type="button" className="cmux-attention-card-session-chip" onClick={open}>{card.label}</button>
+        <button type="button" className="cmux-attention-card-session-chip" aria-label={card.label} title={card.label} onClick={open}><TabNameText tab={card.tab} label={card.label} /></button>
         <DashboardStatusMark state={card.kind === "pendingQuestion" ? "needsHuman" : "noUpdate"} label={dashboardStrings.attentionFactKindLabel(card.kind, card.minutes)} hasElapsed={card.minutes !== null} />
         {card.minutes === null ? null : <span className={`cmux-attention-fact-elapsed${card.kind === "pendingQuestion" ? "" : " is-stalled"}`} title={dashboardStrings.attentionFactKindLabel(card.kind, card.minutes)}>{`${card.minutes}分`}</span>}
       </div>

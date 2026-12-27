@@ -11,10 +11,11 @@ import {
   type Sha256,
 } from "../../lib/persistentLayoutProjection";
 import { buildWorkspaceRecord } from "../../stores/workspaceFactory";
-import type { GroupingUndoRepository } from "../../stores/groupingRuntimeStore";
+import type { GroupingUndoRecord, GroupingUndoRepository } from "../../stores/groupingRuntimeStore";
 import type { GridTemplateId, Pane, PaneTab, Workspace } from "../../types";
 import {
   buildApplyReport,
+  groupingTabMoves,
   classifyStale,
   validateEditedPlan,
   type AnalysisBaselineEntry,
@@ -23,6 +24,7 @@ import {
   type GroupingPlan,
   type LayoutTransaction,
   type StaleIssue,
+  TAB_GROUPING_MAX_APPLY_COLUMNS,
 } from "./tabGrouping";
 
 export {
@@ -117,7 +119,7 @@ export interface GroupingEngineDependencies {
   /** Stable identity for the underlying store boundary, shared by adapter wrappers. */
   boundaryToken: object;
   getWorkspaces: () => Workspace[];
-  getSelection: () => GroupingSelectionState;
+  getSelection: (purpose?: "compile") => GroupingSelectionState;
   /** The one destructive apply action. */
   replaceWorkspaces: (workspaces: Workspace[]) => void;
   /** Selection/focus adapter; verified after it runs. */
@@ -264,7 +266,7 @@ export function validateLayoutIdentity(
     // Existing workspaces can be wider than the proposal editor. Preserve their
     // capacity while still bounding every newly generated workspace.
     const baseline = capacityBaseline.find((item) => item.id === workspace.id)?.splitColumns ?? [];
-    if (phase === "output" && splitColumns.length > Math.max(4, baseline.length)) {
+    if (phase === "output" && splitColumns.length > Math.max(TAB_GROUPING_MAX_APPLY_COLUMNS, baseline.length)) {
       issues.push({
         kind: "layout",
         id: workspace.id,
@@ -707,6 +709,43 @@ function groupingFocusAfterMove(
   };
 }
 
+/**
+ * A plan by kind always follows the selected tab. If that was a launch menu it
+ * closes, the selection moves to a tab the same workspace was showing.
+ */
+function focusAfterPlan(
+  plan: GroupingPlan,
+  before: readonly Workspace[],
+  after: readonly Workspace[],
+  context: GroupingCompileContext,
+  activeTabId: string | null,
+  movedIds: ReadonlySet<string>,
+  tabs: GroupingExpectedResult["tabs"],
+): Pick<GroupingExpectedResult, "focusWorkspaceId" | "focusSessionId" | "focusTabId"> {
+  if (plan.strategy === "kind") {
+    let target = activeTabId && tabs[activeTabId] ? activeTabId : undefined;
+    if (!target) {
+      const home = before.find((workspace) => workspace.id === context.activeWorkspaceId)?.panes ?? [];
+      const front = new Set(after.flatMap((workspace) => workspace.panes.map((pane) => pane.activeTabId)));
+      const shown = home.map((pane) => pane.activeTabId).filter((id) => tabs[id]);
+      target = shown.find((id) => front.has(id)) ?? shown[0]
+        ?? home.flatMap((pane) => pane.tabs).find((tab) => tabs[tab.id])?.id;
+    }
+    if (target) {
+      // Behind another tab it cannot take focus, so the one in front of it does.
+      const front = after.flatMap((workspace) => workspace.panes)
+        .find((pane) => pane.tabs.some((tab) => tab.id === target))?.activeTabId;
+      if (front && tabs[front]) target = front;
+      return {
+        focusWorkspaceId: tabs[target].workspaceId,
+        focusSessionId: tabs[target].sessionId || null,
+        focusTabId: movedIds.has(target) ? target : null,
+      };
+    }
+  }
+  return groupingFocusAfterMove(before, after, context, activeTabId, movedIds, tabs);
+}
+
 function compileGroupingPlanCore(
   plan: GroupingPlan,
   input: CanonicalCompileInput,
@@ -736,7 +775,9 @@ function compileGroupingPlanCore(
   const destinations = new Set(adopted.flatMap((group) => (
     group.destination.kind === "existing_workspace" ? [group.destination.workspaceId] : []
   )));
-  const stale = classifyStale(context.baseline, current, targetIds, destinations);
+  const byKind = plan.strategy === "kind";
+  const closeIds = new Set(plan.closeTabIds ?? []);
+  const stale = classifyStale(context.baseline, current, new Set([...targetIds, ...closeIds]), destinations);
   if (stale.length > 0) return { ok: false, errors: [], stale };
   const errors = validateEditedPlan(
     plan,
@@ -745,6 +786,28 @@ function compileGroupingPlanCore(
     current.map((workspace) => workspace.name),
   );
   if (errors.length > 0) return { ok: false, errors, stale: [] };
+  const sourceIndex = tabIndex(current);
+  for (const id of closeIds) {
+    const found = sourceIndex.get(id);
+    if (found?.tab.type !== "launcher" || found.pane.pinnedTabId === id) {
+      errors.push("閉じられるのは、固定していない空の起動メニューだけです");
+    }
+  }
+  if (byKind) {
+    // A pinned tab stays in its pane of its workspace, or does not move at all.
+    for (const workspace of current) {
+      for (const itemPane of workspace.panes) {
+        const pinned = itemPane.pinnedTabId;
+        if (!pinned || !targetIds.has(pinned)) continue;
+        const stays = adopted.some((group) => group.destination.kind === "existing_workspace"
+          && group.destination.workspaceId === workspace.id
+          && group.layout!.columns.some((column) => column.panes.some((spec) => (
+            spec.existingPaneId === itemPane.id && spec.tabIds.includes(pinned)
+          ))));
+        if (!stays) errors.push("固定したタブは、今の場所から動かせません");
+      }
+    }
+  }
 
   const existingEntityIds = new Set([
     ...current.map((workspace) => workspace.id),
@@ -761,7 +824,9 @@ function compileGroupingPlanCore(
   for (const group of adopted) {
     const workspaceId = group.destination.kind === "new_workspace" ? allocator.workspaceId(group.groupId) : null;
     if (workspaceId) noteGeneratedId(workspaceId);
-    if (group.layout!.columns.length > 4) errors.push(`グループ「${group.title}」で横に並ぶ表示場所が4つを超えます`);
+    if (group.layout!.columns.length > TAB_GROUPING_MAX_APPLY_COLUMNS) {
+      errors.push(`グループ「${group.title}」で横に並ぶ表示場所が${TAB_GROUPING_MAX_APPLY_COLUMNS}個を超えます`);
+    }
     group.layout!.columns.forEach((column, columnIndex) => {
       if (column.panes.length > 4) errors.push(`グループ「${group.title}」で上下に並ぶ表示場所が4つを超えます`);
       column.panes.forEach((_itemPane, paneIndex) => {
@@ -771,7 +836,6 @@ function compileGroupingPlanCore(
   }
   if (errors.length > 0) return { ok: false, errors, stale: [] };
 
-  const sourceIndex = tabIndex(current);
   const moved = new Map<string, PaneTab>();
   for (const id of targetIds) {
     const found = sourceIndex.get(id);
@@ -783,9 +847,11 @@ function compileGroupingPlanCore(
     ...workspace,
     panes: workspace.panes.map((itemPane) => ({
       ...itemPane,
-      tabs: itemPane.tabs.filter((item) => !targetIds.has(item.id)),
+      tabs: itemPane.tabs.filter((item) => !targetIds.has(item.id) && !closeIds.has(item.id)),
     })),
   }));
+  // Plans by kind lay a workspace out anew instead of adding to it.
+  const arranged = new Map<string, { panes: Pane[]; columns: string[][] }>();
   const modified = new Set<string>();
   const newWorkspaces: Workspace[] = [];
   const destinationColumnSlots = new Map<string, string[][]>();
@@ -798,7 +864,23 @@ function compileGroupingPlanCore(
       const columnIds: string[] = [];
       column.panes.forEach((spec, paneIndex) => {
         const tabs = spec.tabIds.map((id) => moved.get(id)).filter((item): item is PaneTab => Boolean(item));
-        if (spec.existingPaneId) {
+        if (spec.existingPaneId && byKind) {
+          const destId = group.destination.kind === "existing_workspace" ? group.destination.workspaceId : null;
+          const original = current.find((w) => w.id === destId)?.panes.find((p) => p.id === spec.existingPaneId);
+          if (!original) { errors.push(`グループ「${group.title}」の追加先の表示場所が見つかりません`); return; }
+          // Tabs the plan does not move stay in the pane with it.
+          const staying = next.find((w) => w.id === destId)?.panes.find((p) => p.id === original.id)?.tabs ?? [];
+          const combined = [...tabs, ...staying];
+          // A launch menu that stays and was showing keeps showing.
+          const menu = staying.find((t) => t.id === original.activeTabId && t.type === "launcher")?.id ?? null;
+          panes.push({
+            ...original,
+            ...paneFromTabs(original.id, combined, original.label ?? spec.title,
+              combined.some((t) => t.id === preferredTabId) ? preferredTabId : menu),
+            pinnedTabId: combined.some((t) => t.id === original.pinnedTabId) ? original.pinnedTabId : undefined,
+          });
+          columnIds.push(original.id);
+        } else if (spec.existingPaneId) {
           const destId = group.destination.kind === "existing_workspace" ? group.destination.workspaceId : null;
           const destination = next.find(w => w.id === destId);
           const target = destination?.panes.find(p => p.id === spec.existingPaneId);
@@ -834,11 +916,31 @@ function compileGroupingPlanCore(
         createdAt: context.createdAt,
         color: defaults.color,
         pet: defaults.pet,
+        ...(byKind ? {
+          columnWidths: equalSizes(columns.length),
+          rowHeightsPerCol: columns.map((column) => equalSizes(column.length)),
+        } : {}),
       }));
     } else if (group.destination.kind === "existing_workspace") {
       const destinationWorkspaceId = group.destination.workspaceId;
       const index = next.findIndex((workspace) => workspace.id === destinationWorkspaceId);
       if (index < 0) return { ok: false, errors: [], stale: classifyStale(context.baseline, current, targetIds, destinations) };
+      if (byKind) {
+        const { nameEdited, autoNamed, proposedName } = group.destination;
+        if (proposedName && (nameEdited || autoNamed || proposedName !== next[index].name)) {
+          next[index] = { ...next[index], name: proposedName, nameSource: nameEdited ? undefined : "auto" };
+        }
+        const entry = arranged.get(destinationWorkspaceId) ?? { panes: [], columns: [] };
+        entry.panes.push(...panes);
+        entry.columns.push(...columns);
+        // Two groups may be sent to one workspace; panes that stay are not counted.
+        if (entry.columns.length > TAB_GROUPING_MAX_APPLY_COLUMNS) {
+          return { ok: false, errors: [`ワークスペース「${next[index].name}」で横に並ぶ表示場所が上限を超えます`], stale: [] };
+        }
+        arranged.set(destinationWorkspaceId, entry);
+        modified.add(destinationWorkspaceId);
+        continue;
+      }
       const originalColumns = current[index].splitColumns ?? [];
       // Resolve anchors in the verified live snapshot, before all adopted tabs
       // were extracted. Keep empty slots at their original positions until the
@@ -869,13 +971,41 @@ function compileGroupingPlanCore(
         panes: [...next[index].panes, ...panes],
         splitColumns: mergedColumns,
       });
-      if ((merged.splitColumns ?? []).length > Math.max(4, current.find(w => w.id === destinationWorkspaceId)?.splitColumns?.length ?? 0)) {
+      if ((merged.splitColumns ?? []).length > Math.max(TAB_GROUPING_MAX_APPLY_COLUMNS, current.find(w => w.id === destinationWorkspaceId)?.splitColumns?.length ?? 0)) {
         return { ok: false, errors: [`ワークスペース「${next[index].name}」で横に並ぶ表示場所が上限を超えます`], stale: [] };
       }
       next[index] = merged;
       destinationColumnSlots.set(destinationWorkspaceId, mergedColumns);
       modified.add(next[index].id);
     }
+  }
+
+  for (const [workspaceId, entry] of arranged) {
+    const index = next.findIndex((workspace) => workspace.id === workspaceId);
+    const placed = new Set(entry.panes.map((item) => item.id));
+    // Panes that still hold a tab (a launch menu with unsent input, a tab left
+    // where it is) stay, on the right.
+    const staying = next[index].panes.filter((item) => item.tabs.length > 0 && !placed.has(item.id));
+    const splitColumns = [...entry.columns, ...staying.map((item) => [item.id])];
+    const panes = [...entry.panes, ...staying];
+    const here = new Set(panes.flatMap((item) => item.tabs.map((tab) => tab.id)));
+    const given = current[index];
+    // An edit can leave every tab the user named the workspace for. A name that reads the same is still theirs then.
+    const keepsName = given.nameSource !== "auto" && given.name === next[index].name && given.panes.every((item) => {
+      const front = item.tabs.find((tab) => tab.id === item.activeTabId) ?? item.tabs[0];
+      return !front || front.type === "launcher" || here.has(front.id);
+    });
+    // Equal sizes: widths dragged earlier belong to another set of columns.
+    next[index] = {
+      ...next[index],
+      ...(keepsName ? { nameSource: given.nameSource } : {}),
+      panes,
+      splitColumns,
+      columnWidths: equalSizes(splitColumns.length),
+      rowHeightsPerCol: splitColumns.map((column) => equalSizes(column.length)),
+      columnDividerPins: undefined,
+      rowDividerPinsPerCol: undefined,
+    };
   }
 
   const emptiedWorkspaceIds = new Set<string>();
@@ -890,7 +1020,7 @@ function compileGroupingPlanCore(
     if (!preserveDesk && lostLastWorkspaceTab(workspace, nextWorkspace)) emptiedWorkspaceIds.add(workspace.id);
   }
   const result = [
-    ...next.filter(workspace => !emptiedWorkspaceIds.has(workspace.id)).map((workspace) => modified.has(workspace.id)
+    ...next.filter(workspace => !emptiedWorkspaceIds.has(workspace.id)).map((workspace) => modified.has(workspace.id) && !arranged.has(workspace.id)
       ? metricsFor(previousById.get(workspace.id), workspace)
       : workspace),
     ...newWorkspaces,
@@ -898,7 +1028,16 @@ function compileGroupingPlanCore(
     ...workspace,
     gridTemplateId: deriveGridTemplateId(workspace.splitColumns ?? []),
   }));
-  const outputIssues = validateLayoutIdentity(result, "output", current);
+  if (byKind) {
+    for (const workspace of result) {
+      if (previousById.get(workspace.id)?.name === workspace.name) continue;
+      if (result.some((other) => other.id !== workspace.id && other.name === workspace.name)) {
+        return { ok: false, errors: [`「${workspace.name}」は別のワークスペースで使用中です。別の名前を選んでください`], stale: [] };
+      }
+    }
+  }
+  // A plan by kind had its columns checked above; panes that stay may add to them.
+  const outputIssues = validateLayoutIdentity(result, "output", byKind ? result : current);
   if (outputIssues.length > 0) {
     return { ok: false, errors: outputIssues.map(identityIssueError), stale: [] };
   }
@@ -918,8 +1057,9 @@ function compileGroupingPlanCore(
   }
   const deferred = new Set(plan.groups.filter((group) => !group.adopted || group.disposition === "keep")
     .flatMap((group) => group.tabIds));
+  const movedIds = new Set(groupingTabMoves(current, result, byKind).map(({ to }) => to.tab.id));
   const kept = context.baseline.map((entry) => entry.tabId)
-    .filter((id) => !targetIds.has(id) && !plan.unassignedTabIds.includes(id));
+    .filter((id) => !movedIds.has(id) && !closeIds.has(id) && !plan.unassignedTabIds.includes(id));
 
   return {
     ok: true,
@@ -927,12 +1067,12 @@ function compileGroupingPlanCore(
       workspaces: result,
       expected: {
         tabs,
-        movedTabIds: [...targetIds],
-        keptTabIds: [...new Set([...kept, ...deferred])].filter((id) => !targetIds.has(id)),
+        movedTabIds: [...movedIds],
+        keptTabIds: [...new Set([...kept, ...deferred])].filter((id) => !movedIds.has(id)),
         unassignedTabIds: [...plan.unassignedTabIds],
         emptyWorkspaceIds: [...emptiedWorkspaceIds],
         newWorkspaceIds: newWorkspaces.map((workspace) => workspace.id),
-        ...groupingFocusAfterMove(current, result, context, preferredTabId, targetIds, tabs),
+        ...focusAfterPlan(plan, current, result, context, preferredTabId, targetIds, tabs),
         splitColumns,
         activeTabs,
       },
@@ -993,14 +1133,13 @@ function expectedSelection(
   expected: GroupingExpectedResult,
   workspaces: readonly Workspace[],
 ): GroupingSelectionState {
-  const sessionExists = (workspaceId: string, sessionId: string) => workspaces.some((workspace) => (
-    workspace.id === workspaceId
-    && workspace.panes.some((pane) => pane.tabs.some((tab) => tab.sessionId === sessionId))
-  ));
-  const lastActivePaneByWorkspace = Object.fromEntries(
-    Object.entries(before.lastActivePaneByWorkspace)
-      .filter(([workspaceId, sessionId]) => sessionExists(workspaceId, sessionId)),
-  );
+  const lastActivePaneByWorkspace: Record<string, string> = {};
+  for (const [workspaceId, sessionId] of Object.entries(before.lastActivePaneByWorkspace)) {
+    const pane = workspaces.find((workspace) => workspace.id === workspaceId)?.panes
+      .find((item) => item.tabs.some((tab) => tab.sessionId === sessionId));
+    // Opening the workspace sends the keys there, so it has to be the tab its pane shows.
+    if (pane) lastActivePaneByWorkspace[workspaceId] = pane.tabs.find((tab) => tab.id === pane.activeTabId)?.sessionId ?? sessionId;
+  }
   const result: GroupingSelectionState = {
     activeWorkspaceId: expected.focusWorkspaceId,
     activeSessionId: expected.focusSessionId,
@@ -1040,15 +1179,16 @@ function expectedResultErrors(
   if (!same(transaction.expected.tabs, actualTabs)) errors.push("タブの位置が配置案と一致しません");
   if (!same(transaction.expected.splitColumns, actualSplitColumns)) errors.push("表示場所の並びが配置案と一致しません");
   if (!same(transaction.expected.activeTabs, actualActiveTabs)) errors.push("各表示場所で手前に出るタブが配置案と一致しません");
-  if (!sameIds(transaction.expected.movedTabIds, [...targetIds])) errors.push("移動するタブが確認時と一致しません");
+  const movedIds = new Set(groupingTabMoves(before, transaction.workspaces, plan.strategy === "kind").map(({ to }) => to.tab.id));
+  if (!sameIds(transaction.expected.movedTabIds, [...movedIds])) errors.push("移動するタブが確認時と一致しません");
   if (!sameIds(transaction.expected.unassignedTabIds, plan.unassignedTabIds)) errors.push("行き先が未指定のタブが確認時と一致しません");
   const deferred = new Set(plan.groups.filter((group) => !group.adopted || group.disposition === "keep")
     .flatMap((group) => group.tabIds));
   const expectedKept = [...new Set([
     ...context.baseline.map((entry) => entry.tabId)
-      .filter((id) => !targetIds.has(id) && !plan.unassignedTabIds.includes(id)),
+      .filter((id) => !movedIds.has(id) && !plan.closeTabIds?.includes(id) && !plan.unassignedTabIds.includes(id)),
     ...deferred,
-  ])].filter((id) => !targetIds.has(id));
+  ])].filter((id) => !movedIds.has(id));
   if (!sameIds(transaction.expected.keptTabIds, expectedKept)) errors.push("今の場所に残すタブが確認時と一致しません");
   const remainingIds = new Set(transaction.workspaces.map(workspace => workspace.id));
   const expectedEmpty = before.filter(workspace => hasWorkspaceTabs(workspace) && !remainingIds.has(workspace.id))
@@ -1059,7 +1199,7 @@ function expectedResultErrors(
   if (!sameIds(transaction.expected.newWorkspaceIds, expectedNew)) errors.push("新しく作るワークスペースが確認時と一致しません");
 
   const activeTabId = selectedTabId(before, context.activeSessionId, context.activeWorkspaceId);
-  const focus = groupingFocusAfterMove(before, transaction.workspaces, context, activeTabId, targetIds, actualTabs);
+  const focus = focusAfterPlan(plan, before, transaction.workspaces, context, activeTabId, targetIds, actualTabs);
   if (transaction.expected.focusWorkspaceId !== focus.focusWorkspaceId
     || transaction.expected.focusSessionId !== focus.focusSessionId
     || transaction.expected.focusTabId !== focus.focusTabId) {
@@ -1097,6 +1237,8 @@ function selectionPreservingSnapshot(
   snapshot: GroupingStateSnapshot,
   live: GroupingSelectionState,
   liveWorkspaces: readonly Workspace[],
+  applied: Pick<GroupingUndoRecord, "appliedNames" | "appliedFrontTabIds" | "usedSessionId" | "appliedView" | "openedWorkspaceIds">,
+  view: GroupingSelectionState,
 ): GroupingStateSnapshot {
   const workspaces = structuredClone(snapshot.workspaces);
   const findSession = (sessionId: string | null) => {
@@ -1114,7 +1256,8 @@ function selectionPreservingSnapshot(
     .find((tab) => tab.id === tabId);
   for (const workspace of workspaces) {
     const liveWorkspace = liveWorkspaces.find(item => item.id === workspace.id);
-    if (workspace.nameSource === "auto" && liveWorkspace?.nameSource === "auto") {
+    if (workspace.nameSource === "auto" && liveWorkspace?.nameSource === "auto"
+      && liveWorkspace.name !== applied.appliedNames?.[workspace.id]) {
       workspace.name = liveWorkspace.name;
       workspace.nameSource = "auto";
     }
@@ -1133,36 +1276,50 @@ function selectionPreservingSnapshot(
       });
     }
   }
+  const appliedFront = new Set(applied.appliedFrontTabIds);
   const selectedSessions = liveWorkspaces.flatMap((workspace) => workspace.panes.flatMap((pane) => {
     const activeTab = pane.tabs.find((tab) => tab.id === pane.activeTabId);
-    return activeTab ? [activeTab.sessionId] : [];
+    return activeTab && !appliedFront.has(activeTab.id) ? [activeTab.sessionId] : [];
   }));
-  for (const sessionId of [...selectedSessions, ...Object.values(live.lastActivePaneByWorkspace)]) {
+  // The apply remembers a tab for each workspace too. Someone chose it only if it changed since,
+  // or if they opened its workspace.
+  const appliedLast = applied.appliedView?.lastActivePaneByWorkspace;
+  const openedSince = new Set(applied.openedWorkspaceIds);
+  const chosenSessions = Object.entries(live.lastActivePaneByWorkspace)
+    .filter(([workspaceId, sessionId]) => openedSince.has(workspaceId) || appliedLast?.[workspaceId] !== sessionId)
+    .map(([, sessionId]) => sessionId);
+  const chosen = new Set([...selectedSessions, ...chosenSessions]);
+  const frontSession = (itemPane: Pane) => itemPane.tabs.find((tab) => tab.id === itemPane.activeTabId)?.sessionId;
+  // Of several tabs opened since, the one that was in front before stays there.
+  const kept = new Set(workspaces.flatMap((workspace) => workspace.panes).filter((itemPane) => chosen.has(frontSession(itemPane) ?? "")));
+  for (const sessionId of chosen) {
     const selected = findSession(sessionId);
-    if (selected) Object.assign(selected.pane, applyActiveTab(selected.pane, selected.tab));
+    if (selected && !kept.has(selected.pane)) Object.assign(selected.pane, applyActiveTab(selected.pane, selected.tab));
   }
-  const active = findSession(live.activeSessionId);
-  const restoredActive = active ?? findSession(snapshot.selection.activeSessionId);
-  if (restoredActive) Object.assign(restoredActive.pane, applyActiveTab(restoredActive.pane, restoredActive.tab));
+  const focused = findSession(live.activeSessionId);
+  // The dashboard takes focus away, so go by the tab shown behind it. The id of the workspace alone does not
+  // say: the apply may have given it to other tabs.
+  const stayed = !openedSince.size && view.activeWorkspaceId === applied.appliedView?.activeWorkspaceId
+    && view.activeSessionId === applied.appliedView?.activeSessionId;
+  const opened = focused || stayed ? null : findSession(view.activeSessionId);
+  const restoredActive = focused ?? (opened ? null : findSession(snapshot.selection.activeSessionId));
+  const shown = opened ?? restoredActive ?? (stayed ? findSession(applied.usedSessionId ?? null) : null);
+  if (shown) Object.assign(shown.pane, applyActiveTab(shown.pane, shown.tab));
   const lastActivePaneByWorkspace: Record<string, string> = {};
-  for (const sessionId of Object.values(live.lastActivePaneByWorkspace)) {
+  // A tab behind another must not be remembered: switching to its workspace would send keys to it.
+  for (const sessionId of [...Object.values(snapshot.selection.lastActivePaneByWorkspace), ...chosenSessions]) {
     const found = findSession(sessionId);
-    if (found) lastActivePaneByWorkspace[found.workspace.id] = sessionId;
+    if (found) lastActivePaneByWorkspace[found.workspace.id] = frontSession(found.pane) ?? sessionId;
   }
-  for (const [workspaceId, sessionId] of Object.entries(snapshot.selection.lastActivePaneByWorkspace)) {
-    if (lastActivePaneByWorkspace[workspaceId]) continue;
-    const found = findSession(sessionId);
-    if (found?.workspace.id === workspaceId) lastActivePaneByWorkspace[workspaceId] = sessionId;
+  if (shown) {
+    lastActivePaneByWorkspace[shown.workspace.id] = shown.tab.sessionId;
   }
-  if (restoredActive) {
-    lastActivePaneByWorkspace[restoredActive.workspace.id] = restoredActive.tab.sessionId;
-  }
-  const activeWorkspaceExists = workspaces.some((workspace) => workspace.id === live.activeWorkspaceId);
+  const activeWorkspaceExists = !stayed && workspaces.some((workspace) => workspace.id === live.activeWorkspaceId);
   return {
     schemaVersion: 1,
     workspaces,
     selection: {
-      activeWorkspaceId: restoredActive?.workspace.id
+      activeWorkspaceId: shown?.workspace.id
         ?? (activeWorkspaceExists ? live.activeWorkspaceId : snapshot.selection.activeWorkspaceId),
       activeSessionId: restoredActive?.tab.sessionId ?? null,
       lastActivePaneByWorkspace,
@@ -1338,7 +1495,7 @@ export function createGroupingEngine(): GroupingEngine {
         return { ok: false, kind: "plan_changed", errors: ["確認後に再配置案が変更されています"] };
       }
       latest = structuredClone(deps.getWorkspaces()) as Workspace[];
-      liveSelection = structuredClone(deps.getSelection());
+      liveSelection = structuredClone(deps.getSelection("compile"));
       liveContext = normalizeGroupingCompileContext(latest, {
         ...structuredClone(ticket.context),
         activeWorkspaceId: liveSelection.activeWorkspaceId,
@@ -1434,6 +1591,7 @@ export function createGroupingEngine(): GroupingEngine {
     };
 
     try {
+      const usedSessionId = deps.getSelection("compile").activeSessionId;
       deps.replaceWorkspaces(structuredClone(recompiled.transaction.workspaces));
       const actualLayout = deps.getWorkspaces();
       const identityIssues = validateLayoutIdentity(actualLayout, "output", recompiled.transaction.workspaces);
@@ -1450,6 +1608,11 @@ export function createGroupingEngine(): GroupingEngine {
       const report = buildApplyReport(before.workspaces, recompiled.transaction.expected);
       const appliedAt = Date.now();
       const appliedWorkspaces = deps.getWorkspaces();
+      const appliedView = structuredClone(deps.getSelection("compile"));
+      const previousNames = new Map(before.workspaces.map((workspace) => [workspace.id, workspace.name]));
+      const appliedNames = Object.fromEntries(appliedWorkspaces
+        .filter((workspace) => workspace.nameSource === "auto" && previousNames.get(workspace.id) !== workspace.name)
+        .map((workspace) => [workspace.id, workspace.name]));
       const affectedWorkspaceIds = [...new Set(report.moved.flatMap((movement) => [
         movement.from.workspaceId,
         movement.to.workspaceId,
@@ -1468,6 +1631,12 @@ export function createGroupingEngine(): GroupingEngine {
         expectedStructuralSignature: structuralUndoSignature(appliedWorkspaces),
         committedLayoutRevision: deps.getLayoutRevision(),
         createdAt: appliedAt,
+        closedTabIds: [...(plan.closeTabIds ?? [])],
+        appliedNames,
+        appliedFrontTabIds: appliedWorkspaces.flatMap((workspace) => workspace.panes.map((pane) => pane.activeTabId)),
+        usedSessionId,
+        appliedView,
+        ...(plan.strategy === "kind" ? { byKind: true as const } : {}),
         status: "available",
         expireReason: null,
       });
@@ -1548,8 +1717,11 @@ export function createGroupingEngine(): GroupingEngine {
       }
       // Moving panes never creates or replaces a terminal/browser session.
       // Validate that invariant independently of the original layout capacity.
+      // The launch menus the apply closed are the only tabs that may be missing.
+      const liveTabIds = new Set(live.workspaces.flatMap((workspace) => workspace.panes.flatMap((pane) => pane.tabs.map((tab) => tab.id))));
+      const closed = new Set(undo.closedTabIds?.filter((id) => !liveTabIds.has(id)));
       const identities = (workspaces: readonly Workspace[]) => JSON.stringify(workspaces.flatMap((workspace) => (
-        workspace.panes.flatMap((pane) => pane.tabs.map((tab) => (
+        workspace.panes.flatMap((pane) => pane.tabs.filter((tab) => !closed.has(tab.id)).map((tab) => (
           JSON.stringify([tab.id, tab.sessionId, tab.type ?? "terminal"])
         )))
       )).sort());
@@ -1561,6 +1733,8 @@ export function createGroupingEngine(): GroupingEngine {
         undoSnapshot,
         live.selection,
         live.workspaces,
+        undo,
+        deps.getSelection("compile"),
       );
       const expectedIssues = validateGroupingStateSnapshot(expected);
       if (expectedIssues.length > 0) {

@@ -52,6 +52,17 @@ fn workspaces_native_kind(workspaces: &[Value], decorated: Option<bool>) -> bool
         .unwrap_or(cfg!(target_os = "macos") && decorated == Some(false))
 }
 
+// The frontend raises small dimensions to the minimum for older backends.
+// Recover the original values so corrupt frames can use the default size.
+fn saved_window_frame(workspace: &Value) -> Option<storage::WindowFrameConfig> {
+    let frame = &workspace["window_group"]["frame"];
+    serde_json::from_value(if frame.is_null() {
+        workspace["window_frame"].clone()
+    } else {
+        frame.clone()
+    }).ok()
+}
+
 /// Native ownership survives a WebView reload, even after a child has drained
 /// its adoption queue but before its first fragment. Legacy rows have no label.
 fn existing_restore_owner(
@@ -119,7 +130,7 @@ pub fn open_workspace_window(
     {
         let spare = crate::tearout::idle_spare_label(&app);
         if let Some(owner) = existing_restore_owner(&state.window_registry, label.as_deref(), &mut workspaces,
-            |label| Some(label) != spare.as_deref() && app.get_window(label).is_some())
+            |label| Some(label) != spare.as_deref() && super::window::window_exists(&app, label))
         {
             return Ok(owner);
         }
@@ -130,7 +141,14 @@ pub fn open_workspace_window(
     if deferred && creation_id.as_ref().is_none_or(|id| id.is_empty() || id.len() > 128) {
         return Err("A deferred workspace window requires a creation request ID".into());
     }
-    let restoring = saved_window_decoration(label.as_deref(), &workspaces);
+    let legacy = startup_restore == Some(true) && !deferred && label.is_none()
+        && workspaces[0]["detached"].as_bool() == Some(true);
+    let restoring = saved_window_decoration(label.as_deref(), &workspaces)
+        .or_else(|| legacy.then_some(cfg!(target_os = "macos")));
+    let (x, y, width, height) = match restoring.and_then(|_| saved_window_frame(&workspaces[0])) {
+        Some(frame) => (Some(frame.x), Some(frame.y), Some(frame.width), Some(frame.height)),
+        None => (x, y, width, height),
+    };
     // Only the saved Windows native branch has the new placement contract.
     let maximized = if cfg!(target_os = "windows") && restoring.is_some() && native {
         Some(workspaces[0]["window_group"]["maximized"].as_bool().unwrap_or(false))
@@ -148,7 +166,7 @@ pub fn open_workspace_window(
                 return Err("A deferred workspace move requires a new window".into());
             }
             if restoring.is_some() {
-                restore_child_window_frame(&app, &label, x, y, width, height, restoring, maximized);
+                restore_child_window_frame(&app, &label, x, y, width, height, restoring, native, maximized);
             }
             if !deferred {
                 state.window_registry.queue_adoption(&label, workspaces);
@@ -313,7 +331,7 @@ pub async fn release_workspaces(
     // pane (a second webview under its own label), so the receiver must be
     // looked up as a plain window or a drop onto a window showing a web pane
     // is refused as "gone".
-    if app.get_window(&to_label).is_none() {
+    if !super::window::window_exists(&app, &to_label) {
         return Err("Receiving window no longer exists".to_string());
     }
     let moved = state
@@ -350,9 +368,13 @@ pub async fn get_window_fragments(
     window: tauri::Window,
     state: State<'_, AppState>,
     current_window_only: Option<bool>,
+    for_pane_list: Option<bool>,
 ) -> Result<Vec<WindowFragment>, String> {
     if current_window_only == Some(true) {
         return Ok(state.window_registry.fragment(window.label()).into_iter().collect());
+    }
+    if for_pane_list == Some(true) {
+        return Ok(state.window_registry.pane_list_fragments());
     }
     Ok(state.window_registry.fragments())
 }
@@ -362,12 +384,16 @@ pub async fn get_window_fragments(
 #[serde(rename_all = "camelCase")]
 pub struct ReloadDraftEntry {
     tab_id: String,
-    payload: String,
+    payload: Option<String>,
+    stale: bool,
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReloadDraftsLoaded {
+    document: u64,
+    recovery_message: Option<String>,
+    reconnect_pause: Option<u64>,
     next_seq: u64,
     entries: Vec<ReloadDraftEntry>,
 }
@@ -375,8 +401,8 @@ pub struct ReloadDraftsLoaded {
 /// Keep (or, with no payload, delete) one tab's unsent input-box draft in this
 /// process's memory, for the page that replaces this one after a renderer
 /// reload. Only the calling window's own entries are reachable. Nothing is
-/// written to disk. `Err` means the newest text was not stored (a size cap); the
-/// watchdog then leaves the window's automatic rebuild alone.
+/// written to disk. A pending edit leaves the saved copy untouched. A loss
+/// report describes the whole page without any text.
 #[tauri::command(async)]
 pub async fn reload_drafts_put(
     window: tauri::Window,
@@ -384,12 +410,30 @@ pub async fn reload_drafts_put(
     tab_id: String,
     seq: u64,
     payload: Option<String>,
+    losses: Option<crate::window_registry::ReloadLossReport>,
+    pending: Option<bool>,
 ) -> Result<(), String> {
     use crate::reload_drafts::{now_ms, PutOutcome};
+    if pending == Some(true) && (payload.is_some() || losses.is_some()) {
+        return Err("a pending edit cannot contain a draft or loss report".into());
+    }
+    if let Some(report) = losses {
+        if !tab_id.is_empty() || payload.is_some() {
+            return Err("a loss report cannot contain a draft".into());
+        }
+        return state.window_registry.report_reload_losses(window.label(), seq, report)
+            .then_some(()).ok_or_else(|| "the page or its loss report was superseded".into());
+    }
     if tab_id.is_empty() || tab_id.len() > 256 {
         return Err("invalid tab id".into());
     }
-    match state.window_registry.reload_drafts.put(window.label(), &tab_id, seq, payload, now_ms()) {
+    let drafts = &state.window_registry.reload_drafts;
+    let result = if pending == Some(true) {
+        drafts.mark_pending(window.label(), &tab_id, seq, now_ms())
+    } else {
+        drafts.put(window.label(), &tab_id, seq, payload, now_ms())
+    };
+    match result {
         PutOutcome::Stored => Ok(()),
         PutOutcome::Stale => Err("the draft was superseded".into()),
         PutOutcome::TooLarge => Err("the draft is too large to keep for a reload".into()),
@@ -402,12 +446,21 @@ pub async fn reload_drafts_load(
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<ReloadDraftsLoaded, String> {
+    let (document, recovery_message) = state.window_registry.reload_handover(window.label())
+        .ok_or("window publisher has been replaced or destroyed")?;
     let loaded = state.window_registry.reload_drafts.load(window.label(), crate::reload_drafts::now_ms());
+    let mut stale = loaded.stale_tabs.into_iter().collect::<std::collections::HashSet<_>>();
+    let mut entries = loaded.entries.into_iter().map(|(tab_id, payload)| ReloadDraftEntry {
+        stale: stale.remove(&tab_id), tab_id, payload: Some(payload),
+    }).collect::<Vec<_>>();
+    // An edit can be lost before the first copy exists.
+    entries.extend(stale.into_iter().map(|tab_id| ReloadDraftEntry { tab_id, payload: None, stale: true }));
     Ok(ReloadDraftsLoaded {
+        document,
+        recovery_message,
+        reconnect_pause: crate::watchdog::take_reconnect_notice(window.label()),
         next_seq: loaded.next_seq,
-        entries: loaded.entries.into_iter()
-            .map(|(tab_id, payload)| ReloadDraftEntry { tab_id, payload })
-            .collect(),
+        entries,
     })
 }
 
@@ -476,16 +529,21 @@ pub async fn get_window_tab_index(
 /// same load with the workspace list left behind.
 #[tauri::command(async)]
 pub async fn get_app_settings(app_handle: AppHandle) -> Result<WindowSettings, String> {
-    crate::util::task::run_blocking("get_app_settings", move || {
-        let data = storage::load(&app_handle)?;
-        Ok(WindowSettings { settings: data.settings, schema_version: data.schema_version })
-    }).await
+    crate::util::task::run_blocking("get_app_settings", move || window_settings_for(&app_handle)).await
+}
+
+pub(crate) fn window_settings_for<T: storage::PersistentDataTarget + ?Sized>(
+    target: &T,
+) -> Result<WindowSettings, String> {
+    let mut data = storage::load(target)?;
+    crate::ai::shared_settings::apply(&mut data.settings);
+    Ok(WindowSettings { settings: data.settings, schema_version: data.schema_version })
 }
 
 #[derive(serde::Serialize)]
 pub struct WindowSettings {
     #[serde(flatten)]
-    settings: AppSettings,
+    pub(crate) settings: AppSettings,
     schema_version: u32,
 }
 
@@ -505,6 +563,7 @@ pub async fn set_window_close_intent(
     publication_id: Option<String>,
     document: u64,
     destroy: Option<bool>,
+    closed_tabs: Option<Vec<Value>>,
 ) -> Result<(), String> {
     if destroy == Some(true) {
         if !closing { return Err("window destruction requires close intent".into()); }
@@ -514,7 +573,7 @@ pub async fn set_window_close_intent(
             let state = app.state::<AppState>();
             let registry = &state.window_registry;
             if let Some(wire) = registry.agent_wire() {
-                wire.verify_destroy(&label, &app, &state, || {
+                wire.verify_destroy(&label, &app, &state, closed_tabs.unwrap_or_default(), || {
                     registry.commit_publisher_destroy(&label, publication_id.as_deref(), document, sequence)
                 })?;
             } else {
@@ -522,9 +581,11 @@ pub async fn set_window_close_intent(
             }
             if let Err(error) = window.destroy() {
                 registry.publisher_destroy_failed(&label, publication_id.as_deref(), document, sequence);
+                if let Some(wire) = registry.agent_wire() {
+                    let _ = wire.finish_window_destroy(&label, false);
+                }
                 return Err(error.to_string());
             }
-            if let Some(wire) = registry.agent_wire() { wire.finish_window_destroy(&label); }
             Ok(())
         }).await;
     }
@@ -539,6 +600,15 @@ pub fn handle_window_destroyed(app: &AppHandle, label: &str) {
     crate::commands::window::release_window_role(app, label);
     if state.window_registry.take_close_intent(label) {
         state.window_registry.forget_closed_window(label);
+        // The renderer can time out or disappear before the native destroy completes.
+        if let Some(entries) = state.window_registry.agent_wire()
+            .and_then(|wire| wire.finish_window_destroy(label, true))
+        {
+            if !entries.is_empty() {
+                crate::closed_tabs::publish_closed_tabs(app, entries);
+            }
+            let _ = app.emit("mycmux://trial-closed-changed", ());
+        }
         emit_registry_changed(app, state.window_registry.revision());
     } else {
         reclaim_destroyed_window(app, label);
@@ -576,6 +646,18 @@ pub fn reclaim_destroyed_window(app: &AppHandle, label: &str) {
 mod saved_window_tests {
     use super::{saved_window_decoration, workspaces_native_kind};
     use serde_json::json;
+
+    #[test]
+    fn restoration_checks_the_original_dimensions_before_minimum_size_fallbacks() {
+        let legacy = json!({"x": 20, "y": 80, "width": 720, "height": 520});
+        let small = json!({"x": -32000, "y": -32000, "width": 160, "height": 28});
+        let row = json!({"window_group":{"frame":small}, "window_frame":legacy});
+        let original = super::saved_window_frame(&row).unwrap();
+        assert_eq!((original.x, original.y, original.width, original.height), (-32000.0, -32000.0, 160.0, 28.0));
+        let detached = json!({"detached":true, "window_frame":legacy});
+        assert_eq!(super::saved_window_frame(&detached).unwrap().width, 720.0);
+        assert!(super::saved_window_frame(&json!({"detached":true})).is_none());
+    }
 
     #[test]
     fn undecorated_native_and_ordinary_windows_keep_distinct_saved_kinds() {

@@ -3,7 +3,7 @@ use crate::cli_accounts::json_splice::{
     find_top_level_member, replace_top_level_member, without_top_level_members, SpliceError,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -255,6 +255,23 @@ fn deserialize_launch_env<'de, D: serde::Deserializer<'de>>(deserializer: D) -> 
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutLaunchCheck {
+    pub session_id: Option<String>,
+    pub tab_id: String,
+    pub kind: String,
+    pub account_id: Option<String>,
+    pub conversation_id: String,
+    pub created_at: u64,
+    pub has_turns: bool,
+}
+
+fn optional_layout_check<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LayoutLaunchCheck>, D::Error> {
+    // A malformed hint must not quarantine the entire layout.
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneTabConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_account_id: Option<String>,
@@ -316,6 +333,11 @@ pub struct PaneTabConfig {
     pub declared_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_target: Option<String>,
+    // Serde also accepts legacy arrays, so new fields must follow the original slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_label: Option<String>,
+    #[serde(default, deserialize_with = "optional_layout_check", skip_serializing_if = "Option::is_none")]
+    pub pending_layout_check: Option<LayoutLaunchCheck>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -688,6 +710,16 @@ pub fn sanitize_ailog_usd_jpy_rate(rate: f64) -> f64 {
     }
 }
 
+/// The provider, model and effort one AI feature uses instead of the shared set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiFeatureSet {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    pub effort: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub font_size: u16,
@@ -717,6 +749,30 @@ pub struct AppSettings {
     pub ai_model: String,
     #[serde(default = "default_true")]
     pub ai_enabled: bool,
+    /// The AI switch. `None` = not saved by this build yet; `ai_enabled` applies.
+    #[serde(default)]
+    pub ai_link_enabled: Option<bool>,
+    /// Model family of the shared set. When set, calls use its newest model.
+    #[serde(default)]
+    pub ai_model_family: Option<String>,
+    /// `None` is treated as "low".
+    #[serde(default)]
+    pub ai_effort: Option<String>,
+    /// Only the features that differ from the shared set.
+    #[serde(default)]
+    pub ai_feature_sets: BTreeMap<String, AiFeatureSet>,
+    /// Conversation text size. `None` = never changed.
+    #[serde(default)]
+    pub chat_font_size: Option<u16>,
+    /// A new data.json starts at `Some(false)`; `None` in an older file means
+    /// the user has not been asked yet.
+    #[serde(default)]
+    pub ailog_auto_summary_enabled: Option<bool>,
+    #[serde(default)]
+    pub tab_naming_ai_enabled: Option<bool>,
+    /// Saved atomically with the layout, without changing the file schema.
+    #[serde(default)]
+    pub tab_name_version: u32,
     /// `None` means this build has not migrated or explicitly saved the
     /// setting yet. The frontend supplies the effective UI default.
     #[serde(default)]
@@ -776,6 +832,14 @@ impl Default for AppSettings {
             ai_provider: default_ai_provider(),
             ai_model: default_ai_model(),
             ai_enabled: true,
+            ai_link_enabled: None,
+            ai_model_family: None,
+            ai_effort: None,
+            ai_feature_sets: BTreeMap::new(),
+            chat_font_size: None,
+            ailog_auto_summary_enabled: Some(false),
+            tab_naming_ai_enabled: None,
+            tab_name_version: 1,
             auto_pane_naming_enabled: None,
             auto_workspace_naming_enabled: None,
             reply_draft_suggestions_enabled: None,
@@ -870,6 +934,8 @@ pub struct PersistentDataEnvelope {
     pub schema_version: u32,
     pub data: Option<PersistentData>,
     pub supported: bool,
+    #[serde(skip)]
+    settings_unreadable: bool,
 }
 
 impl PersistentDataEnvelope {
@@ -878,6 +944,7 @@ impl PersistentDataEnvelope {
             schema_version: data.schema_version,
             data: Some(data),
             supported: true,
+            settings_unreadable: false,
         }
     }
 
@@ -886,6 +953,7 @@ impl PersistentDataEnvelope {
             schema_version,
             data: None,
             supported: false,
+            settings_unreadable: true,
         }
     }
 }
@@ -908,11 +976,16 @@ fn data_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 pub(crate) trait PersistentDataTarget {
     fn persistent_data_path(&self) -> Result<PathBuf, String>;
+    fn is_quitting(&self) -> bool { false }
 }
 
 impl PersistentDataTarget for tauri::AppHandle {
     fn persistent_data_path(&self) -> Result<PathBuf, String> {
         data_path(self)
+    }
+
+    fn is_quitting(&self) -> bool {
+        crate::commands::quit::is_quitting(self)
     }
 }
 
@@ -975,6 +1048,9 @@ pub(crate) fn record_run_start(app: &tauri::AppHandle) {
 /// Closing the last window ends the run without the quit exchange. Left as "running",
 /// the next start would report every such exit as if the app had been killed.
 pub(crate) fn record_run_closed(app: &tauri::AppHandle) {
+    if let Err(error) = data_path(app).and_then(|data| record_layout_exit(&data, Instant::now())) {
+        crate::diag_warn!("persist", "{error}");
+    }
     if let Err(error) = data_path(app).and_then(|data| close_run_marker(&data.with_file_name("persist-run"))) {
         crate::diag_warn!("persist", "{error}");
     }
@@ -990,6 +1066,9 @@ fn close_run_marker(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn record_coordinated_quit(app: &tauri::AppHandle) {
+    if let Err(error) = data_path(app).and_then(|data| record_layout_exit(&data, Instant::now())) {
+        crate::diag_warn!("persist", "{error}");
+    }
     if let Err(error) = data_path(app)
         .and_then(|data| write_run_marker(&data.with_file_name("persist-run"), COORDINATED_QUIT))
     {
@@ -1087,14 +1166,15 @@ fn pre_replace_backups(path: &Path) -> Vec<PathBuf> {
 
 fn cleanup_old_pre_replace_backups(
     path: &Path, keep: &Path, archive_available: bool, recovered: Option<&RecoveryBackupSource>,
+    offered: &HashSet<String>,
 ) {
     const MAX_DEFERRED_SHRINK_BACKUPS: usize = 20;
     let mut backups: Vec<_> = pre_replace_backups(path)
         .into_iter()
         .filter(|backup| {
-            backup != keep && !recovered.is_some_and(|source| {
-                source.path == *backup && source.stamp.order == pre_replace_stamp(path, backup).order
-            })
+            let stamp = pre_replace_stamp(path, backup);
+            backup != keep && !offered.contains(&recovery_id(stamp))
+                && !recovered.is_some_and(|source| source.path == *backup && source.stamp.order == stamp.order)
         })
         .map(|backup| (deferred_shrink_backup_timestamp(path, &backup), backup))
         .collect();
@@ -1108,7 +1188,7 @@ fn cleanup_old_pre_replace_backups(
             // A fresh generation can contain a smaller layout, so archive the
             // original bytes before releasing protection for this copy.
             let archived = archive_available
-                && archive_layout_from(&backup, path, BackupKind::Shrink, timestamp)
+                && archive_layout_from(&backup, path, BackupKind::Shrink, timestamp, None)
                     .inspect_err(|_| {
                         crate::diag_warn!("persist", "could not archive the protected pre-replace backup");
                     })
@@ -1206,7 +1286,7 @@ thread_local! {
     static FAIL_NEXT_LAYOUT_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOCK_LAYOUT_ARCHIVE_FOR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static AFTER_MIRROR_LAYOUT_READ: std::cell::RefCell<Option<MirrorLayoutReadHook>> = const { std::cell::RefCell::new(None) };
-    static FAIL_MIRROR_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_MIRROR_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MIRROR_SPLICE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1227,10 +1307,18 @@ fn copy_layout_file(source: &Path, target: &Path) -> Result<(), String> {
             if FAIL_NEXT_LAYOUT_COPY.with(|failure| failure.replace(false)) {
                 return fail_layout_copy_partway(source, file);
             }
-            let mut source_file = File::open(source)
-                .map_err(|error| format!("Failed to open {}: {error}", layout_file_name(source)))?;
-            std::io::copy(&mut source_file, file)
-                .map_err(|error| format!("Failed to copy {}: {error}", layout_file_name(source)))?;
+            let mut started = false;
+            read_layout_io(|| {
+                use std::io::Seek;
+                let mut source_file = File::open(source)?;
+                // A byte-range lock can interrupt a copy after its first write.
+                if started {
+                    file.set_len(0)?;
+                    file.rewind()?;
+                }
+                started = true;
+                std::io::copy(&mut source_file, file)
+            }).map_err(|error| format!("Failed to copy {}: {error}", layout_file_name(source)))?;
             Ok(())
         })
 }
@@ -1275,11 +1363,11 @@ fn next_backup_order(path: &Path) -> Result<u128, String> {
 }
 
 fn archive_layout(path: &Path, kind: BackupKind, now: SystemTime) -> Result<PathBuf, String> {
-    archive_layout_from(path, path, kind, timestamp_nanos(now))
+    archive_layout_from(path, path, kind, timestamp_nanos(now), None)
 }
 
 fn archive_layout_from(
-    source: &Path, path: &Path, kind: BackupKind, mut timestamp: u128,
+    source: &Path, path: &Path, kind: BackupKind, mut timestamp: u128, snapshot: Option<&str>,
 ) -> Result<PathBuf, String> {
     #[cfg(test)]
     if BLOCK_LAYOUT_ARCHIVE_FOR.with(|blocked| blocked.borrow().as_deref() == Some(path)) {
@@ -1294,7 +1382,12 @@ fn archive_layout_from(
         timestamp += 1;
         target = directory.join(format!("{kind}-{timestamp}-{pid}-{order}.json"));
     }
-    copy_layout_file(source, &target)?;
+    if let Some(json) = snapshot {
+        crate::util::atomic_write::AtomicWrite::new("layout backup", "Failed to install layout backup")
+            .create_parents().temp_prefix(".mycmux-layout-copy-").write_bytes(&target, json.as_bytes())?;
+    } else {
+        copy_layout_file(source, &target)?;
+    }
     Ok(target)
 }
 
@@ -1412,6 +1505,7 @@ impl BackupClock {
 
 fn prune_layout_backups_with_clock(
     path: &Path, now: SystemTime, clock: &BackupClock, recovered: Option<&RecoveryBackupSource>,
+    offered: &HashSet<String>,
 ) {
     let now = timestamp_nanos(now);
     let mut generations = 0;
@@ -1438,6 +1532,8 @@ fn prune_layout_backups_with_clock(
             source.path == backup.path && source.stamp.order == backup.order
         });
         if keep || used_for_recovery { continue; }
+        let stamp = BackupStamp { order: backup.order, timestamp: backup.timestamp };
+        if offered.contains(&recovery_id(stamp)) { continue; }
         let outcome = if future_date_present {
             crate::util::atomic_write::preserve_in_old(&backup.path).map(|_| ())
         } else {
@@ -1451,11 +1547,15 @@ fn prune_layout_backups_with_clock(
 
 #[cfg(test)]
 fn prune_layout_backups(path: &Path, now: SystemTime) {
-    prune_layout_backups_with_clock(path, now, &BackupClock::load(path), None);
+    prune_layout_backups_with_clock(path, now, &BackupClock::load(path), None, &offered_backup_ids(path).unwrap());
 }
 
 pub(crate) fn scan_recovery_backups(path: &Path) -> std::io::Result<Vec<PathBuf>> {
-    Ok(recovery_backup_candidates(path)?.into_iter().map(|(_, backup)| backup).collect())
+    let mut backups: Vec<_> = recovery_backup_candidates(path)?.into_iter().map(|(_, backup)| backup).collect();
+    // Startup retention may run before the first window loads the final layout.
+    let pending = quit_layout_path(path);
+    if pending.is_file() { backups.push(pending); }
+    Ok(backups)
 }
 
 fn recovery_backup_candidates(path: &Path) -> std::io::Result<Vec<(BackupStamp, PathBuf)>> {
@@ -1489,6 +1589,635 @@ struct LayoutRecoveryBackup {
     source: RecoveryBackupSource,
     bytes: Vec<u8>,
     envelope: PersistentDataEnvelope,
+}
+
+const MIN_LOST_AI_TABS: usize = 5;
+const RECENT_CLOSE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LayoutCloseTabs {
+    Window(HashSet<String>),
+    Workspace(HashSet<String>),
+}
+
+#[derive(Default)]
+struct RestoreTurn(Option<(String, String, Instant)>);
+
+impl RestoreTurn {
+    fn update(&mut self, window: &str, operation: &str, release: bool, now: Instant) -> bool {
+        if let Some((owner, id, at)) = &self.0 {
+            if owner == window && id == operation {
+                self.0 = (!release).then(|| (window.into(), operation.into(), now));
+                return true;
+            }
+            // A destroyed webview may never send its release.
+            if now.saturating_duration_since(*at) < Duration::from_secs(30) { return false; }
+        }
+        if release { return false; }
+        self.0 = Some((window.into(), operation.into(), now));
+        true
+    }
+}
+
+#[tauri::command]
+pub async fn layout_restore_turn(
+    _trusted: crate::ipc_caller::TrustedAppCaller, window: tauri::Window, operation: String, release: bool,
+) -> bool {
+    static TURN: OnceLock<Mutex<RestoreTurn>> = OnceLock::new();
+    TURN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .update(window.label(), &operation, release, Instant::now())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LayoutTrialTab {
+    pub tab_id: String,
+    pub order: String,
+    pub workspace_id: String,
+    pub pane_id: String,
+}
+
+type LayoutTrials = HashMap<String, Vec<LayoutTrialTab>>;
+
+fn read_layout_trials(path: &Path) -> LayoutTrials {
+    fs::read(path.with_file_name("layout-restore-trials.json")).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+// A place alone is not an identity: the same pane may have hosted earlier, unrelated conversations.
+fn keep_layout_trials(path: &Path, id: &str, tabs: &[LayoutTrialTab]) -> Result<(), String> {
+    if tabs.is_empty() { return Ok(()); }
+    let mut trials = read_layout_trials(path);
+    let retained: HashSet<_> = shrink_candidates(path)?.map(|(stamp, _)| recovery_id(stamp)).collect();
+    trials.retain(|key, _| retained.contains(key));
+    trials.insert(id.into(), tabs.to_vec());
+    let bytes = serde_json::to_vec(&trials).map_err(|_| "Could not encode closed conversation positions")?;
+    crate::util::atomic_write::AtomicWrite::new("layout trials", "Could not keep closed conversation positions")
+        .write_bytes(&path.with_file_name("layout-restore-trials.json"), &bytes)
+}
+
+pub(crate) fn trial_positions(app: &tauri::AppHandle, id: &str) -> Result<Vec<LayoutTrialTab>, String> {
+    saved_trial_positions(&data_path(app)?, id)
+}
+
+fn saved_trial_positions(path: &Path, id: &str) -> Result<Vec<LayoutTrialTab>, String> {
+    let retained: HashSet<_> = shrink_candidates(path)?.map(|(stamp, _)| recovery_id(stamp)).collect();
+    let mut trials = read_layout_trials(path);
+    trials.retain(|key, _| retained.contains(key));
+    let offers = startup_layout(path)?;
+    if offers.len() > 1 && startup_id(&offers) == id {
+        return Ok(startup_trials(&offers, &trials));
+    }
+    if !retained.contains(id) { return Err("Layout backup not found".into()); }
+    trials.remove(id).ok_or_else(|| "trial_closed_tab_changed".into())
+}
+
+fn current_layout_trials(path: &Path, app: &tauri::AppHandle) -> LayoutTrials {
+    use tauri::Manager;
+    let state = app.state::<crate::AppState>();
+    let Some(wire) = state.window_registry.agent_wire() else { return HashMap::new(); };
+    let mut trials = read_layout_trials(path);
+    let closed = wire.closed_layout_tabs();
+    trials.retain(|_, tabs| {
+        tabs.retain(|tab| closed.get(&tab.tab_id) == Some(tab));
+        !tabs.is_empty()
+    });
+    trials
+}
+
+#[derive(Clone)]
+struct LayoutClose {
+    trials: Vec<LayoutTrialTab>,
+    snapshot: Vec<WorkspaceConfig>,
+    at: Instant,
+    workspaces: HashSet<String>,
+    tabs: LayoutCloseTabs,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StartupLayout {
+    id: String,
+    tabs: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    other_tabs: HashSet<String>,
+}
+
+#[derive(Default)]
+struct LayoutCloses {
+    pending: Vec<LayoutClose>,
+    offers: Vec<(Instant, StartupLayout)>,
+}
+
+fn layout_closes() -> &'static Mutex<HashMap<PathBuf, LayoutCloses>> {
+    static CLOSES: OnceLock<Mutex<HashMap<PathBuf, LayoutCloses>>> = OnceLock::new();
+    CLOSES.get_or_init(Default::default)
+}
+
+// Losing a workspace alone is ambiguous: closing its last tab or sweeping it
+// also removes the row. Only a whole-window or whole-workspace gesture arms a prompt.
+#[cfg(test)]
+fn remember_layout_close(path: &Path, ids: Vec<String>, tabs: LayoutCloseTabs, at: Instant) {
+    remember_layout_close_with_trials(path, ids, tabs, at, Vec::new(), Vec::new());
+}
+
+fn remember_layout_close_with_trials(
+    path: &Path, ids: Vec<String>, tabs: LayoutCloseTabs, at: Instant, trials: Vec<LayoutTrialTab>,
+    mut snapshot: Vec<WorkspaceConfig>,
+) {
+    if ids.is_empty() { return; }
+    let mut closes = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+    let state = closes.entry(path.to_owned()).or_default();
+    state.offers.retain(|(closed_at, _)| at.saturating_duration_since(*closed_at) < RECENT_CLOSE);
+    let workspaces: HashSet<_> = ids.into_iter().collect();
+    state.pending.retain(|close| close.workspaces != workspaces
+        && at.saturating_duration_since(close.at) < RECENT_CLOSE);
+    // A failed window destruction withdraws that window's uncommitted close.
+    if trials.is_empty() && matches!(&tabs, LayoutCloseTabs::Window(ids) if ids.is_empty()) { return; }
+    snapshot.retain(|row| workspaces.contains(&row.id));
+    state.pending.push(LayoutClose { at, workspaces, tabs, trials, snapshot });
+}
+
+#[tauri::command(async)]
+pub async fn note_layout_close(
+    _trusted: crate::ipc_caller::TrustedAppCaller,
+    app_handle: tauri::AppHandle,
+    workspace_ids: Vec<String>,
+    tabs: LayoutCloseTabs,
+    trial_tab_ids: Option<HashSet<String>>,
+    snapshot: Option<Vec<WorkspaceConfig>>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let path = data_path(&app_handle)?;
+    let at = Instant::now();
+    let trials = if let Some(ids) = trial_tab_ids.filter(|ids| !ids.is_empty()) {
+        let state = app_handle.state::<crate::AppState>();
+        state.window_registry.agent_wire().map(|wire| wire.closed_layout_tabs().into_values()
+            .filter(|tab| ids.contains(&tab.tab_id) && workspace_ids.contains(&tab.workspace_id)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    remember_layout_close_with_trials(&path, workspace_ids, tabs, at, trials, snapshot.unwrap_or_default());
+    Ok(())
+}
+
+struct ClosingTabs {
+    close: LayoutClose,
+    tabs: HashSet<String>,
+    other_tabs: HashSet<String>,
+}
+
+fn ai_kind(tab: &PaneTabConfig) -> Option<&str> {
+    if !matches!(tab.r#type.as_deref(), None | Some("terminal")) { return None; }
+    if let Some(kind @ ("claude" | "codex" | "claude-codex" | "grok" | "agy" | "gemini")) = tab.agent_kind.as_deref() {
+        return Some(kind);
+    }
+    if tab.claude_session_id.is_some() { return Some("claude"); }
+    if tab.last_process.as_deref() == Some("agy") { return Some("agy"); }
+    match tab.agent_id.as_str() {
+        "claude-code" | "claude" => Some("claude"),
+        "codex" | "grok" | "claude-codex" | "agy" | "gemini" => Some(&tab.agent_id),
+        _ => None,
+    }
+}
+
+fn closing_tabs(path: &Path, before: &PersistentData) -> Vec<ClosingTabs> {
+    let pending = layout_closes().lock().unwrap_or_else(|e| e.into_inner())
+        .get(path).map(|state| state.pending.clone()).unwrap_or_default();
+    pending.into_iter().filter_map(|close| {
+        let rows = if close.snapshot.is_empty() { &before.workspaces } else { &close.snapshot };
+        if !rows.iter().any(|ws| close.workspaces.contains(&ws.id)) { return None; }
+        let mut tabs = HashSet::new();
+        let mut other_tabs = HashSet::new();
+        for tab in rows.iter().filter(|ws| close.workspaces.contains(&ws.id))
+            .flat_map(|ws| &ws.panes).flat_map(|p| p.tabs.iter().flatten())
+        {
+            let Some(id) = &tab.tab_id else { continue; };
+            let included = match &close.tabs {
+                LayoutCloseTabs::Window(ids) => ids.contains(id),
+                LayoutCloseTabs::Workspace(ids) => !close.snapshot.is_empty()
+                    || tab.session_id.as_ref().is_some_and(|id| ids.contains(id)),
+            };
+            if !included { continue; }
+            if ai_kind(tab).is_some() { tabs.insert(id.clone()); }
+            else { other_tabs.insert(id.clone()); }
+        }
+        tabs.extend(close.trials.iter().filter(|trial| rows.iter().any(|ws|
+            ws.id == trial.workspace_id && ws.panes.iter().any(|pane| pane.pane_id.as_ref() == Some(&trial.pane_id))))
+            .map(|trial| trial.tab_id.clone()));
+        Some(ClosingTabs { close, tabs, other_tabs })
+    }).collect()
+}
+
+fn committed_closes(path: &Path, closed: Vec<ClosingTabs>, shrink: bool) {
+    if closed.is_empty() { return; }
+    let mut entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = entries.get_mut(path) else { return; };
+    state.pending.retain(|pending| !closed.iter().any(|entry|
+        entry.close.at == pending.at && entry.close.workspaces == pending.workspaces));
+    let trials: Vec<_> = closed.iter().flat_map(|c| c.close.trials.iter().cloned()).collect();
+    if trials.is_empty() && closed.iter().all(|c| c.tabs.is_empty()) { return; }
+    // Single-tab closes already have a normal generation. Don't use a previous
+    // large shrink as their source or displace it from the settings list.
+    let latest = if shrink {
+        shrink_candidates(path).ok().and_then(|mut entries| entries.next())
+    } else {
+        recovery_backup_candidates(path).ok().and_then(|entries| entries.into_iter().next())
+    };
+    if let Some((stamp, _)) = latest {
+        let id = recovery_id(stamp);
+        if keep_layout_trials(path, &id, &trials).is_err() {
+            crate::diag::log("[persist] could not save the closed conversation positions");
+        }
+        for entry in closed.into_iter().filter(|entry| !entry.tabs.is_empty()) {
+            state.offers.push((entry.close.at, StartupLayout {
+                id: id.clone(), tabs: entry.tabs, other_tabs: entry.other_tabs,
+            }));
+        }
+    }
+}
+
+// Only time spent using the app after closing counts. Waiting overnight to
+// restart, or exiting again before answering, must not invalidate the offer.
+fn record_layout_exit(path: &Path, exit: Instant) -> Result<(), String> {
+    // Rotation must see the IDs either here or on disk throughout the handoff.
+    let mut entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = entries.get(path) else { return Ok(()); };
+    let _ = save_exit_offer(path, &state.offers, exit)?;
+    entries.remove(path);
+    Ok(())
+}
+
+fn layout_offer_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    match fs::read(path.with_file_name("layout-restore-offer.json")) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(b"[]".to_vec()),
+        Err(_) => Err("Could not read the previous layout offer".into()),
+    }
+}
+
+fn parse_layout_offer(bytes: &[u8]) -> Vec<StartupLayout> {
+    serde_json::from_slice(bytes).unwrap_or_default()
+}
+
+// The caller holds the close lock. Keep an unanswered offer even if a later
+// run also qualifies. Windows needs the original bytes if installation returns.
+fn save_exit_offer(
+    path: &Path, closes: &[(Instant, StartupLayout)], exit: Instant,
+) -> Result<Option<Vec<u8>>, String> {
+    let recent = closes.iter().filter(|(at, _)| exit.saturating_duration_since(*at) < RECENT_CLOSE);
+    let ids: HashSet<_> = recent.clone().flat_map(|(_, entry)| &entry.tabs).collect();
+    if ids.len() < MIN_LOST_AI_TABS { return Ok(None); }
+    let previous = layout_offer_bytes(path)?;
+    let mut offers = parse_layout_offer(&previous);
+    for (_, entry) in recent {
+        // One save may have removed several rows. Filter by time before merging.
+        if let Some(saved) = offers.iter_mut().find(|saved| saved.id == entry.id) {
+            saved.tabs.extend(entry.tabs.iter().cloned());
+            saved.other_tabs.extend(entry.other_tabs.iter().cloned());
+        } else {
+            offers.push(entry.clone());
+        }
+    }
+    let bytes = serde_json::to_vec(&offers).map_err(|_| "Could not encode the layout offer")?;
+    write_layout_offer(path, &bytes)?;
+    Ok(Some(previous))
+}
+
+fn write_layout_offer(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::util::atomic_write::AtomicWrite::new("layout offer", "Could not keep the layout offer")
+        .write_bytes(&path.with_file_name("layout-restore-offer.json"), bytes)
+}
+
+// Windows exits inside install on success. If control returns, the elapsed
+// time for the next quit must still be measured from the original closes.
+#[cfg(any(windows, test))]
+pub(crate) struct UpdateExit {
+    path: PathBuf,
+    previous_offer: Option<Vec<u8>>,
+}
+
+#[cfg(any(windows, test))]
+impl UpdateExit {
+    pub(crate) fn stage(path: &Path, exit: Instant, saved: bool) -> Result<Self, String> {
+        let previous_offer = {
+            let entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+            let closes = entries.get(path).map(|state| state.offers.as_slice()).unwrap_or_default();
+            save_exit_offer(path, closes, exit)?
+        };
+        let guard = Self { path: path.to_owned(), previous_offer };
+        write_run_marker(&path.with_file_name("persist-run"), if saved { COORDINATED_QUIT } else { CLOSED })?;
+        Ok(guard)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for UpdateExit {
+    fn drop(&mut self) {
+        if write_run_marker(&self.path.with_file_name("persist-run"), RUN_IN_PROGRESS).is_err() {
+            crate::diag_warn!("persist", "could not resume the run marker after update");
+        }
+        if let Some(previous) = &self.previous_offer {
+            let _entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+            if write_layout_offer(&self.path, previous).is_err() {
+                crate::diag_warn!("persist", "could not restore the previous layout offer after update");
+            }
+        }
+    }
+}
+
+fn startup_layout(path: &Path) -> Result<Vec<StartupLayout>, String> {
+    Ok(parse_layout_offer(&layout_offer_bytes(path)?))
+}
+
+fn offered_backup_ids(path: &Path) -> Result<HashSet<String>, String> {
+    let entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+    let mut ids: HashSet<_> = startup_layout(path)?.into_iter().map(|entry| entry.id).collect();
+    if let Some(state) = entries.get(path) {
+        // Even a single small close can become part of a qualifying group.
+        let now = Instant::now();
+        ids.extend(state.offers.iter().filter(|(at, _)| now.saturating_duration_since(*at) < RECENT_CLOSE)
+            .map(|(_, entry)| entry.id.clone()));
+    }
+    Ok(ids)
+}
+
+fn answer_offer(path: &Path, id: &str) -> Result<(), String> {
+    let _entries = layout_closes().lock().unwrap_or_else(|e| e.into_inner());
+    // A late answer from another window must not retire a newer offer.
+    if !id.is_empty() && startup_id(&startup_layout(path)?) == id {
+        write_layout_offer(path, b"[]")?;
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub async fn answer_layout_offer(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app_handle: tauri::AppHandle, id: String,
+) -> Result<(), String> {
+    crate::util::task::run_blocking("answer_layout_offer", move || {
+        answer_offer(&data_path(&app_handle)?, &id)
+    }).await
+}
+
+fn startup_id(offers: &[StartupLayout]) -> String {
+    offers.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>().join(".")
+}
+
+fn startup_trials(offers: &[StartupLayout], trials: &LayoutTrials) -> Vec<LayoutTrialTab> {
+    offers.iter().flat_map(|entry| trials.get(&entry.id).into_iter().flatten()
+        .filter(move |tab| entry.tabs.contains(&tab.tab_id)).cloned()).collect()
+}
+
+fn shrink_candidates(path: &Path) -> Result<impl Iterator<Item = (BackupStamp, PathBuf)>, String> {
+    let mut candidates = recovery_backup_candidates(path).map_err(|_| "Could not list layout backups")?;
+    candidates.retain(|(stamp, file)| {
+        // Only expose dates representable by the renderer's Date.
+        stamp.timestamp / 1_000_000 <= 8_640_000_000_000_000 && (
+            file.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("shrink-"))
+                || deferred_shrink_backup_timestamp(path, file).is_some()
+        )
+    });
+    Ok(candidates.into_iter())
+}
+
+fn recovery_id(stamp: BackupStamp) -> String {
+    format!("{}-{}", stamp.order, stamp.timestamp)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBackupSummary {
+    id: String,
+    timestamp_ms: u64,
+    tab_count: usize,
+    workspace_names: Vec<String>,
+    has_gemini: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trial_tabs: Vec<LayoutTrialTab>,
+}
+
+#[derive(Serialize)]
+pub struct LayoutRecoveryList {
+    startup: Option<LayoutBackupSummary>,
+    #[serde(rename = "startupUnavailable", skip_serializing_if = "Option::is_none")]
+    startup_unavailable: Option<String>,
+    backups: Vec<LayoutBackupSummary>,
+}
+
+#[derive(Clone, Default)]
+struct OpenLayoutTabs {
+    ids: HashSet<String>,
+    conversations: HashSet<(String, Option<String>, String)>,
+}
+
+impl OpenLayoutTabs {
+    fn include(&mut self, tab: &PaneTabConfig) -> bool {
+        let fresh_id = tab.tab_id.as_ref().is_none_or(|id| self.ids.insert(id.clone()));
+        let session = tab.agent_session_id.as_ref().or(tab.claude_session_id.as_ref());
+        let fresh_session = match (ai_kind(tab), session.filter(|id| !id.is_empty())) {
+            (Some(kind), Some(id)) => self.conversations.insert((kind.into(), tab.agent_account_id.clone(), id.clone())),
+            _ => true,
+        };
+        fresh_id && fresh_session
+    }
+
+    fn current(path: &Path, live: &[WorkspaceConfig]) -> Result<Self, String> {
+        let saved = if let Some(pending) = read_quit_layout(path)? {
+            pending.workspaces
+        } else {
+            match read_primary_bytes(path) {
+                Ok(bytes) => parse_layout_bytes(&bytes)?.data.ok_or("Unsupported layout")?.workspaces,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return Err("Could not check the saved tabs".into()),
+            }
+        };
+        let mut open = Self::default();
+        for tab in saved.iter().chain(live).flat_map(|ws| &ws.panes).flat_map(|p| p.tabs.iter().flatten()) {
+            open.include(tab);
+        }
+        Ok(open)
+    }
+}
+
+fn missing_workspaces(
+    mut rows: Vec<WorkspaceConfig>, seen: &mut OpenLayoutTabs, only: Option<&HashSet<String>>, trials: &[LayoutTrialTab],
+) -> Vec<WorkspaceConfig> {
+    rows.retain_mut(|row| {
+        let mut remaining = false;
+        for pane in &mut row.panes {
+            // Keep pane indices until the renderer can rebuild the split columns.
+            let tabs = pane.tabs.get_or_insert_with(Vec::new);
+            let previous_count = tabs.len();
+            tabs.retain(|tab| {
+                (only.is_some() || tab.r#type.as_deref() != Some("launcher"))
+                    && matches!(tab.lifecycle.as_deref(), None | Some("declared"))
+                    && only.is_none_or(|ids| tab.tab_id.as_ref().is_some_and(|id| ids.contains(id)))
+                    && seen.include(tab)
+            });
+            if previous_count != tabs.len() {
+                if !tabs.iter().any(|tab| tab.tab_id == pane.pinned_tab_id) {
+                    pane.pinned_tab_id = None;
+                }
+                if !tabs.iter().any(|tab| tab.tab_id == pane.active_tab_id) {
+                    let first = tabs.first();
+                    pane.active_tab_id = first.and_then(|tab| tab.tab_id.clone());
+                    pane.agent_kind = first.and_then(|tab| tab.agent_kind.clone());
+                    pane.agent_session_id = first.and_then(|tab| tab.agent_session_id.clone());
+                    pane.claude_session_id = first.and_then(|tab| tab.claude_session_id.clone());
+                    pane.launch_env = first.and_then(|tab| tab.launch_env.clone());
+                    if let Some(first) = first { pane.agent_id.clone_from(&first.agent_id); }
+                }
+            }
+            remaining |= !tabs.is_empty() || trials.iter().any(|trial| trial.workspace_id == row.id
+                && pane.pane_id.as_ref() == Some(&trial.pane_id)
+                && only.is_none_or(|ids| ids.contains(&trial.tab_id)));
+        }
+        remaining
+    });
+    rows
+}
+
+fn backup_summary(
+    stamp: BackupStamp, rows: &[WorkspaceConfig], trials: &[LayoutTrialTab], startup: bool,
+) -> LayoutBackupSummary {
+    let trial_tabs: Vec<_> = trials.iter().filter(|trial| rows.iter().any(|row| row.id == trial.workspace_id
+            && row.panes.iter().any(|pane| pane.pane_id.as_ref() == Some(&trial.pane_id)))).cloned().collect();
+    LayoutBackupSummary {
+        id: recovery_id(stamp),
+        timestamp_ms: (stamp.timestamp / 1_000_000) as u64,
+        has_gemini: rows.iter().flat_map(|ws| &ws.panes).flat_map(|pane| pane.tabs.iter().flatten())
+            .any(|tab| matches!(ai_kind(tab), Some("agy" | "gemini"))),
+        tab_count: trial_tabs.len() + rows.iter().flat_map(|ws| &ws.panes).flat_map(|pane| pane.tabs.iter().flatten())
+            .filter(|tab| !startup || ai_kind(tab).is_some()).count(),
+        trial_tabs,
+        workspace_names: rows.iter().map(|ws| ws.name.clone()).collect(),
+    }
+}
+
+fn backup_rows(file: &Path) -> Option<Vec<WorkspaceConfig>> {
+    let bytes = fs::read(file).ok()?;
+    Some(parse_layout_bytes(&bytes).ok()?.data?.workspaces)
+}
+
+fn startup_rows(
+    path: &Path, offers: &[StartupLayout], mut seen: OpenLayoutTabs, trials: &[LayoutTrialTab],
+) -> Result<(BackupStamp, Vec<WorkspaceConfig>), String> {
+    let candidates = recovery_backup_candidates(path).map_err(|_| "Could not list layout backups")?;
+    let mut latest = BackupStamp::default();
+    let mut rows = Vec::new();
+    for entry in offers {
+        let (stamp, file) = candidates.iter().find(|(stamp, _)| recovery_id(*stamp) == entry.id)
+            .ok_or("Layout backup not found")?;
+        let saved = backup_rows(file).ok_or("Could not read layout backup")?;
+        latest = latest.max(*stamp);
+        let keep = entry.tabs.union(&entry.other_tabs).cloned().collect();
+        rows.extend(missing_workspaces(saved, &mut seen, Some(&keep), trials));
+    }
+    Ok((latest, rows))
+}
+
+#[cfg(test)]
+fn layout_recovery_list(path: &Path, live: &[WorkspaceConfig]) -> Result<LayoutRecoveryList, String> {
+    list_with_trials(path, live, &LayoutTrials::new())
+}
+
+fn list_with_trials(path: &Path, live: &[WorkspaceConfig], trials: &LayoutTrials) -> Result<LayoutRecoveryList, String> {
+    let open = OpenLayoutTabs::current(path, live)?;
+    let offers = startup_layout(path).unwrap_or_default();
+    let mut startup = None;
+    let mut startup_unavailable = None;
+    if !offers.is_empty() {
+        let tabs = startup_trials(&offers, trials);
+        match startup_rows(path, &offers, open.clone(), &tabs) {
+            Ok((stamp, rows)) => {
+                let mut summary = backup_summary(stamp, &rows, &tabs, true);
+                summary.id = startup_id(&offers);
+                if summary.tab_count >= MIN_LOST_AI_TABS { startup = Some(summary); }
+            }
+            // A broken offer must not hide the other backups in settings.
+            Err(_) => startup_unavailable = Some(startup_id(&offers)),
+        }
+    }
+    let mut backups = Vec::new();
+    let mut seen = HashSet::new();
+    for (stamp, file) in shrink_candidates(path)? {
+        let id = recovery_id(stamp);
+        let tabs = trials.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let Some(rows) = backup_rows(&file) else { continue; };
+        let missing = missing_workspaces(rows, &mut open.clone(), None, tabs);
+        if missing.is_empty() { continue; }
+        let mut ids: Vec<_> = missing.iter().flat_map(|ws| &ws.panes)
+            .flat_map(|pane| pane.tabs.iter().flatten())
+            .map(|tab| tab.tab_id.clone().or_else(|| tab.session_id.clone())).collect();
+        let summary = backup_summary(stamp, &missing, tabs, false);
+        ids.extend(summary.trial_tabs.iter().map(|trial| Some(trial.tab_id.clone())));
+        ids.sort_unstable();
+        if seen.insert(ids) {
+            backups.push(summary);
+        }
+        if backups.len() == 5 { break; }
+    }
+    Ok(LayoutRecoveryList { startup, startup_unavailable, backups })
+}
+
+#[cfg(test)]
+fn read_recovery_rows(
+    path: &Path, live: &[WorkspaceConfig], id: &str, startup: bool,
+) -> Result<Vec<WorkspaceConfig>, String> {
+    read_with_trials(path, live, id, startup, &[])
+}
+
+fn read_with_trials(
+    path: &Path, live: &[WorkspaceConfig], id: &str, startup: bool, trials: &[LayoutTrialTab],
+) -> Result<Vec<WorkspaceConfig>, String> {
+    let mut open = OpenLayoutTabs::current(path, live)?;
+    if startup {
+        let offers = startup_layout(path)?;
+        if offers.is_empty() || startup_id(&offers) != id { return Err("Layout offer changed".into()); }
+        return startup_rows(path, &offers, open, trials).map(|(_, rows)| rows);
+    }
+    // Resolve the opaque ID only against enumerated regular files. Never join a caller-supplied path.
+    let (_, file) = shrink_candidates(path)?.find(|(stamp, _)| recovery_id(*stamp) == id)
+        .ok_or("Layout backup not found")?;
+    let rows = backup_rows(&file).ok_or("Could not read layout backup")?;
+    Ok(missing_workspaces(rows, &mut open, None, trials))
+}
+
+fn live_workspaces(app: &tauri::AppHandle) -> Result<Vec<WorkspaceConfig>, String> {
+    use tauri::Manager;
+    app.state::<crate::AppState>().window_registry.fragments().into_iter()
+        .flat_map(|fragment| fragment.workspaces)
+        .map(|row| serde_json::from_value(row).map_err(|_| "Could not check the open tabs".to_owned()))
+        .collect()
+}
+
+#[tauri::command(async)]
+pub async fn list_layout_backups(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app_handle: tauri::AppHandle,
+) -> Result<LayoutRecoveryList, String> {
+    crate::util::task::run_blocking("list_layout_backups", move || {
+        let path = data_path(&app_handle)?;
+        list_with_trials(&path, &live_workspaces(&app_handle)?, &current_layout_trials(&path, &app_handle))
+    }).await
+}
+
+#[tauri::command(async)]
+pub async fn read_layout_backup(
+    _trusted: crate::ipc_caller::TrustedAppCaller, app_handle: tauri::AppHandle,
+    id: String, startup: Option<bool>,
+) -> Result<Vec<WorkspaceConfig>, String> {
+    crate::util::task::run_blocking("read_layout_backup", move || {
+        let path = data_path(&app_handle)?;
+        let trials = current_layout_trials(&path, &app_handle);
+        let tabs = if startup == Some(true) {
+            startup_trials(&startup_layout(&path)?, &trials)
+        } else {
+            trials.get(&id).cloned().unwrap_or_default()
+        };
+        read_with_trials(&path, &live_workspaces(&app_handle)?, &id, startup == Some(true), &tabs)
+    }).await
 }
 
 fn select_layout_recovery_backup(path: &Path) -> Result<Option<LayoutRecoveryBackup>, String> {
@@ -1526,14 +2255,107 @@ fn recover_unusable_data(path: &Path, reason: &str) -> Result<PersistentDataEnve
     if let Some(envelope) = recover_from_pre_replace_backup(path, reason)? {
         return Ok(envelope);
     }
-    if reason != "missing" {
+    let unreadable = if reason != "missing" {
         quarantine_data_file(path, reason)?;
+        true
+    } else {
+        // After quarantine the next reader sees a missing file, just like a first run.
+        let name = layout_file_name(path);
+        let corrupt = format!("{name}.corrupt-");
+        let empty = format!("{name}.empty-");
+        backup_entries(path.parent().unwrap_or(Path::new(".")))
+            .map_err(|error| error.to_string())?
+            .iter().any(|entry| {
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                file.ends_with(".bak") && (file.starts_with(&corrupt) || file.starts_with(&empty))
+            }) || !scan_recovery_backups(path).map_err(|error| error.to_string())?.is_empty()
+    };
+    let mut data = PersistentData::default();
+    if unreadable {
+        data.settings.ai_enabled = false;
+        data.settings.ai_link_enabled = Some(false);
     }
-    Ok(PersistentDataEnvelope::supported(PersistentData::default()))
+    let mut envelope = PersistentDataEnvelope::supported(data);
+    envelope.settings_unreadable = unreadable;
+    Ok(envelope)
+}
+
+#[derive(Serialize, Deserialize)]
+struct QuitLayout {
+    #[serde(rename = "quit_base_sha256")]
+    primary: Option<[u8; 32]>,
+    #[serde(flatten)]
+    data: PersistentData,
+}
+
+fn quit_layout_path(path: &Path) -> PathBuf {
+    path.with_file_name("data-quit.json")
+}
+
+fn layout_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+// Tie the recovery copy to the exact primary we could not replace. An older
+// application or an explicit restore can write a different layout between runs.
+fn save_quit_layout(path: &Path, data: &PersistentData) -> Result<(), PersistentStorageError> {
+    ensure_payload_schema_supported(data)?;
+    let primary = match read_primary_bytes(path) {
+        Ok(bytes) => {
+            let envelope = parse_layout_bytes(&bytes)?;
+            if !envelope.supported {
+                return Err(PersistentStorageError::unsupported_schema(envelope.schema_version));
+            }
+            Some(layout_digest(&bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(PersistentStorageError::storage("Could not verify the layout at quit")),
+    };
+    let bytes = serde_json::to_vec(&QuitLayout { primary, data: data.clone() })
+        .map_err(|_| PersistentStorageError::storage("Could not encode the quit layout"))?;
+    let writer = crate::util::atomic_write::AtomicWrite::new("quit layout", "Could not keep the quit layout");
+    #[cfg(windows)]
+    let writer = writer.write_through();
+    writer.write_bytes(&quit_layout_path(path), &bytes)?;
+    #[cfg(unix)]
+    File::open(path.parent().unwrap_or(Path::new("."))).and_then(|dir| dir.sync_all())
+        .map_err(|_| PersistentStorageError::storage("Could not sync the quit layout directory"))?;
+    crate::diag::log("[persist] kept the final layout separately");
+    Ok(())
+}
+
+fn pending_quit_layout(path: &Path, primary: Option<&[u8]>) -> Result<Option<PersistentData>, String> {
+    let copy = quit_layout_path(path);
+    if !copy.is_file() { return Ok(None); }
+    let bytes = fs::read(copy).map_err(|_| "Could not read the quit layout")?;
+    let Ok(layout) = serde_json::from_slice::<QuitLayout>(&bytes) else {
+        crate::diag_warn!("persist", "ignored an unreadable quit layout");
+        return Ok(None);
+    };
+    Ok((layout.primary == primary.map(layout_digest) && layout.data.schema_version == CURRENT_SCHEMA_VERSION)
+        .then_some(layout.data))
 }
 
 fn load_envelope_from_path(path: &Path) -> Result<PersistentDataEnvelope, String> {
-    let contents = match fs::read(path) {
+    if let Some(data) = read_quit_layout(path)? {
+        return Ok(PersistentDataEnvelope::supported(data));
+    }
+    load_primary_layout(path)
+}
+
+fn read_quit_layout(path: &Path) -> Result<Option<PersistentData>, String> {
+    if !quit_layout_path(path).is_file() { return Ok(None); }
+    match read_primary_bytes(path) {
+        Ok(bytes) => pending_quit_layout(path, Some(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => pending_quit_layout(path, None),
+        Err(_) => Err("Could not compare the primary and quit layouts".into()),
+    }
+}
+
+fn load_primary_layout(path: &Path) -> Result<PersistentDataEnvelope, String> {
+    let contents = match read_primary_bytes(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return recover_unusable_data(path, "missing");
@@ -1567,18 +2389,100 @@ fn write_json_file(path: &Path, json: &str) -> Result<(), String> {
     crate::util::atomic_write::write_synced(path, json.as_bytes())
 }
 
+#[cfg(any(windows, test))]
+fn retry_layout_io<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+    replacing: bool,
+    short_retry: Option<&dyn Fn() -> bool>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    // A final save queues behind any autosave already retrying the same rename.
+    let extra = [200; 9].into_iter().take_while(|_| !short_retry.is_some_and(|short| short()));
+    for wait in [10, 20, 40, 80, 100, 100].into_iter().chain(extra) {
+        match operation() {
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33))
+                || (replacing && error.raw_os_error() == Some(5)) => {
+                sleep(Duration::from_millis(wait));
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
+fn read_layout_io<T>(mut read: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    return retry_layout_io(&mut read, false, None, std::thread::sleep);
+    #[cfg(not(windows))]
+    read()
+}
+
+fn read_primary_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_layout_io(|| fs::read(path))
+}
+
+fn rename_layout(tmp: &Path, path: &Path, _short_retry: Option<&dyn Fn() -> bool>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return retry_layout_io(|| fs::rename(tmp, path), true, _short_retry, std::thread::sleep);
+    #[cfg(not(windows))]
+    fs::rename(tmp, path)
+}
+
+// A failed replace leaves its pre-replace copy ahead of the last committed save.
+// Reuse it only while the live bytes still match, including across process restarts.
+fn uncommitted_copy(path: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    let copy = pre_replace_backups(path).into_iter().next()?;
+    if pre_replace_stamp(path, &copy).timestamp == BackupClock::load(path).previous_save {
+        return None;
+    }
+    let live = read_primary_bytes(path).ok()?;
+    (fs::read(&copy).ok()? == live).then_some((copy, live))
+}
+
+#[derive(Default)]
+struct LayoutBackupPlan<'a> {
+    short_retry: Option<&'a dyn Fn() -> bool>,
+    reduced: bool,
+    shrink: Option<(LayoutCounts, LayoutCounts)>,
+    // The pre-replace copy must still be byte-for-byte identical to the live file.
+    close_snapshot: Option<String>,
+}
+
 fn replace_data_file(
     path: &Path,
     tmp_path: &Path,
     now: SystemTime,
-    layout_reduced: bool,
-    shrink: Option<(LayoutCounts, LayoutCounts)>,
+    plan: LayoutBackupPlan<'_>,
     recovered: Option<&RecoveryBackupSource>,
 ) -> Result<(), String> {
+    let LayoutBackupPlan { reduced: layout_reduced, shrink, close_snapshot, short_retry } = plan;
     let prior_order = next_backup_order(path)?.saturating_sub(1);
     let backup_clock = BackupClock::before_save(path);
+    let retry = uncommitted_copy(path);
+    let archive = |kind| {
+        let snapshot = close_snapshot.as_deref().filter(|_| (kind == BackupKind::Shrink) == shrink.is_some());
+        // The shrink archive can succeed even when the following pre-replace copy fails.
+        if retry.is_some() || kind == BackupKind::Shrink {
+            if let Some(previous) = layout_backups(path).into_iter().find(|b| b.kind == kind) {
+                let same = fs::read(&previous.path).is_ok_and(|contents| {
+                    if let Some(json) = snapshot {
+                        return (retry.is_some() || previous.order == prior_order) && contents == json.as_bytes();
+                    }
+                    match &retry {
+                        Some((_, bytes)) => contents == *bytes,
+                        None => previous.order == prior_order && read_primary_bytes(path).is_ok_and(|live| live == contents),
+                    }
+                });
+                if same { return Ok(previous.path); }
+            }
+        }
+        match snapshot {
+            Some(_) => archive_layout_from(path, path, kind, timestamp_nanos(now), snapshot),
+            None => archive_layout(path, kind, now),
+        }
+    };
     let shrink_backup = shrink.and_then(|(before, after)| {
-        match archive_layout(path, BackupKind::Shrink, now) {
+        match archive(BackupKind::Shrink) {
             Ok(backup) => Some((before, after, backup)),
             Err(_) => {
                 crate::diag_warn!("persist", "could not keep the pre-shrink layout backup");
@@ -1597,8 +2501,15 @@ fn replace_data_file(
         let order = next_backup_order(path)?;
         let pid = std::process::id();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("data.json");
-        let backup_path = path.with_file_name(format!("{name}.{reason}-{timestamp}-{pid}-{order}.bak"));
-        copy_layout_file(path, &backup_path)?;
+        let reusable = retry.as_ref().map(|(copy, _)| copy)
+            .filter(|copy| deferred_shrink_backup_timestamp(path, copy).is_some() == (reason == "pre-replace-shrink"));
+        let backup_path = if let Some(copy) = reusable {
+            copy.clone()
+        } else {
+            let copy = path.with_file_name(format!("{name}.{reason}-{timestamp}-{pid}-{order}.bak"));
+            copy_layout_file(path, &copy)?;
+            copy
+        };
         let save_stamp = timestamp_nanos(now);
         let backups = layout_backups(path);
         let normal_generations = backups.iter()
@@ -1612,13 +2523,16 @@ fn replace_data_file(
             || normal_generations.into_iter().next()
                 .is_none_or(|backup| save_stamp - backup.timestamp >= Duration::from_secs(60).as_nanos()));
         if keep_generation {
-            match archive_layout(path, BackupKind::Generation, now) {
+            match archive(BackupKind::Generation) {
                 Ok(_) => archive_available = true,
                 Err(_) => crate::diag_warn!("persist", "could not keep layout backup generation"),
             }
         }
         Some(backup_path)
     } else {
+        if close_snapshot.is_some() && shrink.is_none() {
+            archive(BackupKind::Generation)?;
+        }
         None
     };
 
@@ -1626,7 +2540,7 @@ fn replace_data_file(
     if FAIL_MIRROR_REPLACE.with(|fault| fault.get()) {
         return Err("injected mirror Replace failure".into());
     }
-    fs::rename(tmp_path, path).map_err(|error| {
+    rename_layout(tmp_path, path, short_retry).map_err(|error| {
         format!(
             "Failed to replace {} with {}: {error}",
             layout_file_name(path),
@@ -1634,11 +2548,18 @@ fn replace_data_file(
         )
     })?;
 
-    if let Some(backup_path) = backup_path.as_deref() {
-        cleanup_old_pre_replace_backups(path, backup_path, archive_available, recovered);
+    let pending = quit_layout_path(path);
+    if pending.is_file() && fs::remove_file(pending).is_err() {
+        crate::diag_warn!("persist", "could not retire the quit layout");
     }
     let clock = backup_clock.observe_save(path, now, prior_order);
-    prune_layout_backups_with_clock(path, now, &clock, recovered);
+    // A transient read failure must not release the only copy of an offer.
+    if let Ok(offered) = offered_backup_ids(path) {
+        if let Some(backup_path) = backup_path.as_deref() {
+            cleanup_old_pre_replace_backups(path, backup_path, archive_available, recovered, &offered);
+        }
+        prune_layout_backups_with_clock(path, now, &clock, recovered, &offered);
+    }
     if let Some((before, after, _)) = shrink_backup {
         crate::diag::log(&format!(
             "[persist] shrink tabs {}->{} workspaces {}->{} kept pre-shrink layout backup",
@@ -1661,18 +2582,17 @@ fn ensure_payload_schema_supported(data: &PersistentData) -> Result<(), Persiste
 #[cfg(test)]
 fn save_to_path(path: &Path, data: &PersistentData) -> Result<(), PersistentStorageError> {
     ensure_existing_schema_supported(path)?;
-    save_preflighted_to_path(path, data, SystemTime::now(), false, None)
+    save_preflighted_to_path(path, data, SystemTime::now(), LayoutBackupPlan::default())
 }
 
 fn save_preflighted_to_path(
     path: &Path,
     data: &PersistentData,
     now: SystemTime,
-    layout_reduced: bool,
-    shrink: Option<(LayoutCounts, LayoutCounts)>,
+    plan: LayoutBackupPlan<'_>,
 ) -> Result<(), PersistentStorageError> {
     let json = serialize_layout(data)?;
-    save_layout_json(path, &json, now, layout_reduced, shrink, None)
+    save_layout_json(path, &json, now, plan, None)
 }
 
 fn serialize_layout(data: &PersistentData) -> Result<String, PersistentStorageError> {
@@ -1686,8 +2606,7 @@ fn save_layout_json(
     path: &Path,
     json: &str,
     now: SystemTime,
-    layout_reduced: bool,
-    shrink: Option<(LayoutCounts, LayoutCounts)>,
+    plan: LayoutBackupPlan<'_>,
     recovered: Option<&RecoveryBackupSource>,
 ) -> Result<(), PersistentStorageError> {
     if let Some(parent) = path.parent() {
@@ -1703,7 +2622,7 @@ fn save_layout_json(
         std::process::id()
     ));
     write_json_file(&tmp_path, json).map_err(PersistentStorageError::from)?;
-    replace_data_file(path, &tmp_path, now, layout_reduced, shrink, recovered)
+    replace_data_file(path, &tmp_path, now, plan, recovered)
         .map_err(PersistentStorageError::from)
         .inspect_err(|replace_error| {
             crate::diag_warn!("storage", "failed to save {file_name}: {replace_error}");
@@ -1751,7 +2670,10 @@ fn retain_interrupted_writes(path: &Path) {
 fn read_ailog_mirror_layout_json(
     path: &Path,
 ) -> Result<Option<Vec<u8>>, PersistentStorageError> {
-    match fs::read(path) {
+    if let Some(pending) = read_quit_layout(path)? {
+        return Ok(Some(serialize_layout(&pending)?.into_bytes()));
+    }
+    match read_primary_bytes(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(PersistentStorageError::storage(format!(
@@ -2008,7 +2930,7 @@ fn persist_ailog_mirror_migration(path: &Path, cleared: bool) -> Result<(), Pers
     if let Some(schema_version) = quarantined_schema_version() {
         return Err(PersistentStorageError::unsupported_schema(schema_version));
     }
-    save_layout_json(path, &edited, layout_write_time(), false, None, None)
+    save_layout_json(path, &edited, layout_write_time(), LayoutBackupPlan::default(), None)
 }
 
 pub(crate) fn load_envelope<T: PersistentDataTarget + ?Sized>(
@@ -2020,7 +2942,15 @@ pub(crate) fn load_envelope<T: PersistentDataTarget + ?Sized>(
     if let Some(schema_version) = quarantined_schema_version() {
         return Ok(PersistentDataEnvelope::unsupported(schema_version));
     }
-    let mut envelope = load_envelope_from_path(&path)?;
+    let mut envelope = if let Some(data) = read_quit_layout(&path)? {
+        // Keep reading the newer copy even when the other reader is still holding data.json.
+        if save_preflighted_to_path(&path, &data, layout_write_time(), LayoutBackupPlan::default()).is_ok() {
+            crate::diag::log("[persist] restored the final layout");
+        }
+        PersistentDataEnvelope::supported(data)
+    } else {
+        load_primary_layout(&path)?
+    };
     if !envelope.supported {
         latch_unsupported_schema(envelope.schema_version);
     } else {
@@ -2034,6 +2964,15 @@ pub(crate) fn load_envelope<T: PersistentDataTarget + ?Sized>(
         }
     }
     Ok(envelope)
+}
+
+// A live switch may still say "on" when the saved destination could not be recovered.
+pub(crate) fn load_for_ai<T: PersistentDataTarget + ?Sized>(target: &T) -> Result<PersistentData, String> {
+    let envelope = load_envelope(target)?;
+    if envelope.settings_unreadable {
+        return Err("AI settings unavailable".into());
+    }
+    envelope.data.ok_or_else(|| unsupported_schema_error(envelope.schema_version))
 }
 
 pub(crate) fn load<T: PersistentDataTarget + ?Sized>(target: &T) -> Result<PersistentData, String> {
@@ -2052,7 +2991,10 @@ where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData),
 {
-    update_reporting_layout(target, updater, |_| {})
+    update_if_changed(target, |disk| {
+        updater(disk);
+        true
+    }).map(|_| ())
 }
 
 pub(crate) fn save_ailog_mirror_full_text_root<T: PersistentDataTarget + ?Sized>(
@@ -2092,7 +3034,7 @@ pub(crate) fn save_ailog_mirror_full_text_root<T: PersistentDataTarget + ?Sized>
                 quarantine_data_file(&path, "corrupt")?;
             }
             let recovered = recovery.and_then(|value| value.source.as_ref());
-            save_layout_json(&path, &prepared.json, now, false, None, recovered)?;
+            save_layout_json(&path, &prepared.json, now, LayoutBackupPlan::default(), recovered)?;
             if let Some(recovery) = recovery.filter(|value| value.source.is_some()) {
                 crate::diag_warn!(
                     "storage", "restored layout from recovery backup for mirror settings ({})",
@@ -2105,21 +3047,57 @@ pub(crate) fn save_ailog_mirror_full_text_root<T: PersistentDataTarget + ?Sized>
     })
 }
 
+#[derive(Default)]
+struct SaveFailures {
+    first: Option<Instant>,
+    count: u64,
+}
+
+impl SaveFailures {
+    fn observe(&mut self, saved: bool, now: Instant) -> Option<(u64, u64)> {
+        if !saved {
+            self.first.get_or_insert(now);
+            self.count += 1;
+            return None;
+        }
+        let first = self.first.take()?;
+        Some((std::mem::take(&mut self.count), now.saturating_duration_since(first).as_secs()))
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSave {
+    #[serde(skip)]
+    counts: LayoutCounts,
+    saved_separately: bool,
+}
+
 pub(crate) fn update_reporting_layout<T, F>(
     target: &T,
+    final_save: bool,
     updater: F,
     report: impl FnOnce(LayoutCounts),
-) -> Result<(), PersistentStorageError>
+) -> Result<LayoutSave, PersistentStorageError>
 where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData),
 {
-    let counts = update_if_changed(target, |disk| {
-        updater(disk);
-        true
-    })?;
-    report(counts);
-    Ok(())
+    let result = with_save_locks(|| {
+        update_if_changed_while_locked(target, layout_write_time(), None, final_save, |disk| {
+            updater(disk);
+            true
+        })
+    });
+    static FAILURES: Mutex<SaveFailures> = Mutex::new(SaveFailures { first: None, count: 0 });
+    let primary_saved = result.as_ref().is_ok_and(|save| !save.saved_separately);
+    let recovered = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).observe(primary_saved, Instant::now());
+    if let Some((count, seconds)) = recovered {
+        crate::diag::log(&format!("[persist] layout save recovered failures={count} elapsed_seconds={seconds}"));
+    }
+    let save = result?;
+    report(save.counts);
+    Ok(save)
 }
 
 pub(crate) fn update_if_changed<T, F>(target: &T, updater: F) -> Result<LayoutCounts, PersistentStorageError>
@@ -2127,7 +3105,8 @@ where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData) -> bool,
 {
-    with_save_locks(|| update_if_changed_while_locked(target, layout_write_time(), None, updater))
+    with_save_locks(|| update_if_changed_while_locked(target, layout_write_time(), None, false, updater))
+        .map(|save| save.counts)
 }
 
 fn with_save_locks<R>(
@@ -2154,18 +3133,17 @@ fn save_lock_until(lock: &Mutex<()>, deadline: Instant) -> Result<std::sync::Mut
     }
 }
 
-/// Ordinary autosaves keep their 30-second interprocess timeout. Only the
-/// last-chance exit writer abandons lock contention after at most 100 ms.
+/// Bound lock acquisition independently of an autosave's I/O retries.
 pub(crate) fn update_for_shutdown<T, F>(target: &T, deadline: Instant, updater: F) -> Result<(), PersistentStorageError>
 where T: PersistentDataTarget + ?Sized, F: FnOnce(&mut PersistentData) -> bool,
 {
     ensure_persistence_write_platform_supported()?;
-    let lock_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+    let lock_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
     let _guard = save_lock_until(save_lock(), lock_deadline)?;
     let _process_guard = interprocess_data_lock::acquire_with_timeout(lock_deadline.saturating_duration_since(Instant::now()))
         .map_err(PersistentStorageError::from)?;
     if Instant::now() >= deadline { return Err(PersistentStorageError::storage("Shutdown save budget expired")); }
-    update_if_changed_while_locked(target, layout_write_time(), Some(lock_deadline), updater).map(|_| ())
+    update_if_changed_while_locked(target, layout_write_time(), Some(lock_deadline), true, updater).map(|_| ())
 }
 
 #[cfg(test)]
@@ -2174,10 +3152,10 @@ where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData),
 {
-    update_if_changed_while_locked(target, now, None, |data| {
+    update_if_changed_while_locked(target, now, None, false, |data| {
         updater(data);
         true
-    })
+    }).map(|save| save.counts)
 }
 
 fn load_supported_data_for_write(path: &Path) -> Result<PersistentData, PersistentStorageError> {
@@ -2195,8 +3173,8 @@ fn supported_data_for_write(envelope: PersistentDataEnvelope) -> Result<Persiste
 }
 
 fn update_if_changed_while_locked<T, F>(
-    target: &T, now: SystemTime, deadline: Option<Instant>, updater: F,
-) -> Result<LayoutCounts, PersistentStorageError>
+    target: &T, now: SystemTime, deadline: Option<Instant>, final_save: bool, updater: F,
+) -> Result<LayoutSave, PersistentStorageError>
 where
     T: PersistentDataTarget + ?Sized,
     F: FnOnce(&mut PersistentData) -> bool,
@@ -2218,17 +3196,48 @@ where
     let mut data = load_supported_data_for_write(&path)?;
     let _ = data.settings.migrate_ailog_mirror_full_text_root();
     let before = data.layout_counts();
+    let mut closed = closing_tabs(&path, &data);
+    let prior = closed.iter().any(|c| !c.close.snapshot.is_empty()).then(|| data.clone());
     if !updater(&mut data) {
-        return Ok(before);
+        return Ok(LayoutSave { counts: before, saved_separately: false });
     }
     let after = data.layout_counts();
     let layout_reduced = after.tabs < before.tabs || after.workspaces < before.workspaces;
-    let shrink = before.shrank_to(after).then_some((before, after));
+    closed.retain(|entry| !data.workspaces.iter().any(|ws| entry.close.workspaces.contains(&ws.id)));
+    let keep_close = closed.iter().any(|entry| matches!(&entry.close.tabs, LayoutCloseTabs::Window(ids) if ids.len() > 1)
+        || !entry.close.trials.is_empty() || entry.tabs.len() >= MIN_LOST_AI_TABS);
+    let shrink = (before.shrank_to(after) || keep_close).then_some((before, after));
     if let Some(schema_version) = quarantined_schema_version() {
         return Err(PersistentStorageError::unsupported_schema(schema_version));
     }
-    save_preflighted_to_path(&path, &data, now, layout_reduced, shrink)?;
-    Ok(after)
+    // A close can beat the debounced save. Overlay only rows actually removed by this write.
+    let close_snapshot = if let Some(mut prior) = prior.filter(|_| closed.iter().any(|c| !c.close.snapshot.is_empty())) {
+        for row in closed.iter_mut().flat_map(|c| c.close.snapshot.drain(..)) {
+            if let Some(old) = prior.workspaces.iter_mut().find(|old| old.id == row.id) {
+                *old = row;
+            } else {
+                prior.workspaces.push(row);
+            }
+        }
+        Some(serialize_layout(&prior)?)
+    } else {
+        None
+    };
+    let short_retry = || final_save || target.is_quitting();
+    let plan = LayoutBackupPlan {
+        reduced: layout_reduced || close_snapshot.is_some(), shrink, close_snapshot,
+        short_retry: Some(&short_retry),
+    };
+    let saved_separately = match save_preflighted_to_path(&path, &data, now, plan) {
+        Err(PersistentStorageError::Storage { .. }) if final_save => {
+            save_quit_layout(&path, &data)?;
+            true
+        }
+        Ok(()) => false,
+        Err(error) => return Err(error),
+    };
+    committed_closes(&path, closed, shrink.is_some());
+    Ok(LayoutSave { counts: after, saved_separately })
 }
 
 #[cfg(all(test, unix))]
@@ -2510,6 +3519,37 @@ mod tests {
     }
 
     #[test]
+    fn app_settings_new_items_default_for_an_older_file_and_round_trip() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"font_size":14,"theme_id":"yoru-cafe"}"#).unwrap();
+        assert_eq!(old.ai_link_enabled, None);
+        assert_eq!(old.ai_model_family, None);
+        assert_eq!(old.ai_effort, None);
+        assert!(old.ai_feature_sets.is_empty());
+        assert_eq!(old.chat_font_size, None);
+        assert_eq!(old.ailog_auto_summary_enabled, None);
+        assert_eq!(old.tab_naming_ai_enabled, None);
+        assert_eq!(old.tab_name_version, 0);
+        assert_eq!(PersistentData::default().settings.tab_name_version, 1);
+        // Only a data.json made by this build starts with the summary off.
+        assert_eq!(AppSettings::default().ailog_auto_summary_enabled, Some(false));
+
+        let saved = serde_json::json!({
+            "font_size": 14, "theme_id": "yoru-cafe",
+            "ai_link_enabled": false, "ai_model_family": "terra", "ai_effort": "high",
+            "ai_feature_sets": { "presend": {
+                "provider": "claude-code", "model": "haiku", "family": "haiku", "effort": "low"
+            } },
+            "chat_font_size": 18, "ailog_auto_summary_enabled": true, "tab_naming_ai_enabled": false, "tab_name_version": 1,
+        });
+        let settings: AppSettings = serde_json::from_value(saved.clone()).unwrap();
+        let written = serde_json::to_value(&settings).unwrap();
+        for (key, value) in saved.as_object().unwrap() {
+            assert_eq!(&written[key], value, "{key}");
+        }
+    }
+
+    #[test]
     fn app_settings_missing_ui_density_uses_default() {
         let settings: AppSettings =
             serde_json::from_str(r#"{"font_size":14,"theme_id":"yoru-cafe"}"#).unwrap();
@@ -2656,6 +3696,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_layout_recovery_keeps_ai_off_even_on_the_next_read() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let _enabled = crate::ai::shared_settings::ChangeForTest::new(serde_json::json!({
+            "ai_link_enabled": true, "ailog_auto_summary_enabled": true
+        }));
+        for broken in ["{broken", "   "] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            assert!(crate::ai::link_enabled(&load_from_path(&path).unwrap().settings));
+            fs::write(&path, broken).unwrap();
+            for _ in 0..2 {
+                let settings = load_from_path(&path).unwrap().settings;
+                assert!(!settings.ai_enabled);
+                assert!(crate::ai::feature_config(&settings, crate::ai::AiFeature::ReplyDraft).is_none());
+                let loaded = load_for_ai(path.as_path());
+                assert!(crate::ai::resolve_loaded(loaded, crate::ai::AiFeature::SessionSummary).is_none());
+                assert!(crate::commands::ailog::load_auto_summary_config(path.as_path()).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn load_from_path_corrupt_json_quarantines_file_and_returns_default() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("data.json");
@@ -2727,6 +3790,89 @@ mod tests {
     }
 
     #[test]
+    fn startup_offers_use_an_array_even_for_one_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        write_layout_offer(&path, br#"{"id":"one","tabs":["tab"]}"#).unwrap();
+        assert!(startup_layout(&path).unwrap().is_empty());
+        write_layout_offer(&path, br#"[{"id":"one","tabs":["tab"]}]"#).unwrap();
+        assert_eq!(startup_id(&startup_layout(&path).unwrap()), "one");
+    }
+
+    #[test]
+    fn windows_update_marks_a_clean_exit_but_a_return_restores_the_run_and_unanswered_offer() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let marker = path.with_file_name("persist-run");
+        assert!(!start_run_marker(&marker).unwrap());
+        let layout = PersistentData { workspaces: many_ai_tabs(&[40, 5, 6]), ..Default::default() };
+        save_to_path(&path, &layout).unwrap();
+        let start = Instant::now();
+        remember_layout_close(&path, vec!["workspace-2".into()],
+            LayoutCloseTabs::Window((0..6).map(|n| format!("tab-2-{n}")).collect()), start);
+        update(path.as_path(), |data| data.workspaces.truncate(2)).unwrap();
+        record_layout_exit(&path, start).unwrap();
+        let previous = layout_offer_bytes(&path).unwrap();
+        let previous_id = layout_recovery_list(&path, &[]).unwrap().startup.unwrap().id;
+        assert_eq!(parse_layout_offer(&previous).len(), 1);
+        remember_layout_close(&path, vec!["workspace-1".into()],
+            LayoutCloseTabs::Window((0..5).map(|n| format!("tab-1-{n}")).collect()), start);
+        update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+        {
+            let _install = UpdateExit::stage(&path, start + Duration::from_secs(1), true).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), COORDINATED_QUIT);
+            assert_eq!(layout_recovery_list(&path, &[]).unwrap().startup.unwrap().tab_count, 11);
+        }
+        assert_eq!(fs::read(&marker).unwrap(), RUN_IN_PROGRESS);
+        assert_eq!(fs::read(path.with_file_name("layout-restore-offer.json")).unwrap(), previous);
+        assert_eq!(startup_id(&startup_layout(&path).unwrap()), previous_id);
+        {
+            let _install = UpdateExit::stage(&path, start + RECENT_CLOSE, false).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), CLOSED);
+            assert_eq!(startup_id(&startup_layout(&path).unwrap()), previous_id);
+        }
+        record_layout_exit(&path, start + Duration::from_secs(599)).unwrap();
+        answer_offer(&path, &previous_id).unwrap();
+        assert_eq!(layout_recovery_list(&path, &[]).unwrap().startup.unwrap().tab_count, 11);
+    }
+
+    #[test]
+    fn update_restart_reads_the_last_tab_and_moved_window_from_either_save_location() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for blocked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            let marker = path.with_file_name("persist-run");
+            assert!(!start_run_marker(&marker).unwrap());
+            save_to_path(&path, &PersistentData {
+                workspaces: many_ai_tabs(&[40, 4]), ..Default::default()
+            }).unwrap();
+            let frame = WindowFrameConfig { x: -920.0, y: 80.0, width: 880.0, height: 640.0 };
+            FAIL_MIRROR_REPLACE.with(|fault| fault.set(blocked));
+            let save = update_reporting_layout(path.as_path(), true, |data| {
+                data.workspaces = many_ai_tabs(&[40, 5]);
+                data.workspaces[1].window_group = Some(serde_json::from_value(serde_json::json!({
+                    "label": "mycmux-w1", "frame": frame, "active_tab_id": "tab-1-4"
+                })).unwrap());
+            }, |counts| assert_eq!(counts.tabs, 45));
+            FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+            assert_eq!(save.unwrap().saved_separately, blocked);
+            let _install = UpdateExit::stage(&path, Instant::now(), true).unwrap();
+            assert!(!start_run_marker(&marker).unwrap());
+            let restored = load(path.as_path()).unwrap();
+            assert_eq!(restored.layout_counts().tabs, 45);
+            let child = &restored.workspaces[1];
+            assert_eq!(child.panes[0].tabs.as_ref().unwrap()[4].tab_id.as_deref(), Some("tab-1-4"));
+            let group = child.window_group.as_ref().unwrap();
+            assert_eq!(group.active_tab_id.as_deref(), Some("tab-1-4"));
+            assert_eq!(group.frame.as_ref(), Some(&frame));
+        }
+    }
+
+    #[test]
     fn closing_the_last_window_ends_the_run_and_keeps_a_coordinated_quit() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("persist-run");
@@ -2751,6 +3897,950 @@ mod tests {
                 "panes": [{"agent_id": "shell", "tabs": tabs}],
             })).unwrap()
         }).collect()
+    }
+
+    fn sample_layout() -> PersistentData {
+        serde_json::from_str(include_str!("../../../tests/fixtures/layout-shrink.json")).unwrap()
+    }
+
+    fn many_ai_tabs(counts: &[usize]) -> Vec<WorkspaceConfig> {
+        let mut rows = layout_with_tab_counts(counts);
+        for row in &mut rows {
+            for tab in row.panes[0].tabs.as_mut().unwrap() {
+                tab.agent_id = "codex".into();
+                tab.agent_kind = Some("codex".into());
+                tab.agent_session_id = tab.tab_id.clone();
+                tab.session_id = tab.tab_id.clone();
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn layout_restore_turn_covers_read_through_publication_across_windows() {
+        let mut turn = RestoreTurn::default();
+        let now = Instant::now();
+        assert!(turn.update("main", "one", false, now));
+        assert!(!turn.update("main", "two", false, now));
+        assert!(!turn.update("peer", "one", true, now));
+        assert!(!turn.update("peer", "three", false, now));
+        assert!(turn.update("main", "one", true, now));
+        assert!(turn.update("peer", "three", false, now));
+        let later = now + Duration::from_secs(31);
+        assert!(turn.update("main", "four", false, later));
+        assert!(!turn.update("peer", "three", true, later));
+        assert!(!turn.update("peer", "five", false, later));
+    }
+
+    #[test]
+    fn layout_offer_counts_closed_trial_places_only_when_enabled_and_still_closed() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let mut layout = PersistentData { workspaces: many_ai_tabs(&[40, 4, 1]), ..Default::default() };
+        let trial = LayoutTrialTab {
+            tab_id: "private".into(), order: "3".into(), workspace_id: "workspace-2".into(), pane_id: "pane".into(),
+        };
+        let pane = &mut layout.workspaces[2].panes[0];
+        pane.pane_id = Some(trial.pane_id.clone());
+        pane.tabs.as_mut().unwrap()[0].r#type = Some("launcher".into());
+        let tabs = layout.workspaces[1].panes[0].tabs.as_mut().unwrap();
+        tabs[0].agent_kind = Some("agy".into());
+        let ids = tabs.iter().filter_map(|tab| tab.tab_id.clone()).collect();
+        save_to_path(&path, &layout).unwrap();
+        remember_layout_close_with_trials(&path, vec!["workspace-1".into(), "workspace-2".into()],
+            LayoutCloseTabs::Window(ids), Instant::now(), vec![trial.clone()], vec![]);
+        update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+        record_layout_exit(&path, Instant::now()).unwrap();
+        let trials = read_layout_trials(&path);
+        let list = list_with_trials(&path, &[], &trials).unwrap();
+        let offer = list.startup.unwrap();
+        assert_eq!(offer.tab_count, 5);
+        assert!(offer.has_gemini);
+        assert_eq!(offer.trial_tabs, vec![trial]);
+        let rows = read_with_trials(&path, &[], &offer.id, true, &offer.trial_tabs).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].panes[0].tabs.as_ref().unwrap().is_empty());
+        let off = layout_recovery_list(&path, &[]).unwrap();
+        assert!(off.startup.is_none());
+        assert_eq!(off.backups[0].tab_count, 4);
+        assert!(off.backups[0].trial_tabs.is_empty());
+        assert!(!fs::read_to_string(path).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn startup_can_restore_trial_positions_from_both_closes_only_for_the_listed_offer() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let mut rows = many_ai_tabs(&[15, 2, 2]);
+        for row in &mut rows[1..] { row.panes[0].pane_id = Some(format!("pane-{}", row.id)); }
+        save_to_path(&path, &PersistentData { workspaces: rows, ..Default::default() }).unwrap();
+        let mut expected = Vec::new();
+        for i in 1..=2 {
+            let trial = LayoutTrialTab {
+                tab_id: format!("private-{i}"), order: i.to_string(),
+                workspace_id: format!("workspace-{i}"), pane_id: format!("pane-workspace-{i}"),
+            };
+            let ids = (0..2).map(|t| format!("tab-{i}-{t}")).collect();
+            remember_layout_close_with_trials(&path, vec![trial.workspace_id.clone()],
+                LayoutCloseTabs::Workspace(ids), Instant::now(), vec![trial.clone()], vec![]);
+            update(path.as_path(), |data| { data.workspaces.remove(1); }).unwrap();
+            expected.push(trial);
+        }
+        record_layout_exit(&path, Instant::now()).unwrap();
+        let offer = list_with_trials(&path, &[], &read_layout_trials(&path)).unwrap().startup.unwrap();
+        assert_eq!(offer.tab_count, 6);
+        assert_eq!(offer.trial_tabs, expected);
+        assert_eq!(saved_trial_positions(&path, &offer.id).unwrap(), expected);
+        assert!(saved_trial_positions(&path, &format!("{}.other", offer.id)).is_err());
+        assert!(layout_recovery_list(&path, &[]).unwrap().startup.is_none());
+    }
+
+    #[test]
+    fn layout_summary_ignores_a_launcher_and_reports_only_missing_gemini_tabs() {
+        let mut rows = many_ai_tabs(&[2]);
+        let tabs = rows[0].panes[0].tabs.as_mut().unwrap();
+        tabs[0].agent_kind = None;
+        tabs[0].agent_id = "shell-starter".into();
+        tabs[0].last_process = Some("agy".into());
+        tabs[1].r#type = Some("launcher".into());
+        let filtered = missing_workspaces(rows, &mut OpenLayoutTabs::default(), None, &[]);
+        let summary = backup_summary(BackupStamp::default(), &filtered, &[], false);
+        assert_eq!(summary.tab_count, 1);
+        assert!(summary.has_gemini);
+    }
+
+    #[test]
+    fn a_closed_main_window_offers_only_its_missing_conversations_even_after_a_late_restart() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let path = path.as_path();
+        let layout = sample_layout();
+        assert_eq!(layout.layout_counts(), LayoutCounts { tabs: 32, workspaces: 8 });
+        save_to_path(path, &layout).unwrap();
+        let closed = Instant::now();
+        remember_layout_close(path, layout.workspaces[..7].iter().map(|ws| ws.id.clone()).collect(),
+            LayoutCloseTabs::Window((1..=29).map(|n| format!("tab-{n}")).collect()), closed);
+        update(path, |data| data.workspaces = data.workspaces.split_off(7)).unwrap();
+        record_layout_exit(path, closed + Duration::from_secs(599)).unwrap();
+        for minutes in [1, 30] {
+            let previous = SystemTime::now() - Duration::from_secs(60 * minutes);
+            File::options().write(true).open(path).unwrap().set_modified(previous).unwrap();
+            let list = layout_recovery_list(path, &[]).unwrap();
+            let startup = list.startup.unwrap();
+            assert_eq!(startup.tab_count, 24);
+            assert_eq!(startup.workspace_names.len(), 7);
+            assert_eq!(list.backups.len(), 1);
+            assert_eq!(list.backups[0].id, startup.id);
+            let rows = read_recovery_rows(path, &[], &startup.id, true).unwrap();
+            let tabs: Vec<_> = rows.iter().flat_map(|ws| &ws.panes)
+                .flat_map(|pane| pane.tabs.iter().flatten()).collect();
+            assert_eq!(tabs.len(), 29);
+            assert_eq!(tabs.iter().filter(|tab| ai_kind(tab).is_some()).count(), 24);
+            assert_eq!(rows[0].split_columns, layout.workspaces[0].split_columns);
+        }
+    }
+
+    #[test]
+    fn individual_tabs_and_sweeps_never_request_a_layout_prompt_even_when_the_workspace_empties() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for sweep in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            save_to_path(&path, &PersistentData {
+                workspaces: many_ai_tabs(&[20, 1]), ..Default::default()
+            }).unwrap();
+            if !sweep {
+                for left in (1..20).rev() {
+                    update(path.as_path(), |d| d.workspaces[0].panes[0].tabs.as_mut().unwrap().truncate(left)).unwrap();
+                }
+            }
+            update(path.as_path(), |d| { d.workspaces.remove(0); }).unwrap();
+            record_layout_exit(&path, Instant::now()).unwrap();
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            assert!(list.startup.is_none());
+            assert_eq!(list.backups.len(), usize::from(sweep));
+        }
+    }
+
+    #[test]
+    fn startup_counts_only_ai_but_restores_the_web_column() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for count in [4, 5] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            let mut rows = many_ai_tabs(&[40, count, 1]);
+            let mut web = rows.pop().unwrap().panes.remove(0);
+            let tab = &mut web.tabs.as_mut().unwrap()[0];
+            tab.r#type = Some("web".into());
+            tab.preset_id = Some("sample".into());
+            rows[1].panes.push(web);
+            rows[1].split_columns = Some(vec![vec![0], vec![1]]);
+            rows[1].column_widths = Some(vec![0.6, 0.4]);
+            let ids = rows[1].panes.iter().flat_map(|p| p.tabs.iter().flatten())
+                .filter_map(|t| t.tab_id.clone()).collect();
+            save_to_path(&path, &PersistentData { workspaces: rows, ..Default::default() }).unwrap();
+            remember_layout_close(&path, vec!["workspace-1".into()], LayoutCloseTabs::Window(ids), Instant::now());
+            update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+            record_layout_exit(&path, Instant::now()).unwrap();
+            let offer = layout_recovery_list(&path, &[]).unwrap().startup;
+            assert_eq!(offer.as_ref().map(|item| item.tab_count), (count == 5).then_some(5));
+            if let Some(offer) = offer {
+                let restored = read_recovery_rows(&path, &[], &offer.id, true).unwrap();
+                assert_eq!(restored.len(), 1);
+                assert_eq!(restored[0].column_widths, Some(vec![0.6, 0.4]));
+                assert_eq!(restored[0].split_columns, Some(vec![vec![0], vec![1]]));
+                let right = restored[0].panes[1].tabs.as_ref().unwrap();
+                assert_eq!(right.len(), 1);
+                assert_eq!(right[0].preset_id.as_deref(), Some("sample"));
+            }
+        }
+    }
+
+    #[test]
+    fn closing_before_autosave_archives_the_fifth_tab_without_reopening_it() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for saved in [vec![40, 4], vec![40]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            save_to_path(&path, &PersistentData { workspaces: many_ai_tabs(&saved), ..Default::default() }).unwrap();
+            let mut row = many_ai_tabs(&[40, 5]).pop().unwrap();
+            row.name = "At close".into();
+            let ids = row.panes[0].tabs.as_ref().unwrap().iter().filter_map(|tab| tab.session_id.clone()).collect();
+            let at = Instant::now();
+            remember_layout_close_with_trials(&path, vec![row.id.clone()], LayoutCloseTabs::Workspace(ids),
+                at, vec![], vec![row]);
+            update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+            assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 40);
+            record_layout_exit(&path, at + Duration::from_secs(599)).unwrap();
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            let offer = list.startup.unwrap();
+            assert_eq!(offer.tab_count, 5);
+            assert_eq!(list.backups[0].tab_count, 5);
+            let rows = read_recovery_rows(&path, &[], &offer.id, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "At close");
+            let tabs = rows[0].panes[0].tabs.as_ref().unwrap();
+            assert_eq!(tabs[4].agent_session_id.as_deref(), Some("tab-1-4"));
+        }
+    }
+
+    #[test]
+    fn a_small_window_or_workspace_uses_the_five_ai_tab_and_ten_minute_boundaries() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for (window, count, elapsed, prompt) in [
+            (true, 5, 599, true), (false, 5, 599, true), (true, 4, 1, false),
+            (true, 5, 600, false), (false, 5, 601, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            let before = PersistentData {
+                workspaces: many_ai_tabs(&[40, 5]), ..Default::default()
+            };
+            save_to_path(&path, &before).unwrap();
+            let tabs = before.workspaces[1].panes[0].tabs.as_ref().unwrap();
+            let sessions = if window {
+                LayoutCloseTabs::Window(tabs.iter().filter_map(|t| t.tab_id.clone()).collect())
+            } else {
+                LayoutCloseTabs::Workspace(tabs.iter().take(count).filter_map(|t| t.session_id.clone()).collect())
+            };
+            let closed = Instant::now();
+            if window && count < 5 {
+                update(path.as_path(), |data| data.workspaces[1].panes[0].tabs.as_mut().unwrap()[4].r#type = Some("launcher".into())).unwrap();
+            }
+            remember_layout_close(&path, vec!["workspace-1".into()], sessions, closed);
+            update(path.as_path(), |d| d.workspaces.truncate(1)).unwrap();
+            for n in 0..25 {
+                update(path.as_path(), |d| d.workspaces[0].name = format!("Edit {n}")).unwrap();
+            }
+            record_layout_exit(&path, closed + Duration::from_secs(elapsed)).unwrap();
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            assert_eq!(list.startup.as_ref().map(|row| row.tab_count), prompt.then_some(5));
+            assert_eq!(list.backups.len(), 1);
+            assert_eq!(list.backups[0].tab_count, count);
+        }
+    }
+
+    #[test]
+    fn consecutive_closes_offer_both_windows_or_two_small_workspaces_even_after_a_failed_save() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for (window, first, second) in [(true, 24, 6), (false, 3, 3)] {
+            for blocked in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("data.json");
+                let path = path.as_path();
+                let layout = PersistentData { workspaces: many_ai_tabs(&[15, first, second]), ..Default::default() };
+                save_to_path(path, &layout).unwrap();
+                let start = Instant::now();
+                for i in 1..=2 {
+                    let row = &layout.workspaces[i];
+                    let tabs = row.panes[0].tabs.as_ref().unwrap();
+                    let close = if window {
+                        LayoutCloseTabs::Window(tabs.iter().filter_map(|tab| tab.tab_id.clone()).collect())
+                    } else {
+                        LayoutCloseTabs::Workspace(tabs.iter().filter_map(|tab| tab.session_id.clone()).collect())
+                    };
+                    remember_layout_close(path, vec![row.id.clone()], close, start + Duration::from_secs(i as u64));
+                    let fail = blocked && i == 1;
+                    FAIL_MIRROR_REPLACE.with(|fault| fault.set(fail));
+                    let saved = update(path, |data| data.workspaces.retain(|ws|
+                        ws.id == "workspace-0" || (i == 1 && ws.id == "workspace-2")));
+                    FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+                    assert_eq!(saved.is_err(), fail);
+                }
+                record_layout_exit(path, start + Duration::from_secs(600)).unwrap();
+                let offer = layout_recovery_list(path, &[]).unwrap().startup.unwrap();
+                assert_eq!(offer.tab_count, first + second);
+                let rows = read_recovery_rows(path, &[], &offer.id, true).unwrap();
+                assert_eq!(rows.len(), 2);
+                for row in &layout.workspaces[1..] {
+                    let found = rows.iter().find(|ws| ws.id == row.id).unwrap();
+                    assert_eq!(found.panes[0].tabs.as_ref().unwrap().len(), row.panes[0].tabs.as_ref().unwrap().len());
+                }
+                let live = &layout.workspaces[1..2];
+                let remaining = layout_recovery_list(path, live).unwrap().startup;
+                assert_eq!(remaining.map(|row| row.tab_count), (second >= 5).then_some(second));
+                assert_eq!(read_recovery_rows(path, live, &offer.id, true).unwrap().len(), 1);
+                assert!(read_recovery_rows(path, &[], "different", true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn small_closes_survive_rotation_before_exit_and_until_the_same_offer_is_answered() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for window in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            let path = path.as_path();
+            let counts: &[usize] = if window { &[40, 1, 1, 1, 1, 1] } else { &[40, 3, 3] };
+            let mut rows = many_ai_tabs(counts);
+            if window {
+                for row in &mut rows[1..] { row.detached = Some(true); }
+            }
+            save_to_path(path, &PersistentData { workspaces: rows, ..Default::default() }).unwrap();
+            let closed = Instant::now();
+            // Keep all the generations in one hourly bucket. The close deadline
+            // uses a monotonic clock, independent of these simulated file dates.
+            let mut now = UNIX_EPOCH + Duration::from_secs(32 * 86400);
+            for (i, count) in counts.iter().enumerate().skip(1) {
+                let ids = (0..*count).map(|n| format!("tab-{i}-{n}")).collect();
+                let tabs = if window { LayoutCloseTabs::Window(ids) } else { LayoutCloseTabs::Workspace(ids) };
+                remember_layout_close(path, vec![format!("workspace-{i}")], tabs, closed);
+                now += Duration::from_secs(1);
+                update_while_locked(path, now, |data| { data.workspaces.remove(1); }).unwrap();
+            }
+            let expected = offered_backup_ids(path).unwrap();
+            assert_eq!(expected.len(), counts.len() - 1);
+            assert_eq!(shrink_candidates(path).unwrap().count(), 0);
+            for n in 1..=25 {
+                now += Duration::from_secs(if window { 1 } else { 61 });
+                update_while_locked(path, now, |data| {
+                    if window {
+                        let _ = data.workspaces[0].panes[0].tabs.as_mut().unwrap().pop();
+                    } else {
+                        data.workspaces[0].name = format!("Before exit {n}");
+                    }
+                }).unwrap();
+            }
+            assert_eq!(layout_backups(path).len(), MIN_RECENT_GENERATIONS + expected.len());
+            record_layout_exit(path, closed + Duration::from_secs(100)).unwrap();
+            let id = startup_id(&startup_layout(path).unwrap());
+            let check = || {
+                let list = layout_recovery_list(path, &[]).unwrap();
+                assert!(list.backups.is_empty());
+                let offer = list.startup.unwrap();
+                assert_eq!(offer.id, id);
+                assert_eq!(offer.tab_count, counts[1..].iter().sum::<usize>());
+                let restored = read_recovery_rows(path, &[], &id, true).unwrap();
+                assert_eq!(restored.len(), counts.len() - 1);
+                for (row, count) in restored.iter().zip(&counts[1..]) {
+                    assert_eq!(row.panes[0].tabs.as_ref().unwrap().len(), *count);
+                }
+            };
+            check();
+            for n in 1..=25 {
+                now += Duration::from_secs(61);
+                update_while_locked(path, now, |data| data.workspaces[0].name = format!("After restart {n}")).unwrap();
+            }
+            check();
+            record_layout_exit(path, closed + Duration::from_secs(3600)).unwrap();
+            answer_offer(path, "old-answer").unwrap();
+            check();
+            answer_offer(path, &id).unwrap();
+            assert!(layout_recovery_list(path, &[]).unwrap().startup.is_none());
+            prune_layout_backups(path, now);
+            assert_eq!(layout_backups(path).len(), MIN_RECENT_GENERATIONS);
+            assert!(recovery_backup_candidates(path).unwrap().iter()
+                .all(|(stamp, _)| !expected.contains(&recovery_id(*stamp))));
+        }
+    }
+
+    #[test]
+    fn an_offer_can_keep_pre_replace_copies_when_the_generation_archive_was_unavailable() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData { workspaces: many_ai_tabs(&[40, 3, 3]), ..Default::default() }).unwrap();
+        BLOCK_LAYOUT_ARCHIVE_FOR.with(|blocked| blocked.replace(Some(path.clone())));
+        for i in 1..=2 {
+            let ids = (0..3).map(|n| format!("tab-{i}-{n}")).collect();
+            remember_layout_close(&path, vec![format!("workspace-{i}")], LayoutCloseTabs::Workspace(ids), Instant::now());
+            update(path.as_path(), |data| { data.workspaces.remove(1); }).unwrap();
+        }
+        BLOCK_LAYOUT_ARCHIVE_FOR.with(|blocked| blocked.replace(None));
+        record_layout_exit(&path, Instant::now()).unwrap();
+        // Make the offer temporarily unreadable, not absent. The next save
+        // cannot tell which pre-replace copies can safely rotate.
+        let manifest = path.with_file_name("layout-restore-offer.json");
+        let held = dir.path().join("held");
+        fs::rename(&manifest, &held).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        update(path.as_path(), |data| data.workspaces[0].name = "While unavailable".into()).unwrap();
+        fs::rename(&manifest, dir.path().join("empty")).unwrap();
+        fs::rename(&held, &manifest).unwrap();
+        update(path.as_path(), |data| data.workspaces[0].name = "After restart".into()).unwrap();
+        let offer = layout_recovery_list(&path, &[]).unwrap().startup.unwrap();
+        assert_eq!(offer.tab_count, 6);
+        assert_eq!(read_recovery_rows(&path, &[], &offer.id, true).unwrap().len(), 2);
+        answer_offer(&path, &offer.id).unwrap();
+        update(path.as_path(), |_| {}).unwrap();
+        assert_eq!(pre_replace_backups(&path).len(), 1);
+    }
+
+    #[test]
+    fn missing_or_corrupt_member_fails_the_whole_offer_without_hiding_other_backups() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData { workspaces: many_ai_tabs(&[15, 6, 6]), ..Default::default() }).unwrap();
+        for i in 1..=2 {
+            let ids = (0..6).map(|n| format!("tab-{i}-{n}")).collect();
+            remember_layout_close(&path, vec![format!("workspace-{i}")], LayoutCloseTabs::Window(ids), Instant::now());
+            update(path.as_path(), |data| { data.workspaces.remove(1); }).unwrap();
+        }
+        record_layout_exit(&path, Instant::now()).unwrap();
+        let offer = layout_recovery_list(&path, &[]).unwrap().startup.unwrap();
+        assert_eq!(offer.tab_count, 12);
+        let (_, file) = shrink_candidates(&path).unwrap().next().unwrap();
+        let bytes = fs::read(&file).unwrap();
+        fs::rename(&file, dir.path().join("unavailable")).unwrap();
+        for corrupt in [false, true] {
+            if corrupt { fs::write(&file, b"{broken").unwrap(); }
+            assert!(read_recovery_rows(&path, &[], &offer.id, true).is_err());
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            assert!(list.startup.is_none());
+            assert_eq!(list.backups.len(), 1);
+            assert_eq!(serde_json::to_value(&list).unwrap()["startupUnavailable"], offer.id);
+        }
+        fs::write(&file, bytes).unwrap();
+        assert_eq!(read_recovery_rows(&path, &[], &offer.id, true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_shared_backup_counts_only_closes_younger_than_ten_minutes_and_distinct_conversations() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let mut rows = many_ai_tabs(&[15, 24, 3, 3]);
+        rows[3].panes[0].tabs.as_mut().unwrap()[0].agent_session_id = Some("tab-2-1".into());
+        save_to_path(&path, &PersistentData { workspaces: rows, ..Default::default() }).unwrap();
+        let at = Instant::now();
+        for (i, count) in [(1, 24), (2, 3), (3, 3)] {
+            let ids = (0..count).map(|t| format!("tab-{i}-{t}")).collect();
+            remember_layout_close(&path, vec![format!("workspace-{i}")], LayoutCloseTabs::Window(ids),
+                at + Duration::from_secs(i - 1));
+        }
+        update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+        record_layout_exit(&path, at + RECENT_CLOSE).unwrap();
+        let offer = layout_recovery_list(&path, &[]).unwrap().startup.unwrap();
+        assert_eq!(offer.tab_count, 5);
+        let rows = read_recovery_rows(&path, &[], &offer.id, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|ws| ws.id != "workspace-1"));
+    }
+
+    #[test]
+    fn single_tab_tearouts_do_not_push_the_large_window_out_of_settings() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let mut rows = many_ai_tabs(&[16, 24, 1, 1, 1, 1, 1]);
+        for row in &mut rows[2..] { row.detached = Some(true); }
+        save_to_path(&path, &PersistentData { workspaces: rows, ..Default::default() }).unwrap();
+        let at = Instant::now();
+        let mut original = None;
+        for i in 1..=6 {
+            let count = if i == 1 { 24 } else { 1 };
+            let ids = (0..count).map(|t| format!("tab-{i}-{t}")).collect();
+            remember_layout_close(&path, vec![format!("workspace-{i}")], LayoutCloseTabs::Window(ids),
+                at + Duration::from_secs(i - 1));
+            update(path.as_path(), |data| { data.workspaces.remove(1); }).unwrap();
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            assert_eq!(list.backups.len(), 1);
+            assert_eq!(&list.backups[0].id, original.get_or_insert_with(|| list.backups[0].id.clone()));
+        }
+        assert_eq!(shrink_candidates(&path).unwrap().count(), 1);
+        record_layout_exit(&path, at + RECENT_CLOSE).unwrap();
+        let offer = layout_recovery_list(&path, &[]).unwrap().startup.unwrap();
+        assert_eq!(offer.tab_count, 5);
+        assert_eq!(read_recovery_rows(&path, &[], &offer.id, true).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn closing_a_workspace_does_not_count_individual_tabs_removed_before_the_same_save() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData {
+            workspaces: many_ai_tabs(&[1, 8]), ..Default::default()
+        }).unwrap();
+        let sessions = (0..4).map(|i| format!("tab-1-{i}")).collect();
+        remember_layout_close(&path, vec!["workspace-1".into()], LayoutCloseTabs::Workspace(sessions), Instant::now());
+        update(path.as_path(), |d| d.workspaces.truncate(1)).unwrap();
+        record_layout_exit(&path, Instant::now()).unwrap();
+        assert!(layout_recovery_list(&path, &[]).unwrap().startup.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_or_partly_swept_window_never_counts_its_old_tab_total() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        for cancelled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.json");
+            save_to_path(&path, &PersistentData {
+                workspaces: many_ai_tabs(&[40, 8]), ..Default::default()
+            }).unwrap();
+            let remaining = if cancelled { 8 } else { 4 };
+            let ids = (0..remaining).map(|i| format!("tab-1-{i}")).collect();
+            remember_layout_close(&path, vec!["workspace-1".into()], LayoutCloseTabs::Window(ids), Instant::now());
+            if cancelled {
+                remember_layout_close(&path, vec!["workspace-1".into()], LayoutCloseTabs::Window(HashSet::new()), Instant::now());
+            }
+            update(path.as_path(), |data| data.workspaces.truncate(1)).unwrap();
+            record_layout_exit(&path, Instant::now()).unwrap();
+            let list = layout_recovery_list(&path, &[]).unwrap();
+            assert!(list.startup.is_none());
+            assert_eq!(list.backups.len(), usize::from(!cancelled));
+        }
+    }
+
+    #[test]
+    fn old_shrink_backups_survive_normal_generations_and_ignore_open_tabs_and_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let backups = dir.path().join("data-backups");
+        fs::create_dir(&backups).unwrap();
+        let bytes = include_bytes!("../../../tests/fixtures/layout-shrink.json");
+        fs::write(backups.join("shrink-1000000000-2-1.json"), bytes).unwrap();
+        for order in 2..=30 {
+            fs::write(backups.join(format!("data-{order}000000000-2-{order}.json")), bytes).unwrap();
+        }
+        fs::write(backups.join("shrink-31000000000-2-31.json"), b"{").unwrap();
+        fs::write(backups.join("shrink-32000000000-2-32.json"), br#"{"schema_version":88}"#).unwrap();
+        let mut layout = sample_layout();
+        let mut open = layout.workspaces.remove(0);
+        let mut live = open.panes.remove(0);
+        live.tabs.as_mut().unwrap()[0].tab_id = Some("new-id".into());
+        open.panes = vec![live];
+        let disk = PersistentData { workspaces: vec![layout.workspaces.pop().unwrap()], ..Default::default() };
+        fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        let list = layout_recovery_list(&path, std::slice::from_ref(&open)).unwrap();
+        assert_eq!(list.backups.len(), 1);
+        assert_eq!(list.backups[0].tab_count, 23);
+        assert_eq!(list.backups[0].timestamp_ms, 1000);
+        assert!(list.startup.is_none());
+        assert!(read_recovery_rows(&path, &[], "../data.json", false).is_err());
+        let restored = read_recovery_rows(&path, &[open], &list.backups[0].id, false).unwrap();
+        assert_eq!(restored.len(), 7);
+        assert!(restored[0].panes[0].tabs.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_list_has_only_the_five_latest_distinct_readable_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let backups = dir.path().join("data-backups");
+        fs::create_dir(&backups).unwrap();
+        for n in 1..=8 {
+            let count = n.min(7);
+            let mut data = PersistentData { workspaces: many_ai_tabs(&[count]), ..Default::default() };
+            data.workspaces[0].name = format!("Layout {n}");
+            fs::write(backups.join(format!("shrink-{n}000000000-2-{n}.json")), serde_json::to_vec(&data).unwrap()).unwrap();
+        }
+        fs::write(backups.join(format!("shrink-{}-2-9.json", u128::MAX)),
+            include_bytes!("../../../tests/fixtures/layout-shrink.json")).unwrap();
+        fs::write(&path, serde_json::to_vec(&PersistentData::default()).unwrap()).unwrap();
+        let list = layout_recovery_list(&path, &[]).unwrap();
+        assert_eq!(list.backups.iter().map(|row| row.tab_count).collect::<Vec<_>>(), [7, 6, 5, 4, 3]);
+        assert_eq!(list.backups[0].workspace_names, ["Layout 8"]);
+        assert_eq!(list.backups[0].timestamp_ms, 8000);
+    }
+
+    #[test]
+    fn layout_io_retries_only_transient_windows_errors_through_two_seconds() {
+        let mut waits = Vec::new();
+        let mut errors = [5, 32, 33, 5, 32, 33].into_iter();
+        retry_layout_io(
+            || errors.next().map_or(Ok(()), |code| Err(std::io::Error::from_raw_os_error(code))),
+            true, None, |wait| waits.push(wait.as_millis()),
+        ).unwrap();
+        assert_eq!(waits, [10, 20, 40, 80, 100, 100]);
+        for replacing in [false, true] {
+            let mut elapsed = Duration::ZERO;
+            let mut calls = 0;
+            retry_layout_io(|| {
+                calls += 1;
+                if calls <= 15 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(()) }
+            }, replacing, None, |wait| elapsed += wait).unwrap();
+            assert_eq!(elapsed, Duration::from_millis(2150));
+        }
+        for (code, attempts) in [(5, 16), (32, 16), (33, 16), (2, 1), (112, 1)] {
+            let mut calls = 0;
+            let error = retry_layout_io::<()>(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(code))
+            }, true, None, |_| {}).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(calls, attempts);
+        }
+    }
+
+    #[test]
+    fn quit_shortens_a_blocked_autosave_and_leaves_time_for_the_separate_layout() {
+        for (final_save, interrupt, expected) in [(false, false, 2150), (false, true, 550), (true, false, 350)] {
+            let quitting = std::cell::Cell::new(false);
+            let mut elapsed = Duration::ZERO;
+            let error = retry_layout_io::<()>(
+                || Err(std::io::Error::from_raw_os_error(5)),
+                true, Some(&|| final_save || quitting.get()),
+                |wait| {
+                    elapsed += wait;
+                    // Quit reaches the autosave during its first long retry.
+                    if interrupt && wait == Duration::from_millis(200) { quitting.set(true); }
+                },
+            ).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5));
+            assert_eq!(elapsed, Duration::from_millis(expected));
+        }
+    }
+
+    #[test]
+    fn layout_reads_retry_share_and_lock_violations_but_not_access_denied() {
+        let mut errors = [32, 33].into_iter();
+        let mut waits = Vec::new();
+        let contents = retry_layout_io(
+            || errors.next().map_or(Ok(b"layout"), |code| Err(std::io::Error::from_raw_os_error(code))),
+            false, None, |wait| waits.push(wait.as_millis()),
+        ).unwrap();
+        assert_eq!(contents, b"layout");
+        assert_eq!(waits, [10, 20]);
+        let error = retry_layout_io::<()>(|| Err(std::io::Error::from_raw_os_error(5)),
+            false, None, |_| panic!("read permission was denied")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn layout_reader_holds_the_file_for_200_ms() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(mode) = std::env::var("MYCMUX_TEST_LAYOUT_READER") else { return; };
+        let share = if mode == "exclusive" { 0 } else { 0x1 | 0x2 };
+        let _reader = fs::OpenOptions::new().read(true).share_mode(share).open("data.json").unwrap();
+        fs::write("reader-ready", []).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_single_save_outlasts_a_short_read_by_another_process() {
+        save_during_short_read("shared");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_single_save_outlasts_a_short_exclusive_read_by_another_process() {
+        save_during_short_read("exclusive");
+    }
+
+    #[cfg(windows)]
+    fn save_during_short_read(mode: &str) {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData::default()).unwrap();
+        let mut reader = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path()).env("MYCMUX_TEST_LAYOUT_READER", mode)
+            .arg("layout_reader_holds_the_file_for_200_ms")
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("reader-ready").exists() {
+            assert!(Instant::now() < deadline && reader.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        update(path.as_path(), |data| data.workspaces = layout_with_tab_counts(&[40, 5])).unwrap();
+        assert!(reader.wait().unwrap().success());
+        assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 45);
+        assert_eq!(pre_replace_backups(&path).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_single_save_outlasts_an_exclusive_read_started_after_preflight() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData::default()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut holder = None;
+        update(path.as_path(), |data| {
+            let reader = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            holder = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(reader);
+            }));
+            data.workspaces = layout_with_tab_counts(&[5]);
+        }).unwrap();
+        holder.unwrap().join().unwrap();
+        assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 5);
+        let copies = pre_replace_backups(&path);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(fs::read(&copies[0]).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_persistent_windows_share_lock_preserves_the_primary_and_recovers_both_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData {
+            workspaces: many_ai_tabs(&[1, 1]), ..Default::default()
+        }).unwrap();
+        let original = fs::read(&path).unwrap();
+        let reader = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+        let change = |data: &mut PersistentData| { data.workspaces = many_ai_tabs(&[40, 5]); };
+        assert!(update_reporting_layout(path.as_path(), false, change, |_| {}).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let start = Instant::now();
+        update_reporting_layout(path.as_path(), true, change, |_| {}).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(2150), "final save used the full autosave retry budget");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(quit_layout_path(&path).is_file());
+        assert_eq!(pre_replace_backups(&path).len(), 1);
+        drop(reader);
+        assert_eq!(load(path.as_path()).unwrap().layout_counts(), LayoutCounts { tabs: 45, workspaces: 2 });
+        assert!(!quit_layout_path(&path).exists());
+    }
+
+    #[test]
+    fn a_retry_reuses_the_shrink_archive_even_if_the_pre_replace_copy_was_interrupted() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData {
+            workspaces: many_ai_tabs(&[29, 3]), ..Default::default()
+        }).unwrap();
+        let archived = archive_layout(&path, BackupKind::Shrink, SystemTime::now()).unwrap();
+        assert!(pre_replace_backups(&path).is_empty());
+        update(path.as_path(), |data| { data.workspaces.remove(0); }).unwrap();
+        let copies: Vec<_> = layout_backups(&path).into_iter().filter(|b| b.kind == BackupKind::Shrink)
+            .map(|b| b.path).collect();
+        assert_eq!(copies, [archived]);
+    }
+
+    #[test]
+    fn repeated_replace_failures_preserve_the_live_bytes_and_one_copy_of_each_kind() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData::default()).unwrap();
+        let previous = archive_layout(&path, BackupKind::Shrink, SystemTime::now()).unwrap();
+        update(path.as_path(), |data| data.workspaces = layout_with_tab_counts(&[29, 3])).unwrap();
+        let original = fs::read(&path).unwrap();
+        let reduce = |data: &mut PersistentData| { data.workspaces.remove(0); };
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(true));
+        for _ in 0..40 {
+            assert!(update(path.as_path(), reduce).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+        let count = |kind| layout_backups(&path).iter()
+            .filter(|b| b.kind == kind && fs::read(&b.path).unwrap() == original).count();
+        assert_eq!((count(BackupKind::Shrink), count(BackupKind::Generation)), (1, 1));
+        assert_eq!(pre_replace_backups(&path).iter().filter(|p| fs::read(p).unwrap() == original).count(), 1);
+        assert!(!fs::read_dir(dir.path()).unwrap().flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("data.json.tmp-")));
+        update(path.as_path(), reduce).unwrap();
+        assert_eq!((count(BackupKind::Shrink), count(BackupKind::Generation)), (1, 1));
+        assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 3);
+        assert!(previous.is_file());
+    }
+
+    #[test]
+    fn quit_keeps_the_latest_layout_of_both_windows_until_the_primary_is_writable() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let path = path.as_path();
+        save_to_path(path, &PersistentData {
+            workspaces: layout_with_tab_counts(&[1, 1]), ..Default::default()
+        }).unwrap();
+        let original = fs::read(path).unwrap();
+        let latest = |data: &mut PersistentData| {
+            data.workspaces = layout_with_tab_counts(&[40, 5]);
+            data.workspaces[1].window_group = Some(serde_json::from_value(serde_json::json!({
+                "label": "mycmux-w1"
+            })).unwrap());
+            data.active_tab_id = Some("tab-0-39".into());
+        };
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(true));
+        assert!(update_reporting_layout(path, false, latest, |_| {}).is_err());
+        assert!(!quit_layout_path(path).exists());
+        assert_eq!(load_from_path(path).unwrap().layout_counts().tabs, 2);
+        update_reporting_layout(path, true, latest, |counts| assert_eq!(counts.tabs, 45)).unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(scan_recovery_backups(path).unwrap().contains(&quit_layout_path(path)));
+        let copy = fs::read(quit_layout_path(path)).unwrap();
+        assert_eq!(parse_layout_bytes(&copy).unwrap().data.unwrap().layout_counts().tabs, 45);
+        let pending = load(path).unwrap();
+        assert_eq!(pending.layout_counts().tabs, 45);
+        assert_eq!(pending.workspaces[1].window_group.as_ref().unwrap().label, "mycmux-w1");
+        assert_eq!(pending.active_tab_id.as_deref(), Some("tab-0-39"));
+        assert_eq!(fs::read(path).unwrap(), original);
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+        assert_eq!(load(path).unwrap().layout_counts().tabs, 45);
+        assert!(!quit_layout_path(path).exists());
+        assert_eq!(parse_layout_bytes(&fs::read(path).unwrap()).unwrap().data.unwrap().layout_counts().tabs, 45);
+        update(path, |data| data.workspaces = layout_with_tab_counts(&[7])).unwrap();
+        assert_eq!(load(path).unwrap().layout_counts().tabs, 7);
+    }
+
+    #[test]
+    fn a_quit_copy_cannot_mask_a_new_primary_or_an_unsupported_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData::default()).unwrap();
+        save_quit_layout(&path, &PersistentData {
+            workspaces: layout_with_tab_counts(&[40, 5]), ..Default::default()
+        }).unwrap();
+        fs::write(&path, serde_json::to_vec(&PersistentData {
+            workspaces: layout_with_tab_counts(&[3]), ..Default::default()
+        }).unwrap()).unwrap();
+        assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 3);
+        fs::write(&path, br#"{"schema_version":999}"#).unwrap();
+        assert!(!load_envelope_from_path(&path).unwrap().supported);
+    }
+
+    #[test]
+    fn a_failed_quit_copy_never_acknowledges_the_save() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData::default()).unwrap();
+        let original = fs::read(&path).unwrap();
+        fs::create_dir(quit_layout_path(&path)).unwrap();
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(true));
+        let result = update_reporting_layout(path.as_path(), true, |data| {
+            data.workspaces = layout_with_tab_counts(&[40, 5]);
+        }, |_| panic!("quit must not acknowledge a failed write"));
+        FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_short_rename_retry_and_keeps_the_other_window() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save_to_path(&path, &PersistentData {
+            workspaces: layout_with_tab_counts(&[40]), ..Default::default()
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let _guard = save_lock().lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        update_for_shutdown(path.as_path(), deadline, |data| {
+            data.workspaces.push(layout_with_tab_counts(&[40, 5]).pop().unwrap());
+            true
+        }).unwrap();
+        owner.join().unwrap();
+        assert!(Instant::now() < deadline);
+        assert_eq!(load_from_path(&path).unwrap().layout_counts().tabs, 45);
+    }
+
+    #[tokio::test]
+    async fn a_separate_quit_copy_is_durable_but_only_a_primary_save_reports_recovery() {
+        let _serial = persistence_test_lock();
+        reset_quarantined_schema_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let path = path.as_path();
+        let log = dir.path().join("diag.log");
+        let latest = |data: &mut PersistentData| data.workspaces = layout_with_tab_counts(&[40, 5]);
+        update_reporting_layout(path, false, |_| {}, |_| {}).unwrap();
+        crate::diag::with_test_dir(dir.path().to_owned(), async {
+            FAIL_MIRROR_REPLACE.with(|fault| fault.set(true));
+            let blocked = update_reporting_layout(path, false, latest, |_| {});
+            let copy = update_reporting_layout(path, true, latest, |_| {});
+            FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+            assert!(blocked.is_err());
+            assert_eq!(serde_json::to_value(copy.unwrap()).unwrap(), serde_json::json!({"savedSeparately": true}));
+            assert!(quit_layout_path(path).exists());
+            assert!(!fs::read_to_string(&log).unwrap().contains("layout save recovered"));
+
+            let primary = update_reporting_layout(path, false, latest, |_| {}).unwrap();
+            assert_eq!(serde_json::to_value(primary).unwrap(), serde_json::json!({"savedSeparately": false}));
+            assert!(!quit_layout_path(path).exists());
+            assert_eq!(load_from_path(path).unwrap().layout_counts().tabs, 45);
+            let saved = fs::read_to_string(&log).unwrap();
+            assert_eq!(saved.matches("layout save recovered").count(), 1);
+            assert!(saved.contains("layout save recovered failures=2 elapsed_seconds="));
+        }).await;
+    }
+
+    #[test]
+    fn save_recovery_reports_only_the_completed_streak() {
+        let mut streak = SaveFailures::default();
+        let start = Instant::now();
+        assert_eq!(streak.observe(true, start), None);
+        for elapsed in [0, 5, 35, 65] {
+            assert_eq!(streak.observe(false, start + Duration::from_secs(elapsed)), None);
+        }
+        assert_eq!(streak.observe(true, start + Duration::from_secs(95)), Some((4, 95)));
+        assert_eq!(streak.observe(true, start + Duration::from_secs(125)), None);
     }
 
     #[test]
@@ -2961,7 +5051,7 @@ mod tests {
         write_json_file(&path, &old_json).unwrap();
         write_json_file(&tmp_path, &next_json).unwrap();
 
-        replace_data_file(&path, &tmp_path, SystemTime::now(), false, None, None).unwrap();
+        replace_data_file(&path, &tmp_path, SystemTime::now(), LayoutBackupPlan::default(), None).unwrap();
 
         assert!(path.exists());
         assert!(!tmp_path.exists());
@@ -4151,6 +6241,60 @@ mod tests {
                 .as_deref(),
             Some("old")
         );
+    }
+
+    #[test]
+    fn legacy_positional_tab_keeps_its_display_name_directory_and_target() {
+        use serde_json::{json, Value};
+
+        // All three strings could silently land in other optional string fields.
+        let mut fields = vec![Value::Null; 30];
+        fields[3] = json!("shell");
+        fields[6] = json!("display");
+        fields[14] = json!("/workspace");
+        fields[29] = json!("codex");
+        let tab: PaneTabConfig = serde_json::from_value(Value::Array(fields)).unwrap();
+        assert_eq!(tab.display_name.as_deref(), Some("display"));
+        assert_eq!(tab.cwd.as_deref(), Some("/workspace"));
+        assert_eq!(tab.declared_target.as_deref(), Some("codex"));
+        assert!(tab.launch_label.is_none());
+    }
+
+    #[test]
+    fn pending_layout_check_round_trips_only_on_its_tab_in_saved_and_backup_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        let mut layout = serde_json::to_value(PersistentData {
+            workspaces: many_ai_tabs(&[3]), ..Default::default()
+        }).unwrap();
+        let check = serde_json::json!({
+            "sessionId": "pty-original", "tabId": "tab-0-0", "kind": "codex",
+            "accountId": null, "conversationId": "tab-0-0", "createdAt": 12, "hasTurns": false
+        });
+        let tabs = &mut layout["workspaces"][0]["panes"][0]["tabs"];
+        tabs[0]["pending_layout_check"] = check.clone();
+        tabs[2]["pending_layout_check"] = serde_json::json!("invalid");
+        save_to_path(&path, &serde_json::from_value(layout).unwrap()).unwrap();
+        for rows in [load_from_path(&path).unwrap().workspaces, backup_rows(&path).unwrap()] {
+            let tabs = serde_json::to_value(&rows[0].panes[0].tabs).unwrap();
+            assert_eq!(tabs[0]["pending_layout_check"], check);
+            assert_eq!(tabs[0]["session_id"], "tab-0-0");
+            assert!(tabs[1].get("pending_layout_check").is_none());
+            assert!(tabs[2].get("pending_layout_check").is_none());
+        }
+    }
+
+    #[test]
+    fn tab_launch_label_survives_a_rename_and_defaults_to_none() {
+        let tab: PaneTabConfig = serde_json::from_str(
+            r#"{"agent_id":"codex","label":"edited","label_source":"user","launch_label":"original"}"#,
+        ).unwrap();
+        let restored: PaneTabConfig = serde_json::from_value(serde_json::to_value(tab).unwrap()).unwrap();
+        assert_eq!(restored.label.as_deref(), Some("edited"));
+        assert_eq!(restored.launch_label.as_deref(), Some("original"));
+        let old: PaneTabConfig = serde_json::from_str(r#"{"agent_id":"codex","label":"edited"}"#).unwrap();
+        assert!(old.launch_label.is_none());
+        assert!(serde_json::to_value(old).unwrap().get("launch_label").is_none());
     }
 
     #[test]

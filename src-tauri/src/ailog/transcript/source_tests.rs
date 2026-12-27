@@ -370,9 +370,9 @@ fn l5_transcript_claude_fallback_rejects_directory_links_outside() {
 }
 
 #[test]
-fn l5_transcript_settings_trim_both_roots_and_ignore_empty_or_unreadable_settings() {
-    let cfg = SourceConfig::from_settings(Ok((Some(" full ".into()), Some(" fallback ".into()))));
-    assert_eq!(cfg.full_text, Some(PathBuf::from("full")));
+fn l5_transcript_settings_keep_full_text_path_and_ignore_empty_or_unreadable_settings() {
+    let cfg = SourceConfig::from_settings(Ok((Some("記録　".into()), Some(" fallback ".into()))));
+    assert_eq!(cfg.full_text, Some(PathBuf::from("記録　")));
     assert_eq!(cfg.claude_fallback, Some(PathBuf::from("fallback")));
     let empty = SourceConfig::from_settings(Ok((Some("  ".into()), Some("\t".into()))));
     assert!(empty.full_text.is_none() && empty.claude_fallback.is_none());

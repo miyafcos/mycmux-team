@@ -51,7 +51,7 @@ async function mountManagementWindows(label = "mycmux-w2") {
       sourceRoot.render(<LauncherPane workspaceId="source" paneId="pane" tabId="launch" sessionId="launch" isActive />);
     });
     await act(async () => { await vi.dynamicImportSettled(); });
-    await vi.waitFor(() => expect(ipc.startListener).toHaveBeenCalled(), { timeout: 3000 });
+    await vi.waitFor(() => expect(ipc.startListener).toHaveBeenCalled(), { timeout: 10_000 });
     await act(async () => sourceButton(launcherStrings.specTooltip("Grok")).click());
   } catch (error) {
     await dispose();

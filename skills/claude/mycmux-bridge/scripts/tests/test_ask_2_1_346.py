@@ -256,6 +256,38 @@ def test_multi_rechecks_the_entire_selection_before_continuing(name, old, new, w
     assert fake.sent == MULTI_KEYS[:written]
 
 
+@pytest.mark.parametrize("change,result,refused", [
+    # On ConPTY the redraw after each toggle reported the state again, and the next Down was refused.
+    (None, "observed_delivered", 2),
+    ("always", "write_failed", 3),
+    ("question", "prompt_changed", 1),
+    ("attention", "stale_target", 1),
+    ("input", "prompt_changed", 1),
+])
+def test_a_key_refused_before_writing_is_tried_again_only_for_the_same_question(change, result, refused):
+    fake = seat("multi")
+    real, seen = fake.request, []
+
+    def request(command, args):
+        if command == "session.state_view" and seen and change == "attention":
+            state = real(command, args)
+            state["sessions"][0]["view"]["attention"]["attention_id"] = "a-2"
+            return state
+        if command == "pane.send_text" and len(fake.sent) == 2 and (change == "always" or len(seen) < 2):
+            seen.append(args["key"])
+            if change == "question":
+                fake.screens[fake.name] = [s.replace("Gray", "Green") for s in fake.screens[fake.name]]
+            if change == "input":
+                fake.revision += 1
+            return {"sent": False, "reason": "session_revision", "current": None}
+        return real(command, args)
+
+    fake.request = request
+    assert run(fake, {COLORS: [2, 4]})[0] == result
+    assert seen == ["down"] * refused
+    assert fake.sent == (MULTI_KEYS if change is None else MULTI_KEYS[:2])
+
+
 def test_legacy_preview_still_moves_and_verifies_before_enter():
     fake = Seat(LEGACY, "preview_single", {
         ("preview_single", "2"): "preview_single_cursor_2", ("preview_single_cursor_2", "enter"): "prompt",

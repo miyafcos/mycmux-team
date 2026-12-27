@@ -11,17 +11,23 @@ import {
   resolveComposerTarget,
   type ComposerTargetInput,
 } from "../../lib/composerSend";
-import { normalizeDroppedPath } from "../../lib/droppedPath";
+import { noteHumanSent } from "../../lib/humanSent";
+import { cmdForDrop } from "../../lib/cmdTab";
+import { normalizeDroppedPath, quoteDroppedPath } from "../../lib/droppedPath";
 import { isMacPlatform } from "../../lib/keybindings";
-import { eraseSequenceFor, resetSessionDraft, restorableText, sessionDraft } from "../../lib/inputLineDraft";
+import {
+  eraseSequenceFor, holdSessionDraft, resetSessionDraft, restorableText, sessionDraft, type InputLineDraft,
+} from "../../lib/inputLineDraft";
 import { focusController } from "../../lib/focusController";
 import { handleSocketCommand } from "../layout/socketCommands";
-import { DASHBOARD_IMAGE_DRAFT_WARNING, isRecoverablePaneSend, sameAnswerConversation, useComposerStore, type PaneSendResult } from "../../stores/composerStore";
+import { DASHBOARD_IMAGE_DRAFT_WARNING, isRecoverablePaneSend, sameAnswerConversation, useComposerStore, type ComposerQuestionGuard, type PaneSendResult } from "../../stores/composerStore";
+import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
+import { useUiStore } from "../../stores/uiStore";
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { useToastStore } from "../../stores/toastStore";
-import { COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_PLACEHOLDER, TARGET_LABEL } from "./composerLook";
+import { COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS, COMPOSER_PLACEHOLDER, COMPOSER_SEND_LABEL, TARGET_LABEL } from "./composerLook";
 import { addPathsToDraft, attachedImagesLast, caretAfterAppend, caretOf, compositionGate, pastedFiles, type Caret } from "./draftImages";
-import { clipboardReplyImages, droppedReplyPaths, REPLY_IMAGE_DROP, withReplyImages } from "../dashboard/replyImages";
+import { clipboardReplyImages, droppedReplyPaths, REPLY_IMAGE_DROP, restoreStoppedDraft, unwrittenTargetChange, useStoppedDraftNotice, withReplyImages } from "../dashboard/replyImages";
 import "./composer.css";
 
 function errorText(error: unknown): string {
@@ -35,6 +41,8 @@ interface PaneSendOutcome {
   sent?: boolean;
   message?: string;
   textWritten?: boolean;
+  enterWritten?: boolean;
+  restoreDraft?: boolean;
   writeMayHaveOccurred?: boolean;
   checkDelivery?: () => Promise<string | null | undefined>;
 }
@@ -53,6 +61,7 @@ export interface PaneComposerProps {
  */
 export function PaneComposer({ sessionId, target, presendVisible = true }: PaneComposerProps) {
   const closing = useComposerStore(state => state.closingSessions.has(sessionId));
+  const stopped = useStoppedDraftNotice(sessionId);
   const draft = useComposerStore((state) => state.draftBySession[sessionId] ?? "");
   const setDraft = useComposerStore((state) => state.setDraft);
   const clearDraft = useComposerStore((state) => state.clearDraft);
@@ -63,6 +72,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   });
   const [focused, setFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const sendButtonRef = useRef<HTMLButtonElement | null>(null);
   const appendedCaret = useRef<[number, number] | null>(null);
   /** True between issuing an adopt's erase and that erase landing. */
   const adoptingRef = useRef(false);
@@ -109,8 +119,11 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     textareaRef.current?.setSelectionRange(start, end);
   }, [draft]);
 
+  const noteInput = () => noteHumanSent(sessionId, usePaneMetadataStore.getState().metadata[sessionId]?.agentSessionId);
+
   const editDraft = (next: string): void => {
     if (closing || next === (useComposerStore.getState().draftBySession[sessionId] ?? "")) return;
+    noteInput();
     presend.recordEdit(next);
     setDraft(sessionId, next);
   };
@@ -128,7 +141,9 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     const field = shownSession.current === sessionId ? textareaRef.current : null;
     const now = document.activeElement === field ? caretOf(field) : null;
     const next = addPathsToDraft(sessionId, paths, ownLines);
-    if (next === null || shownSession.current !== sessionId) return;
+    if (next === null) return;
+    noteInput();
+    if (shownSession.current !== sessionId) return;
     presend.recordEdit(next);
     if (now) appendedCaret.current = caretAfterAppend(before, now, next);
   };
@@ -147,7 +162,11 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
       const paths = await read();
       // A shell gets its newlines folded into spaces, so each path is quoted there.
       if (resolved !== "shell") await addPaths(paths, true, before);
-      else await addPaths(paths.split("\n").map(path => JSON.stringify(normalizeDroppedPath(path))).join(" "), false, before);
+      else {
+        const files = paths.split("\n");
+        const cmd = await cmdForDrop(sessionId, files);
+        await addPaths(files.map(path => quoteDroppedPath(path, JSON.stringify, cmd)).join(" "), false, before);
+      }
     } catch (error) {
       useToastStore.getState().pushToast(errorText(error), "warning");
     } finally {
@@ -163,7 +182,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     const before = caretOf(textareaRef.current);
     void (async () => {
       try {
-        const quoted = await droppedReplyPaths(paths);
+        const quoted = await droppedReplyPaths(paths, sessionId);
         // Images are already files, so their own paths are attached.
         if (quoted === null) await attach(async () => paths.map(normalizeDroppedPath).join("\n"));
         else await addPaths(quoted, false, before);
@@ -180,16 +199,23 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
   }, []);
 
   /** Every byte this composer puts into the pane goes through here. */
-  const writeToPane = (text: string, submit = false): Promise<PaneSendOutcome> =>
-    handleSocketCommand("pane.send_text", {
+  const writeToPane = (
+    text: string, submit = false, answer?: ComposerQuestionGuard, terminalDraft?: InputLineDraft,
+  ): Promise<PaneSendOutcome> => {
+    const args = {
       sessionId,
       text,
       ...(submit ? { enter: true } : {}),
-    }) as Promise<PaneSendOutcome>;
+      ...(answer && { expectedAgentKind: answer.agentKind, expectedAgentSessionId: answer.agentSessionId }),
+    };
+    // The terminal's draft stays local, outside the socket payload.
+    return (terminalDraft?.text ? handleSocketCommand("pane.send_text", args, undefined, undefined, terminalDraft)
+      : handleSocketCommand("pane.send_text", args)) as Promise<PaneSendOutcome>;
+  };
 
-  const returnToTerminal = (): void => {
+  const returnToTerminal = (field: HTMLElement | null = textareaRef.current): void => {
     // Blur first: the refocus retries bail out while the composer holds focus.
-    textareaRef.current?.blur();
+    field?.blur();
     focusController.focusSessionSoon(sessionId);
   };
 
@@ -249,8 +275,10 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
       useToastStore.getState().pushToast(DASHBOARD_IMAGE_DRAFT_WARNING, "warning");
       return;
     }
-    if (composer.commandKindBySession[sessionId] === "answer-forward"
-      && !sameAnswerConversation(composer.questionGuardBySession[sessionId], useLiveBriefStore.getState().briefsBySession[sessionId])) {
+    // A forwarded answer belongs to one conversation. Ordinary text can follow a queued /clear.
+    const answering = composer.commandKindBySession[sessionId] === "answer-forward";
+    const answer = answering ? composer.questionGuardBySession[sessionId] : undefined;
+    if (answering && !sameAnswerConversation(answer, useLiveBriefStore.getState().briefsBySession[sessionId])) {
       useToastStore.getState().pushToast("回答先を確認できません。ダッシュボードの列で宛先と文を確認してください。", "warning");
       return;
     }
@@ -261,6 +289,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
       );
       return;
     }
+    noteInput();
     const sent = draft;
     // pane.send_text, not a raw pair of writes: it writes the body, waits for
     // the pane to echo it, and only then sends the submit key as its own write.
@@ -272,36 +301,48 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     // recentInput / turn markers are recorded by the handler, not here.
     const recovery = useComposerStore.getState().beginPaneSend(sessionId, sent);
     let result: PaneSendResult = "unconfirmed";
-    resetSessionDraft(sessionId);
+    const line = holdSessionDraft(sessionId);
+    const terminalDraft = resolved === "codex" ? line.before : undefined;
+    // Keep keyboard activation in the editor before clearing the draft disables Send.
+    if (document.activeElement === sendButtonRef.current) textareaRef.current?.focus({ preventScroll: true });
     clearDraft(sessionId);
     // Focus goes back only once the message is committed. Handing it to the
     // terminal first reopens the same wound in a narrower window: keystrokes
     // ride the terminal's own queue, so anything typed between the body and the
     // submit key lands inside the line about to be submitted.
-    void writeToPane(payload.body, true).then((outcome) => {
+    void writeToPane(payload.body, true, answer, terminalDraft).then(async (outcome) => {
+      // Without the old record, another Enter would send the terminal's line together with this text.
+      line.settle(outcome?.sent !== false);
       if (outcome?.sent === false) {
-        if (!outcome.textWritten && !outcome.writeMayHaveOccurred) result = "restore";
-        useToastStore.getState().pushToast(outcome.message ?? "送信を止めました。このタブの端末で質問や承認の依頼を確認してください。", "warning");
+        const message = outcome.message ?? "送信を止めました。このタブの端末で質問や承認の依頼を確認してください。";
+        if (outcome.restoreDraft || (answer && unwrittenTargetChange(outcome))) {
+          // A tear-out transfers recovery to the destination window.
+          const entry = useComposerStore.getState().paneSendsBySession[sessionId]?.find(item => item.id === recovery.id);
+          if (entry && !entry.moved && !entry.transfers?.length
+            && !restoreStoppedDraft(sessionId, message, { text: sent, questionGuard: entry.answerGuard, paneSend: recovery })) {
+            // Keep the draft available to tear-out and reload until the action consumes it.
+            result = "restore-later";
+            return;
+          }
+        } else if (!outcome.textWritten && !outcome.enterWritten && !outcome.writeMayHaveOccurred) result = "restore";
+        useToastStore.getState().pushToast(message, "warning");
         return;
       }
-      // Only when the operator has not started the next message. Waiting for the
-      // send and *then* taking focus is worse than never taking it: the typing
-      // already in progress gets cut in half, with the first part in the editor
-      // and the rest going straight to the PTY.
-      if (!useComposerStore.getState().draftBySession[sessionId]) returnToTerminal();
+      // A slow send must leave the next draft or a newly focused control alone.
+      const active = document.activeElement;
+      if (shownSession.current === sessionId && active instanceof HTMLElement
+        && (active === textareaRef.current || active === sendButtonRef.current)
+        && !useComposerStore.getState().draftBySession[sessionId]) {
+        returnToTerminal(active);
+      }
       if (outcome?.confirmed === true) {
         result = "sent";
-      } else if (outcome?.checkDelivery) {
-        // Keep the recovery entry unconfirmed, and release the editor immediately.
-        void outcome.checkDelivery().then(message => {
-          if (message) useToastStore.getState().pushToast(message, "warning");
-        });
       } else if (outcome?.reason !== "delivery_unverifiable") {
-        // agy keeps no record to check against, so a warning would follow every send.
-        useToastStore.getState().pushToast(
-          outcome?.message ?? `送信を確認できませんでした${outcome?.reason ? ` (${outcome.reason})` : ""}。再送せず、タブの入力行を確認してください`,
-          "warning",
-        );
+        // Keep the recovery entry through the delayed check without blocking the next send.
+        const warning = outcome?.message ?? `送信を確認できませんでした${outcome?.reason ? ` (${outcome.reason})` : ""}。再送せず、タブの入力行を確認してください`;
+        const message = outcome?.checkDelivery ? await outcome.checkDelivery().catch(() => warning) : warning;
+        if (message === null) result = "sent";
+        else if (message) useToastStore.getState().pushToast(message, "warning");
       }
     }).catch((error: unknown) => {
       // Restore even though a failure after the body write leaves the text in
@@ -311,6 +352,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
       // a congested write forever and said nothing; this one gives up and hands
       // the text back. Add a bounded retry on PTY_INPUT_BACKPRESSURE if pastes
       // near MAX_SEND_CHARS start bouncing in practice.
+      line.settle(false);
       result = "restore";
       useToastStore.getState().pushToast(`送信できませんでした: ${errorText(error)}`, "error");
     }).finally(() => {
@@ -328,9 +370,13 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
     >
       {presend.enabled ? (
         <PresendReadingPanel reading={presend.reading} pending={presend.pending}
-          waitingForAgent={presend.waitingForAgent} tabEnabled={presend.tabEnabled} pause={presend.pause}
+          waitingForAgent={presend.waitingForAgent} unavailable={presend.unavailable} tabEnabled={presend.tabEnabled} pause={presend.pause}
           onToggle={presend.toggle} onAppend={appendReading} />
       ) : null}
+      {stopped ? <div className="cmux-composer-recovery" role="status">
+        <span>{stopped.disabled ? "送れなかった文があります。入力欄を空にしてから戻してください。" : stopped.message}</span>
+        <button type="button" disabled={stopped.disabled || readingImages} onClick={stopped.run}>{stopped.label}</button>
+      </div> : null}
       {recoverySource ? (
         <div className="cmux-composer-recovery">
           <span>{recoverySource === "reload"
@@ -364,7 +410,13 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           }}
           onCompositionStart={() => { composition.start(); presend.compositionStart(); }}
           onCompositionEnd={event => { presend.compositionEnd(event.currentTarget.value); composition.end(); }}
-          onFocus={() => { setFocused(true); adoptPendingLine(); }}
+          onFocus={() => {
+            setFocused(true);
+            // The pane leaves presses on this field alone, and a conversation that replaces the terminal hands
+            // the keyboard only to the selected tab.
+            if (useUiStore.getState().activePaneId !== sessionId) focusController.request("programmatic", { sessionId, focus: false });
+            adoptPendingLine();
+          }}
           onBlur={() => setFocused(false)}
           onKeyDown={(event) => {
             // Alt+V pastes an image in the agents' own input, and in the dashboard column.
@@ -397,6 +449,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
         {/* Always mounted: a button that appears under the cursor turns a tap
             meant for the caret into a send. */}
         <button
+          ref={sendButtonRef}
           type="button"
           // Keep the caret in the editor. Sending disables this button, and a
           // disabled button drops its focus to the terminal in mid-send.
@@ -406,7 +459,7 @@ export function PaneComposer({ sessionId, target, presendVisible = true }: PaneC
           aria-label="送信"
           className="cmux-composer-send"
         >
-          ↵
+          {COMPOSER_SEND_LABEL}
         </button>
       </div>
       {/* The row keeps its height whether or not the hint is showing, so

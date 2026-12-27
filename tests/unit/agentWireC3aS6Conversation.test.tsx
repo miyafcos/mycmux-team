@@ -171,6 +171,20 @@ function question(header: string): WireRequest {
 }
 
 // 3a
+it("shows the Gemini question and its full explanation before sending the selected label", async () => {
+  const request = question("Question");
+  if (request.type !== "question") throw new Error("expected a question");
+  request.questions[0]!.reason = "一つ選んでください。\n後で変更できます。";
+  const view = await card(request, "gemini", true);
+  expect(view.element.textContent).toContain("どちらにしますか");
+  expect(view.element.querySelector(".trial-request__reason")?.textContent).toBe(request.questions[0]!.reason);
+  await act(async () => view.element.querySelectorAll<HTMLInputElement>("input")[1]!.click());
+  await act(async () => view.button("回答を送る").click());
+  expect(view.answer).toHaveBeenCalledTimes(1);
+  expect(view.answer).toHaveBeenCalledWith({ decision: "respond", answers: { a: ["B"] } });
+  await view.done();
+});
+
 it.each(ACP)("C3a step 6 a %s question says 質問 for the fixed English heading and names the agent in its aria", async agent => {
   const view = await card(question("Question"), agent, true);
   expect(view.element.querySelector("legend")?.textContent).toBe("質問");

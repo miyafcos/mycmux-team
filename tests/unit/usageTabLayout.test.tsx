@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  ClaudeSetupTokenEvent, CliAccountProfile, CliAccountsSnapshot, CliLaunchTokenStatus, CliLoginSession, SwitchableCliProvider,
+  AccountUsageReport, ClaudeSetupTokenEvent, CliAccountProfile, CliAccountsSnapshot, CliLaunchTokenStatus, CliLoginSession, SwitchableCliProvider,
 } from "../../src/lib/ipc";
 
 import type { AccountListChange } from "../../src/lib/tabAccounts";
@@ -13,6 +13,7 @@ import { registerAccountManagementSettings } from "../../src/lib/mainDashboardRe
 // 設定 → アカウント・使用量, rendered with the real stores. Only the Tauri
 // boundary is mocked, so this checks how the pieces are put together.
 const ipc = vi.hoisted(() => ({
+  usage: null as AccountUsageReport | null,
   snapshot: null as unknown, capture: null as unknown, orphan: null as unknown,
   setupSnapshot: null as ClaudeSetupTokenEvent | null, setupStart: null as ClaudeSetupTokenEvent | null,
   tokens: [] as CliLaunchTokenStatus[], homeLogin: null as CliLoginSession | null,
@@ -31,6 +32,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string) => {
+    if (command === "get_app_settings") return { ailog_mirror_full_text_root: null };
+    if (command === "get_jev_settings") return DEFAULT_JEV_SETTINGS;
+    if (command === "get_account_usage") return structuredClone(ipc.usage);
     if (command === "list_cli_accounts") return structuredClone(ipc.snapshot);
     if (command === "capture_cli_account") return ipc.capture;
     if (command === "resolve_cli_account_orphan") return ipc.orphan;
@@ -44,6 +48,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
 }));
 
+import { confirm } from "../../src/lib/appConfirmation";
+import { warnIfCodexOwnerUnknown } from "../../src/lib/codexHookNotice";
+import { agentServiceVisibilityStrings } from "../../src/lib/agentServiceVisibilityStrings";
+import { jevSettingsStrings } from "../../src/components/settings/settingsStrings";
+import { formatUpdatedAt } from "../../src/lib/accountRows";
+import { DEFAULT_JEV_SETTINGS } from "../../src/stores/jevSettingsStore";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { UsageTab } from "../../src/components/settings/tabs/UsageTab";
 import { useAccountAutoSwitchStore } from "../../src/stores/accountAutoSwitchStore";
 import { __resetCliAccountStoreForTests, useCliAccountStore } from "../../src/stores/cliAccountStore";
@@ -94,6 +105,7 @@ beforeEach(async () => {
   __resetToastStoreForTests();
   useUiStore.getState().clearRequestedSettingsTab();
   ipc.snapshot = snapshot();
+  ipc.usage = { accounts: [], generated_at: snapshot().generated_at };
   ipc.capture = null;
   ipc.orphan = null;
   ipc.setupSnapshot = null;
@@ -104,6 +116,7 @@ beforeEach(async () => {
     event: null, retiredLoginIds: [], pendingProfileId: null, codeSubmission: null,
     failure: null, failureProfileId: null, browserOpenFailed: false,
   });
+  useAiSettingsStore.setState({ aiEnabled: true });
   __resetUsageStoreForTests();
   __resetCliAccountStoreForTests();
   localStorage.clear();
@@ -132,6 +145,209 @@ function block(title: string): HTMLElement {
   return found;
 }
 
+function action(scope: ParentNode, label: string) {
+  const match = [...scope.querySelectorAll("button")].find(button =>
+    button.textContent === label || button.getAttribute("aria-label") === label);
+  expect(match, label).toBeDefined();
+  return match!;
+}
+
+async function expandAccount(scope: Element) {
+  const opener = scope.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  expect(opener.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => opener.click());
+  expect(opener.getAttribute("aria-expanded")).toBe("true");
+}
+
+describe("account actions and usage in the same row", () => {
+  it.each(["claude", "codex", "grok"] as const)("retains the full %s account controls with AI off", async provider => {
+    await act(async () => useAiSettingsStore.setState({ aiEnabled: false }));
+    const accounts = snapshot();
+    const first = profile("other", provider);
+    accounts.profiles.push(first, { ...profile("expired", provider), needs_relogin: true });
+    ipc.snapshot = accounts;
+    await act(async () => useCliAccountStore.getState().fetch());
+    const section = host.querySelector(`[data-account-provider="${provider}"]`)!;
+    const row = section.querySelector('[data-cli-account-row="other"]')!;
+    const expired = section.querySelector('[data-cli-account-row="expired"]')!;
+    expect(section.querySelector('[role="switch"]')).not.toBeNull();
+    await act(async () => action(section, "＋").click());
+    action(section, "+ アカウントを追加");
+    action(section, "現在のログインを登録/更新");
+    expect(action(row, "切り替える").disabled).toBe(false);
+    await act(async () => action(row, "切り替える").click());
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "switch_cli_account")).toBe(false);
+    expect(action(expired, "ログインし直す").disabled).toBe(false);
+    await expandAccount(row);
+    action(row, "タブ用に登録");
+    action(row, "ログインし直す");
+    await act(async () => action(row, "名前").click());
+    // On a Mac the Enter that accepts a conversion comes after its end, marked only by the key code.
+    await act(async () => row.querySelector('input:not([type="checkbox"])')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })));
+    expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "rename_cli_account")).toBe(false);
+    action(row, "保存");
+    await act(async () => action(row, "取消").click());
+    await act(async () => action(row, "削除").click());
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "remove_cli_account")).toBe(false);
+    await act(async () => useAccountAutoSwitchStore.getState().setEnabled(provider, true));
+    expect(row.querySelector('input[type="checkbox"]')).not.toBeNull();
+  });
+
+  it.each(["disabled", "needs-repair"] as const)("directs the %s Codex notice to the visible services table", async state => {
+    const codex = state === "disabled" ? { provider: "codex", enabled: false, state }
+      : { provider: "codex", enabled: true, state, reason: "untrusted" };
+    vi.mocked(invoke).mockResolvedValueOnce({ version: 2, providers: [codex] });
+    await warnIfCodexOwnerUnknown();
+    const notice = useToastStore.getState().toasts.find(toast => toast.message.includes("Codex の連携"));
+    expect(notice?.message).toContain("設定の「アカウント・使用量」の「使うサービス」で直せます");
+    expect(host.querySelector(".cmux-set-screen")?.textContent).toBe("アカウント・使用量");
+    expect(host.querySelector('section[aria-label="エージェント連携"] thead th')?.textContent).toBe("使うサービス");
+  });
+
+  it("retires the old service and Jev form instructions after moving the controls", () => {
+    for (const key of ["note", "firstRunNote", "webNote"]) expect(agentServiceVisibilityStrings).not.toHaveProperty(key);
+    for (const key of ["heading", "enableLabel", "aiDisabledHint", "apiKeyLabel", "apiKeyHintSaved", "apiKeyHintEmpty",
+      "testButton", "saveButton"]) expect(jevSettingsStrings).not.toHaveProperty(key);
+  });
+
+  it("moves from the Jev option to the empty key input in the open settings dialog", async () => {
+    await act(async () => root.render(<TitleBar onOpenOnlinePanel={() => {}} />));
+    await act(async () => useUiStore.getState().requestSettingsTab("features"));
+    const body = document.querySelector('[data-settings-tab-body="features"]')!;
+    // The key button sits in the opened tab rearrange row.
+    await act(async () => action(body, "タブ再配置: AI・モデル・エフォートを選ぶ").click());
+    await act(async () => action(body, "API キーを追加").click());
+    const key = document.querySelector<HTMLInputElement>('[data-settings-tab-body="usage"] input[aria-label="OpenRouter の API キー"]');
+    expect(key?.type).toBe("password");
+    expect(key?.value).toBe("");
+    expect(document.activeElement).toBe(key);
+    expect(useUiStore.getState().requestedJevApiKey).toBe(false);
+  });
+
+  it.each(["here", "another window"])("drops stale registered usage after removal in %s", async source => {
+    const account = { ...geminiSignedOut, provider: "codex" as const, profile_id: "x", label: "label-x",
+      email: "x@example.test", registered: true, is_active: true, five_hour: { pct: 63, resets_at: "" },
+      state: "ok" as const, error_code: null, needs_relogin: false };
+    const next = snapshot();
+    ipc.usage = { accounts: [account], generated_at: next.generated_at };
+    await act(async () => useUsageStore.setState({ accounts: [account] }));
+    const codex = block("Codex");
+    expect(codex.textContent).toContain("63%");
+    next.profiles = next.profiles.filter(item => item.id !== "x");
+    next.active.codex = null;
+    next.live[1] = { ...next.live[1], matched_profile_id: null };
+    ipc.snapshot = next;
+    if (source === "here") {
+      const row = codex.querySelector('[data-cli-account-row="x"]')!;
+      await expandAccount(row);
+      vi.mocked(confirm).mockResolvedValueOnce(true);
+      await act(async () => action(row, "削除").click());
+      expect(invoke).toHaveBeenCalledWith("remove_cli_account", { profileId: "x" });
+      expect(invoke).toHaveBeenCalledWith("get_account_usage", { afterSwitch: true });
+    } else {
+      await act(async () => useCliAccountStore.getState().fetch());
+    }
+    // The usage snapshot deliberately still contains the removed registration.
+    expect(useUsageStore.getState().accounts).toEqual([account]);
+    expect(codex.querySelectorAll(".cmux-account-actions")).toHaveLength(0);
+    expect(codex.textContent).not.toContain("x@example.test");
+    expect(codex.textContent).not.toContain("使用中");
+    expect(codex.textContent).toContain("登録済みアカウントはありません");
+    await act(async () => useUsageStore.setState({ accounts: [
+      { ...account, profile_id: "live:codex", registered: false },
+    ] }));
+    expect(codex.querySelectorAll(".cmux-account-actions")).toHaveLength(1);
+    expect(codex.textContent).toContain("x@example.test");
+  });
+
+  it("keeps cached readings until a reliable account list arrives, even when that list is empty", async () => {
+    const account = { ...geminiSignedOut, provider: "codex" as const, profile_id: "cached",
+      email: "cached@example.test", registered: true, state: "ok" as const, error_code: null, needs_relogin: false };
+    await act(async () => {
+      __resetCliAccountStoreForTests();
+      useUsageStore.setState({ accounts: [account] });
+    });
+    const codex = block("Codex");
+    expect(codex.textContent).toContain("cached@example.test");
+    ipc.snapshot = { ...snapshot(), profiles: [], live: [] };
+    await act(async () => useCliAccountStore.getState().fetch());
+    expect(codex.textContent).not.toContain("cached@example.test");
+    await act(async () => useCliAccountStore.setState({ loading: true }));
+    expect(codex.textContent).not.toContain("cached@example.test");
+    await act(async () => useCliAccountStore.setState({ loading: false, fetchError: "一覧を取得できません" }));
+    expect(codex.textContent).toContain("cached@example.test");
+  });
+
+  it("merges a live-only reading after capture without guessing by the display name", async () => {
+    const account = { ...geminiSignedOut, profile_id: "live:claude", provider: "claude" as const,
+      label: "unknown", email: "a@example.test", five_hour: { pct: 42, resets_at: "" },
+      state: "ok" as const, needs_relogin: false, error_code: null };
+    await act(async () => useUsageStore.setState({ accounts: [account] }));
+    const section = block("Claude Code");
+    expect(section.querySelectorAll(".cmux-account-actions")).toHaveLength(3);
+    expect(section.querySelector('[data-cli-account-row="a"]')?.textContent).toContain("42%");
+    await act(async () => useUsageStore.setState({ accounts: [{ ...account, email: "other@example.test" }] }));
+    expect(section.querySelectorAll(".cmux-account-actions")).toHaveLength(4);
+    expect(section.querySelector('[data-cli-account-row="a"]')?.textContent).not.toContain("42%");
+  });
+
+  it("keeps period labels, short notes and controls available at narrow widths", () => {
+    const row = block("Claude Code").querySelector('[data-cli-account-row="a"]')!;
+    expect([...row.querySelectorAll(".cmux-account-period")].map(node => node.textContent)).toEqual(["5 時間", "1 週間"]);
+    expect(host.querySelector(".cmux-set-screen")?.textContent).toBe("アカウント・使用量");
+    expect(host.querySelector(".cmux-set-row .cmux-set-note")?.textContent).toBe("タブ再配置で Jev を選んだときだけ使う");
+    expect(host.querySelector(".cmux-accounts style")?.textContent).toContain("@container accounts");
+    expect(host.querySelector(".cmux-accounts style")?.textContent).not.toContain("overflow: hidden");
+    expect(row.querySelector('button[aria-expanded="false"]')).not.toBeNull();
+  });
+
+  it("keeps backup, import, discard, switch result and dismissal controls", async () => {
+    const before = snapshot();
+    before.orphans = [{ id: "saved", provider: "codex", email: "saved@example.test",
+      identity_key: "saved", captured_at: null, plan: null, org_name: null, needs_relogin: false, error: null }];
+    ipc.snapshot = before;
+    await act(async () => useCliAccountStore.getState().fetch());
+    action(host, "一覧に足す");
+    await act(async () => action(host, "捨てる").click());
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "resolve_cli_account_orphan")).toBe(false);
+    action(host, "フォルダを開く");
+    await act(async () => useCliAccountStore.setState({
+      lastSwitchResult: { profile: before.profiles[0], wrote_back_to: null, backup_dir: "backup", warnings: ["unknown"] },
+    }));
+    expect(host.textContent).toContain("直近の切り替え: label-a");
+    action(host, "この通知を閉じる");
+  });
+
+  it("joins by profile, keeps live-only readings and reveals independent limits, time and failure", async () => {
+    const stat = (pct: number) => ({ pct, resets_at: "2026-11-24T15:00:00Z" });
+    const reading = { ...geminiSignedOut, provider: "claude" as const, profile_id: "a", label: "label-a",
+      email: "a@example.test", registered: true, is_active: true, needs_relogin: false,
+      five_hour: stat(12), seven_day: stat(37), seven_day_sonnet: stat(48), seven_day_opus: stat(59),
+      model_windows: [{ key: "sample", window: stat(81) }], state: "cooldown" as const,
+      retry_at: "2026-11-24T12:00:00Z", error_code: "usage.error.network" };
+    await act(async () => useUsageStore.setState({ accounts: [
+      reading, { ...reading, provider: "grok", registered: false, profile_id: "live:grok", email: "live@example.test" },
+    ] }));
+    const section = block("Claude Code");
+    expect(section.textContent?.split("label-a")).toHaveLength(2);
+    const row = section.querySelector('[data-cli-account-row="a"]')!;
+    expect(row.textContent).toContain("12%");
+    expect(row.textContent).toContain("37%");
+    expect(row.textContent).not.toContain("7d Sonnet");
+    await expandAccount(row);
+    for (const text of ["7d Sonnet", "48%", "7d Opus", "59%", "sample", "81%", "取得時刻",
+      formatUpdatedAt(reading.fetched_at), "最後の失敗", "ネットワーク", formatUpdatedAt(reading.retry_at)]) {
+      expect(row.textContent).toContain(text);
+    }
+    expect(block("Grok").textContent).toContain("live@example.test");
+    expect(block("Grok").textContent).not.toContain("12%");
+    expect(block("Grok").textContent).toContain("37%");
+  });
+});
+
 describe("L12b account management", () => {
   it("retains a Gemini login action for the actual signed-out usage row", async () => {
     await act(async () => useUsageStore.setState({ accounts: [geminiSignedOut] }));
@@ -147,6 +363,7 @@ describe("L12b account management", () => {
     vi.useFakeTimers();
     try {
       await act(async () => useCliAccountStore.getState().fetch());
+      expect(block("Grok").textContent).toContain("ログイン中のアカウントを確認しています…");
       ipc.snapshot = {
         ...pending, profiles: [...pending.profiles, profile("grok-owner", "grok")],
         live: pending.live.map(login => login.provider === "grok" ? { ...login, matched_profile_id: "grok-owner" } : login),
@@ -178,6 +395,7 @@ describe("account management controls", () => {
     if (isNew) next.profiles.push(added);
     ipc.snapshot = next;
     ipc.capture = added;
+    await act(async () => action(block("Claude Code"), "＋").click());
     const capture = [...block("Claude Code").querySelectorAll("button")].find(button => button.textContent === "現在のログインを登録/更新")!;
     await act(async () => capture.click());
     const row = host.querySelector(`[data-cli-account-row="${added.id}"]`)!;
@@ -191,7 +409,7 @@ describe("account management controls", () => {
       identity_key: "saved", captured_at: null, plan: null, org_name: null, needs_relogin: false, error: null }];
     ipc.snapshot = before;
     await act(async () => useCliAccountStore.getState().fetch());
-    const register = [...host.querySelectorAll("button")].find(button => button.textContent === "登録する")!;
+    const register = [...host.querySelectorAll("button")].find(button => button.textContent === "一覧に足す")!;
     ipc.snapshot = { ...before, profiles: [...before.profiles, added], orphans: [] };
     ipc.orphan = added;
     await act(async () => register.click());
@@ -225,9 +443,10 @@ describe("account management controls", () => {
 });
 
 describe("アカウント・使用量 tab", () => {
-  it("keeps each provider's switch, candidates and accounts in one block", () => {
+  it("keeps each provider's switch, candidates and accounts in one block", async () => {
     const claude = block("Claude Code");
-    expect(claude.querySelectorAll('input[role="switch"]')).toHaveLength(1);
+    expect(claude.querySelectorAll('button[role="switch"]')).toHaveLength(1);
+    await act(async () => claude.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     const ticks = claude.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not([role="switch"])');
     // The address keeps two accounts renamed alike apart for a screen reader.
     expect([...ticks].map((tick) => tick.getAttribute("aria-label"))).toEqual([
@@ -235,30 +454,29 @@ describe("アカウント・使用量 tab", () => {
       "「label-b」(b@example.test) を自動切り替えの候補にする",
       "「label-c」(c@example.test) を自動切り替えの候補にする",
     ]);
-    expect(claude.querySelector('button[aria-label="Claude Code のアカウントを追加"]')?.textContent).toBe("+ アカウントを追加");
+    expect(claude.querySelector('button[aria-label="Claude Code のアカウントを追加"]')?.textContent).toBe("＋");
 
     // One account: nowhere to switch to. None: nothing to list either.
-    const codexSwitch = block("Codex").querySelector<HTMLInputElement>('input[role="switch"]');
+    const codexSwitch = block("Codex").querySelector<HTMLButtonElement>('button[role="switch"]');
     expect(codexSwitch?.disabled).toBe(true);
-    expect(block("Codex").textContent).toContain("アカウントを 2 つ以上登録すると使えます。");
+    expect(block("Codex").textContent).toContain("アカウントを 2 つ以上登録すると使えます");
     expect(block("Grok").textContent).toContain("登録済みアカウントはありません");
 
-    // The old stand-alone section is gone; its caveat lives in the intro.
     expect(host.textContent).not.toContain("アカウントの自動切り替え");
-    expect(host.textContent).toContain("新しく起動するセッションから反映");
+    expect(host.textContent).not.toContain("アカウント管理");
   });
 
   it("says which account claude-codex spends, only while claude-codex is offered", async () => {
-    const note = "claude-codex で GPT のモデルを使うときも、このアカウントの枠を使います。";
-    expect(block("Codex").textContent).toContain(note);
+    const note = "Codex と同じアカウント";
+    expect(host.querySelector(".cmux-account-list")?.textContent).toContain(note);
     expect(block("Claude Code").textContent).not.toContain(note);
     await act(async () => useSettingsStore.getState().setAgentServiceVisible("claude-codex", false));
-    expect(block("Codex").textContent).not.toContain(note);
+    expect(host.querySelector(".cmux-account-list")?.textContent).not.toContain(note);
     await act(async () => useSettingsStore.getState().setAgentServiceVisible("claude-codex", true));
   });
 
   it("shows Gemini quota and one-account help without adding a switching control", async () => {
-    const toggles = host.querySelectorAll('input[role="switch"]').length;
+    const toggles = host.querySelectorAll('button[role="switch"]').length;
     await act(async () => useUsageStore.setState({ accounts: [{
       profile_id: "live:gemini", provider: "gemini", label: "Gemini", email: "agy@example.test", plan: null,
       registered: false, is_active: false, needs_relogin: false, state: "ok",
@@ -266,20 +484,21 @@ describe("アカウント・使用量 tab", () => {
       model_windows: [{ key: "Pro", window: { pct: 25, resets_at: "" } }],
       error_code: null, retry_at: null, fetched_at: "2026-11-18T15:00:00Z",
     }] }));
-    expect(host.querySelector("table")?.textContent).toContain("Gemini");
-    expect(host.querySelector("table")?.textContent).toContain("agy@example.test");
-    const quota = [...host.querySelectorAll("table span")].find((span) => span.textContent?.startsWith("Pro "));
-    expect(quota?.textContent).toBe("Pro 25%");
     const gemini = block("Gemini");
-    const add = [...gemini.querySelectorAll("button")].find(button => button.textContent === "+ アカウントを追加")!;
+    expect(gemini.textContent).toContain("agy@example.test");
+    await expandAccount(gemini.querySelector(".cmux-account-actions")!);
+    const quota = [...gemini.querySelectorAll("span")].find((span) => span.textContent?.startsWith("Pro "));
+    expect(quota?.textContent).toBe("Pro 25%");
+    const add = action(gemini, "＋");
     await act(async () => add.click());
     expect(gemini.textContent).toContain("足したいアカウントにログインし直してください");
     expect(gemini.textContent).not.toContain("1 つのアカウントだけ");
-    expect(host.querySelectorAll('input[role="switch"]')).toHaveLength(toggles);
+    expect(host.querySelectorAll('button[role="switch"]')).toHaveLength(toggles);
     await act(async () => useUsageStore.setState({ accounts: [] }));
   });
 
   it("changes only the ticked provider's candidates", async () => {
+    await act(async () => useAccountAutoSwitchStore.getState().setEnabled("claude", true));
     const tick = block("Claude Code").querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not([role="switch"])')[1];
     await act(async () => tick.click());
     expect(useAccountAutoSwitchStore.getState().excludedTargets).toEqual({ claude: ["b"], codex: [], grok: [] });
@@ -291,6 +510,7 @@ describe("アカウント・使用量 tab", () => {
     next.profiles = [profile("a", "claude"), twin("t1"), twin("t2")];
     ipc.snapshot = next;
     await act(async () => useCliAccountStore.getState().fetch());
+    await act(async () => useAccountAutoSwitchStore.getState().setEnabled("claude", true));
     const names = [...block("Claude Code").querySelectorAll('input[type="checkbox"]:not([role="switch"])')]
       .map((tick) => tick.getAttribute("aria-label"));
     expect(names).toEqual([
@@ -303,6 +523,7 @@ describe("アカウント・使用量 tab", () => {
   it("keeps the in-use tag while that account is being renamed", async () => {
     const row = host.querySelector<HTMLElement>('[data-cli-account-row="a"]');
     expect(row?.textContent).toContain("使用中");
+    await expandAccount(row!);
     const rename = [...row!.querySelectorAll("button")].find((button) => button.textContent === "名前");
     await act(async () => rename?.click());
     expect(row!.querySelector("input:not([type])")).not.toBeNull();
@@ -310,21 +531,20 @@ describe("アカウント・使用量 tab", () => {
   });
 
   it("puts every piece of text on the settings type scale", async () => {
-    // The complaint this guards: the auto-switch labels carried no size and
-    // fell through to the browser's 16px while the rest of the dialog is 12px.
+    // The account controls must inherit the settings scale, including during login.
     // A login in progress is included: its line and 中止 button live here too.
     await act(async () => {
       useCliLoginStore.setState({ byProvider: { claude: { stage: "waiting", loginId: "login-1", mode: "new",
         startedAt: Date.now(), sessionId: null, tabId: null }, codex: null, grok: null } });
     });
     expect(block("Claude Code").textContent).toContain("中止");
-    const allowed = new Set(["12px", "var(--cmux-font-size-xs)"]);
+    const allowed = new Set(["var(--cmux-text-12)", "var(--cmux-text-13)", "var(--cmux-font-size-xs)", "var(--cmux-font-size-sm)"]);
     const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
     const offenders: string[] = [];
     let checked = 0;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const text = node.textContent?.trim();
-      if (!text) continue;
+      if (!text || node.parentElement?.tagName === "STYLE") continue;
       checked += 1;
       let element: HTMLElement | null = node.parentElement;
       let size = "";
@@ -390,6 +610,7 @@ describe("L12b round 2 settings and the launch fields", () => {
       } else {
         await act(async () => button(launcherStrings.accountManagement).click());
       }
+      await expandAccount(document.querySelector(`[data-cli-account-row="${id}"]`)!);
       const register = button("タブ用に登録", document.querySelector(`[data-cli-account-row="${id}"]`)!);
       await act(async () => register.focus());
       const enter = await press(register, "Enter");
@@ -413,7 +634,8 @@ describe("L12b round 2 settings and the launch fields", () => {
       await act(async () => button(launcherStrings.specTooltip("Claude Code")).click());
       await act(async () => button(launcherStrings.accountManagement).click());
       const target = document.querySelector('[data-cli-account-row="a"]')!;
-      await act(async () => button("タブ用に登録", target).click());
+      await expandAccount(target);
+    await act(async () => button("タブ用に登録", target).click());
       const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
       await act(async () => dialog.focus());
       await press(dialog, "Enter");
@@ -438,11 +660,13 @@ describe("L12b round 2 settings and the launch fields", () => {
     await act(async () => root.render(<TitleBar onOpenOnlinePanel={() => {}} />));
     const show = (provider: SwitchableCliProvider) => act(async () => useUiStore.getState().requestSettingsTab("usage", provider));
     await show("claude");
+    await expandAccount(document.querySelector('[data-cli-account-row="a"]')!);
     await act(async () => button("タブ用に登録", document.querySelector('[data-cli-account-row="a"]')!).click());
     await act(async () => button("始める").click());
     expect(document.querySelector('[aria-label="承認コード"]')).not.toBeNull();
     ipc.setupSnapshot = ipc.setupStart;
 
+    await expandAccount(document.querySelector('[data-cli-account-row="x"]')!);
     await act(async () => button("タブ用に登録", document.querySelector('[data-cli-account-row="x"]')!).click());
     expect(useCliLoginStore.getState().byProvider.codex?.loginId).toBe("codex-home-fixture");
     await act(async () => vi.advanceTimersByTimeAsync(OVERLAY_EXIT_MS));
@@ -521,6 +745,7 @@ describe("L12b round 2 settings and the launch fields", () => {
       await act(async () => opener.focus());
       await act(async () => button(launcherStrings.accountManagement).click());
       const row = document.querySelector('[data-cli-account-row="a"]')!;
+      await expandAccount(row);
       await act(async () => button("タブ用に登録", row).click());
       await press(button("始める"), "Enter");
       expect(document.querySelector('[aria-label="承認コード"]')).not.toBeNull();
@@ -587,6 +812,7 @@ describe("L12b round 2 settings and the launch fields", () => {
 
     ipc.snapshot = { ...next, profiles: [...next.profiles, fromCapture] };
     ipc.capture = fromCapture;
+    await act(async () => action(document.querySelector('[data-account-provider="claude"]')!, "＋").click());
     await act(async () => button("現在のログインを登録/更新", document.querySelector('[data-account-provider="claude"]')!).click());
     const added = document.querySelector('[data-cli-account-row="claude-from-capture"]')!;
     expect(added).not.toBeNull();
@@ -643,6 +869,7 @@ describe("L12b round 2 settings and the launch fields", () => {
     expect(notice?.message).toContain(fromLogin.label);
     ipc.snapshot = { ...next, profiles: [...next.profiles, fromCapture] };
     ipc.capture = fromCapture;
+    await act(async () => action(block("Claude Code"), "＋").click());
     await act(async () => button("現在のログインを登録/更新", block("Claude Code")).click());
     expect(host.querySelector('[data-cli-account-row="claude-from-capture"]')?.textContent).toContain("このアカウントをタブ用にも登録");
     await act(async () => root.render(<TitleBar onOpenOnlinePanel={() => {}} />));

@@ -21,6 +21,9 @@ import { actions, envelope, fixtureMaterial, makeTab, makeWorkspace, materialFor
 
 // Oracles are literal target/action contracts from CORE, never parser/selector outputs.
 const UNKNOWN = "作業内容未取得", A = "動画編集", B = "解説スライド制作";
+// The placeholder is saved but never shown, so these naming checks read the saved value for it.
+const shortName = (tab: Parameters<typeof getTabDisplayLabel>[0]) => tab.displayName?.startsWith(UNKNOWN) ? tab.displayName : getTabDisplayLabel(tab);
+const fullName = (tab: Parameters<typeof getTabDisplayFullLabel>[0]) => tab.displayName?.startsWith(UNKNOWN) ? tab.displayName : getTabDisplayFullLabel(tab);
 const initial = "動画を編集する", direct = "解説スライドを作る";
 const fake = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: fake.invoke }));
@@ -183,8 +186,8 @@ async function replay(id: string, reader: Reader, frames: Frame[], schedule: num
       else if (pending && at >= pending.readyAt) { accepted = pending.name; pending = undefined; }
       const current = useWorkspaceListStore.getState().workspaces[0];
       // The first actual successful A patch establishes the workspace cooldown.
-      if (workspaceCommittedAt === undefined && states.some(s => s.workspace.name === A + "・ほか1")) workspaceCommittedAt = at;
-      const candidateWorkspace = accepted === UNKNOWN ? UNKNOWN : accepted + "・ほか1";
+      if (workspaceCommittedAt === undefined && states.some(s => s.workspace.name === A)) workspaceCommittedAt = at;
+      const candidateWorkspace = accepted;
       if (candidateWorkspace === oracleWorkspace) workspaceProposal = undefined;
       else {
         if (workspaceProposal?.name !== candidateWorkspace)
@@ -199,14 +202,14 @@ async function replay(id: string, reader: Reader, frames: Frame[], schedule: num
       const expectedWorkspace = oracleWorkspace;
       expectedByTime.set(at, { pane: accepted, workspace: expectedWorkspace });
       const meanings = useAutoNameRuntimeStore.getState().meanings, summary = aggregateWorkspaceName(current, meanings);
-      const pane = getTabDisplayFullLabel(current.panes[0].tabs[0]), short = getTabDisplayLabel(current.panes[0].tabs[0]);
+      const pane = fullName(current.panes[0].tabs[0]), short = shortName(current.panes[0].tabs[0]);
       equal(checks, "pane snapshot/full at " + at, pane, accepted); equal(checks, "pane snapshot/short at " + at, short, accepted);
       if (coreControl) equal(checks, "workspace snapshot after its independent deadline at " + at, current.name, expectedWorkspace);
       const known = accepted !== UNKNOWN, m = meanings.get(tab.id);
       equal(checks, "current target/action at " + at, known ? [m?.target, m?.action] : m?.strength, known ? accepted === A ? ["動画", "編集"] : ["解説スライド", "制作"] : "unknown");
       equal(checks, "workspace concrete topic at " + at, known ? m?.topic : m?.topic ?? "", known ? accepted : "");
       equal(checks, "workspace job count at " + at, summary.jobs, 2); equal(checks, "workspace unknown count at " + at, summary.unknown, known ? 1 : 2);
-      const description = known ? `${accepted} 1件: ${accepted}\n${UNKNOWN} 1件` : `${UNKNOWN} 2件`;
+      const description = known ? `${accepted} 1件: ${accepted}\n名前を決められないタブ 1件` : "名前を決められないタブ 2件";
       equal(checks, "workspace description counts/topics at " + at, topicDescription(summary.description), description);
       snapshots.push({ at, observedFrameAt: observed.at, pane, short, workspace: current.name, summary, meanings: [...meanings],
         controlObservedAt, workspaceCommittedAt, workspaceDeadline: Number.isFinite(deadline) ? deadline : null, expected: expectedByTime.get(at) });
@@ -217,8 +220,8 @@ async function replay(id: string, reader: Reader, frames: Frame[], schedule: num
       const expected = expectedByTime.get(state.at)!;
       const t = state.workspace.panes[0].tabs[0], old = prior.panes[0].tabs[0];
       if (t.displayName !== old.displayName || t.displayNameSource !== old.displayNameSource) {
-        equal(checks, "every pane write/full at " + state.at, getTabDisplayFullLabel(t), expected.pane);
-        equal(checks, "every pane write/short at " + state.at, getTabDisplayLabel(t), expected.pane);
+        equal(checks, "every pane write/full at " + state.at, fullName(t), expected.pane);
+        equal(checks, "every pane write/short at " + state.at, shortName(t), expected.pane);
         equal(checks, "every pane write provenance", t.displayNameSource, "auto");
       }
       if (state.workspace.name !== prior.name || state.workspace.nameSource !== prior.nameSource) {
@@ -333,6 +336,7 @@ it("K3 pane core: every existing action keeps its concrete target", async () => 
   });
 });
 it("K1 G3 support: a positive held replacement retires A without upgrading its half vote", async () => {
+  useAiSettingsStore.setState({ aiEnabled: false });
   const inputs = [0, 1, 2].flatMap(unknown => ["none", "fresh", "held"].flatMap(survivor => [false, true].map(child => ({ unknown, survivor, child }))));
   await cases("G3-positive-held-support", inputs, ({ unknown, survivor, child }, checks) => {
     const t = makeTab("t"), tabs = [t, ...(child ? [makeTab("child", { origin: { kind: "agent", parentTabId: "t" } })] : []),
@@ -354,7 +358,7 @@ it("K1 G3 support: a positive held replacement retires A without upgrading its h
     }
     const topics = ws.name.split("・").filter(part => !/^ほか\d+$/.test(part));
     equal(checks, "all visible topics match current independent jobs", topics.sort(), expectedTopics.sort());
-    equal(checks, "remainder counts unknown owners", ws.name.match(/ほか(\d+)$/)?.[1] ?? "0", String(unknown));
+    equal(checks, "no count of unknown owners", ws.name.includes("ほか"), false);
     equal(checks, "parent/child one vote", summary.jobs, 1 + (survivor === "none" ? 0 : 1) + unknown);
     equal(checks, "unknown count", summary.unknown, unknown); equal(checks, "held replacement stays held", map.get(t.id)?.fresh, false);
     equal(checks, "description retains concrete job", summary.description.includes(B + " 1件: " + B), true);
@@ -366,7 +370,7 @@ it("K1 G3 support: a positive held replacement retires A without upgrading its h
     const tabs = Array.from({ length: 5 }, (_, i) => makeTab("weight" + i));
     const map = new Map(tabs.map((tab, i) => [tab.id, i < 2 ? concrete(tab, "解説スライド", "制作", false) : concrete(tab, "参加者名簿", "集計", true)]));
     const summary = aggregateWorkspaceName(makeWorkspace(tabs), map);
-    equal(checks, "3 / (3 + 2*0.5) >= .7 and (3 + 2*0.5)/5 = .8", summary.name, "参加者名簿集計・ほか1");
+    equal(checks, "3 / (3 + 2*0.5) >= .7 and (3 + 2*0.5)/5 = .8", summary.name, "参加者名簿集計");
     equal(checks, "held owners were not upgraded", [...map.values()].filter(m => !m.fresh).length, 2);
     equal(checks, "five independent jobs", summary.jobs, 5); return summary;
   });

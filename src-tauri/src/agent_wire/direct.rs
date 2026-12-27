@@ -62,6 +62,8 @@ pub(crate) struct StartRequest {
     agent: AgentKind,
     place: Place,
     existing_tab: Option<Uuid>,
+    /// Only a second, explicit action can replace this missing recording.
+    replace_missing_thread: Option<Uuid>,
     operation: Uuid,
     draft: Option<String>,
     #[serde(default)]
@@ -830,7 +832,11 @@ impl Coordinator {
                 transcript::read_claude(&directory, conversation, 0)
             } else {
                 transcript::read(&directory, conversation, 0)
-            }.unwrap_or_default();
+            };
+            if claude && entries.is_err() && value["activity"] == "stopped" && value["reason"].is_null() {
+                value["reason"] = json!(claude::UNREADABLE_TRANSCRIPT);
+            }
+            let entries = entries.unwrap_or_default();
             match limit {
                 // A live conversation: the first rows only (its own turns are in the journal), and `hasHistory` as it was.
                 Some(SavedPrefix::Acp(limit)) => value["transcript"] = json!(&entries[..limit.min(entries.len())]),
@@ -975,7 +981,8 @@ impl Coordinator {
             state.direct.opening.insert(record.tab, operation);
             (record, rpc, operation)
         };
-        self.open_thread(label, placement, record, rpc, operation).await
+        let confirmed = request.existing_tab.and(request.replace_missing_thread);
+        self.open_thread(label, placement, record, rpc, operation, confirmed).await
     }
 
     /// The window's layout after a wait inside a start (`Placements::follow`); a place that is gone keeps the
@@ -1164,6 +1171,7 @@ impl Drop for PreparingMark {
 impl Coordinator {
     async fn open_thread(
         &self, label: &str, placement: PlacementRef, record: Conversation, rpc: Arc<Rpc>, operation: Uuid,
+        replace_missing_thread: Option<Uuid>,
     ) -> Result<Value, String> {
         let id = record.tab;
         if record.legacy_codex() {
@@ -1194,6 +1202,12 @@ impl Coordinator {
             }
         };
         let replacing = previous.is_some() && requested.is_none();
+        if replacing && previous != replace_missing_thread {
+            // A background check may still be running, or the file may have disappeared since it ran.
+            self.undo_unsent_open(id, operation);
+            return Ok(json!({"tabId":id,"activity":"stopped","reason":"trial_codex_rollout_missing",
+                "missingThreadId":previous}));
+        }
         let early_rpc = rpc.clone();
         let place = record.place.clone();
         let (command, params) = codex_port::open(requested, &canonical_cwd, record.preferences.model.as_deref());
@@ -1416,11 +1430,9 @@ impl Coordinator {
                             Some(peer) => peer.reply_accepted(placements, live, rpc.as_ref(), operation, turn),
                             None => live.turns.acknowledge(operation, turn).map(|_| ()),
                         }.map_err(|error| Failure::Unknown(format!("{error:?}")))?;
-                        store.as_mut().ok_or_else(|| blocked("trial_store_unavailable"))?.edit(|data| {
-                            let entry = data.conversations.get_mut(&reference.tab_id).ok_or("trial_conversation_not_found")?;
-                            if entry.draft == text { entry.draft.clear(); }
-                            Ok(())
-                        }).map_err(blocked)?;
+                        if let Some(store) = store.as_mut() {
+                            store.clear_accepted_draft(reference.tab_id, &text);
+                        }
                         Ok(json!(TurnReceipt { turn_id: turn.into() }))
                     }
                     Err(error @ (Failure::Rejected { .. } | Failure::NotSent(_))) => {
@@ -1468,14 +1480,18 @@ impl Coordinator {
 
     async fn steer_owned(&self, owner: Binding, rpc: Arc<Rpc>, request: Steer) -> Result<Value, String> {
         let (method, params) = codex_port::steer(&request.conversation.thread_id, &request.turn, &request.text);
-        rpc.guarded_short(method, params, |_, write| {
+        let reply = rpc.guarded_short(method, params, |_, write| {
             let state = self.lock();
             exists(&state, &owner, &request.conversation)?;
             let live = &state.direct.live[&request.conversation.tab_id];
             if live.requests.cards().next().is_some() { return Err(blocked("trial_answer_pending")); }
             live.turns.steer(&request.turn).map_err(blocked)?;
             Ok(write())
-        }).await.map_err(|error| error.message())
+        }).await.map_err(|error| error.message())?;
+        if let Some(store) = self.lock().store.as_mut() {
+            store.clear_accepted_draft(request.conversation.tab_id, &request.text);
+        }
+        Ok(reply)
     }
 
     pub(super) async fn interrupt(
@@ -3063,7 +3079,7 @@ mod tests {
             response.push(b'\n');
             peer.get_mut().write_all(&response).await.unwrap();
         });
-        let status = coordinator.open_thread(label, accepted, record, rpc, operation).await.unwrap();
+        let status = coordinator.open_thread(label, accepted, record, rpc, operation, None).await.unwrap();
         server.await.unwrap();
         assert_eq!(status["conversation"]["tabId"], tab.to_string());
         assert_eq!(status["conversation"]["threadId"], thread.to_string());
@@ -3349,7 +3365,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (_rt, coordinator, record, placement, rpc, first, side) = opening_fixture(folder.path());
         let (tab, cwd, later) = (record.tab, record.cwd.clone(), Uuid::new_v4());
-        let request = coordinator.open_thread("main", placement, record, rpc, first);
+        let request = coordinator.open_thread("main", placement, record, rpc, first, None);
         let server = async {
             let mut peer = BufReader::new(side);
             let frame = rpc::read_frame(&mut peer).await.unwrap().unwrap();
@@ -3448,7 +3464,7 @@ mod tests {
         let (tab, thread, worker) = (row.tab, Uuid::new_v4(), Uuid::new_v4());
         row.session = Some(SessionId::Codex(thread));
         row.draft = "unsent draft".into();
-        let (_, _, generation, _transport) = super::super::native_stop::tests::attach(&coordinator, vec![tab]);
+        let (pid, birth, generation, _transport) = super::super::native_stop::tests::attach(&coordinator, vec![tab]);
         {
             let mut state = coordinator.lock();
             state.store.as_mut().unwrap().edit(|data| {
@@ -3478,6 +3494,7 @@ mod tests {
         assert_eq!(stopped["hasHistory"], true);
         assert!(coordinator.lock().store.as_ref().unwrap().view().unwrap().codex_child().is_none());
 
+        assert_ne!(connection::birth(pid), Some(birth), "the old child is gone before starting its replacement");
         let (next, operation) = (Uuid::new_v4(), Uuid::new_v4());
         let side = coordinator.attach_waiting_fixture(next, &[]);
         let (record, rpc) = {
@@ -3500,13 +3517,27 @@ mod tests {
             peer.get_mut().write_all(format!("{answer}\n").as_bytes()).await.unwrap();
             peer
         });
-        let opened = coordinator.open_thread("main", placement, record, rpc, operation).await.unwrap();
-        let _peer = server.await.unwrap();
+        let opened = coordinator.open_thread("main", placement, record, rpc.clone(), operation, None).await.unwrap();
+        let mut peer = server.await.unwrap();
         assert_eq!(opened["conversation"]["threadId"], thread.to_string());
         let resumed = coordinator.conversation_status("main", placement, tab, None).unwrap();
         assert_eq!(resumed["resumed"], true);
         assert_eq!(resumed["draft"], "unsent draft");
-        assert_eq!(coordinator.lock().direct.live[&tab].reference.generation, next);
+        let reference = coordinator.lock().direct.live[&tab].reference.clone();
+        assert_eq!(reference.generation, next);
+        let send = coordinator.send_codex(Binding::new("main", placement), rpc, reference, Uuid::new_v4(),
+            "unsent draft".into(), Default::default());
+        let (receipt, ()) = tokio::join!(send, async {
+            let frame = rpc::read_frame(&mut peer).await.unwrap().unwrap();
+            assert_eq!(frame["method"], "turn/start");
+            assert_eq!(frame["params"]["threadId"], thread.to_string());
+            assert_eq!(frame["params"]["input"][0]["text"], "unsent draft");
+            let answer = json!({"id":frame["id"],"result":{"turn":{"id":"accepted"}}});
+            peer.get_mut().write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+        });
+        receipt.unwrap();
+        assert_eq!(coordinator.conversation_status("main", placement, tab, None).unwrap()["draft"], "");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), rpc::read_frame(&mut peer)).await.is_err());
     }
 
     #[tokio::test]
@@ -3575,7 +3606,7 @@ mod tests {
                 }
                 peer
             });
-            let opened = coordinator.open_thread("main", placement, record, rpc.clone(), operation).await.unwrap();
+            let opened = coordinator.open_thread("main", placement, record, rpc.clone(), operation, None).await.unwrap();
             assert_eq!(opened["conversation"]["threadId"], thread.to_string());
             let reference = coordinator.lock().direct.live[&tab].reference.clone();
             assert_eq!(reference.generation, generation);
@@ -3624,7 +3655,7 @@ mod tests {
                 peer.get_mut().write_all(format!("{response}\n").as_bytes()).await.unwrap();
                 peer
             });
-            let opened = coordinator.open_thread("main", placement, record, rpc, operation).await.unwrap();
+            let opened = coordinator.open_thread("main", placement, record, rpc, operation, None).await.unwrap();
             let _peer = server.await.unwrap();
             let status = coordinator.conversation_status("main", placement, tab, None).unwrap();
             for result in [opened, status] {
@@ -3654,7 +3685,7 @@ mod tests {
                 "message":"cannot resume thread: rollout already has an active writer (private path)"}});
             peer.get_mut().write_all(format!("{response}\n").as_bytes()).await.unwrap();
         });
-        let error = coordinator.open_thread("main", placement, record, rpc, operation).await.unwrap_err();
+        let error = coordinator.open_thread("main", placement, record, rpc, operation, None).await.unwrap_err();
         server.await.unwrap();
         let status = coordinator.conversation_status("main", placement, tab, None).unwrap();
         assert_eq!(opening_state(&coordinator, tab), (false, false));
@@ -3691,7 +3722,7 @@ mod tests {
         for i in 0..31 { archive += &message("assistant", &format!("saved {i}")); }
         let mut peer = BufReader::new(side);
         let cwd = record.cwd.clone();
-        let (opened, ()) = tokio::join!(coordinator.open_thread("main", placement, record, rpc.clone(), operation), async {
+        let (opened, ()) = tokio::join!(coordinator.open_thread("main", placement, record, rpc.clone(), operation, None), async {
             let request = rpc::read_frame(&mut peer).await.unwrap().unwrap();
             assert_eq!(request["method"], "thread/resume");
             assert_eq!(request["params"]["threadId"], thread.to_string());
@@ -3793,7 +3824,7 @@ mod tests {
             let response = json!({"id":frame["id"],"error":{"code":-32002,"message":"private child text"}});
             peer.get_mut().write_all(format!("{response}\n").as_bytes()).await.unwrap();
         });
-        let refused = coordinator.open_thread("main", placement, record, rpc, operation).await.unwrap_err();
+        let refused = coordinator.open_thread("main", placement, record, rpc, operation, None).await.unwrap_err();
         server.await.unwrap();
         assert_eq!(opening_state(&coordinator, tab), (false, false));
         let status = coordinator.conversation_status("main", placement, tab, None).unwrap();
@@ -3813,7 +3844,7 @@ mod tests {
         let (_runtime, coordinator, record, accepted, rpc, operation, _peer) = opening_fixture(&gone);
         let tab = record.tab;
         std::fs::rename(&gone, folder.path().join("moved")).unwrap();
-        let refused = coordinator.open_thread("main", accepted, record, rpc, operation).await;
+        let refused = coordinator.open_thread("main", accepted, record, rpc, operation, None).await;
         assert_eq!(refused.err().as_deref(), Some("trial_cwd_unavailable"));
         assert_eq!(opening_state(&coordinator, tab), (false, false));
 
@@ -3821,7 +3852,7 @@ mod tests {
         let (_runtime, coordinator, record, accepted, rpc, operation, _peer) = opening_fixture(&cwd);
         let tab = record.tab;
         rpc.fill_pending_for_test();
-        let refused = coordinator.open_thread("main", accepted, record, rpc, operation).await;
+        let refused = coordinator.open_thread("main", accepted, record, rpc, operation, None).await;
         assert!(refused.is_err());
         assert_eq!(opening_state(&coordinator, tab), (false, false));
     }
@@ -3839,7 +3870,7 @@ mod tests {
             let frame = rpc::read_frame(&mut peer).await.unwrap().unwrap();
             assert_eq!(frame["method"], "thread/start");
         });
-        let unknown = coordinator.open_thread("main", accepted, record, rpc, operation).await;
+        let unknown = coordinator.open_thread("main", accepted, record, rpc, operation, None).await;
         server.await.unwrap();
         assert!(unknown.is_err());
         assert_eq!(opening_state(&coordinator, tab), (true, true));

@@ -214,11 +214,11 @@ fn parse_usage(value: &Value) -> Option<CodexUsage> {
         .or_else(|| value.get("rate_limits"))
         .or_else(|| value.get("rateLimits"))
         .unwrap_or(value);
-    let primary = parse_window(rate_limit, &["primary_window", "primaryWindow", "primary"]);
+    let primary = parse_window(rate_limit, &["primary_window", "primaryWindow", "primary"])?;
     let secondary = parse_window(
         rate_limit,
         &["secondary_window", "secondaryWindow", "secondary"],
-    );
+    )?;
     let (five_hour, seven_day) = normalize_windows(primary, secondary);
 
     let plan = super::subscription::plan_name(value.get("plan_type"));
@@ -306,11 +306,12 @@ struct ParsedWindow {
     window_seconds: Option<i64>,
 }
 
-fn parse_window(root: &Value, keys: &[&str]) -> Option<ParsedWindow> {
-    let window = keys.iter().find_map(|key| root.get(*key))?;
-    if window.is_null() {
-        return None;
-    }
+// Only an absent or null window means the plan has no such limit. A present
+// window with unreadable usage must fail the check before a summary is sent.
+fn parse_window(root: &Value, keys: &[&str]) -> Option<Option<ParsedWindow>> {
+    let Some(window) = keys.iter().filter_map(|key| root.get(*key)).find(|w| !w.is_null()) else {
+        return Some(None);
+    };
     let pct = number_field(
         window,
         &[
@@ -320,7 +321,8 @@ fn parse_window(root: &Value, keys: &[&str]) -> Option<ParsedWindow> {
             "percent",
             "pct",
         ],
-    )?;
+    )
+    .filter(|pct| pct.is_finite() && *pct >= 0.0)?;
     let resets_at = reset_field(window).unwrap_or_default();
     let window_seconds = number_field(window, &["limit_window_seconds", "limitWindowSeconds"])
         .map(|value| value.round() as i64)
@@ -329,13 +331,13 @@ fn parse_window(root: &Value, keys: &[&str]) -> Option<ParsedWindow> {
                 .map(|value| (value * 60.0).round() as i64)
         });
 
-    Some(ParsedWindow {
+    Some(Some(ParsedWindow {
         stat: WindowStat {
             pct: normalize_pct(pct),
             resets_at,
         },
         window_seconds,
-    })
+    }))
 }
 
 fn normalize_windows(
@@ -495,6 +497,28 @@ mod tests {
         let seven_day = usage.seven_day.unwrap();
         assert_eq!(seven_day.pct, 1.0);
         assert_eq!(seven_day.resets_at, "2026-09-24T14:40:11+00:00");
+    }
+
+    #[test]
+    fn unreadable_session_usage_is_not_a_weekly_only_plan() {
+        let weekly = json!({ "used_percent": 1, "limit_window_seconds": 604800 });
+        for session in [
+            json!({ "limit_window_seconds": 18000 }),
+            json!({ "limit_window_seconds": 18000, "used_percent": null }),
+            json!({ "limit_window_seconds": 18000, "used_percent": "unknown" }),
+            json!({ "limit_window_seconds": 18000, "used_percent": "NaN" }),
+            json!({ "limit_window_seconds": 18000, "used_percent": -1 }),
+        ] {
+            for (primary, secondary) in [(&session, &weekly), (&weekly, &session)] {
+                assert!(parse_usage(&json!({
+                    "plan_type": "pro",
+                    "rate_limit": { "primary_window": primary, "secondary_window": secondary }
+                })).is_none());
+            }
+        }
+        let usage = parse_usage(&json!({ "rate_limit": { "secondary_window": weekly } })).unwrap();
+        assert!(usage.five_hour.is_none());
+        assert_eq!(usage.seven_day.unwrap().pct, 1.0);
     }
 
     #[test]

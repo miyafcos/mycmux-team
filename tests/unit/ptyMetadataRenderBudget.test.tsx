@@ -74,7 +74,7 @@ it("bounds observation-only monitor writes across 40 terminal tabs without reren
         <TerminalPane pane={pane} workspaceId={scene.workspace.id} />
       </Profiler>)}
       {scene.targets.map(target => <Profiler key={target.sessionId} id="GroupingLiveChip" onRender={countCommit}>
-        <GroupingLiveChipBadge sessionId={target.sessionId} declared={false} attentionCategory={null} tabAgentKind="claude" now={LIVE_TAIL_TEST_NOW} />
+        <GroupingLiveChipBadge sessionId={target.sessionId} declared={false} tabAgentKind="claude" now={LIVE_TAIL_TEST_NOW} />
       </Profiler>)}
     </>));
     expect(host.querySelectorAll(".pane-tabbar")).toHaveLength(40);

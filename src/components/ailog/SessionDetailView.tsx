@@ -199,7 +199,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))", gap: 10 }}>
         <div>
           <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>取り込み側（読み）</div>
-          <div style={{ fontSize: 16, fontWeight: 700 }}>{formatMoney(breakdown.ingest.costUsd)}</div>
+          <div style={{ fontSize: "var(--cmux-text-16)", fontWeight: 700 }}>{formatMoney(breakdown.ingest.costUsd)}</div>
           <div style={noteStyle}>
             <Num value={breakdown.ingest.tokens} kind="tokens" />
             （入力 <Num value={breakdown.ingest.input} kind="tokens" /> / キャッシュ読み <Num value={breakdown.ingest.cacheRead} kind="tokens" /> / キャッシュ書き <Num value={breakdown.ingest.cacheWrite} kind="tokens" />）
@@ -207,7 +207,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
         </div>
         <div>
           <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>生成側（書き）</div>
-          <div style={{ fontSize: 16, fontWeight: 700 }}>{formatMoney(breakdown.generate.costUsd)}</div>
+          <div style={{ fontSize: "var(--cmux-text-16)", fontWeight: 700 }}>{formatMoney(breakdown.generate.costUsd)}</div>
           <div style={noteStyle}>
             <Num value={breakdown.generate.tokens} kind="tokens" />
             （出力 <Num value={breakdown.generate.output} kind="tokens" /> / 推論 <Num value={breakdown.generate.reasoning} kind="tokens" />）
@@ -215,7 +215,7 @@ export function SessionDetailView({ detail, transcript, transcriptLoading, trans
         </div>
         <div>
           <div style={{ fontSize: "var(--cmux-font-size-xs)", fontWeight: 700, marginBottom: 4 }}>取り込み側の割合</div>
-          <div style={{ fontSize: 16, fontWeight: 700 }}>{formatRatio(breakdown.ingestRatio)}</div>
+          <div style={{ fontSize: "var(--cmux-text-16)", fontWeight: 700 }}>{formatRatio(breakdown.ingestRatio)}</div>
           <div style={noteStyle}>{`キャッシュ率 ${formatRatio(breakdown.cacheHitRate)}`}</div>
         </div>
       </div>

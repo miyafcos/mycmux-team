@@ -1,0 +1,44 @@
+{
+  "storage": {
+    "mycmux:seen-attention-by-tab": [
+      ["tab-w9-read", "w9-read:1:2:1700000000000"],
+      ["tab-w9-done", "w9-done:1:2:1700000000000"],
+      ["tab-w9-shut", "w9-shut:1:2:1700000000000"],
+      ["tab-w9-late-read", "w9-late-read:1:2:1700000000000"],
+      ["tab-w9-late-done", "w9-late-done:1:2:1700000000000"]
+    ],
+    "mycmux:done-mark-by-tab": [
+      ["tab-w9-done", 1700000060000],
+      ["tab-w9-went-on", 1699999700000],
+      ["tab-w9-shut-done", 1700000060000],
+      ["tab-w9-late-done", 1700000060000]
+    ],
+    "mycmux:dormant-completions": {
+      "w9-shut-done": {
+        "receipt": {"ptySessionId": "w9-shut-done", "agentKind": "claude", "agentSessionId": "w9-shut-done-talk", "ptyGeneration": 2, "savedAt": 1700000010000, "bytes": 537},
+        "tabIds": ["tab-w9-shut-done"],
+        "attention": {"sessionId": "w9-shut-done", "sessionEpoch": 2, "attentionId": "dormant:w9-shut-done-talk:1700000010000", "kind": "done", "detail": null, "sessionRevision": 0, "uiState": "done", "stateSince": 1700000010000, "occurrenceOrder": 1}
+      }
+    }
+  },
+  "first": [
+    {"tabId": "tab-w9-read", "sessionId": "w9-read", "agentKind": "claude", "agentSessionId": "w9-read-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false},
+    {"tabId": "tab-w9-done", "sessionId": "w9-done", "agentKind": "claude", "agentSessionId": "w9-done-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false},
+    {"tabId": "tab-w9-went-on", "sessionId": "w9-went-on", "agentKind": "claude", "agentSessionId": "w9-went-on-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false},
+    {"tabId": "tab-w9-shut", "sessionId": "w9-shut", "agentKind": "claude", "agentSessionId": "w9-shut-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false},
+    {"tabId": "tab-w9-shut-done", "sessionId": "w9-shut-done", "agentKind": "claude", "agentSessionId": "w9-shut-done-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false}
+  ],
+  "late": [
+    {"tabId": "tab-w9-late-read", "sessionId": "w9-late-read", "agentKind": "claude", "agentSessionId": "w9-late-read-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false},
+    {"tabId": "tab-w9-late-done", "sessionId": "w9-late-done", "agentKind": "claude", "agentSessionId": "w9-late-done-talk", "accountId": null, "parentTabId": null, "parentAgentSessionId": null, "dormant": false, "humanWrote": false}
+  ],
+  "seats": {
+    "w9-read": {"kind": "ended", "unread": false, "review": false, "done_marked": false, "dormant": false},
+    "w9-done": {"kind": "ended", "unread": false, "review": false, "done_marked": true, "dormant": false},
+    "w9-went-on": {"kind": "ended", "unread": false, "review": false, "done_marked": false, "dormant": false},
+    "w9-shut": {"kind": "stopped", "unread": false, "review": false, "done_marked": false, "dormant": false},
+    "w9-shut-done": {"kind": "stopped", "unread": false, "review": false, "done_marked": true, "dormant": false},
+    "w9-late-read": {"kind": "stopped", "unread": false, "review": false, "done_marked": false, "dormant": false},
+    "w9-late-done": {"kind": "stopped", "unread": false, "review": false, "done_marked": true, "dormant": false}
+  }
+}

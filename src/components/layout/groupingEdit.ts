@@ -4,7 +4,7 @@ import {
   clonePlanForEdit,
   defaultLayoutForTabs,
   isJapaneseGroupingName,
-  TAB_GROUPING_MAX_COLUMNS,
+  TAB_GROUPING_MAX_APPLY_COLUMNS,
   TAB_GROUPING_MAX_PANES_PER_COLUMN,
   TAB_GROUPING_NAME_MAX,
   type GroupingDestination,
@@ -87,7 +87,7 @@ function normalizedName(value: string): string | null {
 }
 
 function layoutWithinLimits(layout: GroupingLayout): boolean {
-  return layout.columns.length <= TAB_GROUPING_MAX_COLUMNS
+  return layout.columns.length <= TAB_GROUPING_MAX_APPLY_COLUMNS
     && layout.columns.every((column) => column.panes.length <= TAB_GROUPING_MAX_PANES_PER_COLUMN);
 }
 
@@ -117,7 +117,7 @@ function resolveTarget(plan: GroupingPlan, target: GroupingEditTarget): Resolved
   }
   if (!Number.isInteger(target.columnIndex) || target.columnIndex < 0
     || !Number.isInteger(target.paneIndex) || target.paneIndex < 0
-    || target.columnIndex >= TAB_GROUPING_MAX_COLUMNS
+    || target.columnIndex >= TAB_GROUPING_MAX_APPLY_COLUMNS
     || target.paneIndex >= TAB_GROUPING_MAX_PANES_PER_COLUMN) {
     return null;
   }
@@ -528,6 +528,11 @@ export function applyEditCommand(
     );
     const candidate = clonePlanForEdit(session.plan);
     candidate.groups[groupIndex].title = title;
+    // In a plan by kind the group's title is the name its workspace gets.
+    const destination = candidate.groups[groupIndex].destination;
+    if (candidate.strategy === "kind" && destination.kind !== "current_locations") {
+      candidate.groups[groupIndex].destination = { ...destination, proposedName: title, nameEdited: true };
+    }
     return finalizeChange(session, candidate, cloneStashes(session.stashedLayouts));
   }
 

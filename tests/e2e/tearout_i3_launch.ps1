@@ -7,6 +7,9 @@ foreach ($item in @(Get-ChildItem Env:)) {
   }
 }
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-allow-origins=*"
-$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:LOCALAPPDATA "com.miyazaki.mycmux\EBWebView-$Name"
-New-Item -ItemType Directory -Path $env:WEBVIEW2_USER_DATA_FOLDER -Force | Out-Null
-Start-Process -FilePath $Exe -ArgumentList @('--profile', $Name) -WorkingDirectory (Split-Path -Parent $Exe) -WindowStyle Hidden
+$launcher = Join-Path $PSScriptRoot 'test-profile.ps1'
+if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+  $launcher = Join-Path $PSScriptRoot '..\..\scripts\test-profile.ps1'
+}
+$PSDefaultParameterValues = @{ 'Start-Process:WindowStyle' = 'Hidden' }
+& $launcher -Name $Name -ExePath $Exe

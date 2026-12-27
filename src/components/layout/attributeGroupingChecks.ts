@@ -3,7 +3,7 @@ import {
   ATTRIBUTE_WORKING_WORKSPACE, attributeNameHasMaterial, normalizeAttributeName,
   type AttributeGroupingResult,
 } from "./attributeGrouping";
-import { TAB_GROUPING_MAX_COLUMNS, TAB_GROUPING_MAX_PANES_PER_COLUMN, validateEditedPlan, type GroupingScan } from "./tabGrouping";
+import { TAB_GROUPING_MAX_APPLY_COLUMNS, TAB_GROUPING_MAX_PANES_PER_COLUMN, validateEditedPlan, type GroupingScan } from "./tabGrouping";
 
 export type AttributeChecks = Record<"placement" | "protected" | "limits" | "attributes" | "names" | "materials", string[]>;
 
@@ -47,7 +47,7 @@ export function checkAttributeGrouping(scan: GroupingScan, result: AttributeGrou
   }
   for (const group of result.plan.groups) {
     if (group.destination.kind === "existing_workspace" && ("proposedName" in group.destination || "nameEdited" in group.destination)) errors.names.push(group.groupId);
-    if (group.layout && (group.layout.columns.length > TAB_GROUPING_MAX_COLUMNS
+    if (group.layout && (group.layout.columns.length > TAB_GROUPING_MAX_APPLY_COLUMNS
       || group.layout.columns.some(column => column.panes.length > TAB_GROUPING_MAX_PANES_PER_COLUMN))) errors.limits.push(group.groupId);
   }
   return errors;

@@ -36,14 +36,14 @@ describe("agent tab settings and bounded per-tab choices", () => {
     const host = document.createElement("div"); document.body.append(host); const root = createRoot(host);
     try {
       await act(async () => root.render(createElement(TabsAndInputTab)));
-      const select = [...host.querySelectorAll("select")].find(node => node.closest("label")?.textContent?.includes("エージェントのタブの中身"))!;
-      expect([...select.options].map(option => option.textContent)).toEqual(["端末 (今まで)", "会話の表示 (試作)"]);
-      expect(select.value).toBe("terminal");
-      await act(async () => { select.value = "conversation"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      const buttons = [...host.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="エージェントのタブの中身"] button')];
+      expect(buttons.map(button => button.textContent)).toEqual(["端末", "会話"]);
+      expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
+      await act(async () => { buttons[1].click(); });
       expect(store.getState().agentTabContent).toBe("conversation");
-      await act(async () => { select.value = "terminal"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      await act(async () => { buttons[0].click(); });
       expect(store.getState().agentTabContent).toBe("terminal");
-      expect(host.textContent).toContain("過去の会話の読み方");
+      expect(host.textContent).toContain("前の会話を読む操作");
     } finally { await act(async () => root.unmount()); host.remove(); }
   });
   it("round trips independent tab ids and caps its most recent choices", async () => {
@@ -84,5 +84,24 @@ describe("C1a-B10 actual content state", () => {
     expect(store.getState().conversationTabs).toEqual({});
     expect(store.getState().views["visible-tab"]).toBe("conversation");
     expect(localStorage.getItem(AGENT_TAB_VIEW_KEY)).toBe(saved);
+  });
+  it("carries only the terminal choices saved before the switch stopped depending on the setting", async () => {
+    localStorage.setItem("mycmux:agent-tab-views", JSON.stringify([["old-conversation", "conversation"], ["old-terminal", "terminal"]]));
+    const { useAgentTabViewStore: store, readAgentTabViews } = await import("../../src/stores/agentTabViewStore");
+    expect(store.getState().views).toEqual({ "old-terminal": "terminal" });
+    store.getState().setView("new", "conversation");
+    expect(readAgentTabViews()).toEqual({ "old-terminal": "terminal", new: "conversation" });
+    // An older mycmux keeps reading its own list untouched.
+    expect(JSON.parse(localStorage.getItem("mycmux:agent-tab-views")!)).toHaveLength(2);
+  });
+  it("keeps the tabs another window switched", async () => {
+    const { useAgentTabViewStore: store, readAgentTabViews, AGENT_TAB_VIEW_KEY } = await import("../../src/stores/agentTabViewStore");
+    store.getState().setView("here", "conversation");
+    localStorage.setItem(AGENT_TAB_VIEW_KEY, JSON.stringify([["here", "conversation"], ["there", "conversation"]]));
+    store.getState().setView("here", "terminal");
+    expect(readAgentTabViews()).toEqual({ there: "conversation", here: "terminal" });
+    localStorage.setItem(AGENT_TAB_VIEW_KEY, JSON.stringify([["there", "terminal"]]));
+    window.dispatchEvent(new StorageEvent("storage", { key: AGENT_TAB_VIEW_KEY }));
+    expect(store.getState().views).toEqual({ there: "terminal" });
   });
 });

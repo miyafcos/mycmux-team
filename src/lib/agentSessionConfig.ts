@@ -1,5 +1,12 @@
 import type { AgentSessionKind } from "../types";
 
+export const conversationRecordProblems = {
+  account_missing: "登録したアカウントがありません。設定でアカウントを確認してください。",
+  not_found: "会話の記録が見つかりません。履歴から会話を確認してください。",
+  ambiguous: "会話の記録が複数あります。履歴から会話を確認してください。",
+  running: "前のウィンドウの処理が続いています。「タブの外で動いているプロセス」を確認してください。",
+} as const;
+
 /**
  * Agent-session fields as they appear in persisted pane/tab config. Panes and
  * tabs carry the same trio, so both are read through these helpers.

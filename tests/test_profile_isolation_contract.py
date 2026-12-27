@@ -227,11 +227,19 @@ def test_live_record_opt_in_never_changes_discovery_restore_hooks_or_cleanup() -
         assert "display_records" not in code
         assert "MYCMUX_TEST_LIVE_RECORDS" not in code
     profile = read_repo_text("src-tauri/src/test_profile.rs")
-    assert "display_records" not in profile and "MYCMUX_TEST_LIVE_RECORDS" not in profile
+    # A trial that was allowed to may read where production does. The switch is asked in one
+    # place, for a profile only, and the discovery below stays off for every profile.
+    assert "display_records" not in profile
+    assert profile.count("reads_live_records()") == 1
+    assert contains_ignoring_layout(
+        profile, "fn has_own_records() -> bool { is_active() && !crate::livebrief::reads_live_records() }",
+    )
     discovery = read_repo_text("src-tauri/src/pty/monitor/transcripts.rs")
-    for kind in ("claude", "claude_codex", "codex"):
-        fn = discovery.split(f"fn detect_{kind}_session_id(", 1)[1].split("\n}", 1)[0]
+    for name in ("claude_session_id", "claude_codex_session_id"):
+        fn = discovery.split(f"fn detect_{name}(", 1)[1].split("\n}", 1)[0]
         assert contains_ignoring_layout(fn, "if crate::test_profile::is_active() { return None; }")
+    codex = read_repo_text("src-tauri/src/pty/monitor/codex_owners.rs")
+    assert "if scan && !cwd.is_empty() && !crate::test_profile::has_own_records() {" in codex
 
 
 def test_preview_livebrief_has_an_explicit_no_ingest_path() -> None:

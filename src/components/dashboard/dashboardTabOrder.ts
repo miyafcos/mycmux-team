@@ -1,16 +1,18 @@
 import { withGroupingParents } from "../../lib/groupingParents";
 import { tabsInVisualOrder } from "../../lib/layoutMutation";
-import { resolvePaneIdentities, type IdentityWorkspace, type PaneProject, type ProjectRegistration } from "../../lib/paneIdentity";
+import { registeredTabProject, resolvePaneIdentities, type IdentityWorkspace, type PaneProject, type ProjectRegistration } from "../../lib/paneIdentity";
 import type { PaneTab } from "../../types";
-import type { DashboardCardModel, DashboardDisplayState } from "./dashboardModel";
+import { SEAT_SECTIONS, SEAT_SECTION_TITLES, type SeatSection } from "../../lib/seatPresentation";
+import type { DashboardCardModel } from "./dashboardModel";
 import { dashboardStrings } from "./dashboardStrings";
-import { stateLabels } from "./stateLabels";
+import { shownName } from "../../lib/autoNameOwnership";
 
 export type DashboardListMode = "project" | "activity";
 export interface OrderRow {
   id: string;
   depth: number;
   parentId?: string;
+  registeredProject?: string;
 }
 export interface OrderSection {
   key: string;
@@ -128,7 +130,7 @@ export function projectHierarchy(
       const key = project ? "project:" + project.key : "place:" + workspace.id;
       let group = groups.get(key);
       if (!group) {
-        group = { key, title: project?.display ?? workspace.name, members: [], rows: [] };
+        group = { key, title: project?.display ?? shownName(workspace.name), members: [], rows: [] };
         groups.set(key, group);
         if (project) local.push(group);
         else remainder = group;
@@ -159,7 +161,10 @@ export function projectHierarchy(
     const stack = roots.sort((a, b) => rank(a) - rank(b)).reverse().map(t => ({ id: t.id, depth: 0 }));
     while (stack.length) {
       const row = stack.pop()!;
-      group.rows.push({ ...row, parentId: parents.get(row.id) });
+      const found = identity.tabs.get(row.id);
+      const registeredProject = found?.projectReason === "folder_registry" && found.project
+        && group.key === "project:" + found.project.key ? registeredTabProject(found.project.display).name : undefined;
+      group.rows.push({ ...row, parentId: parents.get(row.id), registeredProject });
       const nested = children.get(row.id) ?? [];
       for (let i = nested.length - 1; i >= 0; i--) stack.push({ id: nested[i], depth: row.depth + 1 });
     }
@@ -167,16 +172,19 @@ export function projectHierarchy(
   return { sections: numberDuplicateTitles(sections.map(({ key, title, rows }) => ({ key, title, rows }))), parents, inherited, promoted };
 }
 
-const activityOrder = ["needsHuman", "running", "done", "idle", "error", "noUpdate",
-  "acknowledged", "delegated", "delegationUnknown", "stopped", "unknown", "notStarted"] as const;
+/** Headings from the top: the seat's own order, then tabs never opened. Rows whose first
+ * value is still on the way wait at the end without a heading. */
+const activityOrder = [...SEAT_SECTIONS, "notStarted", "pending"] as const;
 
-export function activitySections(source: OrderSource, states: ReadonlyMap<string, DashboardDisplayState>,
+export function activitySections(source: OrderSource, states: ReadonlyMap<string, SeatSection | null>,
   neverStarted: ReadonlySet<string>): OrderSection[] {
   const buckets = new Map<string, OrderRow[]>();
   const viewers = new Map<string, Set<"document" | "launcher">>();
   for (const tab of source.tabs) {
-    const state = states.get(tab.id) ?? "unknown";
-    const unstarted = tab.lifecycle === "declared" || neverStarted.has(tab.id);
+    const state = states.get(tab.id) ?? null;
+    const unstarted = state === null || state === "idle"
+      ? tab.lifecycle === "declared" || neverStarted.has(tab.id)
+      : state === "unknown" && neverStarted.has(tab.id);
     const role = tabRole(tab);
     if (role !== "seat") {
       const roles = viewers.get(tab.workspaceId) ?? new Set();
@@ -184,7 +192,7 @@ export function activitySections(source: OrderSource, states: ReadonlyMap<string
       viewers.set(tab.workspaceId, roles);
     }
     const key = role !== "seat" ? tab.workspaceId
-      : unstarted && (state === "idle" || state === "unknown") ? "notStarted" : state;
+      : unstarted ? "notStarted" : state ?? "pending";
     const rows = buckets.get(key) ?? [];
     rows.push({ id: tab.id, depth: 0 });
     buckets.set(key, rows);
@@ -194,7 +202,7 @@ export function activitySections(source: OrderSource, states: ReadonlyMap<string
     const rows = buckets.get(key);
     if (!rows) continue;
     const title = key === "notStarted" ? dashboardStrings.stateNotStarted
-      : key === "noUpdate" ? stateLabels(key).activityLabel : stateLabels(key).primary;
+      : key === "pending" ? "" : SEAT_SECTION_TITLES[key];
     sections.push({ key, title, rows });
   }
   const rest = source.workspaces.flatMap(({ id, name }) => {

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import type { CSSProperties } from "react";
-import { fetchPetGallery, installPetFromGallery, quarantinePet, type GalleryPage, type GalleryPet } from "../../../lib/ipc";
-import { useToastStore } from "../../../stores/toastStore";
-import { dialogButtonStyle, sectionHeadingStyle } from "../tabStyles";
+import { create } from "zustand";
+import { fetchPetGallery, installPetFromGallery, type GalleryPage, type GalleryPet } from "../../../lib/ipc";
+import { petCatalogChanged } from "../../../lib/petCatalog";
 import { petSettingsStrings } from "../settingsStrings";
+import "../../theme/appearance.css";
+import "./lookScreens.css";
 
 const emptyPage: GalleryPage = { pets: [], total: 0 };
 
@@ -50,77 +51,64 @@ export function isGalleryInstalled(id: string, installedIds: readonly string[]):
   return installedIds.includes(id) || installedIds.includes(`external:${id}`);
 }
 
-const PREVIEW_HEIGHT = 88;
+function galleryError(error: unknown, installing: boolean): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  const text = petSettingsStrings;
+  if (/offline|Could not (initialize gallery client|fetch pet gallery)/i.test(reason)) return text.galleryOffline;
+  if (/gallery response/i.test(reason)) return text.galleryInvalid;
+  if (reason.includes("test profile")) return text.changesBlocked;
+  if (reason.startsWith("Pet installation task failed")) return text.installInterrupted;
+  if (/exceeds the size limit|too large/.test(reason)) return text.downloadTooLarge;
+  if (/Could not (download pet|read Pet download)/i.test(reason)) return text.downloadFailed;
+  if (/Could not (create|save|back up|install)|home directory/.test(reason)) return text.installWriteFailed;
+  if (/archive|atlas|manifest|Invalid pet id/i.test(reason)) return text.downloadInvalid;
+  return installing ? text.galleryInstallError : text.galleryError;
+}
 
-/** Every card is the same shape, so a slow image cannot reflow the row. */
-const galleryGridStyle: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))",
-  alignItems: "stretch",
-  gap: 8,
-  minWidth: 0,
-};
-const cardStyle: CSSProperties = {
-  display: "grid",
-  gridTemplateRows: `${PREVIEW_HEIGHT}px auto auto auto auto`,
-  gap: 4,
-  border: "1px solid var(--cmux-border)",
-  borderRadius: 7,
-  padding: 8,
-  minWidth: 0,
-  overflow: "hidden",
-};
-const previewSlotStyle: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  height: PREVIEW_HEIGHT,
-  borderRadius: 5,
-  background: "var(--cmux-surface)",
-  overflow: "hidden",
-};
-const previewImageStyle: CSSProperties = {
-  display: "block",
-  maxWidth: "100%",
-  maxHeight: "100%",
-  objectFit: "contain",
-};
-const cardNameStyle: CSSProperties = {
-  fontSize: 12,
-  minWidth: 0,
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-};
-const cardMetaStyle: CSSProperties = {
-  color: "var(--cmux-text-dim)",
-  fontSize: 10,
-  minWidth: 0,
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-};
+// A download can outlive the gallery. Null marks an in-flight ID, a message allows a retry.
+const useInstalls = create<ReadonlyMap<string, string | null>>(() => new Map());
+
+function setInstall(id: string, status: string | null | undefined) {
+  const next = new Map(useInstalls.getState());
+  if (status === undefined) next.delete(id);
+  else next.set(id, status);
+  useInstalls.setState(next, true);
+}
+
+async function install(id: string) {
+  if (useInstalls.getState().get(id) === null) return;
+  setInstall(id, null);
+  try {
+    await installPetFromGallery(id);
+    await petCatalogChanged();
+    setInstall(id, undefined);
+  } catch (error) {
+    setInstall(id, galleryError(error, true));
+  }
+}
 
 interface PetGallerySectionProps {
   installedIds: readonly string[];
-  onInstalled: () => Promise<void>;
+  onRemove: (id: string) => void;
+  scanning: boolean;
 }
 
-export function PetGallerySection({ installedIds, onInstalled }: PetGallerySectionProps) {
+export function PetGallerySection({ installedIds, onRemove, scanning }: PetGallerySectionProps) {
   const [searchInput, setSearchInput] = useState("");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [gallery, setGallery] = useState<GalleryPage>(emptyPage);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [installing, setInstalling] = useState<string | null>(null);
-  const [quarantining, setQuarantining] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const installs = useInstalls();
   const [previewFallbacks, setPreviewFallbacks] = useState<Record<string, string>>({});
 
   useEffect(() => {
+    if (searchInput === query) return;
     const timer = globalThis.setTimeout(() => { setQuery(searchInput); setPage(1); }, 300);
     return () => globalThis.clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, query]);
 
   useEffect(() => {
     let active = true;
@@ -128,11 +116,10 @@ export function PetGallerySection({ installedIds, onInstalled }: PetGallerySecti
     void fetchPetGallery(query, page).then((response) => {
       if (active) setGallery(normalizeGalleryResponse(response));
     }).catch((fetchError) => {
-      console.warn("[pets] Gallery fetch failed", fetchError);
-      if (active) { setGallery(emptyPage); setError(String(fetchError)); }
+      if (active) { setGallery(emptyPage); setError(galleryError(fetchError, false)); }
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [page, query]);
+  }, [page, query, attempt]);
 
   const pageCount = Math.max(1, Math.ceil(gallery.total / 24));
   const displayedPets = useMemo(() => gallery.pets.filter((pet) => pet.id), [gallery.pets]);
@@ -144,65 +131,48 @@ export function PetGallerySection({ installedIds, onInstalled }: PetGallerySecti
     });
   };
 
-  const install = async (id: string) => {
-    setInstalling(id);
-    try {
-      await installPetFromGallery(id);
-      await onInstalled();
-    } catch (installError) {
-      console.warn("[pets] Gallery install failed", installError);
-      useToastStore.getState().pushToast(petSettingsStrings.galleryInstallError, "error");
-    } finally {
-      setInstalling(null);
-    }
-  };
-
-  const quarantine = async (id: string) => {
-    setQuarantining(id);
-    try {
-      await quarantinePet(id);
-      await onInstalled();
-    } catch (quarantineError) {
-      console.warn("[pets] Gallery quarantine failed", quarantineError);
-    } finally {
-      setQuarantining(null);
-    }
-  };
-
-  return <section>
-    <div style={sectionHeadingStyle}>{petSettingsStrings.galleryTitle}</div>
-    <div style={{ margin: "-4px 0 10px", color: "var(--cmux-text-dim)", fontSize: 11, lineHeight: 1.5 }}>{petSettingsStrings.galleryHint}</div>
-    <input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder={petSettingsStrings.gallerySearchPlaceholder} style={{ boxSizing: "border-box", width: "100%", marginBottom: 8 }} />
-    {error && <div style={{ color: "var(--cmux-text)", fontSize: 11, marginBottom: 8 }}>
-      {petSettingsStrings.galleryError}
-      <div style={{ color: "var(--cmux-text-dim)", fontSize: 10, wordBreak: "break-all" }}>{error}</div>
+  return <>
+    <div className="cmux-pet-tools">
+      <input type="search" className="cmux-pet-search" value={searchInput} onChange={(event) => setSearchInput(event.target.value)}
+        aria-label={petSettingsStrings.gallerySearchPlaceholder} placeholder={petSettingsStrings.gallerySearchPlaceholder} />
+    </div>
+    {error && <div className="cmux-set-message" role="alert">
+      <span className="cmux-pet-error">{error}</span>
+      <button type="button" className="cmux-set-opener" onClick={() => setAttempt((n) => n + 1)}>{petSettingsStrings.galleryRetry}</button>
     </div>}
-    {!loading && !error && displayedPets.length === 0 && <div style={{ color: "var(--cmux-text-dim)", fontSize: 11 }}>{petSettingsStrings.galleryEmpty}</div>}
-    <div style={galleryGridStyle}>
+    {!loading && !error && displayedPets.length === 0 && <div className="cmux-set-message">{petSettingsStrings.galleryEmpty}</div>}
+    <div className="cmux-pick-grid">
       {displayedPets.map((pet) => {
         const installed = isGalleryInstalled(pet.id, installedIds);
+        const status = installs.get(pet.id);
+        const name = pet.displayName || pet.id;
         const preview = previewFallbacks[pet.id] ?? thumbnailUrl(pet);
-        return <article key={pet.id} style={cardStyle}>
+        const about = [...pet.tags.slice(0, 2), `♥ ${pet.likeCount}`, atlasSizeBadge(pet.atlasSize)].filter(Boolean).join(" · ");
+        return <article key={pet.id} className="cmux-pet-card" title={about}>
           {/* The slot keeps its box whether or not the remote image has arrived.
               Without it, 24 images loading at their own pace leave the rows ragged. */}
-          <div style={previewSlotStyle}>
+          <div className="cmux-pet-preview">
             {preview
-              ? <img src={preview} alt="" loading="lazy" onError={() => usePreviewFallback(pet)} style={previewImageStyle} />
+              ? <img src={preview} alt="" loading="lazy" onError={() => usePreviewFallback(pet)} />
               : null}
           </div>
-          <div style={cardNameStyle}>{pet.displayName || pet.id}</div>
-          <div style={cardMetaStyle}>{pet.tags.slice(0, 2).join(" · ")}</div>
-          <div style={cardMetaStyle}>♥ {pet.likeCount}{atlasSizeBadge(pet.atlasSize) ? ` · ${atlasSizeBadge(pet.atlasSize)}` : ""}</div>
-          <button type="button" style={{ ...dialogButtonStyle, width: "100%" }} disabled={installing === pet.id || quarantining === pet.id} onClick={() => void (installed ? quarantine(pet.id) : install(pet.id))}>
-            {installed ? petSettingsStrings.galleryQuarantine : installing === pet.id ? petSettingsStrings.galleryInstalling : petSettingsStrings.galleryInstall}
-          </button>
+          <span className="cmux-pet-name" title={name}>{name}</span>
+          {installed
+            ? <button type="button" className="cmux-set-opener" title={petSettingsStrings.removeNamed(name)}
+                onClick={() => onRemove(`external:${pet.id}`)}>{petSettingsStrings.galleryInstalled}</button>
+            : <>
+              {status && <div className="cmux-set-note cmux-pet-error" role="alert">{status}</div>}
+              <button type="button" className="cmux-set-opener" disabled={scanning || status === null} onClick={() => void install(pet.id)}>
+                {status === null ? petSettingsStrings.galleryInstalling : status ? petSettingsStrings.galleryRetry : petSettingsStrings.galleryInstall}
+              </button>
+            </>}
         </article>;
       })}
     </div>
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8, gap: 8 }}>
-      <button type="button" style={dialogButtonStyle} disabled={page <= 1 || loading} onClick={() => setPage((current) => current - 1)}>{petSettingsStrings.galleryPrev}</button>
-      <span style={{ color: "var(--cmux-text-dim)", fontSize: 11 }}>{petSettingsStrings.galleryCount(gallery.total)}</span>
-      <button type="button" style={dialogButtonStyle} disabled={page >= pageCount || loading} onClick={() => setPage((current) => current + 1)}>{petSettingsStrings.galleryNext}</button>
+    <div className="cmux-pet-tools">
+      {!loading && !error && <span className="cmux-set-note">{petSettingsStrings.galleryTotal(gallery.total)}</span>}
+      <button type="button" className="cmux-set-opener" disabled={page <= 1 || loading} onClick={() => setPage((current) => current - 1)}>{petSettingsStrings.galleryPrev}</button>
+      <button type="button" className="cmux-set-opener" disabled={page >= pageCount || loading} onClick={() => setPage((current) => current + 1)}>{petSettingsStrings.galleryNext}</button>
     </div>
-  </section>;
+  </>;
 }

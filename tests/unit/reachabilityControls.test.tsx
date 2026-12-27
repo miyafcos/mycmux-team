@@ -16,8 +16,9 @@ import { TERMINAL_SEARCH_EVENT } from "../../src/components/terminal/XTermWrappe
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import ToastHost from "../../src/components/common/ToastHost";
 import CrsmPalette from "../../src/components/CommandPalette/CrsmPalette";
+import { OverlayShell } from "../../src/components/common/OverlayShell";
 import { cancelAppConfirmations, confirm } from "../../src/lib/appConfirmation";
-import { paneToolbarStrings, terminalPaneStrings, toastStrings, resumeStrings } from "../../src/components/workspace/terminalPaneStrings";
+import { closedTabsStrings, paneToolbarStrings, terminalPaneStrings, toastStrings, resumeStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { useWorkspaceListStore, useWorkspaceLayoutStore, usePaneMetadataStore, useUiStore } from "../../src/stores/workspaceStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useToastStore } from "../../src/stores/toastStore";
@@ -26,7 +27,7 @@ import { TAB_RESTORE_CLOSED_EVENT } from "../../src/components/layout/tabSweep";
 import { focusController } from "../../src/lib/focusController";
 import { formatShortcutLabel } from "../../src/lib/keybindings";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
-import { crsmListSessions, readAgentSessionMappings } from "../../src/lib/ipc";
+import { crsmListSessions, getAgentConversationOwner, getWindowTabIndex, readAgentSessionMappings, sessionOpenCheck } from "../../src/lib/ipc";
 import type { Pane, Workspace } from "../../src/types";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -100,6 +101,9 @@ beforeEach(() => {
   useSettingsStore.setState({ crsmShowClaude: true, crsmShowCodex: true, crsmShowClaudeCodex: true, showSplitDownButton: true });
   vi.mocked(crsmListSessions).mockResolvedValue(sessions as Awaited<ReturnType<typeof crsmListSessions>>);
   vi.mocked(readAgentSessionMappings).mockResolvedValue({});
+  vi.mocked(getAgentConversationOwner).mockResolvedValue(null);
+  vi.mocked(getWindowTabIndex).mockResolvedValue([]);
+  vi.mocked(sessionOpenCheck).mockImplementation(async row => ({ ...row, status: "ready", account_id: null }));
   while (popClosedPane()) { /* Drain test history. */ }
   useToastStore.setState({ toasts: [] });
   host = document.createElement("div"); host.dataset.cmuxThemedRoot = "true";
@@ -189,6 +193,80 @@ describe("reachability controls", () => {
       expect(close).toHaveBeenCalledOnce();
     } finally {
       cancelAppConfirmations();
+    }
+  });
+
+  it("leaves Tab, Enter and Escape to the dialog in front of history", async () => {
+    const closeHistory = vi.fn();
+    const closeFront = vi.fn();
+    const render = (covered: boolean) => root.render(<>
+      <CrsmPalette open onClose={closeHistory} />
+      {covered && <OverlayShell open onClose={closeFront} ariaLabel="受信箱"><button>確認</button></OverlayShell>}
+    </>);
+    await act(async () => render(false));
+    const input = host.querySelector("input")!;
+    expect(document.activeElement).toBe(input);
+    await act(async () => render(true));
+    await key("Tab");
+    expect(document.activeElement).toBe(button("確認"));
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(sessionOpenCheck).not.toHaveBeenCalled();
+    await key("Escape");
+    expect(closeFront).toHaveBeenCalledOnce();
+    expect(closeHistory).not.toHaveBeenCalled();
+  });
+
+  it("wraps Tab inside history and restores the draft controls on dismissal", async () => {
+    const send = vi.fn();
+    const render = (open: boolean) => root.render(<>
+      <div data-cmux-app-screen="">
+        <textarea defaultValue="draft" /><button onClick={send}>Send</button>
+      </div>
+      <CrsmPalette open={open} onClose={() => render(false)} />
+    </>);
+    await act(async () => render(false));
+    const draft = host.querySelector("textarea")!;
+    draft.focus();
+    await act(async () => render(true));
+    const input = host.querySelector("input")!;
+    expect(document.activeElement).toBe(input);
+    await key("Tab", true);
+    expect(document.activeElement).toBe(button("タブ掃除を開く"));
+    expect(button("Send").closest("[inert]")).toBeTruthy();
+    await key("Tab");
+    expect(document.activeElement).toBe(input);
+    await key("Escape");
+    expect(button("Send").closest("[inert]")).toBeNull();
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value).toBe("draft");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("returns to search before removing the history button and consumes Escape even from the body", async () => {
+    const close = vi.fn();
+    await act(async () => root.render(<CrsmPalette open onClose={close} />));
+    const input = host.querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "first");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const more = host.querySelector<HTMLButtonElement>(".cmux-crsm-load-more")!;
+    more.focus();
+    await key("Enter");
+    expect(more.isConnected).toBe(false);
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    const dashboardKey = vi.fn();
+    document.addEventListener("keydown", dashboardKey, true);
+    try {
+      await key("Escape");
+      expect(input.value).toBe("");
+      expect(close).not.toHaveBeenCalled();
+      expect(dashboardKey).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", dashboardKey, true);
     }
   });
 
@@ -310,6 +388,14 @@ describe("reachability controls", () => {
     } finally {
       window.removeEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
     }
+  });
+
+  it("opens the list of closed tabs from the menu, with nothing closed too", async () => {
+    await act(async () => root.render(<PaneTabBar pane={pane} workspaceId={workspace.id} hasTerminalBuffer={() => true} />));
+    await click(button(terminalPaneStrings.paneActions));
+    await click(button(closedTabsStrings.title));
+    const dialog = document.querySelector(`[role='dialog'][aria-label='${closedTabsStrings.title}']`);
+    expect(dialog?.textContent).toContain(closedTabsStrings.empty);
   });
 
   it.each([800, 500, 330, 240, 200, 160, 100])("reachability #5 routes terminal search from the menu without a header magnifier at width %i", async (barWidth) => {

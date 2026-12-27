@@ -2,20 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
 
 import type { DashboardDisplayState } from "../components/dashboard/dashboardModel";
+import { aiFeatureSet, aiSetKey } from "./aiFeature";
 import { classifyModelForProvider } from "./aiModels";
 import { useAiSettingsStore } from "../stores/aiSettingsStore";
-import {
-  reportBatchAiContext,
-  type ReportDispatchBatch,
-  useReportInboxStore,
-} from "../stores/reportInboxStore";
 import { useSettingsStore } from "../stores/settingsStore";
 
 const DEBOUNCE_MS = 1_500;
 const NEXT_ACTION_PROMPT_VERSION = "next-action-v2";
-const REPORT_SUMMARY_PROMPT_VERSION = "report-summary-v1";
 const NEXT_ACTION_PURPOSE = "next-action";
-const REPORT_SUMMARY_PURPOSE = "report-summary";
 
 export interface BackgroundAiAction {
   label: string;
@@ -42,17 +36,13 @@ export interface ActiveSessionTarget {
 
 interface BackgroundAiState {
   bySession: Record<string, BackgroundAiSuggestion | undefined>;
-  byReportBatch: Record<string, BackgroundAiSuggestion | undefined>;
   set: (sessionId: string, suggestion: BackgroundAiSuggestion) => void;
   clear: (sessionId: string) => void;
-  setReportSummary: (batchId: string, suggestion: BackgroundAiSuggestion) => void;
-  clearReportSummary: (batchId: string) => void;
   reset: () => void;
 }
 
 export const useBackgroundAiSuggestionStore = create<BackgroundAiState>((set) => ({
   bySession: {},
-  byReportBatch: {},
   set: (sessionId, suggestion) => set((state) => ({ bySession: { ...state.bySession, [sessionId]: suggestion } })),
   clear: (sessionId) => set((state) => {
     if (!(sessionId in state.bySession)) return state;
@@ -60,16 +50,7 @@ export const useBackgroundAiSuggestionStore = create<BackgroundAiState>((set) =>
     delete bySession[sessionId];
     return { bySession };
   }),
-  setReportSummary: (batchId, suggestion) => set((state) => ({
-    byReportBatch: { ...state.byReportBatch, [batchId]: suggestion },
-  })),
-  clearReportSummary: (batchId) => set((state) => {
-    if (!(batchId in state.byReportBatch)) return state;
-    const byReportBatch = { ...state.byReportBatch };
-    delete byReportBatch[batchId];
-    return { byReportBatch };
-  }),
-  reset: () => set({ bySession: {}, byReportBatch: {} }),
+  reset: () => set({ bySession: {} }),
 }));
 
 export function useBackgroundAiSuggestion(sessionId: string | null): BackgroundAiSuggestion | undefined {
@@ -203,18 +184,22 @@ function isEnabled(): boolean {
 }
 
 function modelHash(): string {
-  const ai = useAiSettingsStore.getState();
-  return `${ai.aiProvider}:${ai.aiModel.trim()}`;
+  return aiSetKey(aiFeatureSet("reply_draft"));
+}
+
+/** Opening a finished conversation changes its state on screen, not what there is to suggest. */
+export function suggestionState(state: DashboardDisplayState): DashboardDisplayState {
+  return state === "acknowledged" ? "done" : state;
 }
 
 /** The display and scheduler must compare the same conversation/model/prompt identity. */
 export function nextActionRequestKey(target: Pick<ActiveSessionTarget, "sessionId" | "eventSeq" | "displayState">): string {
-  return [target.sessionId, String(target.eventSeq), target.displayState, NEXT_ACTION_PROMPT_VERSION, modelHash()].join(":");
+  return [target.sessionId, String(target.eventSeq), suggestionState(target.displayState), NEXT_ACTION_PROMPT_VERSION, modelHash()].join(":");
 }
 
 function isProviderModelMismatch(): boolean {
-  const ai = useAiSettingsStore.getState();
-  return classifyModelForProvider(ai.aiProvider, ai.aiModel) === "likely-mismatch";
+  const set = aiFeatureSet("reply_draft");
+  return set !== null && classifyModelForProvider(set.provider, set.model) === "likely-mismatch";
 }
 
 function emptySuggestion(status: BackgroundAiSuggestion["status"], requestKey: string, failureCode?: string): BackgroundAiSuggestion {
@@ -414,84 +399,6 @@ export function retryActiveSession(): void {
   scheduleActiveSession(active, { force: true });
 }
 
-function scheduleReportSummary(report: ReportDispatchBatch): void {
-  const batchId = report.batch.id;
-  const targetKey = `report:${batchId}`;
-  if (!isEnabled()) {
-    cancelPending(targetKey);
-    useBackgroundAiSuggestionStore.getState().clearReportSummary(batchId);
-    return;
-  }
-  const cycleKey = `batch:${batchId}`;
-  const revision = `${report.batch.transitionRevision}:${report.batch.publishedSummaryRevision}`;
-  const requestKey = [batchId, cycleKey, revision, REPORT_SUMMARY_PURPOSE, REPORT_SUMMARY_PROMPT_VERSION, modelHash()].join(":");
-  const current = pendingByTarget.get(targetKey);
-  if (current?.requestKey === requestKey) return;
-  cancelPending(targetKey);
-  if (isProviderModelMismatch()) {
-    useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, emptySuggestion("failed", requestKey, "provider_model_mismatch"));
-    return;
-  }
-  const requestId = `report-summary-${Date.now()}-${requestSequence++}`;
-  const pending: PendingRequest = { requestId, requestKey, timer: null, started: false };
-  pendingByTarget.set(targetKey, pending);
-  useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, emptySuggestion("loading", requestKey));
-  pending.timer = setTimeout(() => {
-    pending.timer = null;
-    if (pendingByTarget.get(targetKey)?.requestKey !== requestKey || !isEnabled()) return;
-    if (isProviderModelMismatch()) {
-      pendingByTarget.delete(targetKey);
-      useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, emptySuggestion("failed", requestKey, "provider_model_mismatch"));
-      return;
-    }
-    runOrQueueJudge({
-      targetKey,
-      requestKey,
-      drop: () => useBackgroundAiSuggestionStore.getState().clearReportSummary(batchId),
-      start: () => {
-    void invoke<unknown>("run_next_action_judge", {
-      requestId,
-      sessionId: batchId,
-      cycleKey,
-      promptVersion: REPORT_SUMMARY_PROMPT_VERSION,
-      purpose: REPORT_SUMMARY_PURPOSE,
-      conversationExcerpt: reportBatchAiContext(report),
-    }).then((value) => {
-      if (pendingByTarget.get(targetKey)?.requestKey !== requestKey || !isEnabled()) return;
-      pendingByTarget.delete(targetKey);
-      const result = normalizeResult(value);
-      if (!result) {
-        useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, emptySuggestion("failed", requestKey, "invalid_output"));
-        return;
-      }
-      useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, { status: "ready", requestKey, ...result });
-    }).catch((error) => {
-      if (pendingByTarget.get(targetKey)?.requestKey !== requestKey) return;
-      pendingByTarget.delete(targetKey);
-      useBackgroundAiSuggestionStore.getState().setReportSummary(batchId, emptySuggestion("failed", requestKey, parseNextActionFailureCode(error)));
-    }).finally(() => releaseJudgeSlot());
-      },
-    });
-  }, DEBOUNCE_MS);
-}
-
-let knownReportSummaryRevisions = new Map<string, number>(
-  Object.values(useReportInboxStore.getState().dispatchBatchesById)
-    .filter((report): report is ReportDispatchBatch => report !== undefined)
-    .map((report) => [report.batch.id, report.batch.publishedSummaryRevision]),
-);
-
-useReportInboxStore.subscribe((state) => {
-  // card.source !== "status": status cards no longer schedule next-action judges.
-  for (const report of Object.values(state.dispatchBatchesById)) {
-    if (!report) continue;
-    const revision = report.batch.publishedSummaryRevision;
-    if (knownReportSummaryRevisions.get(report.batch.id) === revision) continue;
-    knownReportSummaryRevisions.set(report.batch.id, revision);
-    if (revision > 0) scheduleReportSummary(report);
-  }
-});
-
 useSettingsStore.subscribe((state, previous) => {
   if (state.replyDraftSuggestionsEnabled || !previous.replyDraftSuggestionsEnabled) return;
   for (const targetKey of pendingByTarget.keys()) cancelPending(targetKey);
@@ -514,11 +421,6 @@ export function __resetBackgroundAiSchedulerForTests(): void {
   } catch {
     // Nothing to clean up when storage is unavailable.
   }
-  knownReportSummaryRevisions = new Map(
-    Object.values(useReportInboxStore.getState().dispatchBatchesById)
-      .filter((report): report is ReportDispatchBatch => report !== undefined)
-      .map((report) => [report.batch.id, report.batch.publishedSummaryRevision]),
-  );
   requestSequence = 1;
   active = null;
   useBackgroundAiSuggestionStore.getState().reset();

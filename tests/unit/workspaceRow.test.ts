@@ -43,14 +43,16 @@ describe("workspace row helpers", () => {
   });
 
   it("limits the preview to four labels and reports the remaining count", () => {
-    expect(workspaceTabPreview(workspace([
+    const { rows, remainingCount } = workspaceTabPreview(workspace([
       pane("a", ["one"]),
       pane("b", ["two"]),
       pane("c", ["three"]),
       pane("d", ["four"]),
       pane("e", ["five"]),
       pane("f", ["six"]),
-    ]))).toEqual({ labels: ["one", "two", "three", "four"], remainingCount: 2 });
+    ]));
+    expect({ labels: rows.map(row => row.label), remainingCount }).toEqual({ labels: ["one", "two", "three", "four"], remainingCount: 2 });
+    expect(rows.map(row => row.tab.id)).toEqual(["a-0", "b-0", "c-0", "d-0"]);
   });
 
   it("uses the unnamed placeholder for empty tab labels", () => {

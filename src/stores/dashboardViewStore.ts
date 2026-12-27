@@ -1,5 +1,7 @@
-import { dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts } from "./artifactDraftStore";
+import { dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts, pendingArtifactDiscard } from "./artifactDraftStore";
+import { confirm } from "../lib/appConfirmation";
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import { dashboardStrings } from "../components/dashboard/dashboardStrings";
 import type { ArtifactSourceKind } from "../types";
 import { sameArtifactPath, sourceKindFromPath, sourceKindLabel } from "../lib/artifactSourceKind";
@@ -65,7 +67,9 @@ export type DashboardPreviewColumn = {
 export type DashboardUserTurnRequestPayload =
   | { kind: "step"; delta: -1 | 1 }
   | { kind: "label"; label: string }
-  | { kind: "latest" };
+  | { kind: "latest" }
+  | { kind: "first" }
+  | { kind: "images" };
 
 /** One-shot request: ChatTranscript claims it on mount/update and scrolls. */
 export type DashboardUserTurnRequest = DashboardUserTurnRequestPayload & {
@@ -76,7 +80,7 @@ export type DashboardUserTurnRequest = DashboardUserTurnRequestPayload & {
 function isValidUserTurnPayload(payload: DashboardUserTurnRequestPayload): boolean {
   if (payload.kind === "step") return payload.delta === -1 || payload.delta === 1;
   if (payload.kind === "label") return payload.label.trim().length > 0;
-  return payload.kind === "latest";
+  return payload.kind === "latest" || payload.kind === "first" || payload.kind === "images";
 }
 
 function viewportWidth(): number {
@@ -241,28 +245,46 @@ function normalizeDashboardPreviewSource(info: DashboardPreviewSource): Omit<Das
   };
 }
 
-function confirmDiscardDashboardPreview(preview: DashboardPreviewColumn | null): boolean {
-  if (!preview || (!preview.isDirty && !hasDirtyArtifactDrafts([dashboardDraftOwner]))) return true;
-  return window.confirm(`「${preview.label}」の未保存の変更を破棄しますか？`);
-}
+type ColumnChange = Partial<DashboardViewState> & Pick<DashboardViewState, "chatColumnTabIds" | "pinnedChatColumnTabIds">;
+let previewDiscardPending = false;
 
-function previewColumnDropped(previousIds: readonly string[], nextIds: readonly string[]): boolean {
-  return previousIds.includes(DASHBOARD_PREVIEW_COLUMN_ID) && !nextIds.includes(DASHBOARD_PREVIEW_COLUMN_ID);
-}
-
-function applyPreviewColumnDrop<T extends { chatColumnTabIds: string[] }>(
-  state: { chatColumnTabIds: string[]; previewColumn: DashboardPreviewColumn | null },
-  next: T,
-): (T & { previewColumn: DashboardPreviewColumn | null }) | null {
-  if (!previewColumnDropped(state.chatColumnTabIds, next.chatColumnTabIds)) {
-    return { ...next, previewColumn: state.previewColumn };
-  }
-  if (!confirmDiscardDashboardPreview(state.previewColumn)) return null;
-  discardArtifactDrafts([dashboardDraftOwner]);
-  return {
-    ...next,
-    previewColumn: state.previewColumn ? { ...state.previewColumn, isDirty: false } : null,
+// Clean actions must complete synchronously. Keep the whole change, including
+// saved pins, the column limit and any turn request, behind the same answer.
+function applyColumnChange(state: DashboardViewState, next: ColumnChange): ColumnChange | null {
+  const drop = state.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID)
+    && !next.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID);
+  const discard = drop || !!next.previewColumn;
+  const commit = () => {
+    if (next.pinnedChatColumnTabIds.length !== state.pinnedChatColumnTabIds.length) {
+      persistChatColumnPins(next.pinnedChatColumnTabIds);
+    }
+    if (next.chatColumnLimit !== undefined) persistChatColumnLimit(next.chatColumnLimit);
+    if (discard) discardArtifactDrafts([dashboardDraftOwner]);
+    return drop && state.previewColumn
+      ? { ...next, previewColumn: { ...state.previewColumn, isDirty: false } }
+      : next;
   };
+  if (!discard) return commit();
+  if (previewDiscardPending) return null;
+  const pending = pendingArtifactDiscard([dashboardDraftOwner]);
+  if (!state.previewColumn?.isDirty && !pending.revisions.size) return commit();
+
+  previewDiscardPending = true;
+  void confirm(`「${state.previewColumn?.label ?? pending.files}」の未保存の変更を破棄しますか？`, {
+    title: "資料の編集", kind: "warning", okLabel: "破棄する", cancelLabel: "キャンセル",
+  }).then(accepted => {
+    previewDiscardPending = false;
+    if (!accepted || !pending.accept()) return;
+    const current = useDashboardViewStore.getState();
+    // Opening a tab also opens the dashboard, and restoring dialog focus can
+    // reselect the same column. Neither should invalidate this gesture.
+    if ((state.open && !current.open) || !shallow(state.chatColumnTabIds, current.chatColumnTabIds)
+      || !shallow({ ...state, open: current.open, chatColumnTabIds: current.chatColumnTabIds }, current)) return;
+    if (next.selectedTabId && !state.chatColumnTabIds.includes(next.selectedTabId)
+      && current.chatColumnIdFilter?.(next.selectedTabId) === false) return;
+    useDashboardViewStore.setState(commit());
+  }, () => { previewDiscardPending = false; });
+  return null;
 }
 
 /** Deduplicate open chat columns. Truncation lives in `trimChatColumns`. */
@@ -352,7 +374,6 @@ function withPinnedSync<T extends { chatColumnTabIds: string[] }>(
   next: T,
 ): T & { pinnedChatColumnTabIds: string[] } {
   const pinnedChatColumnTabIds = syncPinnedChatColumns(pinnedTabIds, next.chatColumnTabIds);
-  if (pinnedChatColumnTabIds.length !== pinnedTabIds.length) persistChatColumnPins(pinnedChatColumnTabIds);
   return { ...next, pinnedChatColumnTabIds };
 }
 
@@ -384,7 +405,6 @@ function columnSnapshot(
     ? chatColumnTabIds.indexOf(activeTabId)
     : 0;
   const pinnedChatColumnTabIds = syncPinnedChatColumns(pinnedTabIds, chatColumnTabIds);
-  if (pinnedChatColumnTabIds.length !== pinnedTabIds.length) persistChatColumnPins(pinnedChatColumnTabIds);
   return {
     chatColumnTabIds,
     activeChatColumn,
@@ -399,7 +419,6 @@ function applyFocusChatColumn(
   notifyBlocked = true,
 ): Pick<DashboardViewState, "selectedTabId" | "chatColumnTabIds" | "activeChatColumn" | "pinnedChatColumnTabIds"> {
   if (!tabId) {
-    if (state.pinnedChatColumnTabIds.length) persistChatColumnPins([]);
     return { selectedTabId: null, chatColumnTabIds: [], activeChatColumn: 0, pinnedChatColumnTabIds: [] };
   }
   const chatColumnTabIds = normalizeChatColumns(state.chatColumnTabIds);
@@ -517,6 +536,8 @@ interface DashboardViewState {
   requestUserTurnStep: (tabId: string, delta: -1 | 1) => void;
   requestUserTurnByLabel: (tabId: string, label: string) => void;
   requestUserTurnLatest: (tabId: string) => void;
+  requestConversationFirst: (tabId: string) => void;
+  requestConversationImages: (tabId: string) => void;
   claimUserTurnRequest: (tabId: string, seq: number) => DashboardUserTurnRequest | null;
   openTranscriptTurnRequest: (tabId: string, payload: DashboardUserTurnRequestPayload) => boolean;
   /**
@@ -557,19 +578,19 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   setWorkspaceFilter: (workspaceFilter) => set({ workspaceFilter }),
   setAgentFilter: (agentFilter) => set({ agentFilter }),
   setStateFilter: (stateFilter) => set({ stateFilter }),
-  setSelectedTabId: (selectedTabId) => set((state) => applyPreviewColumnDrop(state, applyFocusChatColumn(state, selectedTabId, false)) ?? state),
-  toggleChatColumn: (tabId) => set((state) => applyPreviewColumnDrop(state, applyToggleChatColumn(state, tabId)) ?? state),
+  setSelectedTabId: (selectedTabId) => set((state) => applyColumnChange(state, applyFocusChatColumn(state, selectedTabId, false)) ?? state),
+  toggleChatColumn: (tabId) => set((state) => applyColumnChange(state, applyToggleChatColumn(state, tabId)) ?? state),
   selectConversation: (tabId) => set((state) => {
     if (state.chatColumnIdFilter?.(tabId) === false) return state;
     const [current] = state.chatColumnTabIds;
     const single = state.minimapCollapsed && state.chatColumnTabIds.length === 1 && current
       && !isDashboardSpecialColumn(current) && !state.pinnedChatColumnTabIds.includes(current);
     const next = applyFocusChatColumn(single ? { ...state, chatColumnLimit: 1 } : state, tabId);
-    return applyPreviewColumnDrop(state, next) ?? state;
+    return applyColumnChange(state, next) ?? state;
   }),
   focusChatColumn: (tabId) => {
     if (get().chatColumnIdFilter?.(tabId) === false) return;
-    set((state) => applyPreviewColumnDrop(state, applyFocusChatColumn(state, tabId)) ?? state);
+    set((state) => applyColumnChange(state, applyFocusChatColumn(state, tabId)) ?? state);
   },
   replaceLauncherColumn: (launcherId, nextId) => set(state => {
     const index = state.chatColumnTabIds.indexOf(launcherId);
@@ -584,25 +605,17 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   }),
   setChatColumnLimit: (limit) => set((state) => {
     const chatColumnLimit = clampDashboardChatColumnLimit(limit);
-    const next = applyPreviewColumnDrop(
-      state,
-      columnSnapshot(state.chatColumnTabIds, state.activeChatColumn, chatColumnLimit, state.pinnedChatColumnTabIds),
-    );
-    if (!next) return state;
-    persistChatColumnLimit(chatColumnLimit);
-    return { chatColumnLimit, ...next };
+    return applyColumnChange(state, {
+      ...columnSnapshot(state.chatColumnTabIds, state.activeChatColumn, chatColumnLimit, state.pinnedChatColumnTabIds),
+      chatColumnLimit,
+    }) ?? state;
   }),
   openOrReloadPreviewColumn: (info) => set((state) => {
     const normalized = normalizeDashboardPreviewSource(info);
     const alreadyOpen = state.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID);
-    if (!confirmDiscardDashboardPreview(state.previewColumn)) return state;
-    const next = alreadyOpen
-      ? applyFocusChatColumn(state, DASHBOARD_PREVIEW_COLUMN_ID)
-      : applyPreviewColumnDrop(state, applyFocusChatColumn(state, DASHBOARD_PREVIEW_COLUMN_ID));
-    if (!next) return state;
+    const next = applyFocusChatColumn(state, DASHBOARD_PREVIEW_COLUMN_ID);
     if (!next.chatColumnTabIds.includes(DASHBOARD_PREVIEW_COLUMN_ID)) return next;
-    discardArtifactDrafts([dashboardDraftOwner]);
-    return {
+    return applyColumnChange(state, {
       ...next,
       previewColumn: {
         ...normalized,
@@ -611,7 +624,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
           : 0,
         isDirty: false,
       },
-    };
+    }) ?? state;
   }),
   setPreviewDirty: (isDirty) => set((state) => {
     if (!state.previewColumn || state.previewColumn.isDirty === isDirty) return state;
@@ -662,7 +675,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
         activeChatColumn: activeChatColumnIndex(chatColumnTabIds, state.activeChatColumn),
       };
     }
-    return applyPreviewColumnDrop(state, withPinnedSync(state.pinnedChatColumnTabIds, {
+    return applyColumnChange(state, withPinnedSync(state.pinnedChatColumnTabIds, {
       selectedTabId: tabId,
       chatColumnTabIds: next,
       activeChatColumn: Math.max(0, next.indexOf(tabId)),
@@ -714,7 +727,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
       notifyChatColumnOpenBlocked();
       return state;
     }
-    return applyPreviewColumnDrop(state, withPinnedSync(state.pinnedChatColumnTabIds, {
+    return applyColumnChange(state, withPinnedSync(state.pinnedChatColumnTabIds, {
       selectedTabId: tabId,
       chatColumnTabIds: next,
       activeChatColumn: Math.max(0, next.indexOf(tabId)),
@@ -739,7 +752,7 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
       chatColumnTabIds,
       state.activeChatColumn > removedIndex ? state.activeChatColumn - 1 : state.activeChatColumn,
     );
-    return applyPreviewColumnDrop(state, withPinnedSync(state.pinnedChatColumnTabIds, {
+    return applyColumnChange(state, withPinnedSync(state.pinnedChatColumnTabIds, {
       selectedTabId: chatColumnTabIds[activeChatColumn] ?? null,
       chatColumnTabIds,
       activeChatColumn,
@@ -771,6 +784,8 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
   requestUserTurnStep: (tabId, delta) => set((state) => queueUserTurnRequest(state, tabId, { kind: "step", delta })),
   requestUserTurnByLabel: (tabId, label) => set((state) => queueUserTurnRequest(state, tabId, { kind: "label", label })),
   requestUserTurnLatest: (tabId) => set((state) => queueUserTurnRequest(state, tabId, { kind: "latest" })),
+  requestConversationFirst: (tabId) => set((state) => queueUserTurnRequest(state, tabId, { kind: "first" })),
+  requestConversationImages: (tabId) => set((state) => queueUserTurnRequest(state, tabId, { kind: "images" })),
   claimUserTurnRequest: (tabId, seq) => {
     const request = get().userTurnRequests[tabId];
     if (!request || request.seq !== seq) return null;
@@ -792,19 +807,18 @@ export const useDashboardViewStore = create<DashboardViewState>((set, get) => ({
     set((state) => {
       if (!tabId || !isValidUserTurnPayload(payload)) return state;
       const focused = applyFocusChatColumn(state, tabId, false);
-      const next = applyPreviewColumnDrop(state, focused);
-      if (!next) return state;
-      if (!next.chatColumnTabIds.includes(tabId)) {
+      if (!focused.chatColumnTabIds.includes(tabId)) {
         notifyChatColumnOpenBlocked();
         return state;
       }
-      opened = true;
-      return {
-        ...state,
-        ...next,
+      const next = applyColumnChange(state, {
+        ...focused,
         open: true,
         ...queueUserTurnRequest(state, tabId, payload),
-      };
+      });
+      if (!next) return state;
+      opened = true;
+      return next;
     });
     return opened;
   },
@@ -821,7 +835,7 @@ function queueUserTurnRequest(
     ? { tabId, seq, kind: "label", label: payload.label.trim() }
     : payload.kind === "step"
       ? { tabId, seq, kind: "step", delta: payload.delta }
-      : { tabId, seq, kind: "latest" };
+      : { tabId, seq, kind: payload.kind };
   return {
     userTurnRequestSeq: seq,
     userTurnRequests: {

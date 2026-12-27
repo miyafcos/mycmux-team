@@ -38,6 +38,14 @@ it("sends revision zero even without an mtime and leaves both checks off a confi
   expect(args).not.toHaveProperty("expectedMtimeMs");
 });
 
+it("hands back the file the draft came from, also for a confirmed overwrite", async () => {
+  const identity = "\\\\server\\docs\\a.md";
+  await saveEditableArtifact("X:/a.md", "markdown", "change", undefined, undefined, undefined, identity);
+  expect(invoke).toHaveBeenLastCalledWith("save_editable_artifact", expect.objectContaining({ expectedSourceIdentity: identity }));
+  await saveEditableArtifact("X:/a.md", "markdown", "change");
+  expect(vi.mocked(invoke).mock.lastCall![1]).not.toHaveProperty("expectedSourceIdentity");
+});
+
 it("keeps the tab's UNC spelling for both editor actions", async () => {
   const path = "//fileserver.example.test/share/doc.html";
   await readEditableArtifact(path);

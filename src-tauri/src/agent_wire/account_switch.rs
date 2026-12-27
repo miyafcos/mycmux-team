@@ -14,6 +14,7 @@ const NOTICE: &str = "mycmux://agent-wire-notice";
 pub(super) struct DraftFlush {
     pending: BTreeMap<String, Uuid>,
     result: Option<oneshot::Sender<bool>>,
+    saved: bool,
 }
 
 impl DraftFlush {
@@ -43,9 +44,13 @@ impl Drop for ReleaseDrafts {
     }
 }
 
-fn application_windows(app: &AppHandle) -> BTreeSet<String> {
-    all_window_labels(app).into_iter()
-        .filter(|label| label == "main" || is_valid_child_window_label(label))
+pub(super) fn application_windows(app: &AppHandle) -> BTreeSet<String> {
+    draft_windows(all_window_labels(app), crate::tearout::idle_spare_label(app).as_deref())
+}
+
+fn draft_windows(labels: impl IntoIterator<Item = String>, spare: Option<&str>) -> BTreeSet<String> {
+    labels.into_iter()
+        .filter(|label| Some(label.as_str()) != spare && (label == "main" || is_valid_child_window_label(label)))
         .collect()
 }
 
@@ -100,7 +105,9 @@ impl Lifecycle {
         &self, labels: &BTreeSet<String>,
     ) -> Result<(BTreeMap<String, Uuid>, Option<oneshot::Receiver<bool>>), &'static str> {
         let mut state = self.coordinator.lock();
-        let data = state.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
+        let store = state.store.as_ref().ok_or("trial_store_unavailable")?;
+        // Even when the file cannot be checked, hold the editors until the user decides.
+        let data = if self.agent.is_none() { store.last_known() } else { store.view()? };
         // Only the switching agent's conversations need their drafts saved first.
         let in_scope = |agent: AgentKind| self.agent.map_or(true, |switching| switching == agent);
         if !data.conversations.values().any(|row| !row.archived && in_scope(row.agent))
@@ -112,7 +119,7 @@ impl Lifecycle {
             return Err(UNCONFIRMED);
         }
         let (sender, receiver) = oneshot::channel();
-        state.draft_flush = Some(DraftFlush { pending: windows.clone(), result: Some(sender) });
+        state.draft_flush = Some(DraftFlush { pending: windows.clone(), result: Some(sender), saved: true });
         Ok((windows, Some(receiver)))
     }
 }
@@ -128,8 +135,9 @@ impl Coordinator {
         let flush = state.draft_flush.as_mut().filter(|flush| flush.allows_write(label, placement))
             .ok_or(UNCONFIRMED)?;
         flush.pending.remove(label);
-        if !saved || flush.pending.is_empty() {
-            if let Some(result) = flush.result.take() { let _ = result.send(saved); }
+        flush.saved &= saved;
+        if flush.pending.is_empty() {
+            if let Some(result) = flush.result.take() { let _ = result.send(flush.saved); }
         }
         Ok(())
     }
@@ -139,6 +147,14 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::window_registry::WindowFragment;
+
+    #[test]
+    fn draft_windows_skip_only_the_unused_spare() {
+        let labels = || ["main", "mycmux-w1", "mycmux-w2"].map(String::from);
+        assert_eq!(draft_windows(labels(), Some("mycmux-w2")),
+            BTreeSet::from(["main".to_owned(), "mycmux-w1".to_owned()]));
+        assert_eq!(draft_windows(labels(), None), BTreeSet::from(labels()));
+    }
 
     #[test]
     fn c2ff_002_waits_for_both_windows_to_confirm_their_saved_drafts() {
@@ -176,7 +192,7 @@ mod tests {
             (reference("main"), reference("mycmux-w1"))
         };
         let lease = Lifecycle::acquire_for(&wire, Some(AgentKind::Codex)).unwrap();
-        let labels = BTreeSet::from(["main".to_owned(), "mycmux-w1".to_owned()]);
+        let labels = draft_windows(["main", "mycmux-w1", "mycmux-w2"].map(String::from), Some("mycmux-w2"));
         let (_, ready) = lease.begin_draft_flush(&labels).unwrap();
         let mut ready = ready.unwrap();
         assert!(wire.acknowledge_account_drafts("main", peer, lease.id, true).is_err());
@@ -187,5 +203,17 @@ mod tests {
         assert_eq!(ready.try_recv().unwrap(), true);
         assert!(wire.save_draft("main", main, tab, "too late".into()).is_err());
         assert_eq!(wire.lock().store.as_ref().unwrap().view().unwrap().conversations[&tab].draft, "saved+new");
+        drop(lease);
+
+        let quit = super::super::reserve_quit(&wire).unwrap();
+        let (_, ready) = quit.begin_draft_flush(&labels).unwrap();
+        let mut ready = ready.unwrap();
+        wire.acknowledge_account_drafts("mycmux-w1", peer, quit.id, false).unwrap();
+        assert!(matches!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        wire.save_draft("main", main, tab, "last letter".into()).unwrap();
+        wire.acknowledge_account_drafts("main", main, quit.id, true).unwrap();
+        assert!(!ready.try_recv().unwrap());
+        drop(quit);
+        wire.save_draft("main", main, tab, "after cancel".into()).unwrap();
     }
 }

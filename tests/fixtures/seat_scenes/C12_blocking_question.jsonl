@@ -1,0 +1,5 @@
+{"t":0,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":5000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:05.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call_001","name":"request_user_input"}}}
+{"t":30000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:30.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_001"}}}
+{"t":40000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:40.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call_002","name":"request_user_input"}}}
+{"t":70000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:01:10.000Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}}

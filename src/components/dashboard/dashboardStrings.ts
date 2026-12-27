@@ -14,6 +14,7 @@ export const dashboardStrings = {
   listProjectRole: "案件・役割",
   listActivity: "作業状態",
   addedTabs: "追加",
+  finishedChildren: (count: number) => "終わった子 " + count + "件",
   childAnswers: (count: number) => "このタブから始めた作業の要回答 " + count + "件",
   documentTab: "資料",
   launcherTab: "ランチャー",
@@ -34,12 +35,11 @@ export const dashboardStrings = {
   stateUnknown: "状態確認不能",
   stateIdle: "待機",
   stateStopped: "停止",
-  stateDelegated: "完了（依頼元は稼働中）",
-  stateDelegationUnknown: "完了（依頼元を確認中）",
   delegatedTo: (label: string): string => `依頼元: ${label}`,
   backgroundWork: (count: number): string => `バックグラウンド作業 ${count}件`,
   lastActivityAgo: (min: number): string => `最後の動きから ${min}分`,
   modelResponseWait: "AI の応答待ち",
+  noReplyYet: "まだ返事はありません",
   turnStateUnknown: "作業状態を確認中",
   collapsedDone: (n: number): string => `完了 ${n}件`,
   collapsedIdle: (n: number): string => `待機・未起動 ${n}件`,
@@ -111,6 +111,7 @@ export const dashboardStrings = {
   chatColumnUnpinAriaLabel: "固定を解除",
   chatColumnOpenBlocked: "全ての列が固定されています。固定を外すか上限を上げてください",
   listEmpty: "該当するセッションがありません",
+  chatColumnsEmpty: "左の一覧から会話を選ぶと、ここに出ます",
   // ライブ要約 (LiveBrief) — 英語ハードコード全廃 (2026-08-12)
   liveBriefTitle: "ライブ要約",
   liveBriefTaskLabel: "目的",
@@ -126,6 +127,7 @@ export const dashboardStrings = {
   interventionReason: (code: string): string => {
     if (code === "target_missing") return "質問の対象を特定できませんでした";
     if (code === "transport") return "内部通信に失敗しました";
+    if (code === "screen_list") return "選択肢から選ぶ質問です。質問カードか端末で答えてください";
     if (code === "agent_identity") return "このタブの会話を確かめられません。端末で答えてください";
     if (code === "reply_contains_control_character") return "質問への返事は 1 行で送ってください。改行やタブを消すと送れます";
     if (code === "reply_too_large") return "返事が長すぎます。短くするか、ファイルに保存して場所を伝えてください";
@@ -143,13 +145,26 @@ export const dashboardStrings = {
   recommendedBadge: "推奨",
   otherFreeText: "その他 (自由入力)…",
   numberKeyHint: "1 / 2 / 3 キーでも選択",
-  askQuestionSubmit: "送信",
+  askQuestionSubmit: "送る",
+  askQuestionNext: "次へ",
+  askQuestionReview: "この答えで送りますか？",
+  askQuestionUnanswered: "未回答",
+  askQuestionAnswered: "回答済み",
+  askQuestionWritten: "端末に書きかけの答え",
+  askQuestionChangeInTerminal: "端末で直す",
   askQuestionSending: "送信中",
   askQuestionUseTerminal: "端末で回答してください。",
-  askQuestionTabProgress: (done: number, total: number): string => `${done}/${total}`,
+  approvalWaits: "許可の確認が出ています",
+  questionWaits: "質問が出ています",
+  answerInTerminal: "端末で答える",
+  otherAnswerInTerminal: "ほかの答えを端末で書く",
+  askQuestionTabProgress: (step: number, total: number): string => `${step} / ${total}`,
   askQuestionStopReason: (code: string): string => {
-    if (code === "superseded_launch") return "Prompt belongs to a superseded launch.";
-    if (code === "timed_out") return "Prompt timed out before the screen changed.";
+    if (code === "superseded_launch") return "エージェントが起動し直されたため、前の質問には送っていません";
+    if (code === "timed_out") return "回答を入力しましたが、端末の画面が変わりません。端末で確認してください";
+    if (code === "already_answered") return "この質問にはすでに回答を送っています。画面が変わらないときは端末で確認してください";
+    if (code === "typed_in_terminal") return "端末に別の答えが書かれているため、送っていません。端末で確認してください";
+    if (code === "unconfirmed_text") return "書いた文が端末に入ったか確かめられず、送信を止めました。端末で確認してください";
     if (code === "busy") return "この質問に回答を送信中です";
     if (code === "stale_question") return "質問が変わったため入力を止めました。一部はすでに入力された可能性があります";
     if (code === "null_scan") return "質問を読み取れず、入力を止めました。一部はすでに入力された可能性があります";
@@ -161,7 +176,7 @@ export const dashboardStrings = {
     if (code === "transport") return "通信に失敗しました。途中まで入力されている可能性があります。端末で確認してください";
     if (code === "ambiguous") return "端末の状態を確認できず、入力を止めました。一部はすでに入力された可能性があります";
     if (code === "undiscovered_tab") return "未表示の質問には送っていません";
-    if (code === "needs_confirmation") return "新しい質問が現れました。確認してから続けてください";
+    if (code === "needs_confirmation") return "次の質問が出ています";
     return code;
   },
   // チャット (ChatTranscript)
@@ -186,7 +201,7 @@ export const dashboardStrings = {
   userTurnNextAriaLabel: "次の指示へ（最後なら最新へ）",
   // 端末 tail
   terminalTailTitle: "画面の末尾 40行",
-  terminalUnreadable: "この端末の内容は読み取れませんでした",
+  terminalNoChat: "この端末には会話がありません",
   fallbackTitle: "端末で確認できた情報",
   fallbackHint: "端末を開くと元の出力を確認できます",
   // v2: 終了・未起動 (断定しない事実表示)
@@ -244,9 +259,10 @@ export const dashboardStrings = {
     if (code === "ai_disabled") return "AI機能がオフです";
     if (code === "cli_not_found") return "選んだ AI のコマンドが見つかりません";
     if (code === "cli_failed") return "選んだ AI のコマンドを実行できませんでした";
+    if (code === "model_unavailable") return "モデルを選び直してください";
     if (code === "invalid_output") return "AI の応答を解釈できませんでした";
     if (code === "timeout") return "応答が時間内に返りませんでした";
-    if (code === "provider_model_mismatch") return "設定の「AI」で「使用する AI」に合うモデルを選んでください";
+    if (code === "provider_model_mismatch") return "「作業の補助と自動化」の「返信案」で、使う AI に合うモデルを選んでください";
     if (code === "duplicate_request") return "同じ依頼が処理中です";
     if (code === "no_context") return "会話の記録がまだ無いため案を作れません";
     return "原因を特定できませんでした";
@@ -269,6 +285,22 @@ export const dashboardStrings = {
   pathActionOpenDefault: "既定のアプリで開く",
   pathActionReveal: "ファイルの場所を表示",
   pathActionFailed: (reason: string): string => `開けませんでした: ${reason}`,
+  copyReply: "返事をコピー",
+  replyCopied: "コピーしました",
+  replyCopyFailed: "返事をコピーできませんでした",
+  /** Without a count while the start of that work is not loaded. */
+  progressReports: (count: number | null): string => count === null ? "途中の報告" : `途中の報告 ${count} 件`,
+  repliedAt: (clock: string): string => `${clock} の返事`,
+  readWholeMessage: "全文を表示",
+  readingRest: "続きを読み込んでいます",
+  restUnreadable: "続きを読み込めませんでした",
+  readRestAgain: "もう一度読み込む",
+  findingEarlier: "前の会話を探しています",
+  stopFinding: "止める",
+  reopenRecord: "もう一度開く",
+  madeFilesTitle: (count: number): string => `できた物 ${count} 件`,
+  madeFilesReveal: "フォルダを開く",
+  madeFilesMore: (count: number): string => `ほか ${count} 件`,
   // 「機械信号」「機械」は実装都合の語なので画面には出さない (2026-08-15 FB)。
   previewColumnTitle: "プレビュー",
   attentionNavHint: "質問や未送信の入力、出力が途切れたタブなどを表示します。数字は一覧で回答待ちかエラーになっているタブの数です",
@@ -454,6 +486,32 @@ export const tabGroupingStrings = {
   strategyMainSessionsDescription: "いま主に相手にしている2〜3本だけ",
   presetLabel: "まとめ方",
   presetRecommended: "おすすめ",
+  presetKind: "種類ごと",
+  kindCapacity: "1 つのワークスペースに並べる数",
+  kindFewer: "減らす",
+  kindMore: "増やす",
+  kindPaneWidth: (n: number): string => `1 つの幅 約 ${n} 字`,
+  kindRows: "段",
+  kindRowsOption: (n: number): string => `${n} 段`,
+  kindTotal: (before: number, after: number): string => `ワークスペース ${before} → ${after}`,
+  kindPlanCount: (n: number): string => `ワークスペース ${n}`,
+  kindCloses: (launchers: number, workspaces: number): string => {
+    const parts = [launchers ? `空の起動メニュー ${launchers} 個` : "", workspaces ? `ワークスペース ${workspaces} つ` : ""]
+      .filter(Boolean);
+    return parts.length ? `閉じる: ${parts.join("・")}` : "";
+  },
+  kindOtherWindows: (n: number): string => `ほかのウィンドウに ${n} 個`,
+  discardOnClose: "編集した内容を捨てて閉じますか？",
+  backToProposal: "今回の案に戻る",
+  kindSaveFailed: "数と段を記憶できませんでした。今回は選んだ設定で分けています",
+  kindSessionsFailed: "動いている端末を確認できませんでした。もう一度「適用」を押してください",
+  kindDraftChanged: "起動メニューに書きかけがあります。「再分析する」で案を作り直してください",
+  kindDiscardEdits: "編集した内容を捨てて、分け直しますか？",
+  kindStatus: (time: string): string => `種類ごとの案・${time}`,
+  kindAsking: "案件の決まっていないタブを AI に聞いています。このまま編集・適用できます",
+  kindAskFailed: "AI に聞けなかったので、分かる案件だけで分けています。もう一度聞くには「再分析する」を押してください",
+  kindNoTabs: "並べ直すタブがありません",
+  kindUndoExpired: "並びが変わったので、元に戻せません",
   presetRecommendedDescription: "案件・役割・移動の少なさから案を比較",
   presetPlanWhileJudging: "表示中の案は現在の状態から組んだものです。このまま編集・適用できます。",
   movedCount: (n: number): string => `移動 ${n}`,
@@ -490,11 +548,6 @@ export const tabGroupingStrings = {
   moveBadgeColumns: (fromColumn: number, toColumn: number): string => `表示場所${fromColumn}→${toColumn}`,
   moveBadgePanes: (fromPaneTitle: string, toPaneTitle: string): string => `${fromPaneTitle} → ${toPaneTitle}`,
   moveBadgeAriaLabel: (label: string, detail: string): string => `${label} は同じワークスペース内で移動します（${detail}）`,
-  liveStatusWorking: "作業中",
-  liveStatusWaiting: "返答待ち",
-  liveStatusDone: "完了",
-  liveStatusError: "エラー",
-  liveStatusIdle: "待機",
   lineageChild: (parentName: string): string => `${parentName} から起動`,
   lineageOrphan: "起動元のタブは残っていません",
   sideBySideGroupAriaLabel: (side: string): string => `${side}の配置図。矢印キーで項目間を移動し、Enterで移動線の表示を固定できます`,
@@ -578,12 +631,14 @@ export const tabGroupingStrings = {
   statusCopyDiagnostics: "診断情報をコピー",
   statusInspectLayout: "現在の配置を確認",
   statusRestartApp: "アプリを再起動",
+  statusRestartUnconfirmed: "再起動の準備ができませんでした。少し待ってから「アプリを再起動」を押してください。",
+  statusRestartFailed: "再起動できませんでした。もう一度「アプリを再起動」を押してください。",
   statusDurabilityWarning: "再配置は適用されましたが、ディスクへの保存を確認できません。アプリを終了せず、再保存を待ってください。",
   unnamedTab: "無名タブ",
   undoEdit: "元に戻す (編集)",
   resetToAiPlan: "編集前の案に戻す",
   renameLabel: "名前を編集",
-  liveLegendWithParentRef: "●は作業中 / ◐は返答待ち / ✓は完了 / ✗はエラー / 数字は最終出力からの経過 / ↑は起動元",
+  liveLegendWithParentRef: "●は作業中 / ◐は要回答 / ✓は要確認・完了 / ✗はエラー・途中で停止・利用上限 / 数字は最終出力からの経過 / ↑は起動元",
   liveParentRef: (parentName: string, parentWorkspaceName: string | null): string => (
     parentWorkspaceName ? `↑${parentWorkspaceName}/${parentName}` : `↑${parentName}`
   ),

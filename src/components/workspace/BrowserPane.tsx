@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { isSharedHtmlPreview } from "../../lib/sharedDocumentPath";
 import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import type { ArtifactSourceKind } from "../../types";
 import {
@@ -10,7 +11,7 @@ import {
   type SaveEditableArtifactResult,
 } from "../../lib/ipc";
 import { confirm } from "../../lib/appConfirmation";
-import { sameArtifactPath } from "../../lib/artifactSourceKind";
+import { sameArtifactPath, sourceKindFromPath } from "../../lib/artifactSourceKind";
 import {
   artifactDraftKey, beginArtifactEdit, dashboardDraftOwner, discardArtifactDraft,
   getArtifactDraft, putArtifactDraft, useArtifactDraft,
@@ -28,6 +29,7 @@ import {
   resolveBrowserIframeSources,
 } from "../../lib/browserPanePreview";
 import { installPreviewLinkHandler } from "../../lib/previewLinks";
+import { holdDockedFrame } from "../../lib/settingsDock";
 import { isChildWebviewPreview } from "./WebPaneController";
 import { displayedPaneShortcutSource } from "./webPaneShortcuts";
 import { useUiStore } from "../../stores/uiStore";
@@ -35,6 +37,7 @@ import { capturePaneFocusReturn } from "../../lib/focusController";
 import HtmlReviewDraftBar from "./HtmlReviewDraftBar";
 import { supportsHtmlReviewDraft } from "../../lib/htmlReviewDraft";
 import ArtifactEditorToolbar, {
+  displaySourcePath,
   type ArtifactEditorCommand,
   type ArtifactEditorCommandValue,
 } from "./ArtifactEditorToolbar";
@@ -92,26 +95,27 @@ function isOfficeEditorSource(sourceKind: ArtifactSourceKind | undefined): boole
 }
 
 function getOfficePage(body: HTMLElement): HTMLElement | null {
-  return Array.from(body.children).find((child): child is HTMLElement => {
-    return child.classList.contains(OFFICE_PAGE_CLASS);
-  }) ?? null;
+  return body.querySelector<HTMLElement>(`:scope > main.${OFFICE_PAGE_CLASS}`);
 }
 
-function wrapOfficeBody(doc: Document, isEditing: boolean): void {
+function wrapOfficeBody(doc: Document, isEditing: boolean): HTMLElement {
   doc.body.classList.add("mycmux-office-surface");
   doc.body.classList.toggle("mycmux-office-editing", isEditing);
   doc.body.classList.toggle("mycmux-office-previewing", !isEditing);
-  if (getOfficePage(doc.body)) return;
+  const existing = getOfficePage(doc.body);
+  if (existing) return existing;
   const page = doc.createElement("main");
   page.className = OFFICE_PAGE_CLASS;
   while (doc.body.firstChild) {
     page.appendChild(doc.body.firstChild);
   }
   doc.body.appendChild(page);
+  return page;
 }
 
 function editorCss(sourceKind: ArtifactSourceKind | undefined): string {
   if (sourceKind === "pdf") return "";
+  const editable = isOfficeEditorSource(sourceKind) ? 'main[contenteditable="true"]' : 'body[contenteditable="true"]';
   const officeCss = isOfficeEditorSource(sourceKind)
     ? `
     html {
@@ -219,26 +223,26 @@ function editorCss(sourceKind: ArtifactSourceKind | undefined): string {
   `
     : "";
   return `
-    body[contenteditable="true"] {
+    ${editable} {
       outline: none;
       min-height: calc(100vh - 64px);
       caret-color: #0a84ff;
     }
-    body[contenteditable="true"] table {
+    ${editable} table {
       border-collapse: collapse;
       min-width: 160px;
     }
-    body[contenteditable="true"] th,
-    body[contenteditable="true"] td {
+    ${editable} th,
+    ${editable} td {
       border: 1px solid #cbd5e1;
       min-width: 48px;
       min-height: 24px;
       padding: 6px 8px;
     }
-    body[contenteditable="true"] th {
+    ${editable} th {
       background: #f8fafc;
     }
-    body[contenteditable="true"] :focus {
+    ${editable} :focus {
       outline: 2px solid rgba(10, 132, 255, 0.28);
       outline-offset: 2px;
     }
@@ -252,7 +256,9 @@ function buildEditableSrcDoc(
   sourceKind: ArtifactSourceKind | undefined,
 ): string {
   const doc = new DOMParser().parseFromString(content, "text/html");
-  removeScripts(doc);
+  // The sandboxed frame runs no scripts. Keep an HTML file's own scripts and
+  // data so saving an edit does not remove them.
+  if (sourceKind !== "html") removeScripts(doc);
 
   const href = parentHrefFor(sourcePath);
   if (href && !doc.head.querySelector("base[data-mycmux-editor-base]")) {
@@ -266,11 +272,10 @@ function buildEditableSrcDoc(
   style.id = EDITOR_STYLE_ID;
   style.textContent = editorCss(sourceKind);
   doc.head.appendChild(style);
-  if (isOfficeEditorSource(sourceKind)) {
-    wrapOfficeBody(doc, true);
-  }
-  doc.body.setAttribute("contenteditable", "true");
-  doc.body.setAttribute("spellcheck", "true");
+  // Indenting a paragraph can split the page wrapper if the entire body is editable.
+  const editor = isOfficeEditorSource(sourceKind) ? wrapOfficeBody(doc, true) : doc.body;
+  editor.setAttribute("contenteditable", "true");
+  editor.setAttribute("spellcheck", "true");
   return `<!doctype html>\n${doc.documentElement.outerHTML}`;
 }
 
@@ -303,7 +308,6 @@ function buildReadOnlySrcDoc(
 
 function serializeEditableHtml(doc: Document): string {
   const clone = doc.documentElement.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll("script").forEach((script) => script.remove());
   clone.querySelector(`style#${EDITOR_STYLE_ID}`)?.remove();
   clone.querySelector('base[data-mycmux-editor-base="true"]')?.remove();
   const body = clone.querySelector("body");
@@ -358,14 +362,32 @@ function normalizeGeneratedFontTags(root: ParentNode, forcedFontSizePt?: string)
   });
 }
 
-function serializeEditableBodyHtml(doc: Document, sourceKind: ArtifactSourceKind | undefined): string {
+function serializeEditableBodyHtml(doc: Document): string {
   const clone = doc.body.cloneNode(true) as HTMLElement;
   clone.querySelectorAll("script").forEach((script) => script.remove());
   normalizeGeneratedFontTags(clone);
-  if (isOfficeEditorSource(sourceKind)) {
-    return getOfficePage(clone)?.innerHTML ?? clone.innerHTML;
+  // Leave the usual single page intact. Commands can also leave siblings or a page inside a blockquote.
+  const root = clone.childNodes.length === 1 ? getOfficePage(clone) ?? clone : clone;
+  for (const page of root.querySelectorAll(`main.${OFFICE_PAGE_CLASS}`)) {
+    while (page.firstChild) page.before(page.firstChild);
+    page.remove();
   }
-  return clone.innerHTML;
+  // Browsers can put a list inside a p, but parsing that HTML adds two empty paragraphs.
+  for (const list of root.querySelectorAll("p > ul, p > ol")) {
+    const paragraph = list.parentElement!;
+    for (const attr of ["data-mycmux-line", "style"]) {
+      const value = paragraph.getAttribute(attr);
+      if (value !== null && !list.hasAttribute(attr)) list.setAttribute(attr, value);
+    }
+    if (list.previousSibling) {
+      const before = paragraph.cloneNode(false) as HTMLElement;
+      while (list.previousSibling) before.prepend(list.previousSibling);
+      paragraph.before(before);
+    }
+    paragraph.before(list);
+    if (!paragraph.hasChildNodes()) paragraph.remove();
+  }
+  return root.innerHTML;
 }
 
 function isEditableWordSource(sourceKind: ArtifactSourceKind | undefined, sourcePath: string | undefined): boolean {
@@ -389,14 +411,14 @@ function insertStarterTable(doc: Document): void {
   );
 }
 
-function isRangeInsideBody(doc: Document, range: Range): boolean {
-  const ancestor = range.commonAncestorContainer;
-  return ancestor === doc.body || doc.body.contains(ancestor);
+function editorHost(doc: Document): HTMLElement | null {
+  return doc.body.getAttribute("contenteditable") === "true" ? doc.body : getOfficePage(doc.body);
 }
 
 function restoreEditorSelection(doc: Document, range: Range | null): void {
-  doc.body.focus();
-  if (!range || !isRangeInsideBody(doc, range)) return;
+  const editor = editorHost(doc);
+  editor?.focus();
+  if (!range || !editor?.contains(range.commonAncestorContainer)) return;
   const selection = doc.getSelection();
   if (!selection) return;
   selection.removeAllRanges();
@@ -521,6 +543,19 @@ function BrowserPaneImpl({
   const [readOnlyLoadFailed, setReadOnlyLoadFailed] = useState(false);
   const [localReloadKey, setLocalReloadKey] = useState(0);
   const resolvedPreviewPath = previewPath ?? htmlPath;
+  const previewKind = sourceKind ?? sourceKindFromPath(sourcePath ?? resolvedPreviewPath);
+  const htmlPreview = previewKind === "html" ? displaySourcePath(resolvedPreviewPath) : "";
+  const [sharedHtmlPath, setSharedHtmlPath] = useState<string>();
+  useEffect(() => {
+    if (!htmlPreview) return;
+    let cancelled = false;
+    isSharedHtmlPreview(htmlPreview).then(shared => {
+      if (!cancelled) setSharedHtmlPath(shared ? htmlPreview : undefined);
+    });
+    return () => { cancelled = true; };
+  }, [htmlPreview, reloadKey, localReloadKey]);
+  // The asset handler enforces the policy before loading. This only explains it.
+  const scriptsDisabled = sharedHtmlPath === htmlPreview;
   const src = useMemo(() => folderAwareAssetUrl(resolvedPreviewPath), [resolvedPreviewPath]);
   const canUseInAppEditor =
     sourceKind === "html" || sourceKind === "markdown" || isEditableWordSource(sourceKind, sourcePath);
@@ -531,7 +566,7 @@ function BrowserPaneImpl({
   // the frame, and that detour is most of what made heavy pages slow. The
   // file on disk is handed to the frame as it is.
   // A read-only HTML preview is shown by a child webview, which the controller
-  // places over this rectangle. Scripts run there, relative pictures resolve,
+  // places over this rectangle. Local scripts run, relative pictures resolve,
   // and laying the file out no longer blocks the thread that paints the
   // terminal. Editing goes back to the frame: the editor works by reaching
   // into the document, and a child webview is a different process.
@@ -586,7 +621,7 @@ function BrowserPaneImpl({
     const doc = editedFrame.current;
     const current = getArtifactDraft(draftKey);
     if (!doc || !current?.dirty) return;
-    const content = sourceKind === "office" ? serializeEditableBodyHtml(doc, sourceKind) : serializeEditableHtml(doc);
+    const content = sourceKind === "office" ? serializeEditableBodyHtml(doc) : serializeEditableHtml(doc);
     putArtifactDraft(draftKey, { ...current, content });
   }, [draftKey, sourceKind]);
 
@@ -707,6 +742,7 @@ function BrowserPaneImpl({
       doc = null;
     }
     if (!doc) return;
+    const detachDockGuard = holdDockedFrame(doc);
 
     const activateSource = (): boolean => {
       if (isDashboardPreview) return false;
@@ -844,6 +880,7 @@ function BrowserPaneImpl({
         () => previewDoc.removeEventListener("keydown", forwardShortcut, true),
         detachPointerActivation,
         detachPreviewLinks,
+        detachDockGuard,
       ];
 
       if (rendersThemedSrcDoc(sourceKind)) {
@@ -858,11 +895,12 @@ function BrowserPaneImpl({
 
     editedFrame.current = doc;
     const markDirty = () => recordFrameChange(doc);
+    const editor = editorHost(doc);
     const rememberSelection = () => {
       const selection = doc?.getSelection();
       if (!selection || selection.rangeCount === 0) return;
       const range = selection.getRangeAt(0);
-      if (isRangeInsideBody(doc, range)) {
+      if (editor?.contains(range.commonAncestorContainer)) {
         selectionRangeRef.current = range.cloneRange();
       }
     };
@@ -875,6 +913,7 @@ function BrowserPaneImpl({
     inputCleanupRef.current = () => {
       detachPreviewLinks();
       detachPointerActivation();
+      detachDockGuard();
       doc.removeEventListener("keydown", forwardShortcut, true);
       doc.removeEventListener("selectionchange", rememberSelection);
       doc.removeEventListener("keyup", rememberSelection);
@@ -883,7 +922,7 @@ function BrowserPaneImpl({
       doc.removeEventListener("cut", markDirty);
       doc.removeEventListener("paste", markDirty);
     };
-    doc.body.focus();
+    editor?.focus();
   }, [getActionsForEvent, isDashboardPreview, isEditing, onZoomToggle, sourceKind, tabId, recordFrameChange]);
 
   const getEditableDocument = useCallback((): Document | null => {
@@ -981,6 +1020,7 @@ function BrowserPaneImpl({
       try {
         result = await saveEditableArtifact(
           sourcePath, sourceKind, content, resolvedPreviewPath, sent.sourceMtimeMs ?? undefined, sent.sourceRevision,
+          sent.sourceIdentity,
         );
       } catch (error) {
         if ((error instanceof Error ? error.message : String(error)) !== "原本が変わった") throw error;
@@ -994,7 +1034,9 @@ function BrowserPaneImpl({
           putArtifactDraft(draftKey, { ...latest, saving: undefined });
           return;
         }
-        result = await saveEditableArtifact(sourcePath, sourceKind, content, resolvedPreviewPath);
+        result = await saveEditableArtifact(
+          sourcePath, sourceKind, content, resolvedPreviewPath, undefined, undefined, sent.sourceIdentity,
+        );
       }
       const current = getArtifactDraft(draftKey);
       if (current?.saving !== saving) return;
@@ -1024,8 +1066,35 @@ function BrowserPaneImpl({
     };
   }, [handleSave]);
 
-  const handleCancel = useCallback(() => {
-    if (dirty && !window.confirm("未保存の変更を破棄しますか？")) return;
+  const discardPending = useRef(false);
+  const handleDiscard = useCallback(async (reload: boolean) => {
+    if (discardPending.current) return;
+    const before = getArtifactDraft(draftKey);
+    if (before?.dirty ?? isDirty) {
+      const request = editLoadRequestRef.current;
+      discardPending.current = true;
+      try {
+        const accepted = await confirm(reload ? "未保存の変更を破棄して読み直しますか？" : "未保存の変更を破棄しますか？", {
+          title: "資料の編集", kind: "warning", okLabel: reload ? "読み直す" : "破棄する", cancelLabel: "キャンセル",
+        });
+        const current = getArtifactDraft(draftKey);
+        // A frame snapshot can replace the draft without changing the edit.
+        if (!accepted || !browserRootRef.current || request !== editLoadRequestRef.current
+          || current?.saving || current?.dirty !== before?.dirty
+          || (current?.editId ?? current) !== (before?.editId ?? before)) return;
+      } finally {
+        discardPending.current = false;
+      }
+    }
+    if (reload) {
+      if (before) {
+        if (snapshotTimer.current !== undefined) captureFrame();
+        void startEdit();
+      } else {
+        setLocalReloadKey((value) => value + 1);
+      }
+      return;
+    }
     const root = browserRootRef.current;
     // Toolbar mousedown deliberately keeps focus in the editor. Cancel removes
     // Markdown's textarea and replaces the edit iframe (its React key changes).
@@ -1043,16 +1112,7 @@ function BrowserPaneImpl({
     selectionRangeRef.current = null;
     setError(null);
     onDirtyChangeRef.current(false);
-  }, [dirty, draftKey]);
-
-  const handleReload = useCallback(() => {
-    if (dirty && !window.confirm("未保存の変更を破棄して読み直しますか？")) return;
-    if (isEditing) {
-      void startEdit();
-      return;
-    }
-    setLocalReloadKey((value) => value + 1);
-  }, [dirty, isEditing, startEdit]);
+  }, [captureFrame, draftKey, isDirty, startEdit]);
 
   const handleRevealSource = useCallback(() => {
     const targetPath = sourcePath ?? resolvedPreviewPath;
@@ -1104,12 +1164,13 @@ function BrowserPaneImpl({
         isDirty={dirty}
         isBusy={busy}
         isSourceMode={isEditing && sourceKind === "markdown"}
-        sourcePath={sourcePath}
+        sourcePath={sourcePath ?? (scriptsDisabled ? resolvedPreviewPath : undefined)}
         sourceKind={sourceKind}
+        scriptsDisabled={scriptsDisabled}
         onStartEdit={startEdit}
         onSave={handleSave}
-        onCancel={handleCancel}
-        onReload={handleReload}
+        onCancel={() => void handleDiscard(false)}
+        onReload={() => void handleDiscard(true)}
         onRevealSource={handleRevealSource}
         onOpenSource={handleOpenSource}
         onCommand={handleCommand}
@@ -1128,7 +1189,7 @@ function BrowserPaneImpl({
           style={{
             flex: "0 0 auto",
             padding: "6px 10px",
-            fontSize: 12,
+            fontSize: "var(--cmux-text-12)",
             // Mixed from the theme's error colour rather than pinned to one
             // palette's idea of red, so the strip stays legible on a light theme
             // instead of putting pale pink on dark maroon wherever it lands.
@@ -1204,7 +1265,7 @@ function BrowserPaneImpl({
             color: "var(--cmux-text)",
             caretColor: "var(--cmux-accent)",
             fontFamily: "var(--cmux-font-mono)",
-            fontSize: 14,
+            fontSize: "var(--cmux-text-14)",
             lineHeight: 1.65,
             tabSize: 2,
             whiteSpace: "pre-wrap",

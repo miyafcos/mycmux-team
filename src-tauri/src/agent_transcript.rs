@@ -34,25 +34,11 @@ pub(crate) fn locate_claude_transcript(
     cwd: &str,
     session: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
-    let project_dir = projects_dir.join(crate::commands::online::sanitize_project_dir(cwd));
     if let Some(session) = session {
-        let candidate = project_dir.join(format!("{session}.jsonl"));
-        if candidate.is_file() {
-            return Ok((candidate, session.to_string()));
-        }
-        if let Ok(entries) = fs::read_dir(projects_dir) {
-            for entry in entries.flatten() {
-                let fallback = entry.path().join(format!("{session}.jsonl"));
-                if fallback.is_file() {
-                    return Ok((fallback, session.to_string()));
-                }
-            }
-        }
-        if let Some(found) = latest_transcript_in(&project_dir) {
-            return Ok(found);
-        }
-        return Err(format!("Session transcript {session}.jsonl not found under {}", projects_dir.display()));
+        let path = locate_claude_transcript_exact(projects_dir, cwd, session)?;
+        return Ok((path, session.to_owned()));
     }
+    let project_dir = projects_dir.join(crate::commands::online::sanitize_project_dir(cwd));
     latest_transcript_in(&project_dir)
         .ok_or_else(|| format!("No session transcript found in {}", project_dir.display()))
 }
@@ -171,23 +157,13 @@ fn copy_complete_jsonl_records<R: BufRead, W: Write>(reader: &mut R, writer: &mu
     }
 }
 
-pub(crate) fn copy_claude_transcript(transcript: &Path, target: &Path) -> Result<(), String> {
-    write_claude_transcript(transcript, target, None)
-}
-
-/// A copy that becomes its own conversation. The session list trusts the
-/// `sessionId` in the records over the file name, so a verbatim copy would be
-/// merged with its source.
+/// Keep record IDs consistent with the filename UUID used by the session list.
 pub(crate) fn clone_claude_transcript(transcript: &Path, target: &Path, new_session_id: &str) -> Result<(), String> {
-    write_claude_transcript(transcript, target, Some(new_session_id))
-}
-
-fn write_claude_transcript(transcript: &Path, target: &Path, session_id: Option<&str>) -> Result<(), String> {
     let source = crate::transcript_io::TranscriptFile::open("agent_transcript", transcript).map_err(|error| format!("Failed to open {}: {error}", transcript.display()))?;
     let mut reader = BufReader::new(source);
     crate::util::atomic_write::AtomicWrite::new("Claude transcript clone", format!("Failed to install {}", target.display()))
         .create_parents()
-        .write_with(target, |temp_file| copy_complete_jsonl_records(&mut reader, temp_file, session_id))
+        .write_with(target, |temp_file| copy_complete_jsonl_records(&mut reader, temp_file, Some(new_session_id)))
 }
 
 pub(crate) fn import_codex_transcript(transcript: &Path, sessions_root: &Path, expected_session_id: &str, resolved_cwd: &str) -> Result<String, String> {
@@ -245,6 +221,24 @@ mod samehome_savepoint_tests {
         fs::File::options().write(true).open(&path).unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(1_750_000_000 + time)).unwrap();
         (path, id)
+    }
+
+    #[test]
+    fn claude_clone_keeps_the_source_and_uses_the_copy_id_on_every_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let original = Uuid::new_v4().to_string();
+        let copy = Uuid::new_v4().to_string();
+        let source = root.path().join(format!("{original}.jsonl"));
+        let target = root.path().join(format!("{copy}.jsonl"));
+        let records = |id: &str| ["user", "assistant"].map(|kind| {
+            serde_json::json!({"type": kind, "sessionId": id, "message": original}).to_string()
+        }).join("\n");
+        fs::write(&source, records(&original)).unwrap();
+
+        clone_claude_transcript(&source, &target, &copy).unwrap();
+
+        assert_eq!(fs::read_to_string(source).unwrap(), records(&original));
+        assert_eq!(fs::read_to_string(target).unwrap(), format!("{}\n", records(&copy)));
     }
 
     #[test]

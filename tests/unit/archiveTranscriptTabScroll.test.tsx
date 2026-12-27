@@ -8,9 +8,9 @@ vi.mock("@tauri-apps/api/core", async importOriginal => ({
 }));
 import * as linkedTextModule from "../../src/components/dashboard/DashboardLinkedText";
 import { ArchiveTranscript } from "../../src/components/dashboard/ArchiveTranscript";
-import { AgentTabOptimisticMessages } from "../../src/components/terminal/AgentTabConversationControls";
+import { ConversationTail } from "../../src/components/dashboard/ConversationTail";
 import { useComposerStore } from "../../src/stores/composerStore";
-import { TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
+import { ARCHIVE_WORK_PAGE_LIMIT, TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
 import type { ArchiveItem, TranscriptDescriptor, TranscriptPage } from "../../src/lib/livebrief";
 
 const descriptor: TranscriptDescriptor = {
@@ -29,11 +29,11 @@ const page = (partial: boolean): TranscriptPage => ({
 });
 let host: HTMLDivElement, root: Root, reader: TranscriptHistoryReader;
 let resolvePage: (page: TranscriptPage) => void, viewport: number, tailPage: TranscriptPage | null;
-const viewportHeight = () => viewport - host.querySelectorAll("[data-dashboard-optimistic-message]").length * 56;
 const observers = new Set<{ targets: Set<Element>; callback: ResizeObserverCallback }>();
 const isLog = (node: HTMLElement) => node.classList.contains("cmux-archive-log");
 const rowHeights = new Map<string, number>();
 const childHeight = (node: HTMLElement): number => node.dataset.archiveRow ? rowHeights.get(node.dataset.archiveRow) ?? 75
+  : node.classList.contains("cmux-conversation-tail") ? node.querySelectorAll("[data-dashboard-optimistic-message]").length * 56
   : Number.parseFloat(node.style.height) || (node.classList.contains("cmux-archive-pending") ? 30 : 0);
 const rect = (top: number, height: number) => ({
   top, bottom: top + height, height, left: 0, right: 600, width: 600, x: 0, y: top, toJSON() { return {}; },
@@ -50,13 +50,13 @@ async function resize(target = logNode()) {
 async function scrollTo(top: number) {
   await act(async () => { logNode().scrollTop = top; logNode().dispatchEvent(new Event("scroll")); });
 }
-async function open(tabPresentation = true, visible = true, optimistic = false) {
+async function open(optimistic = false) {
   await act(async () => {
     reader = new TranscriptHistoryReader(descriptor);
     root.render(<div className="terminal-transcript-panel__body">
-      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact tabPresentation={tabPresentation} visible={visible}
+      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact
+        tail={optimistic ? <ConversationTail sessionId="tab-scroll" agentKind="claude" /> : undefined}
         onUserMessages={messages => useComposerStore.getState().collapseDashboardOptimisticMessages("tab-scroll", messages)} />
-      {optimistic ? <AgentTabOptimisticMessages sessionId="tab-scroll" events={[]} archiveEnabled /> : null}
     </div>);
     await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("read_transcript_history_page", { request: { readerId: "tab-scroll-reader", cursor: "scan-2", limit: 100 } }), { timeout: 5000 });
   });
@@ -83,7 +83,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   viewport = 200; tailPage = null; observers.clear(); rowHeights.clear();
   vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-  useComposerStore.setState({ dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {} });
+  useComposerStore.setState({ dashboardOptimisticMessagesBySession: {}, dashboardEchoesBySession: {}, dashboardRetryBySession: {} });
   vi.stubGlobal("ResizeObserver", class {
     targets = new Set<Element>();
     constructor(public callback: ResizeObserverCallback) { observers.add(this); }
@@ -92,9 +92,9 @@ beforeEach(() => {
     unobserve(target: Element) { this.targets.delete(target); }
   });
   const tops = new WeakMap<HTMLElement, number>();
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function () { return isLog(this) ? viewportHeight() : 0; });
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function () { return isLog(this) ? viewport : 0; });
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function () {
-    return isLog(this) ? Math.max(viewportHeight(), [...this.children].reduce((sum, child) => sum + childHeight(child as HTMLElement), 0)) : 0;
+    return isLog(this) ? Math.max(viewport, [...this.children].reduce((sum, child) => sum + childHeight(child as HTMLElement), 0)) : 0;
   });
   vi.spyOn(HTMLElement.prototype, "scrollTop", "get").mockImplementation(function () { const top = tops.get(this) ?? 0;
     return isLog(this) ? Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight)) : top; });
@@ -102,7 +102,7 @@ beforeEach(() => {
     tops.set(this, isLog(this) ? Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)) : value);
   });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
-    if (isLog(this)) return rect(0, viewportHeight());
+    if (isLog(this)) return rect(0, viewport);
     if (this.dataset.archiveRow) {
       const parent = this.parentElement!;
       const index = [...parent.children].indexOf(this);
@@ -123,6 +123,136 @@ afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllGlobals();
 });
 
+describe("conversation page boundaries", () => {
+  const requests = () => mocks.invoke.mock.calls.filter(([command]) => command === "read_transcript_history_page")
+    .map(([, args]) => args.request.cursor);
+  async function openRange(from: number) {
+    const range = (start: number, end: number): TranscriptPage => ({
+      ...page(false), items: Array.from({ length: end - start }, (_, i) => item(start + i)),
+      snapshotEnd: "240", startCursor: "newer-0", reachedStart: start === 0, reachedFence: end === 24,
+      olderCursor: start ? `older-${start}` : null, newerCursor: `newer-${end}`,
+    });
+    mocks.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "open_transcript_history") return range(from, 24);
+      if (command === "read_transcript_history_page") {
+        const [direction, at] = args.request.cursor.split("-");
+        const boundary = Number(at);
+        return direction === "older" ? range(Math.max(0, boundary - 8), boundary) : range(boundary, Math.min(24, boundary + 8));
+      }
+      if (command === "refresh_transcript_history_tail") return range(24, 24);
+      if (command === "heartbeat_transcript_history") return { hasNewBytes: false };
+      return null;
+    });
+    await act(async () => {
+      reader = new TranscriptHistoryReader(descriptor);
+      root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact />);
+    });
+  }
+
+  it("keeps the latest cursor through more tool-only pages than the window can hold", async () => {
+    const newest = ARCHIVE_WORK_PAGE_LIMIT + 3;
+    const work = (index: number): TranscriptPage => ({
+      ...page(false), items: [{ ...item(index), kind: index ? "toolCall" : "user" }],
+      snapshotEnd: String((newest + 1) * 10), reachedStart: index === 0, reachedFence: index === newest,
+      olderCursor: index ? `older-${index}` : null, newerCursor: `newer-${index + 1}`,
+    });
+    const reply = { ...item(newest + 1), kind: "assistant" as const, text: "new reply", turnEnd: true };
+    mocks.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "open_transcript_history") return work(newest);
+      if (command === "read_transcript_history_page") return work(Number(args.request.cursor.split("-")[1]) - 1);
+      if (command === "refresh_transcript_history_tail") return {
+        ...work(newest), items: [reply], snapshotEnd: reply.sourceEnd, newerCursor: "after-reply",
+      };
+      return null;
+    });
+    let pages = 0;
+    await act(async () => {
+      reader = new TranscriptHistoryReader(descriptor);
+      reader.subscribe(() => { pages = Math.max(pages, reader.snapshot.pages.length); });
+      root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact />);
+    });
+    expect(requests()).toEqual(Array.from({ length: newest }, (_, i) => `older-${newest - i}`));
+    expect(reader.snapshot).toMatchObject({ following: true, reachedFence: true, reachedStart: true, newerCursor: `newer-${newest + 1}` });
+    expect(reader.snapshot.items.at(-1)?.occurrenceId).toBe(item(newest).occurrenceId);
+    expect(logNode().textContent).toContain("message 0");
+    await act(async () => {
+      await vi.waitFor(() => expect(reader.snapshot.newerCursor).toBe("after-reply"), { timeout: 5000 });
+    });
+    expect(pages).toBeLessThanOrEqual(ARCHIVE_WORK_PAGE_LIMIT);
+    expect(mocks.invoke).toHaveBeenCalledWith("refresh_transcript_history_tail", {
+      readerId: "tab-scroll-reader", afterCursor: `newer-${newest + 1}`,
+    });
+    expect(logNode().textContent).toContain("message 0");
+    expect(logNode().textContent).toContain("new reply");
+    expect(reader.snapshot.following).toBe(true);
+    expect(bottomGap()).toBe(0);
+  });
+
+  it("keeps an upward scroll while the start of the latest exchange is loading", async () => {
+    mocks.invoke.mockResolvedValueOnce({
+      ...page(false), items: [4, 5, 6, 7].map(n => ({ ...item(n), kind: "boundary" })),
+      olderCursor: "older-4", reachedStart: false,
+    });
+    await act(async () => {
+      reader = new TranscriptHistoryReader(descriptor);
+      root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact />);
+    });
+    expect(reader.snapshot.loading).toBe("older");
+    expect(bottomGap()).toBe(0);
+    await scrollTo(35);
+    const anchor = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(4).occurrenceId}"]`)!;
+    expect(anchor.getBoundingClientRect().top).toBe(-35);
+    await finishLoading({ ...page(false), items: [item(2), item(3)], newerCursor: "newer-4", reachedFence: false });
+    expect(reader.snapshot).toMatchObject({ following: false, reachedStart: true, reachedFence: true });
+    expect(anchor.isConnected).toBe(true);
+    expect(anchor.getBoundingClientRect().top).toBe(-35);
+  });
+
+  it("fills a short opening page and then prepends only within 72px of the top", async () => {
+    // The last exchange is complete, but its two rows fill only 150 of the available 200px.
+    await openRange(22);
+    expect(requests()).toEqual(["older-22"]);
+    expect(reader.snapshot.following).toBe(true);
+    expect(bottomGap()).toBe(0);
+    await scrollTo(73);
+    expect(requests()).toEqual(["older-22"]);
+    const anchor = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(14).occurrenceId}"]`)!;
+    expect(anchor.getBoundingClientRect().top).toBe(-73);
+    await scrollTo(72);
+    expect(requests()).toEqual(["older-22", "older-14"]);
+    expect(reader.snapshot.following).toBe(false);
+    expect(logNode().scrollTop).toBe(72 + 8 * 75);
+    expect(anchor.getBoundingClientRect().top).toBe(-72);
+  });
+
+  it("loads within 72px of the bottom and resumes following only at the actual end", async () => {
+    await openRange(16);
+    expect(requests()).toEqual([]);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="最初へ"]')!.click());
+    const log = logNode();
+    expect(log.scrollTop).toBe(0);
+    expect(reader.snapshot.reachedFence).toBe(false);
+    await scrollTo(log.scrollHeight - viewport - 73);
+    expect(requests()).toEqual(["newer-0"]);
+    await scrollTo(log.scrollHeight - viewport - 72);
+    expect(requests()).toEqual(["newer-0", "newer-8"]);
+    expect(log.scrollTop).toBe(8 * 75 - viewport - 72);
+    const scrollToEnd = () => act(async () => {
+      log.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 800 }));
+      log.scrollTop = log.scrollHeight - viewport;
+      log.dispatchEvent(new Event("scroll"));
+    });
+    await scrollToEnd();
+    expect(requests()).toEqual(["newer-0", "newer-8", "newer-16"]);
+    expect(reader.snapshot).toMatchObject({ reachedFence: true, following: false });
+    expect(bottomGap()).toBe(8 * 75);
+    await scrollToEnd();
+    expect(reader.snapshot.following).toBe(true);
+    expect(bottomGap()).toBe(0);
+    expect(requests()).toEqual(["newer-0", "newer-8", "newer-16"]);
+  });
+});
+
 describe("tab archive startup bottom position", () => {
   it("stays at the bottom after a second page prepends rows and the log shrinks later", async () => {
     await open();
@@ -135,7 +265,7 @@ describe("tab archive startup bottom position", () => {
     viewport -= 72; await resize();
     expect(bottomGap()).toBeLessThanOrEqual(2);
     expect(reader.snapshot.following).toBe(true);
-    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+    expect(host.querySelector(".cmux-dashboard-chat-latest button, .agent-tab-new-records")).toBeNull();
   });
 
   it("keeps the person's content anchor while more history loads and the viewport changes", async () => {
@@ -153,27 +283,34 @@ describe("tab archive startup bottom position", () => {
     expect(logNode().scrollTop).toBe(position);
     expect(reader.snapshot.following).toBe(false);
     await act(async () => reader.markTail());
-    expect(host.querySelector(".agent-tab-new-records")).not.toBeNull();
+    expect(host.querySelector(".cmux-dashboard-chat-latest [aria-label=最新へ]")?.textContent).toBe("新しい返答最新へ");
     expect(logNode().scrollTop).toBe(position);
   });
 
   it("keeps following through two optimistic bubbles and a pre-observer resize scroll, then renders the polled tail", async () => {
-    await open(true, true, true); await finishLoading();
+    await open(true); await finishLoading();
+    const tail = logNode().querySelector<HTMLElement>(".cmux-conversation-tail")!;
+    expect(logNode().lastElementChild).toBe(tail);
     // Deliver the browser's prior programmatic scroll event before the next resize.
     await scrollTo(logNode().scrollTop);
     for (const text of ["queued first", "queued second"]) {
       const position = logNode().scrollTop;
-      await act(async () => useComposerStore.getState().addDashboardOptimisticMessage("tab-scroll", text));
-      // Browser layout/scroll anchoring can dispatch scroll before ResizeObserver.
+      await act(async () => { useComposerStore.getState().addDashboardOptimisticMessage("tab-scroll", text); });
+      // A growing composer can shrink the viewport and dispatch scroll before ResizeObserver.
+      viewport -= 16;
       await scrollTo(position);
       expect(reader.snapshot.following).toBe(true);
+      expect(logNode().scrollTop).toBe(position + 56 + 16);
       expect(bottomGap()).toBeLessThanOrEqual(2);
+      await resize(tail);
       await resize();
+      expect(bottomGap()).toBeLessThanOrEqual(2);
     }
-    expect(host.querySelectorAll("[data-dashboard-optimistic-message]")).toHaveLength(2);
+    expect([...tail.querySelectorAll("[data-dashboard-optimistic-message]")].map(node => node.textContent))
+      .toEqual(["queued first", "queued second"]);
     tailPage = { ...page(false), snapshotEnd: "110", olderCursor: null, newerCursor: "tail-110",
       items: [{ ...item(8), text: "queued second", timestamp: Date.now() + 100 },
-        { ...item(9), kind: "toolCall", text: "ping finished", tool: "Bash" },
+        { ...item(9), kind: "toolResult", failed: true, text: "ping finished", tool: "Bash" },
         { ...item(10), kind: "assistant", text: "new tail reply" }] };
     await act(async () => {
       await vi.waitFor(() => expect(reader.snapshot.items).toHaveLength(11), { timeout: 5000 });
@@ -181,19 +318,33 @@ describe("tab archive startup bottom position", () => {
     expect(mocks.invoke).toHaveBeenCalledWith("refresh_transcript_history_tail",
       { readerId: "tab-scroll-reader", afterCursor: "tail-80" });
     expect(host.querySelector('[data-kind="user"][data-archive-row="' + item(8).occurrenceId + '"]')?.textContent).toContain("queued second");
-    expect(host.querySelector('[data-kind="toolCall"]')?.textContent).toContain("Bash");
+    expect(host.querySelector('[data-kind="toolResult"]')).toBeNull();
     expect(host.textContent).toContain("new tail reply");
     expect(reader.snapshot.following).toBe(true);
-    expect(host.querySelectorAll("[data-dashboard-optimistic-message]")).toHaveLength(1);
+    expect([...tail.querySelectorAll("[data-dashboard-optimistic-message]")].map(node => node.textContent))
+      .toEqual(["queued first"]);
     expect(bottomGap()).toBeLessThanOrEqual(2);
   });
 
+  it("pins a growing conversation tail without a viewport resize", async () => {
+    await open(true); await finishLoading();
+    const tail = logNode().querySelector<HTMLElement>(".cmux-conversation-tail")!;
+    const position = logNode().scrollTop;
+    await act(async () => { useComposerStore.getState().addDashboardOptimisticMessage("tab-scroll", "queued"); });
+    expect(bottomGap()).toBe(56);
+    await resize(tail);
+    expect(logNode().scrollTop).toBe(position + 56);
+    expect(bottomGap()).toBe(0);
+    expect(reader.snapshot.following).toBe(true);
+  });
+
   it.each(["wheel", "key", "thumb"])("stops following on a person's upward %s scroll even during a shrink", async method => {
-    await open(true, true, true); await finishLoading();
+    await open(true); await finishLoading();
     await scrollTo(logNode().scrollTop);
     await act(async () => {
       useComposerStore.getState().addDashboardOptimisticMessage("tab-scroll", "queued first");
       useComposerStore.getState().addDashboardOptimisticMessage("tab-scroll", "queued second");
+      viewport -= 40;
       logNode().dispatchEvent(method === "wheel" ? new WheelEvent("wheel", { deltaY: -80, bubbles: true })
         : method === "key" ? new KeyboardEvent("keydown", { key: "PageUp", bubbles: true })
           : new MouseEvent("pointerdown", { bubbles: true }));
@@ -201,11 +352,14 @@ describe("tab archive startup bottom position", () => {
     await scrollTo(logNode().scrollTop - 80);
     expect(reader.snapshot.following).toBe(false);
     const position = logNode().scrollTop;
+    const tail = logNode().querySelector<HTMLElement>(".cmux-conversation-tail")!;
+    expect(tail.querySelectorAll("[data-dashboard-optimistic-message]")).toHaveLength(2);
+    await resize(tail);
     await resize();
     expect(logNode().scrollTop).toBe(position);
     expect(reader.snapshot.following).toBe(false);
     await act(async () => reader.markTail());
-    expect(host.querySelector(".agent-tab-new-records")).not.toBeNull();
+    expect(host.querySelector(".cmux-dashboard-chat-latest [aria-label=最新へ]")?.textContent).toBe("新しい返答最新へ");
   });
 
   it("opens the dashboard at the latest message when a tall row enters its virtual window", async () => {
@@ -244,7 +398,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("0919 keeps the visible row offset when upward scrolling mounts a taller row above it", async () => {
-    await open(false);
+    await open();
     await finishLoading({ ...page(false), items: Array.from({ length: 200 }, (_, n) => item(n)), snapshotEnd: "2000" });
     await scrollTo(9020);
     const visibleRow = host.querySelector<HTMLElement>(`[data-archive-row="${item(118).occurrenceId}"]`)!;
@@ -269,7 +423,7 @@ describe("tab archive startup bottom position", () => {
 
   it("0919 reuses unchanged archive rows when a reread includes copies of the previous page", async () => {
     const linkedText = vi.spyOn(linkedTextModule, "DashboardLinkedText");
-    await open(false);
+    await open();
     const first = host.querySelector(`[data-archive-row="${item(4).occurrenceId}"]`);
     linkedText.mockClear();
     const reread = page(false);
@@ -283,7 +437,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("0919 pauses the archive immediately on a small upward wheel and resumes only at its bottom", async () => {
-    await open(false); await finishLoading();
+    await open(); await finishLoading();
     const log = logNode(), end = log.scrollTop;
     const wheel = (deltaY: number) => act(() => log.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true })));
     wheel(-6);
@@ -295,7 +449,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("aligns a following archive during the row resize notification", async () => {
-    await open(false); await finishLoading();
+    await open(); await finishLoading();
     const log = logNode();
     const row = log.querySelector<HTMLElement>(`[data-archive-row="${item(7).occurrenceId}"]`)!;
     const samples = [log.scrollTop];
@@ -311,7 +465,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("keeps the reading anchor when a hidden archive tab becomes visible again", async () => {
-    await open(false); await finishLoading();
+    await open(); await finishLoading();
     await scrollTo(170);
     const log = logNode();
     const row = log.querySelector<HTMLElement>(`[data-archive-row="${item(2).occurrenceId}"]`)!;
@@ -329,7 +483,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("keeps the last line in view when a dashboard reply shrinks the viewport", async () => {
-    await open(false); await finishLoading();
+    await open(); await finishLoading();
     expect(reader.snapshot.following).toBe(true);
     const position = logNode().scrollTop;
     viewport -= 112; await resize();
@@ -338,7 +492,7 @@ describe("tab archive startup bottom position", () => {
   });
 
   it("keeps the paragraph being read when the viewport shrinks and new output arrives", async () => {
-    await open(false); await finishLoading();
+    await open(); await finishLoading();
     await scrollTo(170);
     expect(reader.snapshot.following).toBe(false);
     const row = logNode().querySelector<HTMLElement>(`[data-archive-row="${item(2).occurrenceId}"]`)!;

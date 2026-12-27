@@ -31,13 +31,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
 }));
 
+import { geminiSignedOut } from "./fixtures/geminiSignedOut";
 import { UsageTab } from "../../src/components/settings/tabs/UsageTab";
 import { confirm } from "../../src/lib/appConfirmation";
 import { SWITCHABLE_PROVIDERS } from "../../src/lib/cliAccounts";
 import { countAgyTabs, geminiSwitchWarningText } from "../../src/lib/geminiAccounts";
 import { __resetGeminiAccountStoreForTests } from "../../src/stores/geminiAccountStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
-import { __resetUsageStoreForTests } from "../../src/stores/usageStore";
+import { __resetUsageStoreForTests, useUsageStore } from "../../src/stores/usageStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 
 function accounts() {
@@ -89,16 +90,35 @@ afterEach(async () => {
 });
 
 describe("Gemini accounts in settings", () => {
+  it("attaches the live limits once and keeps switching manual", async () => {
+    await render();
+    const limit = (key: string, pct: number) => ({ key, window: { pct, resets_at: "" } });
+    await act(async () => useUsageStore.setState({ accounts: [{
+      ...geminiSignedOut, email: "user-a@example.test", needs_relogin: false, state: "ok", error_code: null,
+      model_windows: [limit("Gemini 7d", 62), limit("Claude 7d", 75), limit("Gemini 5h", 14), limit("Claude 5h", 93)],
+    }] }));
+    const current = gemini().querySelector('[data-gemini-profile="gemini-a"]')!;
+    expect(current.textContent).toContain("14%");
+    expect(current.textContent).toContain("62%");
+    expect(current.textContent).not.toContain("75%");
+    expect(gemini().textContent?.split("14%")).toHaveLength(2);
+    await act(async () => current.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(current.textContent).toContain("Claude 7d");
+    expect(current.textContent).toContain("93%");
+    expect(gemini().querySelector('[role="switch"], input[type="checkbox"]')).toBeNull();
+    expect(gemini().textContent).not.toContain("タブ用に登録");
+    for (const text of ["名前", "削除", "ログイン"]) expect(button(gemini(), text)).toBeDefined();
+  });
   it("lists saved accounts, marks the signed-in one and switches after confirmation", async () => {
     await render();
     const section = gemini();
-    expect(section.textContent).toContain("ログイン中: user-a@example.test");
+    expect(section.textContent?.split("user-a@example.test")).toHaveLength(2);
     const rowA = section.querySelector('[data-gemini-profile="gemini-a"]')!;
     const rowB = section.querySelector('[data-gemini-profile="gemini-b"]')!;
     expect(rowA.textContent).toContain("使用中");
-    expect(button(rowA, "切り替え")).toBeUndefined();
+    expect(button(rowA, "切り替える")).toBeUndefined();
 
-    await act(async () => button(rowB, "切り替え")!.click());
+    await act(async () => button(rowB, "切り替える")!.click());
     expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("switch_gemini_account", { profileId: "gemini-b" });
     expect(gemini().querySelector('[data-gemini-profile="gemini-b"]')!.textContent).toContain("使用中");
@@ -128,20 +148,20 @@ describe("Gemini accounts in settings", () => {
   it("does not switch when the confirmation is declined", async () => {
     vi.mocked(confirm).mockResolvedValueOnce(false);
     await render();
-    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替え")!.click());
+    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替える")!.click());
     expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "switch_gemini_account")).toBe(false);
   });
 
   it("shows why a switch failed", async () => {
     ipc.switchFails = true;
     await render();
-    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替え")!.click());
+    await act(async () => button(gemini().querySelector('[data-gemini-profile="gemini-b"]')!, "切り替える")!.click());
     expect(gemini().textContent).toContain("agy でログインし直してください");
   });
 
   it("explains how to add an account instead of saying only one is allowed", async () => {
     await render();
-    await act(async () => button(gemini(), "+ アカウントを追加")!.click());
+    await act(async () => button(gemini(), "＋")!.click());
     expect(gemini().textContent).toContain("足したいアカウントにログインし直してください");
     expect(gemini().textContent).not.toContain("1 つのアカウントだけ");
   });
@@ -149,6 +169,7 @@ describe("Gemini accounts in settings", () => {
   it("renames a saved account", async () => {
     await render();
     const row = () => gemini().querySelector('[data-gemini-profile="gemini-b"]')!;
+    await act(async () => row().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     await act(async () => button(row(), "名前")!.click());
     const input = row().querySelector("input")!;
     await act(async () => {
@@ -177,7 +198,15 @@ describe("Gemini accounts in settings", () => {
     __resetGeminiAccountStoreForTests();
     ipc.gemini = { ...accounts(), profiles: [], supported: false };
     await render();
-    expect(gemini().textContent).toContain("Windows だけで使えます");
+    expect(gemini().textContent).toContain("アカウントの切り替えは Windows だけで使えます");
+    await act(async () => root.unmount());
+    host.remove();
+    __resetGeminiAccountStoreForTests();
+    ipc.gemini = { ...accounts(), profiles: [], supported: false,
+      live: { ...accounts().live, error: "cli_account.error.gemini_trial" } };
+    await render();
+    expect(gemini().textContent).toContain("試用版ではアカウントを切り替えられません");
+    expect(gemini().textContent).not.toContain("Windows だけで使えます");
   });
 
   it("hides the account list where switching is unsupported", async () => {
@@ -208,7 +237,7 @@ describe("agy tabs named before a switch", () => {
     usePaneMetadataStore.setState({ volatileMetadata: { shell: seen("antigravity"), other: seen("antigravity"), ended: seen(null) } });
     vi.mocked(confirm).mockResolvedValueOnce(false);
     await render();
-    await act(async () => button(gemini(), "切り替え")!.click());
+    await act(async () => button(gemini(), "切り替える")!.click());
     expect(vi.mocked(confirm).mock.calls[0][0]).toContain("Gemini (agy) のタブが 2 件開いています");
     usePaneMetadataStore.setState({ volatileMetadata: {} });
   });

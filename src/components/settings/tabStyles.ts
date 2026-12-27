@@ -8,7 +8,7 @@ export const checkboxLabelStyle: CSSProperties = {
   display: "flex",
   alignItems: "center",
   gap: 8,
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   color: "var(--cmux-text)",
   cursor: "pointer",
   padding: "6px 0",
@@ -23,14 +23,14 @@ export function checkboxLabelStyleFor(enabled: boolean): CSSProperties {
 }
 
 export const sectionHeadingStyle: CSSProperties = {
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   fontWeight: 700,
   marginBottom: 10,
 };
 
 export const dialogButtonStyle: CSSProperties = {
   padding: "6px 10px",
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   borderRadius: 6,
   border: "1px solid var(--cmux-border)",
   background: "transparent",

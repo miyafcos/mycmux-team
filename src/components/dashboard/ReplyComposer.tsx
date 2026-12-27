@@ -7,7 +7,10 @@ import { DashboardCount, DashboardGlyph, DashboardIconButton, DashboardStatusMar
 
 import { handleSocketCommand } from "../layout/socketCommands";
 import { SocketCommandDeadlineError } from "../../lib/socketCommandWindows";
-import type { LiveSessionBrief, TranscriptDescriptor } from "../../lib/livebrief";
+import { freezeExpectation, type LiveSessionBrief, type TranscriptDescriptor } from "../../lib/livebrief";
+import { IMAGE_PATH_LINE } from "../../lib/composerMessageMatch";
+import { noteHumanSent } from "../../lib/humanSent";
+import { isScreenDocked, screenDockRevision } from "../../lib/settingsDock";
 import { isMacPlatform } from "../../lib/keybindings";
 import { useLiveBriefStore } from "../../stores/liveBriefStore";
 import { DASHBOARD_IMAGE_DRAFT_WARNING, isStaleEmptyAnswer, sameAnswerConversation, useComposerStore, type ComposerCommandKind, type ComposerRetryTarget, type DashboardOptimisticMessage } from "../../stores/composerStore";
@@ -16,7 +19,11 @@ import { useToastStore } from "../../stores/toastStore";
 import { useReportInboxStore, type ReportDispatchDelivery } from "../../stores/reportInboxStore";
 import { createBatch, sealBatch, type DispatchBatch as SealedDispatchBatch } from "../../lib/dispatchBatch";
 import { buildComposerPayload, resolveComposerAgentLabelKind, resolveComposerTarget, type ComposerTargetInput } from "../../lib/composerSend";
-import { COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT, COMPOSER_NEWLINE_HINT, COMPOSER_PLACEHOLDER, TARGET_LABEL } from "../composer/composerLook";
+import { COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT, COMPOSER_NEWLINE_HINT, COMPOSER_SEND_LABEL, COMPOSER_STOP, CONVERSATION_PLACEHOLDER, composerModelLabel, TARGET_LABEL } from "../composer/composerLook";
+import { canStopReply, endReplyStop, isStopping, stopReply, useReplyStopStore } from "../../lib/interruptConversation";
+import { useThemeStore } from "../../stores/themeStore";
+import { conversationTextSize } from "../layout/themeVars";
+import { resolveAgentConversationKind } from "../../lib/agentConversationKind";
 import "../composer/composer.css";
 import { trialAgentNames, type TrialAgent } from "../../lib/agentWireProduct";
 import type { DashboardCardModel } from "./dashboardModel";
@@ -38,7 +45,7 @@ import {
 } from "../../lib/mentionModel";
 import {
   checkReplyImages, clipboardReplyImages, droppedReplyImages, droppedReplyPaths,
-  REPLY_IMAGE_DROP, REPLY_IMAGE_LIMIT, replyImageAccept, withReplyImages, joinAnswerImagePaths,
+  REPLY_IMAGE_DROP, REPLY_IMAGE_LIMIT, replyImageAccept, restoreStoppedDraft, unwrittenTargetChange, useStoppedDraftNotice, withReplyImages, joinAnswerImagePaths,
 } from "./replyImages";
 import { addPathsToDraft, attachedImagesLast, caretAfterAppend, caretOf, compositionGate, pastedFiles } from "../composer/draftImages";
 import { dashboardStrings } from "./dashboardStrings";
@@ -51,6 +58,10 @@ import {
   runIntervention,
 } from "./interventionRouting";
 import { NextActionSuggestions, type NextAction } from "./NextActionSuggestions";
+import { isInitialQuestionReadFailure } from "./QuestionCard";
+import { useJustAnswered } from "./TerminalAnswerRow";
+import { findOwnAnswer, submitAskQuestionText } from "./askQuestionRouting";
+import { screenContentKey } from "../../lib/askQuestionScan";
 import { useAskQuestionStore } from "../../stores/askQuestionStore";
 import { useSessionAttentionStore, type SessionAttention } from "../../stores/sessionAttentionStore";
 import { agentTabSlashCommandOpensTerminal, isAgentTabSlashCommand } from "../terminal/agentTabSlashCommand";
@@ -69,6 +80,7 @@ interface PaneSendTextOutcome {
   sent?: boolean;
   message?: string;
   textWritten?: boolean;
+  restoreDraft?: boolean;
   enterWritten?: boolean;
   writeMayHaveOccurred?: boolean;
   checkDelivery?: () => Promise<string | null | undefined>;
@@ -84,7 +96,7 @@ interface ComposerNote {
 }
 
 type DeliveryState = ReportDispatchDelivery["state"];
-type DispatchDelivery = ReportDispatchDelivery & { recipient: MentionRecipient; targetChanged?: boolean };
+type DispatchDelivery = ReportDispatchDelivery & { recipient: MentionRecipient; targetChanged?: boolean; restoreDraft?: boolean };
 
 interface ComposerDispatchBatch {
   batchId: string;
@@ -92,6 +104,8 @@ interface ComposerDispatchBatch {
   sealedBatch: SealedDispatchBatch;
   commandKind: ComposerCommandKind;
   text: string;
+  draft: string;
+  images: readonly File[];
   /** Membership is sealed at GO. Retry never expands @動いてる全員 again. */
   members: MentionRecipient[];
   retryTargets: ReadonlyMap<string, ComposerRetryTarget>;
@@ -102,6 +116,7 @@ let nextBatchSequence = 1;
 const EMPTY_MENTION_TOKENS: MentionToken[] = [];
 const NO_IMAGES: readonly File[] = [];
 const WINDOW_DELIVERY_UNKNOWN = "届いたか確認できません。端末を確かめてください。";
+const ANSWER_TAKES_NO_FILES = "質問への答えには添付できません。";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -111,13 +126,32 @@ function memberKey(member: MentionRecipient): string {
   return `${member.logicalSessionId}:${member.sessionId}`;
 }
 
+function replyConversationId(card: DashboardCardModel, displayed?: TranscriptDescriptor, brief = card.brief) {
+  const { tab, metadata, volatileMetadata } = card;
+  const current = displayed?.ptySessionId === tab.sessionId ? displayed : undefined;
+  return current?.expectedAgentSessionId || brief?.agentSessionId || volatileMetadata?.liveAgentSessionId
+    || metadata?.agentSessionId || metadata?.claudeSessionId || tab.agentSessionId || tab.claudeSessionId || null;
+}
+
+// A saved tab ID may describe a previous conversation. An unbound first send
+// must stay unpinned; explicit null is reserved for a retry to a shell.
+function observedMessageTarget(card: DashboardCardModel, brief = card.brief) {
+  if (brief && brief.ptySessionId === card.tab.sessionId && brief.telemetryHealth === "live"
+    && brief.agentKind && brief.agentSessionId) {
+    return { expectedAgentKind: brief.agentKind, expectedAgentSessionId: brief.agentSessionId };
+  }
+  const live = card.volatileMetadata;
+  if (live?.liveAgentKind && live.liveAgentSessionId) {
+    return { expectedAgentKind: live.liveAgentKind, expectedAgentSessionId: live.liveAgentSessionId };
+  }
+}
+
 // The same tab and PTY can host another conversation after /clear or resume.
 // Ordinary activity may advance revisions. An answer belongs to one exact prompt.
 function captureRetryTarget(card: DashboardCardModel, displayed?: TranscriptDescriptor, brief = card.brief): ComposerRetryTarget {
   const { tab, metadata, volatileMetadata } = card;
   const current = displayed?.ptySessionId === tab.sessionId ? displayed : undefined;
-  const id = current?.expectedAgentSessionId || brief?.agentSessionId || volatileMetadata?.liveAgentSessionId
-    || metadata?.agentSessionId || metadata?.claudeSessionId || tab.agentSessionId || tab.claudeSessionId || null;
+  const id = replyConversationId(card, displayed, brief);
   const kind = current?.expectedAgentKind || brief?.agentKind || volatileMetadata?.liveAgentKind
     || metadata?.agentKind || tab.agentKind || null;
   const prompt = brief?.telemetryHealth === "live" && brief.operationalState === "needsHuman"
@@ -130,8 +164,29 @@ function captureRetryTarget(card: DashboardCardModel, displayed?: TranscriptDesc
   };
 }
 
+// No Enter was sent. The editor owns the message again, so a second retry from the bubble is unsafe.
+function retractStoppedMessage(sessionId: string, messageId: string) {
+  useComposerStore.setState(state => {
+    const messages = state.dashboardOptimisticMessagesBySession[sessionId];
+    const stopped = messages?.find(message => message.id === messageId);
+    if (!stopped) return state;
+    const dashboardSentAtBySession = { ...state.dashboardSentAtBySession };
+    if (dashboardSentAtBySession[sessionId] === stopped.createdAt) delete dashboardSentAtBySession[sessionId];
+    return {
+      dashboardSentAtBySession,
+      dashboardOptimisticMessagesBySession: {
+        ...state.dashboardOptimisticMessagesBySession, [sessionId]: messages.filter(message => message !== stopped),
+      },
+    };
+  });
+}
+
 function possiblyWritten(delivery: ReportDispatchDelivery): boolean {
   return delivery.state === "confirmed" || delivery.state === "unconfirmed";
+}
+
+function canRetryDelivery(delivery: Omit<DispatchDelivery, "recipient">): boolean {
+  return !delivery.targetChanged && !delivery.restoreDraft && (delivery.state === "failed" || delivery.state === "blocked");
 }
 
 function deliveryLabel(state: DeliveryState): string {
@@ -155,9 +210,49 @@ function dashboardComposerInput(card: DashboardCardModel, agentKind?: string): C
   };
 }
 
-function dashboardSendBody(card: DashboardCardModel, text: string): string {
+// A switch submitted in a column may be followed from the inbox or another column.
+const switchingConversations = new Map<string, string>();
+
+function codexImageAnswer(brief: LiveSessionBrief | undefined, text: string) {
+  return brief?.agentKind === "codex" && canSendIntervention(brief) && IMAGE_PATH_LINE.test(text.slice(text.lastIndexOf("\n") + 1)) ? brief : undefined;
+}
+
+async function sendDashboardMessage(
+  card: DashboardCardModel, text: string, observed: ComposerRetryTarget["guard"] | undefined, retry?: ComposerRetryTarget,
+  question?: LiveSessionBrief,
+): Promise<PaneSendTextOutcome | null> {
+  const { sessionId, id } = card.tab;
+  const guard = retry?.guard ?? observed;
+  if (question) {
+    const answer = freezeExpectation(question);
+    if (!answer || answer.ptySessionId !== sessionId || guard?.expectedAgentSessionId !== answer.agentSessionId
+      || guard?.expectedAgentKind !== "codex") {
+      return { sent: false, restoreDraft: true, message: dashboardStrings.questionGuardConflict };
+    }
+    // Keep the path boundaries until the owner's terminal confirms each image.
+    const outcome = await handleSocketCommand("pane.send_text", {
+      sessionId, ...guard, text, enter: true, codexImageAnswer: answer,
+    }) as PaneSendTextOutcome;
+    return outcome.sent === false && !outcome.enterWritten ? { ...outcome, restoreDraft: true } : outcome;
+  }
+  const binding = guard?.expectedAgentSessionId && JSON.stringify([id, card.brief?.ptyInstanceId, card.brief?.ptyGeneration,
+    guard.expectedAgentKind, guard.expectedAgentSessionId]);
+  // Only the next fresh message can follow a switch before the monitor catches up.
+  const switching = !retry && binding && switchingConversations.get(sessionId) === binding;
+  switchingConversations.delete(sessionId);
   const target = resolveComposerTarget(dashboardComposerInput(card));
-  return buildComposerPayload({ text, target }).body;
+  const outcome = await handleSocketCommand("pane.send_text", {
+    sessionId,
+    ...(switching ? { expectedAgentKind: guard?.expectedAgentKind } : guard),
+    text: buildComposerPayload({ text, target }).body,
+    enter: true,
+  }) as PaneSendTextOutcome | null;
+  if (binding && (outcome?.confirmed || outcome?.enterWritten) && isAgentTabSlashCommand(text)
+    && /^\/(?:clear|new|reset|resume|continue|branch)(?:\s|$)/.test(text.trim())) {
+    if (switchingConversations.size >= 128) switchingConversations.delete(switchingConversations.keys().next().value!);
+    switchingConversations.set(sessionId, binding);
+  }
+  return outcome;
 }
 
 // A failed transcript read can mark a live terminal as ended and hide its
@@ -220,7 +315,7 @@ export function TrialReplyComposer({ agent = "codex", draft, readOnly, canSend, 
   </form>;
 }
 
-export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, questionActive = false, showSuggestions = true, tabSessionId, tabAgentKind, onSlashCommandSent, displayed, switchPending = false, showsSentBubbles = false }: {
+export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, questionActive = false, showSuggestions = true, tabSessionId, tabAgentKind, onSlashCommandSent, beforeSend, displayed, switchPending = false, showsSentBubbles = false }: {
   displayed?: TranscriptDescriptor;
   switchPending?: boolean;
   inbox?: boolean;
@@ -236,10 +331,13 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   tabAgentKind?: string;
   /** Reuse the tab's terminal-view action after a slash command reaches the writer. */
   onSlashCommandSent?: () => void;
+  /** The last look at the target before anything is typed into it; a refusal is handled like the terminal's own. */
+  beforeSend?: () => Promise<PaneSendTextOutcome | null>;
   /** The conversation above this input draws the bubbles of what was sent, so a failed send is told there and not here too. */
   showsSentBubbles?: boolean;
 }) {
   const sessionId = inbox ? DASHBOARD_INBOX_COLUMN_ID : card?.tab.sessionId ?? null;
+  const stoppedNotice = useStoppedDraftNotice(sessionId);
   const brief = useLiveBriefStore((state) => (sessionId ? state.briefsBySession[sessionId] : undefined));
   const draft = useComposerStore((state) => (sessionId ? state.draftBySession[sessionId] ?? "" : ""));
   const conversationGuard = displayed && displayed.ptySessionId === sessionId ? {
@@ -277,6 +375,11 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     return request ? state.dashboardOptimisticMessagesBySession[sessionId]?.find((message) => message.id === request.messageId) : undefined;
   });
   const askBySession = useAskQuestionStore((state) => state.bySession);
+  const ask = sessionId ? askBySession[sessionId]?.screen : undefined;
+  const selectedAskBlock = sessionId && ask ? screenQuestionBlock(sessionId, brief, card?.attention) : null;
+  // A question on the screen takes an answer in the user's own words, but no other message.
+  const writesAnswer = !tokens.length && selectedAskBlock === dashboardStrings.composerBlockedByAskQuestion
+    && card?.attention?.kind !== "approval" && Boolean(ask && findOwnAnswer(ask));
   const addDashboardOptimisticMessage = useComposerStore((state) => state.addDashboardOptimisticMessage);
   const setDashboardOptimisticMessageState = useComposerStore((state) => state.setDashboardOptimisticMessageState);
   const consumeDashboardOptimisticRetry = useComposerStore((state) => state.consumeDashboardOptimisticRetry);
@@ -292,6 +395,12 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuQuery, setMenuQuery] = useState("");
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
+  // What is written here answers the question. Inside an answer an @ is a character like any other,
+  // also when the question came after it: Enter must not turn the answer to someone else.
+  const answersHere = writesAnswer || !tokens.length && questionActive && canSendIntervention(brief);
+  useLayoutEffect(() => {
+    if (answersHere && mentionRange && mentionRange.start > 0) setMenuOpen(false);
+  }, [answersHere, mentionRange]);
   const [activeMenuIndex, setActiveMenuIndex] = useState(0);
   const [batch, setBatch] = useState<ComposerDispatchBatch | null>(null);
   const dragItem = usePaneDragStore((state) => state.item);
@@ -317,7 +426,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     [slashCatalog, slashEnabled, slashSkills]);
   const slashMatches = useMemo(() => slashQuery === null ? [] : filterAgentTabSlashCandidates(slashCandidates, slashQuery, slashRecent),
     [slashCandidates, slashQuery, slashRecent]);
-  const slashOpen = slashEnabled && slashQuery !== null && !slashDismissed && !menuOpen && !sending
+  const slashOpen = slashEnabled && slashQuery !== null && !slashDismissed && !menuOpen && !sending && !writesAnswer
     && slashMatches.length > 0;
 
   useEffect(() => {
@@ -346,7 +455,9 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
 
   useEffect(() => {
     if (slashComposing.current) return;
-    setSlashQuery(slashEnabled ? agentTabSlashQuery(draft, inputRef.current?.selectionStart ?? draft.length) : null);
+    const query = slashEnabled ? agentTabSlashQuery(draft, inputRef.current?.selectionStart ?? draft.length) : null;
+    // Fast typing stacks one update per key, and React drops the draft at its nesting limit.
+    if (query !== slashQuery) setSlashQuery(query);
   }, [draft, sessionId, slashEnabled, inputRef]);
 
   useEffect(() => {
@@ -405,7 +516,10 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     input.style.overflowY = height > maximum ? "auto" : "hidden";
   }, [inputRef]);
 
-  useLayoutEffect(fitInput, [draft, sessionId, focused, fitInput]);
+  const textSize = useThemeStore(state => conversationTextSize(
+    state.dragPreview?.chatFontSize ?? state.chatFontSize, state.uiDensity, state.dragPreview?.uiFontScale ?? state.uiFontScale,
+  ));
+  useLayoutEffect(fitInput, [draft, sessionId, focused, textSize, fitInput]);
 
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -449,6 +563,18 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     return target && unavailableMentionReason(target);
   }).find(Boolean);
 
+  const seat = card?.seat;
+  const stopping = useReplyStopStore(state => !!sessionId && isStopping(state.stopping[sessionId], seat));
+  const justAnswered = useJustAnswered(sessionId ?? undefined, card?.attention);
+  // Work can continue while a nonblocking question is open.
+  const replyRunning = Boolean(seat?.turn_active && !seat.ask?.blocking);
+  useEffect(() => {
+    // No seat says nothing about the reply, so only a seat may end the wait.
+    if (!sessionId || !seat || replyRunning) return;
+    if (useReplyStopStore.getState().stopping[sessionId]) endReplyStop(sessionId);
+    setNote(previous => previous?.text === COMPOSER_STOP.failed ? null : previous);
+  }, [sessionId, seat, replyRunning]);
+
   // 前のセッションの結果を次のセッションの欄に残さない。
   useEffect(() => {
     setNote(null);
@@ -457,14 +583,12 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     setMenuOpen(false);
   }, [sessionId]);
 
-  const route = card ? resolveComposerRoute(brief, !card.neverStarted, card.tab.type === "web") : null;
+  const route = card ? resolveComposerRoute(brief, !card.neverStarted, card.tab.type === "web", card.attention) : null;
   const hasMentions = tokens.length > 0;
   // A mention batch does not depend on the selected card being sendable.
   const targetsSelected = !hasMentions || preview.recipients.some(recipient => recipient.sessionId === sessionId);
-  const selectedAskBlock = sessionId && askBySession[sessionId]?.screen
-    ? screenQuestionBlock(sessionId, brief, card?.attention) : null;
   const selectedAskActive = Boolean(selectedAskBlock);
-  let askBlock = targetsSelected ? selectedAskBlock : null;
+  let askBlock = targetsSelected && !writesAnswer ? selectedAskBlock : null;
   for (const recipient of preview.recipients) {
     // A hidden question needs terminal guidance even if another card is visible.
     if (askBlock === dashboardStrings.askQuestionUseTerminal) break;
@@ -505,7 +629,8 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   }, [sessionId, commandKind, resolved, emptyAnswer, questionGuard, brief, setCommandKind, setQuestionGuard]);
   // Keep an existing draft separate from a question that arrived mid-edit.
   // A blank field, an explicit selection or the card's guarded action opts in.
-  const questionKey = targetsSelected && questionActive && !askBlocksSend
+  const questionKey = writesAnswer ? JSON.stringify([sessionId, screenContentKey(ask!)])
+    : targetsSelected && questionActive && !askBlocksSend
     ? JSON.stringify([sessionId, brief?.agentKind, brief?.agentSessionId, brief?.promptEventId, brief?.ptyInputRevision]) : null;
   const answering = useRef<string | null>(null);
   const tabFocus = useRef<globalThis.KeyboardEvent | null>(null);
@@ -542,7 +667,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const selectAnswer = () => {
     if (switchPending || closing || !questionKey || reviewAnswer) return;
     answering.current = questionKey;
-    if (sessionId && brief && (commandKind !== "answer-forward" || !hasCurrentQuestionGuard())) {
+    if (sessionId && canSendIntervention(brief) && (commandKind !== "answer-forward" || !hasCurrentQuestionGuard())) {
       useComposerStore.getState().beginAnswer(sessionId, brief);
     }
     clearQuestionHint();
@@ -554,7 +679,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     currentSession.current = sessionId;
     return () => { currentSession.current = null; };
   }, [sessionId]);
-  useLayoutEffect(() => () => { attachmentRevision.current++; }, [sessionId, blocked, sending, dashboard]);
+  useLayoutEffect(() => () => { attachmentRevision.current++; }, [sessionId, blocked, writesAnswer, sending, dashboard]);
   // Image work can outlive its column, so its own note may have nowhere to appear.
   const notifyAway = (message: string) => useToastStore.getState().pushToast(message, "warning");
   const reportDelivery = (label: string, outcome: PaneSendTextOutcome | null,
@@ -580,25 +705,47 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const canStartAttachment = useCallback(() => {
     if (!sessionId || currentSession.current !== sessionId || closing) return false;
     const reason = sending ? "送信の確認中は添付やドロップができません。確認が終わってからもう一度お試しください。"
+      : writesAnswer ? ANSWER_TAKES_NO_FILES
       : blocked ? "今は添付できません。送信できるようになってからもう一度お試しください。"
       : imageWork.current ? "画像の読み込みが終わってからもう一度お試しください。" : null;
     if (reason) setImageError(reason);
     return !reason;
-  }, [blocked, closing, sending, sessionId]);
+  }, [blocked, closing, sending, sessionId, writesAnswer]);
+
+  const conversationId = card && replyConversationId(card, displayed, brief);
+  const noteDraftInput = useCallback(() => {
+    if (sessionId && !inbox) noteHumanSent(sessionId, conversationId);
+  }, [sessionId, inbox, conversationId]);
 
   const attachImages = useCallback((files: readonly File[]) => {
     if (!sessionId || currentSession.current !== sessionId || !files.length) return;
     const previous = useComposerStore.getState().dashboardImagesBySession[sessionId] ?? NO_IMAGES;
     try {
       checkReplyImages(files, previous.length);
+      noteDraftInput();
       setImages(sessionId, [...previous, ...files]);
       setImageError(null);
     } catch (error) {
       setImageError(errorText(error));
     }
-  }, [sessionId, setImages]);
+  }, [sessionId, setImages, noteDraftInput]);
   const addFiles = (files: File[]) => {
     if (files.length && canStartAttachment()) attachImages(files);
+  };
+  // Images belong to the dashboard column; in a tab the draft takes their paths.
+  const addImagePaths = (files: File[]) => {
+    if (!files.length || !sessionId) return;
+    const before = caretOf(inputRef.current);
+    void loadAttachments(() => withReplyImages("", files), async paths => {
+      await composition.settled();
+      const field = currentSession.current === sessionId ? inputRef.current : null;
+      const now = document.activeElement === field ? caretOf(field) : null;
+      const next = addPathsToDraft(sessionId, paths, true);
+      if (next === null) return;
+      setImageError(null);
+      noteDraftInput();
+      if (now) attachedCaret.current = caretAfterAppend(before, now, next);
+    });
   };
 
   const loadAttachments = useCallback(async <T,>(read: () => Promise<T>, accept: (result: T) => void | Promise<void>) => {
@@ -710,13 +857,15 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const sendRecipient = async (batchId: string, recipient: MentionRecipient, text: string, target: DashboardCardModel | undefined,
     retry?: ComposerRetryTarget): Promise<Omit<DispatchDelivery, "recipient">> => {
     if (!target) return { state: "blocked", detail: dashboardStrings.dispatchTargetMissing, targetChanged: true };
-    const targetBrief = retry ? useLiveBriefStore.getState().briefsBySession[recipient.sessionId] ?? target.brief : target.brief;
+    // Refresh the question route after an image save, keeping the original addressee.
+    const targetBrief = retry || images.length
+      ? useLiveBriefStore.getState().briefsBySession[recipient.sessionId] ?? target.brief : target.brief;
     if (retry && retry.binding !== captureRetryTarget(target, displayed, targetBrief).binding) {
       return { state: "blocked", detail: dashboardStrings.composerRetryRouteChanged, targetChanged: true };
     }
     const detail = currentScreenQuestionBlock(recipient.sessionId);
     if (detail) return { state: "blocked", detail };
-    const targetRoute = resolveComposerRoute(targetBrief, !target.neverStarted, target.tab.type === "web");
+    const targetRoute = resolveComposerRoute(targetBrief, !target.neverStarted, target.tab.type === "web", target.attention);
     if (targetRoute.kind === "disabled") {
       return {
         state: "failed",
@@ -724,7 +873,8 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       };
     }
     try {
-      if (targetRoute.kind === "intervention") {
+      const answer = targetRoute.kind === "intervention" ? codexImageAnswer(targetBrief, text) : undefined;
+      if (targetRoute.kind === "intervention" && !answer) {
         const result = await runIntervention(targetBrief, { type: "replyText", text: joinAnswerImagePaths(text) });
         if (result.type === "confirmed") return { state: "confirmed", detail: interventionResultText(result) };
         // The native writer can have accepted bytes without visible evidence.
@@ -735,24 +885,21 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
         if (result.type === "conflict") return { state: "blocked", detail: interventionResultText(result) };
         return { state: "failed", detail: interventionResultText(result) };
       }
-      const body = dashboardSendBody(target, text);
-      const outcome = await handleSocketCommand("pane.send_text", {
-        sessionId: recipient.sessionId,
-        ...(retry?.guard ?? (recipient.sessionId === sessionId ? conversationGuard : undefined)),
-        text: body,
-        enter: true,
-      }) as PaneSendTextOutcome | null;
+      const outcome = await sendDashboardMessage(target, text,
+        (recipient.sessionId === sessionId ? conversationGuard : undefined) ?? observedMessageTarget(target), retry, answer);
       showImageTimeout(recipient.label, outcome);
       reportDelivery(recipient.label, outcome, message => updateBatchDelivery(batchId, recipient, {
         state: message === null ? "confirmed" : "unconfirmed",
         detail: message === null ? dashboardStrings.sendConfirmedOnScreen : message ?? "",
       }));
       if (outcome?.sent === false) {
+        if (outcome.restoreDraft || unwrittenTargetChange(outcome)) {
+          return { state: "blocked", detail: outcome.message ?? dashboardStrings.composerRetryRouteChanged, restoreDraft: true };
+        }
         const written = outcome.textWritten || outcome.enterWritten || outcome.writeMayHaveOccurred;
         return {
           state: written ? "unconfirmed" : "blocked",
           detail: outcome.message ?? dashboardStrings.composerRetryRouteChanged,
-          targetChanged: !written && outcome.reason === "target_changed",
         };
       }
       if (outcome?.confirmed === true) return { state: "confirmed", detail: dashboardStrings.sendConfirmedOnScreen };
@@ -783,10 +930,23 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       updateBatchDelivery(currentBatch.batchId, recipient, result);
       return result;
     }));
+    if (currentBatch.images.length && !results.some(canRetryDelivery)) {
+      setBatch(current => current?.batchId === currentBatch.batchId ? { ...current, images: NO_IMAGES } : current);
+    }
     return {
       written: results.some(possiblyWritten),
-      changed: requested.filter((_, index) => results[index].targetChanged),
+      stopped: results.find(result => result.restoreDraft),
+      changed: requested.filter((_, index) => results[index].targetChanged || results[index].restoreDraft),
     };
+  };
+
+  const restoreBatch = (id: string, current: ComposerDispatchBatch, recipients: readonly MentionRecipient[], stopped?: ReportDispatchDelivery) => {
+    if (!stopped) return restoreUnwritten(id, current.text, undefined, recipients);
+    const detail = stopped.detail;
+    if (restoreStoppedDraft(id, detail, { text: current.draft, images: current.images, recipients }, sendOwner.current)) {
+      if (currentSession.current === id) setNote({ text: detail, error: true, instruction: true });
+      else notifyAway(detail);
+    }
   };
 
   const clearSubmittedDraft = (id: string) => {
@@ -795,6 +955,8 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     if (pending?.owner !== sendOwner.current) return;
     if (pending.draftRevision === state.draftRevisionBySession[id]) {
       clearDraft(id);
+      // The list of targets belongs to the text that is gone.
+      if (currentSession.current === id) closeMenu();
       if (state.commandKindBySession[id] === commandKind) setCommandKind(id, "plain");
       if (state.questionGuardBySession[id] === questionGuard) setQuestionGuard(id, null);
     }
@@ -816,13 +978,22 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       setDashboardOptimisticMessageState(sessionId, retry.id, "failed", dashboardStrings.composerRetryRouteChanged, "target_changed");
       return;
     }
+    if (writesAnswer && !retry) {
+      const current = useAskQuestionStore.getState().bySession[sessionId]?.screen;
+      if (!current || screenContentKey(current) !== screenContentKey(ask!)) return;
+      const result = await submitAskQuestionText(sessionId, text, displayed ? { displayed } : undefined);
+      // The card says why an answer stopped, and what was written stays here.
+      if (clearDraftAfterSend && (result.ok || result.stopReason === "needs_confirmation")) clearSubmittedDraft(sessionId);
+      return;
+    }
     const detail = currentScreenQuestionBlock(sessionId);
     if (detail) {
       setNote({ text: detail, error: true, inBubble: !!optimisticMessageId });
       if (optimisticMessageId) setDashboardOptimisticMessageState(sessionId, optimisticMessageId, "failed", detail);
       return;
     }
-    if (route.kind === "intervention") {
+    const answer = route.kind === "intervention" ? codexImageAnswer(brief, text) : undefined;
+    if (route.kind === "intervention" && !answer) {
       const result = await runIntervention(brief, { type: "replyText", text: joinAnswerImagePaths(text) });
       if (currentSession.current === sessionId) setNote({ text: interventionResultText(result), error: isInterventionConflict(result) });
       // conflict / busy / 未確認では下書きを消さない (自動再送もしない)。
@@ -831,8 +1002,10 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       }
       return;
     }
-    const tabSlashCommand = tabSessionId !== undefined && isAgentTabSlashCommand(text);
-    const messageId = tabSlashCommand ? undefined : optimisticMessageId ?? addDashboardOptimisticMessage(sessionId, text, images, target);
+    // Started here, before the bubble below marks this session as already written to.
+    const refusal = beforeSend?.();
+    const tabSlashCommand = !answer && tabSessionId !== undefined && isAgentTabSlashCommand(text);
+    const messageId = tabSlashCommand || answer ? undefined : optimisticMessageId ?? addDashboardOptimisticMessage(sessionId, text, images, target);
     setNote(null);
     // The visual receipt and cleared editor happen before waiting for the PTY
     // acknowledgement, which is the slow part of this path.
@@ -840,20 +1013,33 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       if (optimisticMessageId) {
         const current = useComposerStore.getState();
         if (current.restoredMessageBySession[sessionId] === optimisticMessageId && current.draftBySession[sessionId] === text
-          && !hasMentions && !images.length && !questionGuard) clearDraft(sessionId);
+          && !hasMentions && !images.length && !questionGuard) clearDraft(sessionId, optimisticMessageId);
       } else clearSubmittedDraft(sessionId);
     }
     try {
-      const body = dashboardSendBody(card, text);
-      const outcome = await handleSocketCommand("pane.send_text", {
-        sessionId,
-        ...(retry?.retryTarget?.guard ?? conversationGuard),
-        text: body,
-        enter: true,
-      }) as PaneSendTextOutcome | null;
+      const outcome = await refusal
+        ?? await sendDashboardMessage(card, text, conversationGuard ?? observedMessageTarget(card, brief), retry?.retryTarget, answer);
       if (outcome?.sent === false) {
         const detail = outcome.message ?? dashboardStrings.composerRetryRouteChanged;
-        const mayHaveWritten = outcome.textWritten || outcome.writeMayHaveOccurred || (tabSlashCommand && outcome.enterWritten);
+        const changed = unwrittenTargetChange(outcome);
+        if ((outcome.restoreDraft || changed) && clearDraftAfterSend) {
+          const files = retry ? retry.images : images;
+          const original = retry ? (files?.length ? text.split("\n").slice(0, -files.length).join("\n") : text) : draft;
+          const notice = `「${card.label}」${detail}`;
+          const restored = restoreStoppedDraft(sessionId, notice, {
+            text: original, images: files, questionGuard: retry ? undefined : questionGuard, messageId,
+          }, sendOwner.current);
+          if (messageId) {
+            if (changed && restored) setDashboardOptimisticMessageState(sessionId, messageId, "failed", detail, "target_changed");
+            else retractStoppedMessage(sessionId, messageId);
+          }
+          if (restored) {
+            if (currentSession.current === sessionId) setNote({ text: detail, error: true, instruction: true, inBubble: changed && !!messageId });
+            else notifyAway(notice);
+          }
+          return;
+        }
+        const mayHaveWritten = outcome.textWritten || outcome.writeMayHaveOccurred || outcome.enterWritten;
         if (tabSlashCommand && mayHaveWritten) {
           slashCommandSent(text);
           return;
@@ -894,6 +1080,9 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       const detail = `${dashboardStrings.sendFailedBeforeWrite} (${errorText(error)})`;
       if (currentSession.current === sessionId) setNote({ text: detail, error: true, inBubble: !!messageId });
       if (messageId) setDashboardOptimisticMessageState(sessionId, messageId, "failed", detail);
+      if (answer && clearDraftAfterSend) {
+        restoreStoppedDraft(sessionId, detail, { text: draft, images, questionGuard }, sendOwner.current);
+      }
       if (tabSlashCommand && clearDraftAfterSend && !useComposerStore.getState().draftBySession[sessionId]) setDraft(sessionId, text);
     }
   };
@@ -915,7 +1104,9 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const questionBlocksSubmission = (text: string) => {
     if (askBlocksSend) return true;
     if (!questionKey) return false;
-    const hint = route?.kind !== "intervention" || !canSendIntervention(brief)
+    const hint = writesAnswer
+      ? answering.current !== questionKey ? "回答するには入力欄を選び直してください" : images.length ? ANSWER_TAKES_NO_FILES : null
+      : route?.kind !== "intervention" || !canSendIntervention(brief)
       ? "端末で質問に回答してください"
       : (commandKind !== "answer-forward" && answering.current !== questionKey) || !hasCurrentQuestionGuard()
         ? "回答するには入力欄を選び直してください"
@@ -929,6 +1120,14 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     if (switchPending || closing || (inbox && !hasMentions) || !sessionId || useComposerStore.getState().pendingBySession[sessionId] || imageWork.current || (!text.trim() && !images.length)) return;
     if (reviewAnswer || unavailableRecipient || (!dashboard && useComposerStore.getState().dashboardImagesBySession[sessionId]?.length)) return;
     if (questionBlocksSubmission(text)) return;
+    // Mark the intended recipients before image preparation or a peer-window write can fail.
+    if (!hasMentions) noteDraftInput();
+    else if (!preview.missing.length) {
+      for (const member of preview.recipients) {
+        const target = cardByMember.get(memberKey(member));
+        if (target) noteHumanSent(member.sessionId, replyConversationId(target, displayed));
+      }
+    }
     if (!images.length) { setImageError(null); return sendPrepared(text); }
     if (blocked || !hasCurrentQuestionGuard()) {
       if (!blocked) setNote({ text: dashboardStrings.questionGuardConflict, error: true });
@@ -975,7 +1174,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
         setImageError("送信先か下書きが変わりました。内容を確認してもう一度送信してください。");
         return;
       }
-      const savedTargets = new Map(after.map(({ card: target }) => [`${target.tab.id}:${target.tab.sessionId}`, target]));
+      const savedTargets = new Map(before.map(({ card: target }) => [`${target.tab.id}:${target.tab.sessionId}`, target]));
       await sendPrepared(prepared, { members, savedTargets });
     } finally {
       imageWork.current = false;
@@ -994,7 +1193,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     }
     if (!hasMentions) {
       if (inbox || blocked) return;
-      const ordinary = route?.kind === "paneSendText" && !images.length && !questionActive
+      const ordinary = writesAnswer || route?.kind === "paneSendText" && !images.length && !questionActive
         && !questionGuard && commandKind === "plain" && !isAgentTabSlashCommand(text);
       if (!images.length && !setSending(ordinary ? "drafting" : true)) return;
       try {
@@ -1027,6 +1226,8 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       sealedBatch,
       commandKind,
       text,
+      draft,
+      images,
       members,
       retryTargets: new Map(members.map(member => {
         const key = memberKey(member);
@@ -1034,6 +1235,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       })),
       deliveries,
     };
+    if (!images.length && !setSending(true)) return;
     useReportInboxStore.getState().registerSealedDispatchBatch({
       batch: sealedBatch,
       commandKind,
@@ -1045,15 +1247,13 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       })),
     });
     setNote(null);
-    if (!images.length && !setSending(true)) return;
     setBatch(currentBatch);
     try {
-      const { written, changed } = await deliverBatchMembers(currentBatch, members, initialTargets);
-      // Only temporary failures stay on the retry button. A changed target
-      // needs a fresh submission, without any already delivered recipients.
-      if (written) {
+      const { written, changed, stopped } = await deliverBatchMembers(currentBatch, members, initialTargets);
+      // Never expand a working-all mention again when recovering only part of the batch.
+      if (written || stopped) {
         clearSubmittedDraft(sessionId);
-        if (changed.length) restoreUnwritten(sessionId, text, undefined, changed);
+        if (changed.length) restoreBatch(sessionId, currentBatch, written ? changed : members, stopped);
       } else if (currentSession.current === sessionId) {
         setNote({ text: "誰にも送信できませんでした。宛先を確認して再度送信してください。", error: true, instruction: true });
       }
@@ -1068,6 +1268,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     setCommandKind(sessionId, "continue");
     setQuestionGuard(sessionId, null);
     try {
+      noteDraftInput();
       // Keep the regular draft intact: a confirmed suggestion uses the very
       // same direct/intervention route without overwriting typed work.
       await submitDirect(action.prompt, false);
@@ -1078,16 +1279,13 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   };
 
   const retryable = batch && Object.values(batch.deliveries).some(possiblyWritten)
-    ? batch.members.filter(member => {
-      const delivery = batch.deliveries[memberKey(member)];
-      return !delivery.targetChanged && (delivery.state === "failed" || delivery.state === "blocked");
-    }) : [];
+    ? batch.members.filter(member => canRetryDelivery(batch.deliveries[memberKey(member)])) : [];
   const retryUnwritten = async () => {
     if (switchPending || !batch || sending || !retryable.length) return;
     if (!setSending(true)) return;
     try {
-      const { changed } = await deliverBatchMembers(batch, retryable);
-      if (sessionId && changed.length) restoreUnwritten(sessionId, batch.text, undefined, changed);
+      const { changed, stopped } = await deliverBatchMembers(batch, retryable);
+      if (sessionId && changed.length) restoreBatch(sessionId, batch, changed, stopped);
     } finally {
       setSending(false);
     }
@@ -1119,6 +1317,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const onInputChange = (value: string, cursor: number, composing = false) => {
     if (!sessionId || closing) return;
     if (note?.questionHint) clearQuestionHint();
+    if (value !== draft) noteDraftInput();
     setDraft(sessionId, value);
     if (slashEnabled) {
       if (composing) slashComposing.current = true;
@@ -1129,7 +1328,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       }
     }
     const next = findMentionQuery(value, cursor);
-    if (!next) {
+    if (!next || answersHere && next.start > 0) {
       closeMenu();
       return;
     }
@@ -1139,18 +1338,24 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     setActiveMenuIndex(0);
   };
 
+  const dropTarget = hasMentions
+    ? preview.recipients.length === 1 ? preview.recipients[0].sessionId : undefined
+    : card?.tab.sessionId;
   useLayoutEffect(() => {
     const node = rootRef.current;
     if (!node || !dashboard || !sessionId) return;
     const drop = (event: Event) => {
       const field = inputRef.current;
-      if (!field) return;
+      if (!field || isScreenDocked()) return;
+      const dockRevision = screenDockRevision();
       const paths = (event as CustomEvent<string[]>).detail;
       const { value, selectionStart, selectionEnd } = field;
       void loadAttachments(async () => {
-        const quoted = await droppedReplyPaths(paths);
+        const quoted = await droppedReplyPaths(paths, dropTarget);
+        if (dockRevision !== screenDockRevision()) return null;
         return quoted ?? droppedReplyImages(paths, images.length);
       }, result => {
+        if (result === null || dockRevision !== screenDockRevision()) return;
         if (typeof result !== "string") return attachImages(result);
         if (field !== inputRef.current || value !== field.value || slashComposing.current
           || value !== (useComposerStore.getState().draftBySession[sessionId] ?? "")
@@ -1163,6 +1368,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
         const insertion = (before && !/\s$/.test(before) ? " " : "") + result + (/^\s/.test(after) ? "" : " ");
         const cursor = before.length + insertion.length;
         const next = before + insertion + after;
+        noteDraftInput();
         setDraft(sessionId, next);
         closeMenu();
         setImageError(null);
@@ -1174,7 +1380,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     };
     node.addEventListener(REPLY_IMAGE_DROP, drop);
     return () => node.removeEventListener(REPLY_IMAGE_DROP, drop);
-  }, [attachImages, closeMenu, dashboard, images.length, inputRef, loadAttachments, sessionId, setDraft]);
+  }, [attachImages, closeMenu, dashboard, dropTarget, images.length, inputRef, loadAttachments, noteDraftInput, sessionId, setDraft]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || slashComposing.current) return;
@@ -1184,7 +1390,8 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       if (closing || event.ctrlKey || event.altKey || event.metaKey || (!menuOpen && !slashOpen)) return;
     } else if ((askBlocksSend || questionKey) && event.key === "Enter" && !event.shiftKey) {
       event.stopPropagation();
-      if (questionBlocksSubmission(draft)) {
+      // With the list of targets open, Enter chooses from it.
+      if (!(menuOpen && menuCandidates.length) && questionBlocksSubmission(draft)) {
         event.preventDefault();
         return;
       }
@@ -1276,6 +1483,35 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
   const agentLabel = card && !hasMentions && card.tab.type !== "web"
     ? TARGET_LABEL[resolveComposerAgentLabelKind(dashboardComposerInput(card, tabAgentKind))]
     : null;
+  const modelLabel = agentLabel ? composerModelLabel(card?.telemetry?.model) ?? agentLabel : null;
+  // The session takes a moment to notice an answer that was given here.
+  const answerAwaited = !hasMentions && !justAnswered
+    && (questionActive || card?.seat?.kind === "needs_answer" || commandKind === "answer-forward");
+  // A permission has no card to answer on, unless the record itself offers its options.
+  const inTerminal = askBlock === dashboardStrings.askQuestionUseTerminal
+    || !askBlocksSend && Boolean(sessionId && isInitialQuestionReadFailure(askBySession[sessionId]))
+    || !askBlocksSend && card?.attention?.kind === "approval" && !canSendIntervention(brief);
+  // Not something a text can answer: the choices, or the way to them, are right above.
+  const answeredAbove = Boolean(brief?.pendingInputKind || brief?.pendingPrompt) && !canSendIntervention(brief);
+  const placeholder = inbox && !hasMentions ? "@で宛先を選択"
+    : writesAnswer && !switchPending ? CONVERSATION_PLACEHOLDER.answer
+    : askBlocksSend && !switchPending ? inTerminal ? CONVERSATION_PLACEHOLDER.terminal : CONVERSATION_PLACEHOLDER.card
+    : answerAwaited ? inTerminal ? CONVERSATION_PLACEHOLDER.terminal : answeredAbove ? CONVERSATION_PLACEHOLDER.card : CONVERSATION_PLACEHOLDER.answer
+    : card?.beforeFirstInstruction ? CONVERSATION_PLACEHOLDER.first : CONVERSATION_PLACEHOLDER.next;
+  // With nothing to send, the one button stops the running reply instead.
+  const offersStop = canStopReply(seat, card?.attention, brief, questionActive)
+    && !draft.trim() && !images.length && !hasMentions && !inbox
+    && !blocked && !sending && !switchPending && !readingImages;
+  const sendName = !offersStop ? "送信" : stopping ? COMPOSER_STOP.waiting : COMPOSER_STOP.name;
+  const stopRunningReply = (button: HTMLButtonElement) => {
+    if (!sessionId || !card || !seat) return;
+    // The button turns off now; a keyboard user is put back in the field.
+    if (document.activeElement === button) inputRef.current?.focus();
+    const kind = resolveAgentConversationKind(card.volatileMetadata, card.metadata?.agentKind, tabAgentKind ?? card.tab.agentKind);
+    if (!stopReply(sessionId, kind, seat, card.attention?.sessionEpoch)) {
+      setNote({ text: COMPOSER_STOP.failed, error: false, instruction: true });
+    }
+  };
   const retryLabel = dashboardStrings.dispatchRetryFailed(retryable.length,
     retryable.some(member => batch?.deliveries[memberKey(member)]?.state === "blocked"));
 
@@ -1290,7 +1526,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       if (event.button !== 0 || document.activeElement !== inputRef.current) return;
       const button = event.target instanceof Element && event.target.closest("button");
       if (button && event.currentTarget.contains(button)
-        && (dashboard || button.classList.contains("cmux-composer-send"))) event.preventDefault();
+        && (dashboard || button.matches(".cmux-composer-send, .cmux-dashboard-reply-attach"))) event.preventDefault();
     }}
     onPaste={closing ? event => event.preventDefault() : dashboard ? event => {
       const files = Array.from(event.clipboardData.files ?? []);
@@ -1305,20 +1541,10 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       event.preventDefault();
       addFiles(files);
     } : event => {
-      // Images belong to the dashboard column; here the draft takes their paths.
       const files = pastedFiles(event.clipboardData);
       if (!files.length || !sessionId) return;
       event.preventDefault();
-      const before = caretOf(inputRef.current);
-      void loadAttachments(() => withReplyImages("", files), async paths => {
-        await composition.settled();
-        const field = currentSession.current === sessionId ? inputRef.current : null;
-        const now = document.activeElement === field ? caretOf(field) : null;
-        const next = addPathsToDraft(sessionId, paths, true);
-        if (next === null) return;
-        setImageError(null);
-        if (now) attachedCaret.current = caretAfterAppend(before, now, next);
-      });
+      addImagePaths(files);
     }}
     onDragOver={dashboard ? event => {
       if (event.dataTransfer.types.includes("Files")) event.preventDefault();
@@ -1355,21 +1581,15 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
       if (sessionId) setImages(sessionId, images.filter((_, i) => i !== index));
       setImageError(null);
     }} /> : null}
+    {stoppedNotice ? <div className="cmux-composer-recovery" role="status">
+      <span>{stoppedNotice.disabled ? "送れなかった文があります。入力欄を空にしてから戻してください。" : stoppedNotice.message}</span>
+      <button type="button" disabled={stoppedNotice.disabled || readingImages} onClick={stoppedNotice.run}>{stoppedNotice.label}</button>
+    </div> : null}
     {imageError ? <div role="alert" className="cmux-dashboard-composer-note is-error">{imageError}</div> : null}
     {readingImages ? <div role="status">画像を読み込んでいます…</div> : null}
     {targetText && !localTarget && !directDashboardTarget ? <div className="cmux-dashboard-composer-target" role={missingTargetWithDraft ? "alert" : undefined} title={targetText}>{targetText}</div> : null}
-    <div className={`cmux-dashboard-composer-row cmux-composer-shell${focused ? " is-focused" : ""}`}>
-      {dashboard ? <>
-        <input type="file" hidden ref={imageInput} accept={replyImageAccept} multiple
-          onChange={event => {
-            addFiles(Array.from(event.currentTarget.files ?? []));
-            event.currentTarget.value = "";
-          }} />
-        <button type="button" className="cmux-dashboard-reply-attach" aria-label="画像を添付"
-          title={`画像を添付（${mac ? "⌘V" : "Ctrl+V / Alt+V"}）。ファイルやフォルダはドロップでパスを挿入`} disabled={blocked || sending || readingImages || images.length >= REPLY_IMAGE_LIMIT}
-          onClick={() => imageInput.current?.click()}><ImagePlus aria-hidden="true" /></button>
-      </> : null}
-      {agentLabel ? <span className="cmux-composer-badge">{agentLabel}</span> : null}
+    <div className={`cmux-dashboard-composer-row cmux-composer-shell cmux-composer-box${focused ? " is-focused" : ""}`}
+      data-working={replyRunning || undefined}>
       <textarea
         ref={inputRef}
         rows={1}
@@ -1379,7 +1599,7 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
         aria-label={inbox ? "受信箱から @ で宛先を選んで入力" : dashboard && card ? `${card.label} に入力` : dashboardStrings.composerAriaLabel}
         aria-description={directDashboardTarget ? targetText : undefined}
         data-dashboard-composer-session={dashboard ? sessionId ?? undefined : undefined}
-        placeholder={inbox && !hasMentions ? "@で宛先を選択" : COMPOSER_PLACEHOLDER}
+        placeholder={placeholder}
         onClick={selectAnswer}
         onFocus={event => {
           const tab = tabFocus.current;
@@ -1413,16 +1633,29 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
         onKeyDown={onKeyDown}
         className="cmux-dashboard-composer-input cmux-composer-field"
       />
-      <button
-        type="button"
-        disabled={!canSubmit}
-        aria-label="送信"
-        title="送信"
-        className="cmux-dashboard-composer-send cmux-composer-send"
-        onClick={() => void submit()}
-      >↵</button>
+      <div className="cmux-composer-tools">
+        <input type="file" hidden ref={imageInput} accept={replyImageAccept} multiple
+          onChange={event => {
+            const files = Array.from(event.currentTarget.files ?? []);
+            if (dashboard) addFiles(files); else addImagePaths(files);
+            event.currentTarget.value = "";
+          }} />
+        <button type="button" className="cmux-dashboard-reply-attach" aria-label="画像を添付"
+          title={dashboard ? `画像を添付（${mac ? "⌘V" : "Ctrl+V / Alt+V"}）。ファイルやフォルダはドロップでパスを挿入` : `画像を添付（${mac ? "⌘V" : "Ctrl+V"}）`}
+          disabled={blocked || writesAnswer || sending || readingImages || images.length >= REPLY_IMAGE_LIMIT}
+          onClick={() => imageInput.current?.click()}><ImagePlus aria-hidden="true" /></button>
+        {modelLabel ? <span className="cmux-composer-badge" title={modelLabel}>{modelLabel}</span> : null}
+        <span className={`cmux-composer-hint${focused ? " is-visible" : ""}`}>{COMPOSER_NEWLINE_HINT}</span>
+        <button
+          type="button"
+          disabled={offersStop ? stopping : !canSubmit}
+          aria-label={sendName}
+          title={sendName}
+          className={`cmux-dashboard-composer-send cmux-composer-send${offersStop ? " is-stop" : ""}`}
+          onClick={event => { if (offersStop) stopRunningReply(event.currentTarget); else void submit(); }}
+        >{!offersStop ? COMPOSER_SEND_LABEL : stopping ? COMPOSER_STOP.waiting : COMPOSER_STOP.label}</button>
+      </div>
     </div>
-    <div className={`cmux-composer-hint${focused ? " is-visible" : ""}`}><span>{COMPOSER_NEWLINE_HINT}</span></div>
     {slashOpen ? <div ref={slashMenuRef} id={slashMenuId} className="cmux-dashboard-mention-menu agent-tab-slash-menu" role="listbox" aria-label={agentTabStrings.slashMenu}>
       {slashMatches.map((candidate, index) => <button
         key={candidate.name}
@@ -1482,9 +1715,9 @@ export function ReplyComposer({ inbox = false, card, inputRef, mentionTargets, q
     </div> : imageInColumn ? <div role="alert" className="cmux-dashboard-composer-note is-error">{DASHBOARD_IMAGE_DRAFT_WARNING}</div>
     : tabSessionId !== undefined || noteText
       ? <div role={noteText ? noteIsError ? "alert" : "status" : undefined} aria-live={noteText ? noteIsError ? "assertive" : "polite" : undefined}
-        className={`cmux-dashboard-composer-note${noteIsError ? " is-error" : ""}${dashboard && noteText === dashboardStrings.sendConfirmedOnScreen ? " cmux-dashboard-sr-only" : ""}`} title={noteText ?? undefined}>
+        className={`cmux-dashboard-composer-note${noteIsError ? " is-error" : ""}${(dashboard || showsSentBubbles) && noteText === dashboardStrings.sendConfirmedOnScreen || askBlocksSend && !switchPending && !draft ? " cmux-dashboard-sr-only" : ""}`} title={noteText ?? undefined}>
         {askBlocksSend && !switchPending
-          ? askBlock === dashboardStrings.askQuestionUseTerminal ? askBlock : "質問カードで回答してください"
+          ? inTerminal ? askBlock : "質問カードで回答してください"
           : (note?.questionHint || note?.instruction) && !disabledNote ? noteText
           : noteText ? <DashboardStatusMark state={noteIsError ? "error" : noteText === dashboardStrings.sendConfirmedOnScreen ? "sent" : "unknown"} label={noteText} /> : null}
       </div>

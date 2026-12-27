@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getFeedbackDestinationStatus, saveFeedbackDestination, removeFeedbackDestination } from "./feedbackApi";
-import { dialogButtonStyle, sectionHeadingStyle } from "../settings/tabStyles";
+import { SettingRow } from "../settings/SettingControls";
+import { dialogButtonStyle } from "../settings/tabStyles";
 import { feedbackErrorMessage, feedbackStrings as strings } from "./feedbackStrings";
-import { feedbackInputStyle, feedbackLabelStyle } from "./feedbackStyles";
+import { feedbackInputStyle } from "./feedbackStyles";
+
+const smallButton = {
+  ...dialogButtonStyle, padding: "3px 9px", fontSize: "var(--cmux-text-13)", fontFamily: "inherit", whiteSpace: "nowrap",
+} as const;
 
 export function FeedbackDestinationSection() {
   const [configured, setConfigured] = useState<boolean | undefined>(undefined);
@@ -50,36 +55,34 @@ export function FeedbackDestinationSection() {
     } catch (reason) { setError(feedbackErrorMessage(reason)); }
     finally { pending.current = false; setBusy(false); }
   }
+  const field = { ...feedbackInputStyle, fontSize: "var(--cmux-text-13)", width: 190, maxWidth: "100%" } as const;
   return (
-    <section aria-label={strings.destinationHeading} style={{ marginTop: 20, color: "var(--cmux-text)", fontSize: 12 }}>
-      <h3 style={sectionHeadingStyle}>{strings.destinationHeading}</h3>
-      <p role="status">{configured === undefined ? statusFailed ? strings.statusFailed : strings.checking : configured ? strings.configured : strings.unconfigured}</p>
-      {(configured !== undefined || statusFailed) && !editing && !confirming && <div style={{ display: "flex", gap: 8 }}>
-        <button type="button" style={dialogButtonStyle} onClick={() => { setEditing(true); setError(""); }}>{strings.configure}</button>
-        {configured !== false && <button type="button" style={dialogButtonStyle} onClick={() => { setConfirming(true); setError(""); }}>{strings.remove}</button>}
-      </div>}
-      {editing && <form onSubmit={event => { void save(event); }}>
-        <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 10, minWidth: 0 }}>
-          <label style={feedbackLabelStyle}>{strings.token}
-            <input ref={keyInput} aria-label={strings.token} type="password" autoComplete="new-password" spellCheck={false} maxLength={512} style={feedbackInputStyle} />
-          </label>
-          <label style={feedbackLabelStyle}>{strings.destination}
-            <input ref={targetInput} aria-label={strings.destination} autoComplete="off" spellCheck={false} maxLength={64} style={feedbackInputStyle} />
-          </label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="submit" disabled={busy} style={dialogButtonStyle}>{busy ? strings.saving : strings.save}</button>
-            <button type="button" disabled={busy} style={dialogButtonStyle} onClick={() => { setEditing(false); setError(""); }}>{strings.cancel}</button>
-          </div>
-        </fieldset>
-      </form>}
-      {confirming && <div>
-        <p>{strings.confirmRemove}</p>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" disabled={busy} style={dialogButtonStyle} onClick={() => { void remove(); }}>{strings.removeDestination}</button>
-          <button type="button" disabled={busy} style={dialogButtonStyle} onClick={() => setConfirming(false)}>{strings.back}</button>
-        </div>
-      </div>}
-      {error && <p role="alert" style={{ color: "var(--cmux-red)" }}>{error}</p>}
+    <section aria-label={strings.destinationHeading}>
+      <SettingRow name={strings.destinationHeading} note={strings.destinationService}>
+        <span role="status" style={{ fontSize: "var(--cmux-text-13)", overflowWrap: "anywhere" }}>
+          {configured === undefined ? statusFailed ? strings.statusFailed : strings.checking : configured ? strings.configured : strings.unconfigured}
+        </span>
+        {(configured !== undefined || statusFailed) && !editing && !confirming && <>
+          <button type="button" style={smallButton} onClick={() => { setEditing(true); setError(""); }}>
+            {configured ? strings.change : strings.configure}
+          </button>
+          {configured !== false && <button type="button" style={smallButton} onClick={() => { setConfirming(true); setError(""); }}>{strings.remove}</button>}
+        </>}
+        {editing && <form onSubmit={event => { void save(event); }}>
+          <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, minWidth: 0 }}>
+            <input ref={keyInput} aria-label={strings.token} placeholder={strings.token} type="password" autoComplete="new-password" spellCheck={false} maxLength={512} style={field} />
+            <input ref={targetInput} aria-label={strings.destination} placeholder={strings.destination} autoComplete="off" spellCheck={false} maxLength={64} style={{ ...field, width: 130 }} />
+            <button type="submit" disabled={busy} style={smallButton}>{busy ? strings.saving : strings.save}</button>
+            <button type="button" disabled={busy} style={smallButton} onClick={() => { setEditing(false); setError(""); }}>{strings.stopEditing}</button>
+          </fieldset>
+        </form>}
+        {confirming && <>
+          <span style={{ fontSize: "var(--cmux-text-13)" }}>{strings.confirmRemove}</span>
+          <button type="button" disabled={busy} style={smallButton} onClick={() => { void remove(); }}>{strings.removeDestination}</button>
+          <button type="button" disabled={busy} style={smallButton} onClick={() => setConfirming(false)}>{strings.back}</button>
+        </>}
+      </SettingRow>
+      {error && <div role="alert" style={{ padding: "0 16px 8px", fontSize: "var(--cmux-text-12)", color: "var(--cmux-red)" }}>{error}</div>}
     </section>
   );
 }

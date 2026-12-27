@@ -33,10 +33,54 @@ def test_app_dispatch_appends_only_ten_commands_to_the_legacy_guard():
     }
     pocket_commands = ["pocket_server::get_pocket_setup", "pocket_server::set_pocket_enabled"]
     model_commands = {"commands::agy_models::agy_model_choices"}
+    # What 0.91.5 adds. A new command is named here on purpose, never only counted.
+    new_commands = {
+        "commands::agent_dormancy::get_agent_dormancy_work",
+        "commands::terminal::is_session_cmd",
+        "commands::window::live_window_labels",
+        "commands::window::window_input_composition",
+        "commands::cli_accounts::check_gemini_login",
+        "agent_titles::name_material::tab_name_materials",
+        "agent_titles::name_material::tab_name_note_passed",
+        "agent_titles::name_store::tab_names_load",
+        "agent_titles::name_store::tab_names_save",
+        "ai::shared_settings::set_shared_settings",
+        "closed_tabs::closed_tabs_add",
+        "closed_tabs::closed_tabs_list",
+        "closed_tabs::closed_tabs_take",
+        "commands::ailog::ailog_reprice_now",
+        "commands::artifact::clicked_file_exists",
+        "commands::crsm::crsm_check_grok_resume",
+        "commands::fs::is_local_document_path",
+        "commands::fs::local_file_times",
+        "commands::fs::local_link_drives",
+        "commands::quit::quit_last_trial_window",
+        "commands::seat::seat_dismiss",
+        "commands::seat::seat_opened",
+        "commands::seat::seat_set_done",
+        "commands::seat::seat_set_tabs",
+        "commands::seat::seat_shown",
+        "commands::shell::ensure_agent_service_path",
+        "db::storage::note_layout_close",
+        "db::storage::list_layout_backups",
+        "db::storage::read_layout_backup",
+        "db::storage::answer_layout_offer",
+        "db::storage::layout_restore_turn",
+        "commands::workspace::check_layout_conversation",
+        "human_sent::human_sent_forget",
+        "human_sent::human_sent_note",
+        "human_sent::human_sent_snapshot",
+        "watchdog::reload_current_window",
+        "watchdog::resume_terminal_reconnects",
+        "watchdog::get_awake_ms",
+        "resume_state::resume_action",
+        "resume_state::resume_sessions",
+        "session_list::open_check::session_open_check",
+    }
     assert paths[-12:-10] == pocket_commands
-    assert launch_commands | reload_commands | dashboard_commands | model_commands <= set(paths[:-12])
+    assert launch_commands | reload_commands | dashboard_commands | model_commands | new_commands <= set(paths[:-12])
     assert len(paths) == (332 + len(launch_commands) + len(reload_commands) + len(dashboard_commands)
-                          + len(pocket_commands) + len(model_commands))
+                          + len(pocket_commands) + len(model_commands) + len(new_commands))
     assert {path.rsplit("::", 1)[1] for path in paths[-10:]} == COMMANDS
     assert paths[-1].rsplit("::", 1)[1] == "agent_wire_set_agent_enabled"
     handler = source("src-tauri/src/app_commands.rs")
@@ -144,8 +188,8 @@ def test_quit_dialog_words_are_the_screen_words():
     rust = source("src-tauri/src/agent_wire/lifecycle.rs").split("pub(super) fn blocked_message", 1)[1].split("\n}\n", 1)[0]
     screen = source("src/lib/agentWireLifecycle.ts")
     pairs = re.findall(r'"(trial_[a-z_]+)" =>\s*"([^"]+)"', rust)
-    # C3g review SA2-05 added trial_lifecycle_failed (10 -> 11).
-    assert len(pairs) == 11, pairs
+    # A failed replacement can be retried without restarting the app.
+    assert len(pairs) == 12, pairs
     for code, text in pairs:
         for agent in ("Codex", "Gemini", "Grok", "Claude", "claude-codex"):
             if code.startswith("trial_account_switching_") and text.startswith(agent + " "):
@@ -233,6 +277,9 @@ def _without_test_modules(text):
 TEST_MODULE_DECLARATION = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 
 
+INCLUDED = re.compile(r'\binclude!\("([^"]+\.rs)"\)')
+
+
 def files_of_test_modules(folder):
     """The files below `folder` (by path from it) that `#[cfg(test)] mod name;` declarations name, and
     everything below the folder of such a module. A declaration puts `name.rs` or `name/mod.rs` in the
@@ -242,9 +289,13 @@ def files_of_test_modules(folder):
     declared, below = set(), set()
     for path in sorted(files):
         children = path.parent if path.name == "mod.rs" else path.parent / path.stem
-        for name in TEST_MODULE_DECLARATION.findall((folder / path).read_text(encoding="utf-8")):
+        text = (folder / path).read_text(encoding="utf-8")
+        for name in TEST_MODULE_DECLARATION.findall(text):
             declared |= {children / f"{name}.rs", children / name / "mod.rs"}
             below.add(children / name)
+        # A file that only a test module includes is test code too.
+        for name in set(INCLUDED.findall(text)) - set(INCLUDED.findall(_without_test_modules(text))):
+            declared.add(path.parent / name)
     return {path.as_posix() for path in files if path in declared or any(parent in below for parent in path.parents)}
 
 

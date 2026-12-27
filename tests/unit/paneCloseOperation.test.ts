@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Workspace } from "../../src/types";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { getClosedPaneCount, popClosedPane } from "../../src/stores/closedPaneStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { presendTab, setPresendTabEnabled } from "../../src/lib/presendReading";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { fixture } from "./fixtures/paneClose";
 import { applySweep, scanTabs } from "../../src/components/layout/tabSweep";
 import { handleSocketCommand } from "../../src/components/layout/socketCommands";
@@ -44,15 +46,16 @@ it("saves dormant Codex siblings when the exited foreground tab is cleaned up", 
   const pane = layout.panes[0];
   pane.tabs = pane.tabs.map((tab) => ({ ...tab, agentId: "codex", agentKind: "codex" }));
   layout.panes[1].tabs = layout.panes[1].tabs.slice(0, 1);
-  replace(layout);
+  const other = { ...layout, id: "other", panes: [fixture(3).panes[2]] };
+  useWorkspaceListStore.setState({ workspaces: [layout, other], activeWorkspaceId: layout.id });
   const survivingPane = layout.panes[1].tabs[0].sessionId;
   publishCodexRestoreNoticeEpoch(pane.tabs[0].sessionId, 901);
   confirmPtyExit(pane.tabs[0].sessionId, 901);
 
   const scan = (id?: string) => scanTabs({
     workspaces: useWorkspaceListStore.getState().workspaces,
-    activeWorkspaceId: layout.id,
-    activeSessionId: pane.tabs[0].sessionId,
+    activeWorkspaceId: useWorkspaceListStore.getState().activeWorkspaceId,
+    activeSessionId: useUiStore.getState().activePaneId,
     processMetadata: {
       [survivingPane]: { session_id: survivingPane, cwd: "C:/fixture", agent_active: true, process_status: "working" },
     },
@@ -63,7 +66,15 @@ it("saves dormant Codex siblings when the exited foreground tab is cleaned up", 
     readTail: async () => [],
     now: 1,
   }, id === undefined ? undefined : new Set([id]));
+  const shown = await scan();
+  expect(shown.locked.find(tab => tab.id === target.tabId)?.lockReasons).toContain("active");
+  expect(shown.dead).toEqual([]);
+
+  // Leave the exited tab selected in its pane without displaying it or waking its siblings.
+  useWorkspaceListStore.getState().setActiveWorkspace(other.id);
+  expect(useUiStore.getState().activePaneId).toBe(other.panes[0].sessionId);
   const planned = await scan();
+  expect(planned.dead.map(tab => tab.id)).toEqual([target.tabId]);
   const result = await applySweep({ closeDeadTabIds: planned.dead.map(tab => tab.id) },
     { scan, command: handleSocketCommand });
   const written = toConfig(useWorkspaceListStore.getState().getWorkspace(layout.id)!);
@@ -167,6 +178,71 @@ describe("C1-C3 close transaction", () => {
     expect(mocks.toast.mock.calls[0][2]).toMatchObject({ run: expect.any(Function) });
     expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "closed" });
     expect(retained()).toBe(false); expect(getClosedPaneCount()).toBe(1);
+  });
+
+  it("remembers each terminal's CLI before kill invalidates it, excluding a CLI that already exited", async () => {
+    const kinds = ["antigravity", "claude", "codex", "grok", null, "codex"];
+    const layout = fixture(2, kinds.length);
+    const { tabs } = layout.panes[0];
+    const metadata = usePaneMetadataStore.getState();
+    for (const [i, tab] of tabs.entries()) {
+      tab.agentId = "shell-starter";
+      tab.launchEnv = { MYCMUX_LAUNCH_TARGET: "shell" };
+      metadata.setLiveAgent(tab.sessionId, kinds[i] ?? "codex", true);
+      if (!kinds[i]) {
+        tab.agentKind = "codex";
+        tab.agentSessionId = "just-exited";
+        metadata.setLiveAgent(tab.sessionId, null, true);
+      }
+    }
+    Object.assign(tabs[1], { agentKind: "codex", agentSessionId: "previous-cli" });
+    Object.assign(tabs[5], { agentKind: "codex", agentSessionId: "keep" });
+    replace(layout);
+    mocks.kill.mockImplementation(async (id: string) => {
+      expect(getClosedPaneCount()).toBe(0);
+      metadata.setLiveAgent(id, null, false);
+    });
+    expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "closed" });
+    expect(popClosedPane()?.restartEnv).toEqual({ MYCMUX_LAUNCH_TARGET: "agy" });
+    expect(await closePaneOperation({ kind: "pane", workspaceId: "w", paneId: "p0" }, "ui")).toMatchObject({ status: "closed" });
+    const entries = new Map(tabs.slice(1).map(() => {
+      const entry = popClosedPane()!;
+      expect(entry).not.toHaveProperty("beforeStop");
+      return [entry.paneSessionId, entry] as const;
+    }));
+    expect(tabs.slice(1, 5).map(tab => entries.get(tab.sessionId)?.restartEnv?.MYCMUX_LAUNCH_TARGET))
+      .toEqual(["claude", "codex", "grok", "shell"]);
+    expect(entries.get(tabs[5].sessionId)).toMatchObject({ agentKind: "codex", agentSessionId: "keep" });
+  });
+
+  it.each([
+    ["claude", "cut"], ["codex", "cut"], ["grok", "cut"], ["claude", "waiting"],
+  ] as const)("keeps a %s conversation marked %s after its CLI returns to the shell", async (kind, state) => {
+    const layout = fixture(2, 2);
+    const tab = layout.panes[0].tabs[0];
+    const { sessionId } = tab;
+    tab.launchEnv = { MYCMUX_LAUNCH_TARGET: "shell" };
+    tab.agentKind = kind;
+    tab.agentSessionId = "interrupted";
+    replace(layout);
+    const metadata = usePaneMetadataStore.getState();
+    metadata.setLiveAgent(sessionId, kind, true);
+    metadata.setLiveAgent(sessionId, null, true);
+    metadata.setMetadata(sessionId, { processIsShell: true, agentStatus: state === "waiting" ? "waiting" : "idle" });
+    if (state === "cut") useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("cut") } });
+    mocks.kill.mockImplementationOnce(async () => {
+      metadata.setLiveAgent(sessionId, null, false);
+      metadata.setMetadata(sessionId, { agentStatus: "idle" });
+      useSessionAttentionStore.setState({ seatBySession: {} });
+    });
+    try {
+      expect(await closePaneOperation(target, "ui")).toMatchObject({ status: "closed" });
+      const entry = popClosedPane();
+      expect(entry).toMatchObject({ agentKind: kind, agentSessionId: "interrupted" });
+      expect(entry?.restartEnv).toBeUndefined();
+    } finally {
+      useSessionAttentionStore.getState().resetForTests();
+    }
   });
 
   it("waits for a delayed kill and coalesces duplicate closes and history", async () => {

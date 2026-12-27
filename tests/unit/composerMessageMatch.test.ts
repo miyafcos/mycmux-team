@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { matchComposerMessage } from "../../src/lib/composerMessageMatch";
 import { useComposerStore } from "../../src/stores/composerStore";
 
 const session = "echo";
@@ -28,6 +29,9 @@ describe("composer transcript matches", () => {
     ["two lines with GIF", lines(2) + "\n/home/a.gif", "[Image #10] " + lines(2)],
     ["twelve lines with image", lines(12) + "\n" + webp, "[Image #11] " + wrap(lines(12))],
     ["unreadable image keeps path", "本文\n" + jpg, "本文\n" + jpg],
+    ["Codex suffix", "本文\n" + win, "本文[Image #12]"],
+    ["Codex three attachments", [lines(2), win, jpg, unc].join("\n"), lines(2) + "\n[Image #1] [Image #2][Image #3]"],
+    ["Codex images only", [win, jpg].join("\n"), "[Image #1][Image #2]"],
     ...[1, 2, 3].map(n => [`plain ${n} lines`, lines(n), lines(n)]),
     ...[4, 6, 12].map(n => [`pasted ${n} lines`, lines(n), wrap(lines(n))]),
     ["pasted 900 characters", long, wrap(long)],
@@ -43,6 +47,11 @@ describe("composer transcript matches", () => {
   });
 
   it.each([
+    ["missing Codex marker", ["本文", win, jpg].join("\n"), "本文 [Image #4]"],
+    ["repeated Codex marker", ["本文", win, jpg].join("\n"), "本文 [Image #4] [Image #4]"],
+    ["extra Codex marker", "本文\n" + win, "本文 [Image #4] [Image #5]"],
+    ["text after Codex marker", "本文\n" + win, "本文 [Image #4] 余分"],
+    ["different Codex body", "本文\n" + win, "本文2 [Image #4]"],
     ["missing image", ["本文", win, jpg].join("\n"), "[Image #4] 本文"],
     ["extra image", "本文\n" + win, "[Image #4] [Image #5] 本文"],
     ["no path", "本文", "[Image #1] 本文"],
@@ -65,6 +74,30 @@ describe("composer transcript matches", () => {
     expect(remaining()).toEqual([id]);
   });
 
+  it.each([1, 3])("collapses only the matching Codex caption with %i structured images", count => {
+    const paths = [win, jpg, unc].slice(0, count);
+    const text = ["look here", ...paths].join("\n");
+    const plain = add("look here");
+    const other = add(["look here", ...paths, webp].join("\n"));
+    const different = add(["look there", ...paths].join("\n"));
+    add(text);
+    const recorded = { text: "look here", occurredAt: Date.now(), occurrenceId: "image", codexImageCount: count };
+    store().collapseDashboardOptimisticMessages(session, [recorded]);
+    expect(remaining()).toEqual([plain, other, different]);
+    const next = add(text);
+    store().collapseDashboardOptimisticMessages(session, [recorded]);
+    expect(remaining()).toEqual([plain, other, different, next]);
+  });
+
+  it("does not let trailing markers override a different recorded image count", () => {
+    const id = add(["look", win, jpg].join("\n"));
+    const record = { text: "look[Image #2][Image #3]", occurredAt: Date.now(), occurrenceId: "images" };
+    store().collapseDashboardOptimisticMessages(session, [{ ...record, codexImageCount: 1 }]);
+    expect(remaining()).toEqual([id]);
+    store().collapseDashboardOptimisticMessages(session, [{ ...record, codexImageCount: 2 }]);
+    expect(remaining()).toEqual([]);
+  });
+
   it("compares the sent draft after composer line-end cleanup", () => {
     add("a  \r\nb\t\r\nC:\\sample.jpg");
     echo("[Image #12] a\nb");
@@ -81,6 +114,42 @@ describe("composer transcript matches", () => {
     echo(imageFirst ? withImage : "task");
     expect(remaining()).toEqual([imageFirst ? plain : image]);
     echo(imageFirst ? "task" : withImage, "other");
+    expect(remaining()).toEqual([]);
+  });
+
+  it("replaces a dashboard table once, preferring an exact send over a tab expansion", () => {
+    const table = "item\tvalue\na\t1\nb\t2\nc\t3\nd\t4";
+    const expanded = table.replace(/\t/g, "    ");
+    const first = add(table);
+    add(expanded);
+    echo(expanded);
+    expect(remaining()).toEqual([first]);
+    echo(expanded);
+    echo(table.replace(/\t/g, "   "), "wrong width");
+    expect(remaining()).toEqual([first]);
+    echo(expanded, "next");
+    expect(remaining()).toEqual([]);
+  });
+
+  it("matches an empty final column once, with exactly four spaces per tab", () => {
+    const table = "item\tvalue\na\t1\nb\t\nc\t3\nd\t4";
+    const expanded = table.replace(/\t/g, "    ");
+    const pending = add(table);
+    echo(expanded.replace("b    ", "b   "), "short");
+    expect(remaining()).toEqual([pending]);
+    echo(expanded, "full");
+    expect(remaining()).toEqual([]);
+    expect(matchComposerMessage(expanded, expanded, "submitted")).toBe("exact");
+  });
+
+  it("does not relax the editor check for an already submitted tab", () => {
+    expect(matchComposerMessage("a\tb", "a    b", "submitted")).toBeNull();
+    expect(matchComposerMessage("a\tb", "a\tb", "submitted")).toBe("exact");
+  });
+
+  it("matches a Codex caption with expanded tabs and an image", () => {
+    add("left\tright\n" + win);
+    echo("left    right[Image #4]");
     expect(remaining()).toEqual([]);
   });
 

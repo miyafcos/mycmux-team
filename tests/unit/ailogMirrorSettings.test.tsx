@@ -3,19 +3,35 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 
-const { invoke, listen } = vi.hoisted(() => ({
+const { invoke, listen, chooseDirectory } = vi.hoisted(() => ({
   invoke: vi.fn(),
+  chooseDirectory: vi.fn<() => Promise<string | null>>(),
   listen: vi.fn(async (_event: string, _callback: (event: { payload: number }) => void) => () => {}),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
 vi.mock("@tauri-apps/api/core", async (original) => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke,
 }));
-vi.mock("../../src/components/settings/tabs/JevSettingsSection", () => ({ JevSettingsSection: () => null }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: chooseDirectory }));
 
-import { AiTab } from "../../src/components/settings/tabs/AiTab";
+import { AutomationTab } from "../../src/components/settings/tabs/AutomationTab";
 
-it("shows the configured full-text destination, saves a path and turns the mirror off", async () => {
+/** The row and its buttons: choose or change a folder, and stop copying. */
+function saveFolder(host: HTMLElement) {
+  const section = host.querySelector<HTMLElement>('[data-setting="save-folder"]')!;
+  expect(section).not.toBeNull();
+  const button = (...names: string[]) => [...section.querySelectorAll("button")]
+    .find((item) => names.includes(item.textContent ?? ""));
+  return {
+    section,
+    status: () => section.querySelector('[role="status"]')?.textContent ?? "",
+    pick: () => button("フォルダを選ぶ", "変える")!,
+    stop: () => button("やめる"),
+    retry: () => button("読み直す"),
+  };
+}
+
+it("copies to the folder that was picked and stops on request", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const host = document.createElement("div");
   document.body.append(host);
@@ -27,26 +43,77 @@ it("shows the configured full-text destination, saves a path and turns the mirro
     if (command === "set_ailog_mirror_full_text_root") return { root: args!.root, revision: ++revision };
   });
   try {
-    await act(async () => root.render(<AiTab />));
-    const section = host.querySelector('section[aria-label="AI ログの全文の控え"]');
-    expect(section).not.toBeNull();
-    expect(section?.textContent).toContain("控えない");
-    const input = section!.querySelector("input")!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, savedPath);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const buttons = Array.from(section!.querySelectorAll("button"));
-    await act(async () => buttons.find((button) => button.textContent === "保存")!.click());
+    await act(async () => root.render(<AutomationTab />));
+    const folder = saveFolder(host);
+    expect(folder.stop()).toBeUndefined();
+    chooseDirectory.mockResolvedValueOnce(null);
+    await act(async () => folder.pick().click());
+    expect(invoke).not.toHaveBeenCalledWith("set_ailog_mirror_full_text_root", expect.anything());
+    chooseDirectory.mockResolvedValueOnce(savedPath);
+    await act(async () => folder.pick().click());
     expect(invoke).toHaveBeenCalledWith("set_ailog_mirror_full_text_root", { root: savedPath });
-    expect(section?.textContent).toContain(savedPath);
-    await act(async () => buttons.find((button) => button.textContent === "控えない")!.click());
+    expect(folder.status()).toBe(savedPath);
+    expect(folder.pick().textContent).toBe("変える");
+    await act(async () => folder.stop()!.click());
     expect(invoke).toHaveBeenLastCalledWith("set_ailog_mirror_full_text_root", { root: null });
-    expect(section?.textContent).not.toContain(savedPath);
-    expect(input.value).toBe("");
+    expect(folder.section.textContent).not.toContain(savedPath);
+    expect(folder.stop()).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
     host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("can retry the first read and stop an existing copy without choosing another folder", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const path = "/tmp/記録　";
+  let reads = 0;
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "get_app_settings") {
+      if (++reads === 1) throw new Error("unavailable");
+      return { ailog_mirror_full_text_root: path };
+    }
+    if (command === "set_ailog_mirror_full_text_root") return { root: null, revision: 1 };
+  });
+  try {
+    await act(async () => root.render(<AutomationTab />));
+    const folder = saveFolder(host);
+    expect(folder.pick().disabled).toBe(true);
+    expect(folder.section.querySelector('[role="alert"]')?.textContent).toMatch(/読み込めません.*読み直す/);
+    await act(async () => folder.retry()!.click());
+    expect(folder.status()).toBe(path);
+    expect(folder.retry()).toBeUndefined();
+    await act(async () => folder.stop()!.click());
+    expect(invoke).toHaveBeenLastCalledWith("set_ailog_mirror_full_text_root", { root: null });
+    expect(folder.stop()).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("asks for another folder in the picker when the selected location is invalid", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "get_app_settings") return { ailog_mirror_full_text_root: null };
+    if (command === "set_ailog_mirror_full_text_root") throw "ailog.mirror.root_not_absolute";
+  });
+  try {
+    await act(async () => root.render(<AutomationTab />));
+    chooseDirectory.mockResolvedValueOnce("relative");
+    const folder = saveFolder(host);
+    await act(async () => folder.pick().click());
+    const error = folder.section.querySelector('[role="alert"]')!.textContent;
+    expect(error).toContain("別のフォルダを選んで");
+    expect(error).not.toMatch(/絶対パス|入力/);
+    expect(folder.pick().disabled).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
     vi.unstubAllGlobals();
   }
 });
@@ -75,34 +142,20 @@ it("reloads the saved destination across windows and keeps the other input", asy
     return { host, root: createRoot(host) };
   });
   try {
-    await act(async () => windows.forEach(({ root }) => root.render(<AiTab />)));
-    const [source, peer] = windows.map(({ host }) => {
-      const section = host.querySelector('section[aria-label="AI ログの全文の控え"]')!;
-      const input = section.querySelector("input")!;
-      return {
-        input,
-        type: (value: string) => {
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-          input.dispatchEvent(new Event("input", { bubbles: true }));
-        },
-        status: section.querySelector('[role="status"]')!,
-        save: section.querySelector<HTMLButtonElement>('button[type="submit"]')!,
-        off: section.querySelector<HTMLButtonElement>('button[type="button"]')!,
-      };
-    });
-    expect(peer.off.disabled).toBe(true);
-    await act(async () => {
-      source.type("/tmp/selected-mirror");
-      peer.type("/tmp/unsaved-peer-input");
-    });
-    await act(async () => source.save.click());
-    expect(peer.status.textContent).toBe("/tmp/selected-mirror");
-    expect(peer.off.disabled).toBe(false);
-    expect(peer.input.value).toBe("/tmp/unsaved-peer-input");
-    await act(async () => source.off.click());
-    expect(peer.status.textContent).toBe("控えない");
-    expect(peer.off.disabled).toBe(true);
-    expect(peer.input.value).toBe("/tmp/unsaved-peer-input");
+    await act(async () => windows.forEach(({ root }) => root.render(<AutomationTab />)));
+    const [source, peer] = windows.map(({ host }) => saveFolder(host));
+    expect(peer.stop()).toBeUndefined();
+    for (const path of ["/tmp/記録", "/tmp/記録　"]) {
+      chooseDirectory.mockResolvedValueOnce(path);
+      await act(async () => source.pick().click());
+      expect(saved).toBe(path);
+      expect(source.status()).toBe(path);
+      expect(peer.status()).toBe(path);
+    }
+    expect(peer.stop()?.disabled).toBe(false);
+    await act(async () => source.stop()!.click());
+    expect(peer.status()).toBe("");
+    expect(peer.stop()).toBeUndefined();
   } finally {
     await act(async () => windows.forEach(({ root }) => root.unmount()));
     windows.forEach(({ host }) => host.remove());
@@ -142,21 +195,14 @@ it.each(["peer refresh", "own response", "newer peer save"] as const)(
     document.body.append(host);
     const root = createRoot(host);
     try {
-      await act(async () => root.render(<AiTab />));
-      const section = host.querySelector('section[aria-label="AI ログの全文の控え"]')!;
-      const input = section.querySelector("input")!;
-      const status = section.querySelector('[role="status"]')!;
-      const save = section.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-      const stop = section.querySelector<HTMLButtonElement>('button[type="button"]')!;
-      expect(status.textContent).toBe("控えない");
-      expect(stop.disabled).toBe(true);
-      const typed = " /tmp/unsaved-path ";
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, typed);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
+      await act(async () => root.render(<AutomationTab />));
+      const folder = saveFolder(host);
+      const alert = () => folder.section.querySelector('[role="alert"]');
+      expect(folder.status()).toBe("");
+      expect(folder.stop()).toBeUndefined();
 
-      if (scenario !== "peer refresh") await act(async () => save.click());
+      chooseDirectory.mockResolvedValueOnce(savedPath);
+      if (scenario !== "peer refresh") await act(async () => folder.pick().click());
       storedPath = savedPath;
       failRead = true;
       const noticedRevision = scenario === "newer peer save" ? 2 : 1;
@@ -164,10 +210,9 @@ it.each(["peer refresh", "own response", "newer peer save"] as const)(
       expect(readFailures).toBe(1);
       if (scenario === "own response") {
         await act(async () => replyToSave({ root: savedPath, revision: 1 }));
-        expect(status.textContent).toBe(savedPath);
-        expect(section.querySelector('[role="alert"]')).toBeNull();
-        expect(stop.disabled).toBe(false);
-        expect(input.value).toBe(savedPath);
+        expect(folder.status()).toBe(savedPath);
+        expect(alert()).toBeNull();
+        expect(folder.stop()?.disabled).toBe(false);
       } else {
         if (scenario === "newer peer save") {
           await act(async () => replyToSave({ root: savedPath, revision: 1 }));
@@ -175,16 +220,14 @@ it.each(["peer refresh", "own response", "newer peer save"] as const)(
           await act(async () => notify({ payload: 1 }));
           expect(readFailures).toBe(1);
         }
-        expect(status.textContent).toContain("確認できません");
-        expect(section.querySelector('[role="alert"]')?.textContent).toContain("読み直せません");
-        expect(stop.disabled).toBe(false);
-        expect(input.value).toBe(typed);
+        expect(folder.status()).toContain("確認できません");
+        expect(alert()?.textContent).toContain("読み直せません");
+        expect(folder.stop()?.disabled).toBe(false);
         storedPath = "/tmp/later-mirror";
         failRead = false;
         await act(async () => notify({ payload: noticedRevision + 1 }));
-        expect(status.textContent).toBe(storedPath);
-        expect(section.querySelector('[role="alert"]')).toBeNull();
-        expect(input.value).toBe(typed);
+        expect(folder.status()).toBe(storedPath);
+        expect(alert()).toBeNull();
       }
     } finally {
       await act(async () => root.unmount());

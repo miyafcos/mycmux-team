@@ -12,10 +12,15 @@ SYNC_ALLOWLIST = {
     "write_to_session",
     "ack_frontend_data",
     "set_frontend_visible",
-    "get_pty_metadata_snapshot",
     "socket_response",
     "claim_leader",
+    # Reads only the in-memory window map and the failed creation labels.
+    "live_window_labels",
+    # Records the calling window's IME state in memory, in input event order.
+    "window_input_composition",
     "reveal_main_window",
+    # Only reads the profile the app was started with.
+    "check_gemini_login",
     # Multi-window Phase 3a: the body only allocates a label and posts the
     # WebviewWindowBuilder to the main thread (mirrors reveal_main_window).
     # It must stay sync — a #[tauri::command(async)] variant would build the
@@ -26,9 +31,13 @@ SYNC_ALLOWLIST = {
     # thread. The window must be built there, so this cannot go async either.
     "open_workspace_window",
     "quit_app",
-    # Test-profile mode: a OnceLock read plus a String clone (same class as
-    # get_pty_metadata_snapshot) — legitimately cheap and sync.
+    # Test-profile mode: a OnceLock read plus a String clone.
     "get_test_profile",
+    # What the user opened, marked or dismissed: a time put into a map in memory.
+    # The thread of the conversation states writes the file.
+    "seat_opened",
+    "seat_set_done",
+    "seat_dismiss",
 }
 
 BLOCKING_BODY_TOKENS = [

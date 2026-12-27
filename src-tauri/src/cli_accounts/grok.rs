@@ -1,4 +1,4 @@
-use std::{env, fs, io, path::PathBuf, thread, time::{Duration, Instant}};
+use std::{env, fs, io, path::{Path, PathBuf}, thread, time::{Duration, Instant}};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
@@ -236,18 +236,43 @@ fn unreadable_login() -> CliLiveLogin {
     login
 }
 
-pub fn read_live_identity(paths: &GrokPaths) -> CliLiveLogin {
+fn read_auth(path: &Path) -> io::Result<String> {
+    let text = fs::read_to_string(path);
+    #[cfg(test)]
+    super::between_reads::note(path);
+    text
+}
+
+/// The live login and the copy to save, both from one read: another CLI can sign
+/// in between two reads, and the copy would then hold someone else's tokens.
+pub(super) fn read_live_copy(paths: &GrokPaths) -> (CliLiveLogin, Option<GrokSnapshot>) {
     match fs::metadata(&paths.auth) {
         Ok(metadata) if metadata.is_file() => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return blank(),
-        _ => return unreadable_login(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (blank(), None),
+        _ => return (unreadable_login(), None),
     }
-    let text = match fs::read_to_string(&paths.auth) {
-        Ok(value) => value,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return blank(),
-        Err(_) => return unreadable_login(),
-    };
-    let value = match parse_document(&text) {
+    match read_auth(&paths.auth) {
+        Ok(text) => (
+            identity_from_text(&text),
+            Some(GrokSnapshot {
+                version: 1,
+                provider: CliProvider::Grok,
+                captured_at: Utc::now().to_rfc3339(),
+                grok_auth_text: text,
+            }),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (blank(), None),
+        Err(_) => (unreadable_login(), None),
+    }
+}
+
+pub fn read_live_identity(paths: &GrokPaths) -> CliLiveLogin {
+    read_live_copy(paths).0
+}
+
+/// Who the text of an auth.json belongs to.
+pub(super) fn identity_from_text(text: &str) -> CliLiveLogin {
+    let value = match parse_document(text) {
         Ok(value) => value,
         Err(_) => {
             let mut login = blank();
@@ -269,21 +294,12 @@ pub fn read_live_identity(paths: &GrokPaths) -> CliLiveLogin {
 }
 
 pub fn capture(paths: &GrokPaths) -> Result<(GrokSnapshot, CliLiveLogin), String> {
-    let text = fs::read_to_string(&paths.auth)
-        .map_err(|_| ERR_LIVE_LOGIN_UNAVAILABLE.to_string())?;
-    let live = read_live_identity(paths);
+    let (live, copy) = read_live_copy(paths);
+    let copy = copy.ok_or_else(|| ERR_LIVE_LOGIN_UNAVAILABLE.to_string())?;
     if let Some(error) = &live.error {
         return Err(error.clone());
     }
-    Ok((
-        GrokSnapshot {
-            version: 1,
-            provider: CliProvider::Grok,
-            captured_at: Utc::now().to_rfc3339(),
-            grok_auth_text: text,
-        },
-        live,
-    ))
+    Ok((copy, live))
 }
 
 #[cfg(not(windows))]

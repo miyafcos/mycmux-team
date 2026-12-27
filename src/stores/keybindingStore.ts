@@ -56,13 +56,14 @@ interface KeybindingState {
   getConflicts: () => KeybindingConflict[];
 }
 
-export const useKeybindingStore = create<KeybindingState>((set, get) => ({
+export const createKeybindingStore = () => create<KeybindingState>((set, get) => ({
   overrides: {},
   keybindings: DEFAULT_KEYBINDINGS,
   lookup: toLookup(DEFAULT_KEYBINDINGS),
 
   setOverride: (action, shortcut) => {
     const normalized = normalizeShortcut(shortcut);
+    if (shortcut !== "" && !normalized) return;
     const nextOverrides = {
       ...get().overrides,
       [action]: normalized,
@@ -98,8 +99,10 @@ export const useKeybindingStore = create<KeybindingState>((set, get) => ({
     const normalizedOverrides: Partial<KeybindingsMap> = {};
     for (const def of KEYBINDING_DEFINITIONS) {
       const value = overrides[def.action];
-      if (typeof value === "string" && value.trim()) {
-        normalizedOverrides[def.action] = normalizeShortcut(value);
+      // An empty string is a choice: this action has no key.
+      if (typeof value === "string") {
+        const normalized = normalizeShortcut(value);
+        if (value === "" || normalized) normalizedOverrides[def.action] = normalized;
       }
     }
     const keybindings = buildEffective(normalizedOverrides);
@@ -125,3 +128,5 @@ export const useKeybindingStore = create<KeybindingState>((set, get) => ({
   getShortcutForAction: (action) => get().keybindings[action],
   getConflicts: () => getConflictsFromLookup(get().lookup),
 }));
+
+export const useKeybindingStore = createKeybindingStore();

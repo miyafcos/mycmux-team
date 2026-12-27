@@ -33,6 +33,7 @@
 import { describe, expect, it } from "vitest";
 
 import { buildThemeVars } from "../../src/components/layout/AppShell";
+import { UI_TEXT_SIZES } from "../../src/components/layout/themeVars";
 import {
   colorAlpha,
   DEFAULT_WALLPAPER_TONE,
@@ -302,9 +303,11 @@ const STAGE_2_ADDED_VAR = "--pane-tabbar-bg";
 
 function compareVars(actual: Record<string, unknown>, expected: Record<string, unknown>, label: string): number {
   const keys = [...new Set([...Object.keys(expected), ...Object.keys(actual)])]
-    // Reading typography is new; this equivalence proof still compares every
+    // Reading and conversation typography are new; this equivalence proof still compares every
     // original chrome, colour and terminal variable against the frozen copy.
-    .filter((key) => key !== STAGE_2_ADDED_VAR && key !== "--cmux-read-font-size" && key !== "--cmux-read-line-height")
+    .filter((key) => key !== STAGE_2_ADDED_VAR && key !== "--cmux-read-font-size" && key !== "--cmux-read-line-height"
+      && key !== "--cmux-chat-text-size"
+      && !key.startsWith("--cmux-text-1") && !key.startsWith("--cmux-text-2"))
     .sort();
   for (const key of keys) {
     expect(actual[key], `${label} / ${key}`).toBe(expected[key]);
@@ -323,15 +326,17 @@ describe("resolveTheme leaves every dark theme byte-identical", () => {
     expect(DARK_THEMES).toHaveLength(22);
   });
 
-  it("emits 53 colour variables plus 11 typography/spacing plus 8 font/dashboard plus colorScheme", () => {
+  it("emits 53 colour variables plus 11 typography/spacing plus 8 font/dashboard plus the text sizes plus the conversation size plus colorScheme", () => {
     expect(RESOLVED_THEME_TOKENS).toHaveLength(53);
     expect(new Set(RESOLVED_THEME_TOKENS.map((token) => token.cssVar)).size).toBe(53);
     expect(RESOLVED_THEME_TOKENS.map((token) => token.cssVar)).toContain(STAGE_2_ADDED_VAR);
 
     const vars = buildThemeVars({ theme: THEMES[0], background: WALLPAPER_ON, ...BASE_TYPOGRAPHY });
     const keys = Object.keys(vars);
-    expect(keys).toHaveLength(73);
-    expect(keys.filter((key) => key.startsWith("--"))).toHaveLength(72);
+    const textSizes = keys.filter((key) => key.startsWith("--cmux-text-1") || key.startsWith("--cmux-text-2"));
+    expect(textSizes).toHaveLength(UI_TEXT_SIZES.length);
+    expect(keys).toHaveLength(74 + textSizes.length);
+    expect(keys.filter((key) => key.startsWith("--"))).toHaveLength(73 + textSizes.length);
     expect(keys).toContain("colorScheme");
   });
 

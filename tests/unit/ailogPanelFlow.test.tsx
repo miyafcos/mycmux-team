@@ -108,7 +108,7 @@ vi.mock("../../src/lib/ailog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/lib/ailog")>()),
   ailogIndexStart: vi.fn(), ailogIndexStatus: vi.fn(), ailogSummarizeStatus: vi.fn(), ailogSeries: vi.fn(), ailogUsageRhythm: vi.fn(),
   ailogOverview: vi.fn(), ailogModels: vi.fn(), ailogBreakdown: vi.fn(), ailogPivot: vi.fn(), ailogReworkRankings: vi.fn(),
-  ailogDigestGenerate: vi.fn(), ailogSummarizeStart: vi.fn(), ailogSessionSummarize: vi.fn(),
+  ailogDigestGenerate: vi.fn(), ailogSummarizeStart: vi.fn(), ailogSummarizeCancel: vi.fn(), ailogSessionSummarize: vi.fn(),
   ailogSessionDetail: vi.fn(), ailogSessionTranscript: vi.fn(), ailogSessions: vi.fn(),
   listenIndexProgress: vi.fn(), listenSummarizeProgress: vi.fn(),
 }));
@@ -124,7 +124,7 @@ import type { ModelsReport } from "../../src/lib/ailog";
 import {
   ailogBreakdown, ailogOverview, ailogModels, ailogDigestGenerate, ailogPivot, ailogReworkRankings,
   ailogIndexStart, ailogIndexStatus, ailogSeries, ailogSessionSummarize,
-  ailogSessionDetail, ailogSessionTranscript, ailogSessions, ailogSummarizeStart, ailogSummarizeStatus, ailogUsageRhythm, listenIndexProgress, listenSummarizeProgress,
+  ailogSessionDetail, ailogSessionTranscript, ailogSessions, ailogSummarizeStart, ailogSummarizeCancel, ailogSummarizeStatus, ailogUsageRhythm, listenIndexProgress, listenSummarizeProgress,
   type IndexProgress,
 } from "../../src/lib/ailog";
 import { __resetAilogStoreForTests, useAilogStore } from "../../src/stores/ailogStore";
@@ -466,6 +466,113 @@ describe("AI log panel single-view flow", () => {
     expect(ailogSessionSummarize).not.toHaveBeenCalled();
   });
 
+  it("shows skips and the stop reason when a scheduled run finishes in another window", async () => {
+    const progress = vi.mocked(listenSummarizeProgress).mock.calls[0][0];
+    const counts = { sessionsDone: 0, sessionsTotal: 4, sessionsRemaining: 4, elapsedMs: 0 };
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, ...counts, running: true });
+    progress({ ...counts, phase: "running" });
+    await settle();
+    expect(useAilogJobStore.getState().summarize.status?.running).toBe(true);
+
+    const stopReason = "利用枠が残り20%を切ったため、要約を止めました。";
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({
+      ...idleSummary, ...counts, sessionsSkipped: 2, stopReason,
+    });
+    progress({ ...counts, phase: "done" });
+    await settle();
+    const status = collect(latest).find(element => element.props?.["aria-label"] === "要約の状況");
+    const text = (status?.props?.children as string[]).join("");
+    expect(text).toContain("2 件");
+    expect(text).toContain(stopReason);
+    expect(ailogSummarizeStart).not.toHaveBeenCalled();
+    expect(ailogSessionSummarize).not.toHaveBeenCalled();
+  });
+
+  it("reports progress from another window, then shows the cancellation without starting a new batch", async () => {
+    const progress = vi.mocked(listenSummarizeProgress).mock.calls[0][0];
+    const counts = { sessionsDone: 0, sessionsTotal: 4, sessionsRemaining: 4, elapsedMs: 0 };
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, ...counts, running: true });
+    progress({ ...counts, phase: "running" });
+    await settle();
+    progress({ ...counts, phase: "running", sessionsDone: 1, sessionsRemaining: 3 });
+    await settle();
+    const status = collect(latest).find(element => element.props?.["aria-label"] === "要約の状況");
+    expect((status?.props?.children as string[]).join("")).toContain("1 件完了");
+
+    const stopReason = "要約を中断しました。";
+    vi.mocked(ailogSummarizeCancel).mockResolvedValueOnce({ cancelled: true });
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, stopReason });
+    await useAilogJobStore.getState().cancelSummarize("7d");
+    await settle();
+    const final = collect(latest).find(element => element.props?.["aria-label"] === "要約の状況");
+    expect((final?.props?.children as string[]).join("")).toBe(stopReason);
+    expect(ailogSummarizeCancel).toHaveBeenCalledOnce();
+    expect(ailogSummarizeStart).not.toHaveBeenCalled();
+  });
+
+  it("offers individual recovery after a failed summary without retrying a whole batch", async () => {
+    const lastError = "要約が時間内に終わりませんでした。";
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, lastError });
+    vi.mocked(listenSummarizeProgress).mock.calls[0][0]({
+      phase: "done", sessionsDone: 0, sessionsTotal: 1, sessionsRemaining: 1, elapsedMs: 0,
+    });
+    await settle();
+    const alert = collect(latest).find(element => element.props?.role === "alert")!;
+    const html = renderToStaticMarkup(createElement("div", alert.props));
+    expect(html).toContain(lastError);
+    expect(html).toContain("このセッションを要約する");
+    expect(html).not.toContain("再試行");
+    expect(html).not.toContain("技術情報");
+    expect(ailogSummarizeStart).not.toHaveBeenCalled();
+  });
+
+  it("ignores a delayed running status after the final status arrived", async () => {
+    let finish!: (value: typeof idleSummary) => void;
+    vi.mocked(ailogSummarizeStatus).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const progress = vi.mocked(listenSummarizeProgress).mock.calls[0][0];
+    const counts = { sessionsDone: 0, sessionsTotal: 1, sessionsRemaining: 1, elapsedMs: 0 };
+    progress({ ...counts, phase: "running" });
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, sessionsSkipped: 1 });
+    progress({ ...counts, phase: "done" });
+    await settle();
+    finish({ ...idleSummary, running: true });
+    await settle();
+    expect(useAilogJobStore.getState().summarize.status).toMatchObject({ running: false, sessionsSkipped: 1 });
+  });
+
+  it("updates a stop reason even when the job ended before a running event", async () => {
+    const stopReason = "空きメモリが足りません。";
+    vi.mocked(ailogSummarizeStatus).mockResolvedValue({ ...idleSummary, sessionsSkipped: 0, stopReason });
+    vi.mocked(listenSummarizeProgress).mock.calls[0][0]({
+      phase: "done", sessionsDone: 0, sessionsTotal: 1, sessionsRemaining: 1, elapsedMs: 0,
+    });
+    await settle();
+    const status = collect(latest).find(element => element.props?.["aria-label"] === "要約の状況");
+    expect((status?.props?.children as string[]).join("")).toBe(stopReason);
+  });
+
+  it("keeps the individual action available during a batch and shows the reason if it cannot start", async () => {
+    const detail = { session: { kind: "codex", sessionId: "single" }, summary: null };
+    vi.mocked(ailogSessionDetail).mockResolvedValue(detail as any);
+    useAilogJobStore.setState(state => ({
+      summarize: { ...state.summarize, status: { ...idleSummary, running: true } },
+    }));
+    const usage = childByName(latest, "UsageView");
+    (usage.props!.onOpenDetail as (kind: string, id: string) => void)("codex", "single");
+    await settle();
+    const props = childByName(latest, "SessionDetailView").props!;
+    expect(props.sessionSummarizing).toBe(false);
+    expect(props.aiDisabledReason).toBeUndefined();
+    const reason = "空きメモリが足りません。ほかのアプリを閉じてから、もう一度お試しください。";
+    vi.mocked(ailogSessionSummarize).mockRejectedValueOnce(reason);
+    (props.onSummarize as () => void)();
+    await settle();
+    expect(ailogSessionSummarize).toHaveBeenCalledWith("codex", "single");
+    const result = childByName(latest, "SessionDetailView").props!;
+    expect(result.sessionSummarizeError).toBe(reason);
+    expect(result.sessionSummarizing).toBe(false);
+  });
+
   it("reloads aggregates when index-progress reports done", async () => {
     expect(indexProgressHandler).toEqual(expect.any(Function));
     useAilogJobStore.setState((state) => ({ index: { ...state.index, status: { ...idleIndex, running: true } } }));
@@ -602,6 +709,13 @@ describe("AI log panel single-view flow", () => {
     expect(html).toContain("gpt-6.1-sol");
     expect(html).toContain("357");
     expect(html).not.toContain("\u96c6\u8a08\u3092\u8aad\u307f\u8fbc\u307f\u4e2d");
+  });
+
+  it("labels the period of the displayed report in Japanese even while switching ranges", () => {
+    const overview = { ...emptyOverview, range: { ...emptyOverview.range, label: "30d" },
+      totals: { ...emptyOverview.totals, sessions: 56 } };
+    useAilogStore.setState({ overview, preset: "7d", loading: true });
+    expect(headerStatus(harness.render())).toContain("30日 · 56 セッション");
   });
 
   it("shows the header refresh state while usage reports reload", () => {

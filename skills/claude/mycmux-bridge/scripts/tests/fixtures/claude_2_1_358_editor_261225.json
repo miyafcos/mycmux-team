@@ -1,0 +1,96 @@
+{
+ "note": "Claude Code 2.1.358 on macOS, resized in place. Each screen is the rows below its rule, which is as wide as the pane, without blank rows, as mycmux reads them. single and multi: the default editor. code: EDITOR=\"code -w\". vim and code_vim: the same two with editorMode vim.",
+ "screens": {
+  "single": {
+   "77": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel"
+   },
+   "76": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\nenter to submit · ctrl+g to edit in Vim · esc to cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\nenter to submit · ctrl+g to edit in Vim · esc to cancel"
+   },
+   "50": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\nenter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\nenter to submit · ctrl+g to edit in Vim · esc\nto cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\nenter to submit · ctrl+g to edit in Vim · esc\nto cancel"
+   }
+  },
+  "code": {
+   "81": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel"
+   },
+   "80": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\nenter to submit · ctrl+g to edit in VS Code · esc to cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\nenter to submit · ctrl+g to edit in VS Code · esc to cancel"
+   },
+   "50": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\nenter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\nenter to submit · ctrl+g to edit in VS Code ·\nesc to cancel",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\nenter to submit · ctrl+g to edit in VS Code ·\nesc to cancel"
+   }
+  },
+  "vim": {
+   "76": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim"
+   },
+   "75": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · enter to submit · ctrl+g to edit in Vim",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · enter to submit · ctrl+g to edit in Vim"
+   },
+   "50": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\nenter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · enter to submit · ctrl+g to\nedit in Vim",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · enter to submit · ctrl+g to\nedit in Vim"
+   }
+  },
+  "multi": {
+   "78": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. [ ] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "checked": "Ask · 色\nどちらの色にする？\n❯ 1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "second": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n❯ 2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n❯ 3. [ ] Type something else\nSubmit\n↑/↓ to navigate · enter to confirm · ctrl+g to edit in Vim · esc to cancel",
+    "submit": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\n❯    Submit\n↑/↓ to navigate · enter to confirm · esc to cancel"
+   },
+   "77": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. [ ] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "checked": "Ask · 色\nどちらの色にする？\n❯ 1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "second": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n❯ 2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\n↑/↓ to navigate · space to toggle · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n❯ 3. [ ] Type something else\nSubmit\nenter to confirm · ctrl+g to edit in Vim · esc to cancel",
+    "submit": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\n❯    Submit\n↑/↓ to navigate · enter to confirm · esc to cancel"
+   },
+   "50": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. [ ] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\nspace to toggle · esc to cancel",
+    "checked": "Ask · 色\nどちらの色にする？\n❯ 1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\nspace to toggle · esc to cancel",
+    "second": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n❯ 2. [ ] 緑\n緑の説明\n3. [ ] Type something else\nSubmit\nspace to toggle · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n❯ 3. [ ] Type something else\nSubmit\nenter to confirm · ctrl+g to edit in Vim · esc\nto cancel",
+    "submit": "Ask · 色\nどちらの色にする？\n1. [✔] 青\n青の説明\n2. [ ] 緑\n緑の説明\n3. [ ] Type something else\n❯    Submit\nenter to confirm · esc to cancel"
+   }
+  },
+  "code_vim": {
+   "80": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code"
+   },
+   "79": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\n↑/↓ to navigate · enter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · enter to submit · ctrl+g to edit in VS Code",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · enter to submit · ctrl+g to edit in VS Code"
+   },
+   "50": {
+    "choices": "Ask · 色\nどちらの色にする？\n❯ 1. 青\n青の説明\n2. 緑\n緑の説明\n3. Type something else\nenter to select · esc to cancel",
+    "free": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. Type something else\n-- INSERT -- · enter to submit · ctrl+g to\nedit in VS Code",
+    "typed": "Ask · 色\nどちらの色にする？\n1. 青\n青の説明\n2. 緑\n緑の説明\n❯ 3. むらさきにして\n-- INSERT -- · enter to submit · ctrl+g to\nedit in VS Code"
+   }
+  }
+ }
+}

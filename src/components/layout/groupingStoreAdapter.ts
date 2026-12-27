@@ -27,7 +27,7 @@ import {
   type LayoutMutationSource,
 } from "../../stores/groupingRuntimeStore";
 import { useUiStore } from "../../stores/uiStore";
-import { useWorkspaceListStore } from "../../stores/workspaceListStore";
+import { useWorkspaceListStore, workspaceContainsSession } from "../../stores/workspaceListStore";
 import { workspaceGroupingMutationCapability } from "../../stores/workspaceGroupingMutationCapability.internal";
 import {
   claimPreparedGroupingCommit,
@@ -47,7 +47,9 @@ import {
   type Sha256,
   type UndoResult,
 } from "./tabGroupingEngine";
-import type { GroupingPlan } from "./tabGrouping";
+import { groupingHasChanges, type GroupingPlan } from "./tabGrouping";
+import { holdUnstartedSessions, type SessionHold } from "./groupingSessionHold";
+import { launcherDraftTabIds } from "../../lib/launcherDrafts";
 
 export interface GroupingStoreAdapter extends GroupingEngineDependencies {
   getGroupingState(): GroupingStateSnapshot;
@@ -118,12 +120,18 @@ function assertCurrentSchemaForSnapshot(snapshot: GroupingStateSnapshot): void {
   assertGroupingSchemaCompatible({ snapshotSchemaVersion: snapshot.schemaVersion });
 }
 
-function readSelection(): GroupingSelectionState {
+function readSelection(purpose?: "compile"): GroupingSelectionState {
   const workspaceState = useWorkspaceListStore.getState();
-  const uiState = useUiStore.getState();
+  const { activePaneId, lastActivePaneId } = useUiStore.getState();
+  // The dashboard clears focus. Only planning follows the previous tab; rollback must restore null.
+  let activeSessionId = activePaneId;
+  if (purpose === "compile" && activeSessionId === null && lastActivePaneId) {
+    const current = workspaceState.workspaces.find((item) => item.id === workspaceState.activeWorkspaceId);
+    if (workspaceContainsSession(current, lastActivePaneId)) activeSessionId = lastActivePaneId;
+  }
   return {
     activeWorkspaceId: workspaceState.activeWorkspaceId,
-    activeSessionId: uiState.activePaneId,
+    activeSessionId,
     lastActivePaneByWorkspace: {
       ...workspaceState.lastActivePaneByWorkspace,
     },
@@ -195,9 +203,9 @@ export function getGroupingStoreAdapter(): GroupingStoreAdapter {
     assertGroupingBoundaryAvailable();
     return useWorkspaceListStore.getState().workspaces;
   };
-  const getSelection = () => {
+  const getSelection = (purpose?: "compile") => {
     assertGroupingBoundaryAvailable();
-    return readSelection();
+    return readSelection(purpose);
   };
   const getGroupingState = (): GroupingStateSnapshot => ({
     schemaVersion: 1,
@@ -273,7 +281,7 @@ export function prepareGroupingAtStoreBoundary(
     assertGroupingPreviewAvailable();
     const schemaStamp = captureGroupingSchemaStamp();
     const adapter = getGroupingStoreAdapter();
-    const selection = adapter.getSelection();
+    const selection = adapter.getSelection("compile");
     return prepareGroupingCommit(plan, adapter.getWorkspaces(), {
       ...structuredClone(context),
       activeWorkspaceId: selection.activeWorkspaceId,
@@ -418,9 +426,30 @@ function rollbackCommittedGrouping(
   }
 }
 
+/** What the last apply keeps from starting. */
+let sessionHold: SessionHold | null = null;
+
+/** A pane that fills the window must not hide the tab in use after that tab moved to another pane. */
+function endZoomWithoutItsTab(): void {
+  const { zoomedPaneId, setZoomedPaneId, activePaneId, lastActivePaneId } = useUiStore.getState();
+  if (!zoomedPaneId) return;
+  const { workspaces, activeWorkspaceId, lastActivePaneByWorkspace } = useWorkspaceListStore.getState();
+  const panes = workspaces.find((item) => item.id === activeWorkspaceId)?.panes ?? [];
+  // The dashboard clears the focus, and a workspace remembers its tab only when someone leaves it.
+  const inUse = [activePaneId, lastActivePaneId, lastActivePaneByWorkspace[activeWorkspaceId ?? ""]]
+    .map((id) => id && panes.find((pane) => pane.tabs.some((tab) => tab.id === pane.activeTabId && tab.sessionId === id)))
+    .find(Boolean);
+  if (!inUse || inUse.id !== zoomedPaneId) setZoomedPaneId(null);
+}
+
+/**
+ * `liveSessionIds` (`listRunningSessionIds()`) tells which conversations the apply must not start.
+ * A plan by kind is refused without it. The other plans then start them, as before.
+ */
 export function commitGroupingAtStoreBoundary(
   plan: GroupingPlan,
   ticket: GroupingCommitTicket,
+  liveSessionIds?: ReadonlySet<string>,
 ): GroupingBoundaryCommitResult {
   const initialRuntime = useGroupingRuntimeStore.getState();
   if (initialRuntime.poisoned) {
@@ -428,6 +457,15 @@ export function commitGroupingAtStoreBoundary(
   }
   if (initialRuntime.operation !== null) {
     return { commit: operationInProgressCommit(), durability: currentBoundaryDurability() };
+  }
+  if (plan.strategy === "kind") {
+    const refusal = !liveSessionIds ? "動いている端末を確かめられないため、適用できません。もう一度押してください"
+      // Looked at again just before closing: text typed since the preview must survive.
+      : plan.closeTabIds?.some((id) => launcherDraftTabIds().has(id)) ? "起動メニューに書きかけがあります。配置案を作り直してください"
+        : null;
+    if (refusal) {
+      return { commit: { ok: false, kind: "preview_stale", errors: [refusal] }, durability: currentBoundaryDurability() };
+    }
   }
   const claimed = claimPreparedGroupingCommit(ticket);
   if (!claimed.ok) {
@@ -441,7 +479,8 @@ export function commitGroupingAtStoreBoundary(
   } catch (error) {
     return schemaIncompatibleCommit(error);
   }
-  if (ticket?.transaction?.expected?.movedTabIds?.length === 0) {
+  if (ticket?.transaction?.expected?.movedTabIds?.length === 0
+    && !groupingHasChanges(plan, useWorkspaceListStore.getState().workspaces, ticket.transaction)) {
     return {
       commit: {
         ok: false,
@@ -466,6 +505,7 @@ export function commitGroupingAtStoreBoundary(
   let before: GroupingStateSnapshot | undefined;
   let previousUndo: GroupingUndoRecord | null | undefined;
   let committedState: GroupingStateSnapshot | undefined;
+  let hold: SessionHold | undefined;
   try {
     assertGroupingSchemaCompatible({
       ticketSchemaVersion: ticket.schemaVersion,
@@ -475,6 +515,9 @@ export function commitGroupingAtStoreBoundary(
     previousUndo = groupingUndoRepository.get();
     before = readGroupingState();
     const beforeSignature = safePersistentLayoutSignature(useWorkspaceListStore.getState().workspaces);
+    // Before the new layout is on screen, or the panes would start the sessions.
+    hold = holdUnstartedSessions(before.workspaces, ticket.transaction.workspaces,
+      before.selection.activeWorkspaceId, ticket.transaction.expected.focusWorkspaceId, liveSessionIds);
     let commit = runLayoutTransition("grouping-commit", () => {
       assertGroupingSchemaCompatible({
         ticketSchemaVersion: ticket.schemaVersion,
@@ -563,6 +606,13 @@ export function commitGroupingAtStoreBoundary(
       }
     }
   }
+  if (outcome?.commit.ok && !hasPrimaryError) {
+    sessionHold = hold ?? null;
+    hold?.watch();
+    endZoomWithoutItsTab();
+  } else {
+    hold?.release();
+  }
   operationEndedByPoison ||= useGroupingRuntimeStore.getState().operation === null;
   let cleanupError: unknown;
   if (!operationEndedByPoison) {
@@ -588,6 +638,7 @@ export function undoGroupingAtStoreBoundary(): GroupingBoundaryUndoResult {
   let result: UndoResult | undefined;
   let layoutReverted = false;
   let primaryError: unknown;
+  let applied: ReturnType<typeof useWorkspaceListStore.getState> | undefined;
   try {
     assertGroupingSchemaCompatible();
     const schemaUndo = groupingUndoRepository.get();
@@ -604,7 +655,8 @@ export function undoGroupingAtStoreBoundary(): GroupingBoundaryUndoResult {
     const operationToken = token;
     const adapter = getGroupingStoreAdapter();
     const undo = groupingUndoRepository.get();
-    const beforeSignature = safePersistentLayoutSignature(useWorkspaceListStore.getState().workspaces);
+    applied = useWorkspaceListStore.getState();
+    const beforeSignature = safePersistentLayoutSignature(applied.workspaces);
     result = runLayoutTransition("grouping-undo", () => {
       const undoResult = restoreGroupingUndo(adapter);
       if (undoResult.ok || undoResult.kind === "post_undo_failed") layoutReverted = true;
@@ -639,6 +691,16 @@ export function undoGroupingAtStoreBoundary(): GroupingBoundaryUndoResult {
         if (primaryError === undefined) primaryError = error;
       }
     }
+  }
+  if (applied && layoutReverted) {
+    // Before the panes are drawn again, or they would start the sessions.
+    const { workspaces, activeWorkspaceId, lastActivePaneByWorkspace } = useWorkspaceListStore.getState();
+    sessionHold?.settle(applied.workspaces, applied.activeWorkspaceId, workspaces, activeWorkspaceId);
+    sessionHold = null;
+    // Behind the dashboard nothing is active, and closing it goes to the tab used last.
+    const used = lastActivePaneByWorkspace[activeWorkspaceId ?? ""];
+    if (used && useUiStore.getState().activePaneId === null) useUiStore.setState({ lastActivePaneId: used });
+    endZoomWithoutItsTab();
   }
   if (primaryError !== undefined) {
     return layoutReverted ? postUndoFailure(primaryError, false) : undoBoundaryFailure(primaryError);

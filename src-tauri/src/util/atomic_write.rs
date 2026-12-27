@@ -70,7 +70,6 @@ enum InstallMode {
     Standard,
     #[cfg(windows)]
     PreserveDacl(std::path::PathBuf, DiskStamp),
-    #[cfg(any(windows, test))]
     WriteThrough,
 }
 
@@ -162,7 +161,6 @@ impl AtomicWrite {
     }
 
     /// Wait for installation of the new filename as well as the file contents.
-    #[cfg(any(windows, test))]
     pub(crate) fn write_through(mut self) -> Self {
         self.install_mode = InstallMode::WriteThrough;
         self
@@ -234,7 +232,6 @@ impl AtomicWrite {
             InstallMode::PreserveDacl(backup, original) => {
                 windows::replace_preserving_dacl(temp, path.as_ref(), backup, *original)
             }
-            #[cfg(any(windows, test))]
             InstallMode::WriteThrough => install_durable(temp, path.as_ref()),
             _ => temp.persist(path.as_ref()).map(|_| ()).map_err(|error| error.error),
         };
@@ -254,8 +251,8 @@ pub(crate) fn prepare_dacl_rollback(path: &Path) -> std::io::Result<tempfile::Te
     tempfile::Builder::new().prefix(".grok-auth-rollback-").tempdir_in(parent)
 }
 
-#[cfg(any(windows, test))]
 fn install_durable(temp: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    #[cfg(any(windows, test))]
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     #[cfg(test)]
     let replaced = path.exists();

@@ -9,7 +9,7 @@ UI = (ROOT / 'src/components/layout/WindowControls.tsx').read_text(encoding='utf
 
 def test_async_command_cannot_select_another_window():
     signature = re.search(r'pub async fn snap_layouts_update\((.*?)\) ->', RUST, re.S).group(1)
-    assert 'window: tauri::WebviewWindow' in signature
+    assert 'window: tauri::Window' in signature
     assert 'label:' not in signature and 'hwnd:' not in signature
     assert 'crate::tearout::on_ui(&app' in RUST
     assert 'snap_layouts::snap_layouts_update,' in LIB

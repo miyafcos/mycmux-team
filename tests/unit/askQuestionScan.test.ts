@@ -33,7 +33,7 @@ const expectedSingle: AskScreen = {
       index: 3,
       label: "Auto",
       description:
-        "ウィンドウ幅と項目数に応じて Compact と Roomyを自動切り替え。調整不要だが、切り替わるタイミングが読みにくい場面もある。",
+        "ウィンドウ幅と項目数に応じて Compact と Roomy を自動切り替え。調整不要だが、切り替わるタイミングが読みにくい場面もある。",
       current: false,
       role: "option",
     },
@@ -208,6 +208,21 @@ describe("scanAskQuestion", () => {
         : [line]
     ));
     expect(scanAskQuestion(lines)?.question).toBe("Which layout do you prefer?");
+  });
+
+  it("joins wrapped Japanese with a space only where the row was broken at one", () => {
+    // Wrapped at 57 cells as the CLI does it: a full row is cut inside the text, a shorter one at a space.
+    const lines = fixtures.single.flatMap((line) => (
+      line === "Which layout do you prefer?" ? [
+        "1月の集計表は、どの並びで出しますか？先生ごとに好みが分か",
+        "れています。 React",
+        "の表にも同じ並びを使うので、先に決めたいです。Mac",
+        "の画面も同じにします。",
+      ] : [line]
+    ));
+    const screen = scanAskQuestion(lines);
+    expect(screen?.question).toBe("1月の集計表は、どの並びで出しますか？先生ごとに好みが分かれています。 React の表にも同じ並びを使うので、先に決めたいです。Mac の画面も同じにします。");
+    expect(screen?.options[0].description).toBe("余白を削って情報を詰め込むレイアウト。一画面に多くの項目が入るが、行間が狭く視認性は下がる。");
   });
 
   it("keeps a numbered question out of the option cluster", () => {

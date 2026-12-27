@@ -27,14 +27,6 @@ export function stateLabels(state: DashboardDisplayState, agent = false): StateL
     return { ...stateLabelsForAxes(null, "stopped"), primary: "終了済み", activityLabel: "終了済み", tooltip: "終了済み" };
   }
   if (state === "stopped") return stateLabelsForAxes(null, "stopped");
-  if (state === "delegated") {
-    return { ...stateLabelsForAxes(null, "waiting"), primary: dashboardStrings.stateDelegated,
-      activityLabel: dashboardStrings.stateDelegated, tooltip: dashboardStrings.stateDelegated };
-  }
-  if (state === "delegationUnknown") {
-    return { ...stateLabelsForAxes(null, "waiting"), primary: dashboardStrings.stateDelegationUnknown,
-      activityLabel: dashboardStrings.stateDelegationUnknown, tooltip: dashboardStrings.stateDelegationUnknown };
-  }
   return stateLabelsForAxes(null, "waiting");
 }
 

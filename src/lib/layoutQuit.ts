@@ -2,6 +2,7 @@
 let preparingToQuit = false;
 let preparingReload = false;
 const pending = new Set<Promise<void>>();
+const waitingForResume = new Set<() => void>();
 
 export function isPreparingLayoutQuit(): boolean {
   return preparingToQuit || preparingReload;
@@ -24,19 +25,32 @@ export function stopNewLayoutOperations(): Promise<void[]> {
   return Promise.all(pending);
 }
 
+export function waitForLayoutResume(): Promise<void> {
+  if (!isPreparingLayoutQuit()) return Promise.resolve();
+  return new Promise<void>(resolve => waitingForResume.add(resolve));
+}
+
+function notifyLayoutResumed(): void {
+  if (isPreparingLayoutQuit()) return;
+  for (const resume of waitingForResume) resume();
+  waitingForResume.clear();
+}
+
 /** An abandoned quit must preserve pending operations and any reload lease. */
 export function resumeLayoutAfterQuitCancel(): void {
   preparingToQuit = false;
+  notifyLayoutResumed();
 }
 
 /** The reload lease ends on refusal or timeout; quit keeps its own latch. */
 export function pauseLayoutForReload() {
   preparingReload = true;
-  return { settled: Promise.all(pending), resume: () => { preparingReload = false; } };
+  return { settled: Promise.all(pending), resume: () => { preparingReload = false; notifyLayoutResumed(); } };
 }
 
 export function resetLayoutQuitForTests(): void {
   preparingReload = false;
   preparingToQuit = false;
   pending.clear();
+  notifyLayoutResumed();
 }

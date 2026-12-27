@@ -1,5 +1,5 @@
 import { applyTabAccountToLaunchEnv } from "../terminal/terminalLaunchParams";
-import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
+import { useDetachedPaneTitle } from "./useDetachedPaneTitle";
 import { ClaudeSessionLaunchBadge } from "./ClaudeLaunchBadge";
 import { TabAccountBadge } from "./TabAccountBadge";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -15,6 +15,7 @@ import {
   type WindowDragSample,
 } from "../../stores/detachedDockStore";
 import XTermWrapper from "../terminal/XTermWrapper";
+import { DetachedContentSwitch } from "../terminal/ContentSwitch";
 import LauncherPane from "../workspace/LauncherPane";
 import BrowserPane from "../workspace/BrowserPane";
 import WebPaneController, { isChildWebviewPreview } from "../workspace/WebPaneController";
@@ -22,8 +23,9 @@ import WebPaneStatusBar from "../workspace/WebPaneStatusBar";
 import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { tabScopedLaunchEnv } from "../../lib/terminalPaneLaunchEnv";
 import { buildLaunchArgs } from "../../lib/terminalLaunchArgs";
-import { buildTerminalPaneLaunch } from "../../lib/terminalPaneLaunch";
+import { buildTerminalPaneLaunch, withoutSpentCommand } from "../../lib/terminalPaneLaunch";
 import { buildThemeVars } from "./themeVars";
+import { attachGlobalFontZoom } from "../terminal/terminalMouseInputFilter";
 import { isMacPlatform } from "../../lib/keybindings";
 import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
 import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
@@ -86,9 +88,11 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
       fallback: () => root.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? root.querySelector<HTMLButtonElement>("button"),
     });
   }, [workspace.id, pane.id, tab.id, tab.sessionId]);
-  const title = getTabDisplayLabel(tab);
+  const title = useDetachedPaneTitle([tab]);
   const dashboardOpen = useDashboardViewStore(state => state.open);
   useLayoutEffect(mountDetachedDashboardHost, []);
+  // A torn-out window has no window-wide zoom; only its conversations take Ctrl+wheel here.
+  useEffect(() => attachGlobalFontZoom(window, { conversationOnly: true }), []);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => handleDetachedDashboardKey(event, { tabId: tab.id, sessionId: tab.sessionId });
     window.addEventListener("keydown", keydown);
@@ -109,9 +113,11 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
   }, [workspace.id, pane.id, tab.id, tab.sourceKind, refreshBrowserTabPreview]);
 
   // The legacy calculation remains the ordinary-provider path. Only saved
-  // Codex panes use the shared reason and shell-to-launcher dispatch.
+  // Codex panes use the shared reason and shell-to-launcher dispatch, and so does
+  // a command tab that has to resume instead of running its command again.
   const codexLaunch = useMemo(() => tab.agentKind === "codex"
     || (!tab.agentKind && !tab.claudeSessionId && tab.agentId === "codex")
+    || withoutSpentCommand(tab, pane) !== tab
     ? buildTerminalPaneLaunch(pane, tab, { getAgent, getDefaultAgent }) : null, [pane, tab]);
   const launch = useMemo(() => {
     if (codexLaunch) return { agent: codexLaunch.agent!, savedSession: codexLaunch.savedAgentSession,
@@ -151,13 +157,6 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
     isMac: isMacPlatform(),
     mediaActive: false,
   }), [themeState]);
-
-  // The OS window is undecorated, so its taskbar entry is the only place the
-  // pane can still name itself.
-  useEffect(() => {
-    document.title = title;
-    void getCurrentWindow().setTitle(title).catch(() => { /* title is cosmetic */ });
-  }, [title]);
 
   // Opening a window to type in it and having to click first is a papercut.
   useEffect(() => {
@@ -387,13 +386,14 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
         }}>
           {title}
         </span>
+        {dashboardOpen ? null : <DetachedContentSwitch tab={tab} />}
         <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
         <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
         {!dashboardOpen ? <button type="button" title={dashboardStrings.buttonTitle} aria-label={dashboardStrings.buttonTitle} aria-pressed={dashboardOpen}
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => toggleDetachedDashboard({ tabId: tab.id, sessionId: tab.sessionId })}
           style={{ height: 22, width: 22, display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 13, lineHeight: 1, color: "var(--cmux-text-secondary)", background: "transparent", border: "none",
+            fontSize: "var(--cmux-text-13)", lineHeight: 1, color: "var(--cmux-text-secondary)", background: "transparent", border: "none",
             borderRadius: "var(--cmux-radius-sm)", cursor: "pointer" }}
           onPointerEnter={(event) => { event.currentTarget.style.background = "var(--cmux-hover)"; }}
           onPointerLeave={(event) => { event.currentTarget.style.background = "transparent"; }}>
@@ -408,7 +408,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
           title="このタブを閉じます。戻すには、閉じる前に上部のバーを戻したいウィンドウのタブ欄へドラッグしてください。"
           style={{
             height: 22, width: 22, display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 13, lineHeight: 1, color: "var(--cmux-text-secondary)", background: "transparent",
+            fontSize: "var(--cmux-text-13)", lineHeight: 1, color: "var(--cmux-text-secondary)", background: "transparent",
             border: "none", borderRadius: "var(--cmux-radius-sm)", cursor: "pointer",
           }}
           onPointerEnter={(event) => { event.currentTarget.style.background = "var(--cmux-hover)"; }}
@@ -417,7 +417,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
           ×
         </button>
       </div>
-      {error && <div role="alert" style={{ padding: "4px 10px", fontSize: 12, color: "var(--cmux-red)" }}>{error}</div>}
+      {error && <div role="alert" style={{ padding: "4px 10px", fontSize: "var(--cmux-text-12)", color: "var(--cmux-red)" }}>{error}</div>}
       {recoverableSends.length > 0 && <details style={{ padding: "4px 10px", fontSize: "var(--cmux-font-size-sm)" }}>
         <summary>タブを移動したときに送信を確認できなかった本文</summary>
         <span>タブの入力行を確認してから本文を使ってください。</span>
@@ -460,7 +460,7 @@ export default function DetachedPaneShell({ workspace }: { workspace: DetachedWo
             command={codexLaunch?.launchCommand ?? tab.commandArgv?.[0] ?? launch.agent.command} args={launch.args} agentId={tab.agentId}
             agentKind={launch.savedSession?.kind ?? tab.agentKind} cwd={tab.cwd ?? pane.cwd}
             initialReplay={tab.terminalSnapshot} launchEnv={launch.launchEnv} restoreReason={codexLaunch?.restoreReason} />
-        ) : <div style={{ padding: 12, fontSize: 12 }}>まだ起動していません</div>}
+        ) : <div style={{ padding: 12, fontSize: "var(--cmux-text-12)" }}>まだ起動していません</div>}
       </div>
       </DetachedDashboardSurface>
     </div>

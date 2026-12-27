@@ -367,13 +367,14 @@ describe("automatic switching lifecycle", () => {
       <AutoSwitchToggle provider="grok" profiles={[profile("g", "grok")]} live={undefined} />
       {claude.map((entry) => <AutoSwitchCandidateCheckbox key={entry.id} profile={entry} />)}
     </>));
-    const switches = host.querySelectorAll<HTMLInputElement>('input[role="switch"]');
+    const switches = host.querySelectorAll<HTMLButtonElement>('button[role="switch"]');
     expect(switches).toHaveLength(3);
-    expect([...switches].every((input) => !input.checked)).toBe(true);
+    expect([...switches].every((input) => input.getAttribute("aria-checked") === "false")).toBe(true);
     expect(switches[0].getAttribute("aria-label")).toBe("Claude Code のアカウントを自動で切り替える");
     // One registered account has nowhere to switch to.
     expect(switches[2].disabled).toBe(true);
-    expect(host.textContent).toContain("アカウントを 2 つ以上登録すると使えます。");
+    expect(host.textContent).toContain("アカウントを 2 つ以上登録すると使えます");
+    expect(host.textContent).not.toContain("アカウントを 2 つ以上登録すると使えます。");
     await act(async () => switches[0].click());
     expect(store.getState().enabled.claude).toBe(true);
     expect(store.getState().enabled.codex).toBe(false);
@@ -382,6 +383,7 @@ describe("automatic switching lifecycle", () => {
     expect(ticks).toHaveLength(2);
     // Registered accounts start out as candidates.
     expect([...ticks].every((input) => input.checked)).toBe(true);
+    expect(ticks[1].closest(".cmux-set-check")?.textContent).toBe("切り替え先");
     expect(ticks[1].getAttribute("aria-label")).toBe("「b」を自動切り替えの候補にする");
     await act(async () => ticks[1].click());
     expect(store.getState().excludedTargets.claude).toEqual(["b"]);

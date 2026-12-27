@@ -111,6 +111,7 @@ vi.mock("../../src/components/layout/GroupingLiveChip", async (importActual) => 
 });
 
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import { runGroupingAnalysis } from "../../src/components/layout/tabGrouping";
 import { groupingMoveDiffs, groupingMoveLines } from "../../src/components/layout/groupingMoveLines";
 import { groupingLineageNodes } from "../../src/components/layout/groupingLineage";
@@ -133,6 +134,7 @@ import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 import { mockGroupingAnalysis, mockWorkspaces } from "./fixtures/tabGroupingMockScenario";
 import { structuralUndoSignature } from "./helpers/groupingTestEntrypoint";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 analysisHarness.value = mockGroupingAnalysis;
@@ -322,6 +324,13 @@ function resetStores() {
     },
   });
   useSessionAttentionStore.setState({
+    seatBySession: {
+      ...Object.fromEntries(mockWorkspaces.flatMap(workspace => workspace.panes.flatMap(
+        pane => pane.tabs.map(tab => [tab.sessionId, sampleSeat("idle")]),
+      ))),
+      "session-t請求": sampleSeat("working"), "session-tkessan": sampleSeat("needs_answer"),
+      "session-t統括": sampleSeat("ended", { review: true }), "session-t模試": sampleSeat("error"),
+    },
     attentionBySession: {
       "session-t模試": {
         sessionId: "session-t模試",
@@ -488,6 +497,8 @@ function writeMockFiles(states: Array<{ baseName: string; caption: string; body:
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
   localStorage.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.value = mockGroupingAnalysis;
   analysisHarness.exerciseJudge = false;
   analysisHarness.onProgress = null;
@@ -740,11 +751,11 @@ describe("TabGroupingPanel mounted interaction", () => {
         const live = endpoint.querySelector<HTMLElement>(".cmux-tab-grouping-live");
         const status = live?.dataset.status;
         const labels = {
-          working: tabGroupingStrings.liveStatusWorking,
-          waiting: tabGroupingStrings.liveStatusWaiting,
-          done: tabGroupingStrings.liveStatusDone,
-          error: tabGroupingStrings.liveStatusError,
-          idle: tabGroupingStrings.liveStatusIdle,
+          working: "作業中",
+          waiting: "要回答",
+          done: "要確認",
+          error: "エラー",
+          idle: "待機",
         } as const;
         if (!status || !(status in labels)) throw new Error(`live status missing for ${line.tabId}`);
         const age = live.querySelector(".cmux-tab-grouping-live-age")?.textContent ?? null;
@@ -777,7 +788,8 @@ describe("TabGroupingPanel mounted interaction", () => {
       tabGroupingStrings.moveBadgeColumns(1, 2),
       tabGroupingStrings.moveBadgeColumns(1, 2),
     ]);
-    expect(document.body.textContent).toContain(tabGroupingStrings.sideBySideDiffCount(3, 2));
+    expect(document.body.textContent).toContain("5タブを移動");
+    expect(document.body.textContent).not.toContain(tabGroupingStrings.sideBySideDiffCount(3, 2));
   });
 
   it("freezes the exact preview paths and suppresses layout remeasurement during execution", async () => {
@@ -1409,12 +1421,16 @@ describe("TabGroupingPanel mounted interaction", () => {
     expect(cycleItems.every((item) => item.querySelector('[data-lineage-cycle="true"]') === null)).toBe(true);
   });
 
-  it("keeps declared tabs idle and omits their elapsed output", async () => {
+  it("shows the seat of a declared tab without stale output times", async () => {
+    vi.useFakeTimers();
     const declared = cloneWorkspaces();
     const declaredTab = declared.flatMap((workspace) => workspace.panes.flatMap((pane) => pane.tabs))
       .find((tab) => tab.id === "tosaka");
     if (!declaredTab) throw new Error("declared fixture tab is missing");
     declaredTab.lifecycle = "declared";
+    useSessionAttentionStore.setState((state) => ({
+      seatBySession: { ...state.seatBySession, [declaredTab.sessionId]: sampleSeat("cut", { since: Date.now() - 12 * 60_000 }) },
+    }));
     useWorkspaceListStore.setState({ workspaces: declared });
     usePaneMetadataStore.setState((state) => ({
       metadata: {
@@ -1431,8 +1447,11 @@ describe("TabGroupingPanel mounted interaction", () => {
     await openConfirm();
     const badges = [...document.querySelectorAll<HTMLElement>('[data-tab-id="tosaka"] .cmux-tab-grouping-live')];
     expect(badges).toHaveLength(2);
-    expect(badges.every((badge) => badge.dataset.status === "idle")).toBe(true);
+    expect(badges.every((badge) => badge.dataset.status === "error")).toBe(true);
+    expect(badges.every((badge) => badge.getAttribute("aria-label") === "途中で停止 · 12分前")).toBe(true);
     expect(badges.every((badge) => badge.querySelector(".cmux-tab-grouping-live-age") === null)).toBe(true);
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(badges.every((badge) => badge.getAttribute("aria-label") === "途中で停止 · 13分前")).toBe(true);
   });
 
   it("keeps live metadata and origin out of the structural Undo signature", async () => {
@@ -1753,14 +1772,15 @@ describe("TabGroupingPanel mounted interaction", () => {
     expectNoPostApplyNotice();
   });
 
-  it.each(["expired", null] as const)("hides footer undo and review without notices when undo status is %s", async (status) => {
+  it.each(["expired", null] as const)("hides footer undo and review and explains only an expired undo when status is %s", async (status) => {
     if (status) setRuntimeUndo(status);
     await mountPanel();
     const labels = [...document.querySelectorAll(".cmux-tab-grouping-footer .cmux-tab-grouping-actions button")]
       .map((item) => item.textContent?.trim());
     expect(labels).not.toContain(tabGroupingStrings.undo);
     expect(labels).not.toContain(tabGroupingStrings.undoReview);
-    expectNoPostApplyNotice();
+    if (status === "expired") expect(document.body.textContent).toContain(tabGroupingStrings.kindUndoExpired);
+    else expectNoPostApplyNotice();
   });
 
   it("writes four dark and four light snapshots plus a comparison index", async () => {

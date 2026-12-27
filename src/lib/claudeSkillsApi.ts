@@ -23,5 +23,6 @@ export interface ClaudeSkillsInstallResult {
   errors: string[];
 }
 export const claudeSkillsStatus = () => invoke<ClaudeSkillsStatus>("claude_skills_status");
-export const claudeSkillsInstall = (names: string[], force: boolean) =>
-  invoke<ClaudeSkillsInstallResult>("claude_skills_install", { names, force });
+/** Writes the named skills, and the shared tool only when `includeCli` is true. */
+export const claudeSkillsInstall = (names: string[], force: boolean, includeCli: boolean) =>
+  invoke<ClaudeSkillsInstallResult>("claude_skills_install", { names, force, includeCli });

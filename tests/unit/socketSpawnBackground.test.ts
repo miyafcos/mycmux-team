@@ -66,6 +66,14 @@ afterEach(() => {
 });
 
 describe("spawn launch environment ownership", () => {
+  it("does not give a new tab its parent's saved Codex record", () => {
+    expect(buildSpawnLaunchEnv({
+      MYCMUX_CODEX_LIST_SOURCE: "/custom/sessions/rollout.jsonl",
+      mycmux_codex_list_source: "/custom/sessions/other.jsonl",
+      KEEP: "value",
+    })).toEqual({ KEEP: "value" });
+  });
+
   it("strips every inherited ephemeral key and its Windows case aliases", () => {
     const inherited: Record<string, string> = { KEEP_SETTING: "keep-me" };
     for (const key of EPHEMERAL_LAUNCH_ENV_KEYS) {

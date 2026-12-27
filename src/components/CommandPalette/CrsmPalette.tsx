@@ -1,8 +1,9 @@
 import { ClaudeLaunchBadge } from "../layout/ClaudeLaunchBadge";
 import { useAgentServiceVisibility } from "../../hooks/useAgentServiceVisibility";
 import { warnIfCodexOwnerUnknown } from "../../lib/codexHookNotice";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { flushSync } from "react-dom";
 import Fuse from "fuse.js";
 import { homeDir } from "@tauri-apps/api/path";
 import {
@@ -21,16 +22,20 @@ import {
 import { paneContainsSession, useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { createWorkspaceAtCwd } from "../../lib/workspaceBootstrap";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQuit";
+import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useCliAccountStore } from "../../stores/cliAccountStore";
 import { OVERLAY_EXIT_MS, useDeferredUnmount } from "../../hooks/useDeferredUnmount";
 import { KIND_COLORS } from "../../lib/agentKindColors";
 import { DocumentIcon, PencilIcon, TaskIcon } from "../icons/ChromeIcons";
 import { openTabSweepInDashboard } from "../layout/tabSweep";
+import { captureInputFocusReturn, focusController } from "../../lib/focusController";
+import { confirmationCovers, frontDialog, isolateOverlayBackground } from "../../lib/overlayIsolation";
 import { formatShortcutLabel } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { resumeStrings } from "../workspace/terminalPaneStrings";
 import { launcherStrings } from "../workspace/launcherStrings";
+import { checkedHistoryFolder, focusHistoryOwner } from "../workspace/launcherModel";
 import { liveHandoffLaunchSpecEnv } from "../../lib/handoffLaunchSpec";
 import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
 import "./CrsmPalette.css";
@@ -42,7 +47,8 @@ interface CrsmPaletteProps {
 
 function moveKindRadio(event: ReactKeyboardEvent<HTMLDivElement>): void {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-  const radios = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[role='radio']"));
+  if (!frontDialog()?.contains(event.currentTarget)) return;
+  const radios = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[role='radio']:not(:disabled)"));
   const index = radios.indexOf(document.activeElement as HTMLButtonElement);
   if (index < 0 || radios.length === 0) return;
   event.preventDefault();
@@ -52,28 +58,17 @@ function moveKindRadio(event: ReactKeyboardEvent<HTMLDivElement>): void {
   next.click();
 }
 
-// Grok has no CRSM transcript support yet and is deliberately excluded here.
-type TargetKind = Exclude<CrsmSessionEntry["kind"], "grok">;
-// Grok and agy cannot be a source, but they can be handed a conversation.
+type TargetKind = CrsmSessionEntry["kind"];
 type OpenTargetKind = CrsmHandoffTarget;
 type SessionFilterKind = "all" | TargetKind;
 
-const OPEN_TARGETS: TargetKind[] = ["claude", "codex", "claude-codex"];
-const HANDOFF_ONLY_TARGETS: OpenTargetKind[] = ["grok", "agy"];
-
-function isTargetKind(kind: CrsmSessionEntry["kind"]): kind is TargetKind {
-  return OPEN_TARGETS.includes(kind as TargetKind);
-}
+const OPEN_TARGETS: TargetKind[] = ["claude", "codex", "claude-codex", "grok"];
+const HANDOFF_ONLY_TARGETS: OpenTargetKind[] = ["agy"];
 const SESSION_FETCH_LIMIT_INITIAL = 1000;
 const SESSION_FETCH_LIMIT_DEEP = 10000;
-const MAX_LISTED_SESSIONS_INITIAL = 1000;
-const MAX_LISTED_SESSIONS_DEEP = 10000;
 const ITEM_HEIGHT = 48;
 const LOAD_MORE_HEIGHT = 38;
 const TOP_CWD_CHIPS = 8;
-const SESSION_AUTO_REFRESH_COOLDOWN_MS = 10_000;
-const DIRECT_RESUME_FAST_CACHE_MS = 60_000;
-const STR_LOADING_SESSIONS = "\u5c65\u6b74\u3092\u8aad\u307f\u8fbc\u307f\u4e2d\u2026";
 const STR_DEEP_SEARCH_CTA = "\u904e\u53bb\u5206\u3082\u8aad\u307f\u8fbc\u3093\u3067\u691c\u7d22";
 
 export type CrsmEscapeAction = "clear-query" | "close";
@@ -114,6 +109,93 @@ export function sortSessionsByLastActivity<
   });
 }
 
+const SEARCH_THRESHOLD = 0.35;
+
+// Fuse ignores location here. Myers' bit vectors test substring edit distance
+// in one pass, without allocating a match mask for every character of a preview.
+function matchChunk(pattern: string) {
+  const errors = Math.floor(pattern.length * SEARCH_THRESHOLD);
+  if (!errors) return (text: string) => text.includes(pattern);
+  const masks = new Map<number, number>();
+  const last = 1 << (pattern.length - 1);
+  for (let i = 0; i < pattern.length; i++) {
+    const code = pattern.charCodeAt(i);
+    masks.set(code, (masks.get(code) ?? 0) | (1 << i));
+  }
+  return (text: string) => {
+    if (text.length < pattern.length - errors) return false;
+    if (text.includes(pattern)) return true;
+    let positive = -1, negative = 0, distance = pattern.length;
+    for (let i = 0; i < text.length; i++) {
+      const equal = masks.get(text.charCodeAt(i)) ?? 0;
+      const vertical = equal | negative;
+      const horizontal = (((equal & positive) + positive) ^ positive) | equal;
+      const add = negative | ~(horizontal | positive);
+      const subtract = positive & horizontal;
+      if (add & last) distance++;
+      if (subtract & last) distance--;
+      if (distance <= errors) return true;
+      // A free prefix lets the match start anywhere in this field.
+      positive = (subtract << 1) | ~(vertical | (add << 1));
+      negative = (add << 1) & vertical;
+    }
+    return false;
+  };
+}
+
+function historyMatcher(query: string) {
+  const pattern = query.toLowerCase();
+  // Fuse accepts any 32-code-unit chunk, overlapping the tail if necessary.
+  const chunks = new Set<string>();
+  for (let end = 32; end < pattern.length; end += 32) chunks.add(pattern.slice(end - 32, end));
+  chunks.add(pattern.slice(-32));
+  const matches = [...chunks].map(matchChunk);
+  const field = (value: string) => {
+    if (!value?.trim()) return false;
+    const text = value.toLowerCase();
+    return matches.some(test => test(text));
+  };
+  return (row: CrsmSessionEntry) =>
+    field(row.label) || field(row.cwd) || field(row.id) || field(row.kind) || field(row.preview);
+}
+
+function useHistorySearch(ordered: CrsmSessionEntry[], query: string) {
+  const [result, setResult] = useState<{
+    ordered: CrsmSessionEntry[]; query: string; rows: CrsmSessionEntry[];
+  } | null>(null);
+  useEffect(() => {
+    if (!query) {
+      setResult(null);
+      return;
+    }
+    const matches = historyMatcher(query);
+    const rows: CrsmSessionEntry[] = [];
+    let cursor = 0;
+    let timer: number | undefined;
+    function scan() {
+      const deadline = performance.now() + 8;
+      // Avoid hundreds of nested timer delays after loading older history.
+      const smallPage = query.length > 1 && ordered.length <= SESSION_FETCH_LIMIT_INITIAL;
+      const end = Math.min(ordered.length, cursor + (smallPage ? 64 : 512));
+      while (cursor < end) {
+        const row = ordered[cursor++];
+        if (matches(row)) rows.push(row);
+        if (performance.now() >= deadline) break;
+      }
+      if (cursor < ordered.length) timer = window.setTimeout(scan, 0);
+      else setResult({ ordered, query, rows });
+    }
+    scan();
+    return () => window.clearTimeout(timer);
+  }, [ordered, query]);
+  const current = query && result?.ordered === ordered ? result : null;
+  return {
+    listed: current?.rows ?? ordered,
+    displayedQuery: current?.query ?? "",
+    searching: !!query && current?.query !== query,
+  };
+}
+
 function highlightedLabel(
   labelValue: string | null,
   ranges: readonly (readonly [number, number])[] | undefined,
@@ -145,6 +227,8 @@ const SOURCE_LABELS: Record<string, string> = {
   "claude-live": launcherTabStrings.crsmSourceClaudeLive,
   "claude-index": launcherTabStrings.crsmSourceClaudeIndex,
   "codex-jsonl": "codex",
+  "codex-state": "Codex の履歴",
+  "grok-summary": "会話の要約",
   "claude-codex-jsonl": launcherTabStrings.crsmSourceClaudeCodex,
 };
 
@@ -177,18 +261,13 @@ function splitPreviewTurns(preview: string): PreviewTurn[] {
 const LIST_OVERSCAN = 6;
 const LIST_VIEWPORT_FALLBACK = 420;
 const HANDOFF_TIMEOUT_MS = 9000;
-const SESSION_VALIDATE_LIMIT = 50;
-const SESSION_VALIDATE_TIMEOUT_MS = 6000;
 const SESSION_FILTER_LABELS: Record<SessionFilterKind, string> = {
   "all": "すべて",
   "claude": AGENT_DISPLAY_NAMES.claude,
   "codex": AGENT_DISPLAY_NAMES.codex,
   "claude-codex": AGENT_DISPLAY_NAMES["claude-codex"],
+  "grok": AGENT_DISPLAY_NAMES.grok,
 };
-
-function defaultTargetFor(kind: TargetKind | undefined): OpenTargetKind {
-  return kind ?? "claude";
-}
 
 function agentTitle(kind: OpenTargetKind): string {
   return kind === "agy" ? AGENT_DISPLAY_NAMES.antigravity : AGENT_DISPLAY_NAMES[kind];
@@ -198,14 +277,25 @@ function agentBadge(kind: OpenTargetKind): string {
   return agentTitle(kind);
 }
 
-function agentSubtitle(session: (CrsmSessionEntry & { kind: TargetKind }) | undefined, target: OpenTargetKind): string {
+function handoffRestriction(session: CrsmSessionEntry | undefined): string | null {
+  if (session?.kind === "grok") return "本文を読めないため、ほかの AI に引き継げません";
+  if (session?.kind === "codex" && (session.compressed || session.transcript_path?.endsWith(".jsonl.zst"))) {
+    return "記録が圧縮されているため、ほかの AI に引き継げません";
+  }
+  return null;
+}
+
+function agentSubtitle(session: CrsmSessionEntry | undefined, target: OpenTargetKind): string {
   if (!session) return `${agentBadge(target)}で開く`;
   if (session.kind === target) return `${agentBadge(target)}の履歴を開く`;
+  if (handoffRestriction(session)) return "";
   return `${agentBadge(session.kind)}から引き継ぐ`;
 }
 
 function targetSummary(session: CrsmSessionEntry | undefined, target: OpenTargetKind): string {
   if (!session) return "";
+  const restriction = handoffRestriction(session);
+  if (restriction) return restriction;
   if (session.kind === target) return `${agentTitle(target)}で開く`;
   return `${agentTitle(target)}へ引き継ぎ`;
 }
@@ -285,12 +375,20 @@ function useShortenCwd(): (cwd: string) => string {
 function normalizeCwdKey(cwd: string | null | undefined): string {
   if (!cwd) return "";
   let path = cwd.trim().replace(/\\/g, "/");
+  if (path.startsWith("//?/UNC/")) path = "//" + path.slice(8);
+  else if (path.startsWith("//?/")) path = path.slice(4);
   const gitBashDrive = path.match(/^\/([a-zA-Z])\/(.*)$/);
   if (gitBashDrive) {
     path = `${gitBashDrive[1]}:/${gitBashDrive[2]}`;
   }
+  const unc = path.startsWith("//");
   path = path.replace(/\/+/g, "/").replace(/\/$/, "");
-  return path.toLowerCase();
+  return (unc ? "/" : "") + path.toLowerCase();
+}
+
+// Group Windows path variants without folding distinct case-sensitive POSIX folders.
+function cwdFilterKey(cwd: string): string {
+  return /^(?:[a-z]:[\\/]|[\\/]{2}|\/[a-z]\/)/i.test(cwd) ? normalizeCwdKey(cwd) : cwd;
 }
 
 function formatDuration(startIso: string | null | undefined, endIso: string): string {
@@ -351,11 +449,18 @@ function formatRelative(iso: string | null | undefined): string {
 
 let cachedCrsmSessions: CrsmSessionEntry[] | null = null;
 let cachedCrsmSessionsError: string | null = null;
-let cachedCrsmSessionsIsDeep = false;
 let cachedCrsmSessionsFetchedAt = 0;
-let cachedCrsmSessionsRefreshedAt = 0;
 let cachedCrsmMetadata: CrsmCacheMetadata | undefined;
 const crsmSessionsRequests = new Map<string, Promise<CrsmSessionEntry[]>>();
+
+// The first page survives closing the palette, but must not cross test cases.
+export function __resetCrsmSessionCacheForTests(): void {
+  cachedCrsmSessions = null;
+  cachedCrsmSessionsError = null;
+  cachedCrsmSessionsFetchedAt = 0;
+  cachedCrsmMetadata = undefined;
+  crsmSessionsRequests.clear();
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -375,49 +480,15 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-function crsmRequestKey(deep: boolean, refresh: boolean | "auto"): string {
-  return `${refresh === "auto" ? "auto" : refresh ? "refresh" : "cache"}:${deep ? "deep" : "initial"}`;
-}
-
-function storeCrsmSessions(nextSessions: CrsmSessionList, deep: boolean, refresh: boolean | "auto"): void {
+function storeCrsmSessions(nextSessions: CrsmSessionList): void {
   // A slow cached read must not put deleted sessions back after a newer scan.
   if (nextSessions.cache && cachedCrsmMetadata
     && nextSessions.cache.cacheGeneratedAtMs < cachedCrsmMetadata.cacheGeneratedAtMs) return;
   cachedCrsmMetadata = nextSessions.cache;
-  cachedCrsmSessions = nextSessions;
+  cachedCrsmSessions = nextSessions.length > SESSION_FETCH_LIMIT_INITIAL
+    ? nextSessions.slice(0, SESSION_FETCH_LIMIT_INITIAL) : nextSessions;
   cachedCrsmSessionsError = null;
-  cachedCrsmSessionsIsDeep = deep;
   cachedCrsmSessionsFetchedAt = Date.now();
-  if (refresh) {
-    cachedCrsmSessionsRefreshedAt = cachedCrsmSessionsFetchedAt;
-  }
-}
-
-function upsertCrsmSession(
-  sessions: CrsmSessionEntry[],
-  nextSession: CrsmSessionEntry,
-): CrsmSessionEntry[] {
-  const index = sessions.findIndex((session) =>
-    session.kind === nextSession.kind && session.id === nextSession.id,
-  );
-  if (index === -1) return [nextSession, ...sessions];
-  const nextSessions = [...sessions];
-  nextSessions[index] = nextSession;
-  return nextSessions;
-}
-
-function exactCrsmSessionMatch(
-  sessions: CrsmSessionEntry[],
-  target: CrsmSessionEntry,
-): CrsmSessionEntry | undefined {
-  return sessions.find((session) => session.kind === target.kind && session.id === target.id);
-}
-
-function directResumeUnavailableMessage(session: CrsmSessionEntry): string | null {
-  if (session.kind === "claude" && !session.transcript_path) {
-    return "この Claude の履歴には再開に必要な会話記録がありません。別の履歴を選ぶか、別のエージェントに引き継いでください。";
-  }
-  return null;
 }
 
 function isSummaryOnlyClaudeSession(session: CrsmSessionEntry): boolean {
@@ -450,57 +521,14 @@ function sessionKey(session: CrsmSessionEntry | undefined): string | null {
   return session ? `${session.kind}:${session.id}` : null;
 }
 
-function canFastDirectResume(session: CrsmSessionEntry): boolean {
-  return Boolean(
-    session.transcript_path
-      && cachedCrsmSessionsFetchedAt > 0
-      && Date.now() - cachedCrsmSessionsFetchedAt <= DIRECT_RESUME_FAST_CACHE_MS,
-  );
-}
-
-async function resolveDirectResumeSession(selected: CrsmSessionEntry): Promise<CrsmSessionEntry> {
-  const selectedUnavailable = directResumeUnavailableMessage(selected);
-  if (selectedUnavailable) {
-    throw new Error(selectedUnavailable);
-  }
-
-  let exact: CrsmSessionEntry | undefined;
-  try {
-    const refreshed = await withTimeout(
-      crsmListSessions(selected.id, SESSION_VALIDATE_LIMIT, false),
-      SESSION_VALIDATE_TIMEOUT_MS,
-      "CRSM session lookup",
-    );
-    exact = exactCrsmSessionMatch(refreshed, selected);
-    if (!exact) {
-      cachedCrsmSessionsError = "CRSM session lookup did not return the selected session";
-      return selected;
-    }
-  } catch (error) {
-    cachedCrsmSessionsError = error instanceof Error ? error.message : String(error);
-    return selected;
-  }
-
-  const exactUnavailable = directResumeUnavailableMessage(exact);
-  if (exactUnavailable) {
-    throw new Error(exactUnavailable);
-  }
-
-  cachedCrsmSessions = cachedCrsmSessions ? upsertCrsmSession(cachedCrsmSessions, exact) : cachedCrsmSessions;
-  return exact;
-}
-
-function fetchCrsmSessions(deep = false, refresh: boolean | "auto" = false): Promise<CrsmSessionEntry[]> {
-  if (!refresh && !deep && cachedCrsmSessionsIsDeep && cachedCrsmSessions) {
-    return Promise.resolve(cachedCrsmSessions);
-  }
-  const key = crsmRequestKey(deep, refresh);
+// Only the first page may outlive the palette.
+function fetchCrsmSessions(refresh: boolean | "auto" = false): Promise<CrsmSessionEntry[]> {
+  const key = String(refresh);
   let request = crsmSessionsRequests.get(key);
   if (!request) {
-    const limit = deep ? SESSION_FETCH_LIMIT_DEEP : SESSION_FETCH_LIMIT_INITIAL;
-    request = crsmListSessions(undefined, limit, refresh)
+    request = crsmListSessions(undefined, SESSION_FETCH_LIMIT_INITIAL, refresh)
       .then((nextSessions) => {
-        storeCrsmSessions(nextSessions, deep, refresh);
+        storeCrsmSessions(nextSessions);
         return cachedCrsmSessions ?? nextSessions;
       })
       .catch((error) => {
@@ -523,15 +551,14 @@ export function isCrsmCacheFresh(cache: CrsmCacheMetadata | undefined, elapsedMs
     && cache.cacheAgeMs + Math.max(0, elapsedMs) < cache.cacheTtlMs);
 }
 
-export function autoRefreshCrsmSessions(deep = false): Promise<CrsmSessionEntry[]> {
-  const elapsed = Date.now() - cachedCrsmSessionsRefreshedAt;
-  if (cachedCrsmSessions && (isCrsmCacheFresh(cachedCrsmMetadata, Date.now() - cachedCrsmSessionsFetchedAt)
-    || elapsed < SESSION_AUTO_REFRESH_COOLDOWN_MS)) {
+export function autoRefreshCrsmSessions(): Promise<CrsmSessionEntry[]> {
+  if (cachedCrsmSessions && !cachedCrsmMetadata?.refreshing && (cachedCrsmMetadata?.cacheTtlMs == null
+    || isCrsmCacheFresh(cachedCrsmMetadata, Date.now() - cachedCrsmSessionsFetchedAt))) {
     return Promise.resolve(cachedCrsmSessions);
   }
   // Recheck the server snapshot before scanning: the background job may have
   // completed since the cached response. If it is still running, join it.
-  return fetchCrsmSessions(deep, "auto");
+  return fetchCrsmSessions("auto");
 }
 
 export function preloadCrsmSessions(): void {
@@ -552,25 +579,34 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   const serviceVisible = useAgentServiceVisibility();
   const tabSweepShortcut = useKeybindingStore((s) => formatShortcutLabel(s.keybindings["tab.sweep"]));
   const { mounted, closing } = useDeferredUnmount(open, OVERLAY_EXIT_MS);
-  const [sessions, setSessions] = useState<CrsmSessionEntry[]>([]);
+  const [recentSessions, setSessions] = useState<CrsmSessionEntry[]>([]);
+  const [history, setHistory] = useState<CrsmSessionList | null>(null);
+  const sessions = history ?? recentSessions;
+  const [loadingSessions, setLoadingSessions] = useState(true);
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [targetKind, setTargetKind] = useState<OpenTargetKind>("claude");
-  const [targetPinned, setTargetPinned] = useState(false);
+  const [pinnedTarget, setPinnedTarget] = useState<OpenTargetKind | null>(null);
+  const opening = useRef<number | null>(null);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>("all");
   const [error, setError] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [listViewportHeight, setListViewportHeight] = useState(LIST_VIEWPORT_FALLBACK);
-  const [deepLoaded, setDeepLoaded] = useState<boolean>(cachedCrsmSessionsIsDeep);
   const [loadingMore, setLoadingMore] = useState(false);
   const [cwdFilters, setCwdFilters] = useState<string[]>([]);
   const [showAllCwds, setShowAllCwds] = useState(false);
   const [summaryOnlyConfirmKey, setSummaryOnlyConfirmKey] = useState<string | null>(null);
   const shortenCwdForDisplay = useShortenCwd();
   const listRef = useRef<HTMLDivElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const isFront = () => backdropRef.current?.contains(frontDialog());
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const sweepButtonRef = useRef<HTMLButtonElement>(null);
+  const dismissing = useRef(false);
+  const returnFocus = useRef<(() => void) | null>(null);
+  const openWhenFound = useRef<string | null>(null);
   const listKeyboardFocusPendingRef = useRef(false);
   const requestIdRef = useRef(0);
+  const showingHistory = useRef(false);
   const selectedKeyRef = useRef<string | null>(null);
   const pendingSelectionKeyRef = useRef<string | null>(null);
   const cwdFilterTouchedRef = useRef(false);
@@ -587,8 +623,10 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   // list and the filter chips.
   const showClaude = useSettingsStore((s) => s.crsmShowClaude);
   const showCodex = useSettingsStore((s) => s.crsmShowCodex);
+  const showGrok = useSettingsStore((s) => !s.launcherHiddenIds.includes("grok-resume"));
   const resumeRowsHidden = useSettingsStore((s) => s.launcherHiddenIds.includes("resume"));
   const hasCodexAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "codex"));
+  const hasGrokAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "grok"));
   const showClaudeCodex = useSettingsStore((s) => s.crsmShowClaudeCodex);
   const hideSessionsWithoutUserMessages = useSettingsStore(
     (s) => s.hideSessionsWithoutUserMessages,
@@ -598,8 +636,9 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     if (showClaude) set.add("claude");
     if (showCodex) set.add("codex");
     if (showClaudeCodex) set.add("claude-codex");
+    if (showGrok && serviceVisible("grok")) set.add("grok");
     return set;
-  }, [showClaude, showCodex, showClaudeCodex]);
+  }, [showClaude, showCodex, showClaudeCodex, showGrok, serviceVisible]);
   const sessionFilters = useMemo<Array<[SessionFilterKind, string]>>(() => {
     const filters: Array<[SessionFilterKind, string]> = [["all", SESSION_FILTER_LABELS.all]];
     for (const kind of OPEN_TARGETS) {
@@ -620,12 +659,19 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     [enabledKinds, serviceVisible],
   );
 
-  useEffect(() => {
-    if (!open) return;
+  // Reopening must not paint the last request's empty state for a frame.
+  useLayoutEffect(() => {
+    if (!open) {
+      showingHistory.current = false;
+      setHistory(null);
+      setLoadingMore(false);
+      return;
+    }
+    setLoadingSessions(true);
     setError(null);
     setSelectedIndex(0);
     setScrollTop(0);
-    setTargetPinned(false);
+    setPinnedTarget(null);
     setSessionFilter("all");
     setCwdFilters([]);
     setShowAllCwds(false);
@@ -639,28 +685,31 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     }
     if (cachedCrsmSessions) {
       setSessions(cachedCrsmSessions);
-      setDeepLoaded(cachedCrsmSessionsIsDeep);
     }
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     const applySessions = (nextSessions: CrsmSessionEntry[]) => {
+      // A late first-page refresh may update the cache, but must not move the
+      // selection or clear a verification error in the expanded list.
+      if (showingHistory.current) return;
       pendingSelectionKeyRef.current = selectedKeyRef.current;
       setSessions(nextSessions);
-      setDeepLoaded(cachedCrsmSessionsIsDeep);
-      setError(cachedCrsmSessionsError ? `CRSM cache fallback: ${cachedCrsmSessionsError}` : null);
+      if (cachedCrsmSessionsError) setError("履歴を更新できませんでした。一覧を開き直してください。");
     };
     fetchCrsmSessions()
       .then((nextSessions) => {
         if (requestIdRef.current !== requestId) return undefined;
         applySessions(nextSessions);
-        return autoRefreshCrsmSessions(cachedCrsmSessionsIsDeep);
+        return autoRefreshCrsmSessions();
       })
       .then((nextSessions) => {
         if (!nextSessions || requestIdRef.current !== requestId) return;
         applySessions(nextSessions);
+        setLoadingSessions(false);
       })
       .catch((err) => {
-        if (requestIdRef.current !== requestId) return;
+        if (requestIdRef.current !== requestId || showingHistory.current) return;
+        setLoadingSessions(false);
         setError(String(err));
       });
     return () => {
@@ -682,11 +731,10 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   // remaining enabled target so the user is never stuck pointing at a
   // hidden option.
   useEffect(() => {
-    if (enabledTargets.length === 0) return;
-    if (!enabledTargets.includes(targetKind)) {
-      setTargetKind(enabledTargets[0]);
+    if (pinnedTarget && !enabledTargets.includes(pinnedTarget)) {
+      setPinnedTarget(enabledTargets[0] ?? null);
     }
-  }, [enabledTargets, targetKind]);
+  }, [enabledTargets, pinnedTarget]);
 
   const activePaneCwd = useMemo(() => {
     if (!activeWorkspace) return activePaneMetadataCwd;
@@ -698,9 +746,9 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   }, [activePaneId, activePaneMetadataCwd, activeWorkspace]);
 
   const filteredByAgent = useMemo(() => {
-    const visible = sessions.filter((session): session is CrsmSessionEntry & { kind: TargetKind } => (
-      isTargetKind(session.kind) && enabledKinds.has(session.kind)
-    ));
+    const visible = sessions.filter((session) =>
+      enabledKinds.has(session.kind) && session.account_id == null
+    );
     if (sessionFilter === "all") return visible;
     return visible.filter((session) => session.kind === sessionFilter);
   }, [sessionFilter, sessions, enabledKinds]);
@@ -711,11 +759,14 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   }, [filteredByAgent, hideSessionsWithoutUserMessages]);
 
   const cwdCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const s of filteredByUserMsg) {
-      map.set(s.cwd, (map.get(s.cwd) ?? 0) + 1);
+    const map = new Map<string, [string, number]>();
+    for (const { cwd } of filteredByUserMsg) {
+      const key = cwdFilterKey(cwd);
+      const group = map.get(key);
+      if (group) group[1]++;
+      else map.set(key, [cwd, 1]);
     }
-    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+    return Array.from(map.values()).sort((a, b) => b[1] - a[1]);
   }, [filteredByUserMsg]);
 
   const cwdCountsForDisplay = useMemo(() => {
@@ -736,7 +787,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     const match = cwdCounts.find(([cwd]) => normalizeCwdKey(cwd) === activeKey);
     if (!match) return;
     cwdFilterAutoAppliedRef.current = true;
-    setCwdFilters([match[0]]);
+    setCwdFilters([cwdFilterKey(match[0])]);
     setSelectedIndex(0);
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
@@ -745,34 +796,38 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   const filteredByCwd = useMemo(() => {
     if (cwdFilters.length === 0) return filteredByUserMsg;
     const set = new Set(cwdFilters);
-    return filteredByUserMsg.filter((s) => set.has(s.cwd));
+    return filteredByUserMsg.filter((s) => set.has(cwdFilterKey(s.cwd)));
   }, [filteredByUserMsg, cwdFilters]);
 
-  const fuse = useMemo(() => new Fuse(filteredByCwd, {
-      keys: ["label", "preview", "cwd", "id", "kind"],
-      threshold: 0.35,
-      ignoreLocation: true,
-      includeMatches: true,
-    }), [filteredByCwd]);
+  const ordered = useMemo(() => sortSessionsByLastActivity(filteredByCwd), [filteredByCwd]);
+  const { listed, displayedQuery, searching } = useHistorySearch(ordered, open && query.trim() ? query : "");
+  const visibleCount = Math.ceil(listViewportHeight / ITEM_HEIGHT) + LIST_OVERSCAN * 2;
+  const virtualStart = Math.max(0, Math.floor(scrollTop / ITEM_HEIGHT) - LIST_OVERSCAN);
+  const virtualEnd = Math.min(listed.length, virtualStart + visibleCount);
+  const virtualSessions = useMemo(() => listed.slice(virtualStart, virtualEnd), [listed, virtualStart, virtualEnd]);
 
-  const searchResults = useMemo(
-    () => query.trim() ? fuse.search(query) : [],
-    [fuse, query],
-  );
-  const filtered = useMemo(
-    () => query.trim() ? searchResults.map((result) => result.item) : filteredByCwd,
-    [filteredByCwd, query, searchResults],
-  );
+  // Only visible titles need match ranges. Keep the last results while typing.
+  const single = displayedQuery.length === 1 ? displayedQuery.toLowerCase() : "";
   const labelMatchRanges = useMemo(() => {
     const result = new Map<string | null, readonly (readonly [number, number])[]>();
-    for (const searchResult of searchResults) {
-      const labelMatch = searchResult.matches?.find((match) => match.key === "label");
-      if (labelMatch) {
-        result.set(sessionKey(searchResult.item), labelMatch.indices);
+    if (displayedQuery && !single) {
+      const fuse = new Fuse(virtualSessions, {
+        keys: ["label"], threshold: SEARCH_THRESHOLD, ignoreLocation: true, includeMatches: true, shouldSort: false,
+      });
+      for (const { item, matches } of fuse.search(displayedQuery)) {
+        if (matches?.[0]) result.set(sessionKey(item), matches[0].indices);
       }
     }
     return result;
-  }, [searchResults]);
+  }, [displayedQuery, single, virtualSessions]);
+
+  function labelFor(session: CrsmSessionEntry) {
+    if (!single) return highlightedLabel(session.label, labelMatchRanges.get(sessionKey(session)));
+    const label = session.label.toLowerCase();
+    const ranges: [number, number][] = [];
+    for (let i = label.indexOf(single); i >= 0; i = label.indexOf(single, i + 1)) ranges.push([i, i]);
+    return highlightedLabel(session.label, ranges);
+  }
 
   function toggleCwd(cwd: string) {
     cwdFilterTouchedRef.current = true;
@@ -782,34 +837,32 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     if (listRef.current) listRef.current.scrollTop = 0;
   }
 
-  // Search acts as a filter only — the list stays in last_activity order
-  // even while a query is active (Fuse relevance order is discarded).
-  const sorted = useMemo(() => sortSessionsByLastActivity(filtered), [filtered]);
-
-  const maxListed = deepLoaded ? MAX_LISTED_SESSIONS_DEEP : MAX_LISTED_SESSIONS_INITIAL;
-  const listed = useMemo(() => sorted.slice(0, maxListed), [sorted, maxListed]);
-  const loadMoreVisible = !deepLoaded;
+  const loadingHistory = loadingSessions || loadingMore;
+  const loadMoreVisible = !history && (!loadingSessions || sessions.length > 0);
 
   async function loadMore() {
-    if (loadingMore || deepLoaded) return;
+    if (loadingMore || history || !isFront()) return;
+    inputRef.current?.focus();
+    const requestId = requestIdRef.current;
     setLoadingMore(true);
+    setError(null);
     try {
-      const all = await fetchCrsmSessions(true);
-      setSessions(all);
-      setDeepLoaded(true);
-    } catch (err) {
-      setError(String(err));
+      const all = await crsmListSessions(undefined, SESSION_FETCH_LIMIT_DEEP, "auto", "deep");
+      if (requestId !== requestIdRef.current) return;
+      showingHistory.current = true;
+      pendingSelectionKeyRef.current = selectedKeyRef.current;
+      setLoadingSessions(false);
+      setHistory(all);
+    } catch {
+      if (requestId === requestIdRef.current) setError("過去分を読み込めませんでした。もう一度読み込んでください。");
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestIdRef.current) setLoadingMore(false);
     }
   }
   const selected = listed[selectedIndex];
-  const visibleCount = Math.ceil(listViewportHeight / ITEM_HEIGHT) + LIST_OVERSCAN * 2;
-  const virtualStart = Math.max(0, Math.floor(scrollTop / ITEM_HEIGHT) - LIST_OVERSCAN);
-  const virtualEnd = Math.min(listed.length, virtualStart + visibleCount);
-  const virtualSessions = listed.slice(virtualStart, virtualEnd);
 
   useEffect(() => {
+    if (searching) return;
     const pendingKey = pendingSelectionKeyRef.current;
     if (pendingKey) {
       pendingSelectionKeyRef.current = null;
@@ -818,12 +871,12 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
       return;
     }
     setSelectedIndex((value) => Math.min(value, Math.max(listed.length - 1, 0)));
-  }, [listed]);
+  }, [listed, searching]);
 
   useEffect(() => {
-    if (pendingSelectionKeyRef.current) return;
+    if (searching || pendingSelectionKeyRef.current) return;
     selectedKeyRef.current = sessionKey(selected);
-  }, [selected]);
+  }, [selected, searching, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -848,13 +901,14 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     }
   }, [open, selectedIndex]);
 
-  useEffect(() => {
-    if (!targetPinned) {
-      const preferred = defaultTargetFor(selected?.kind);
-      if (enabledTargets.includes(preferred)) setTargetKind(preferred);
-      else if (enabledTargets[0]) setTargetKind(enabledTargets[0]);
-    }
-  }, [selected?.kind, targetPinned, enabledTargets]);
+  // A click can reach a row before hover or focus changes the selection.
+  function targetFor(session: CrsmSessionEntry | undefined): OpenTargetKind | undefined {
+    if (session && handoffRestriction(session)) return session.kind;
+    const preferred = pinnedTarget ?? session?.kind ?? "claude";
+    return enabledTargets.includes(preferred) ? preferred : enabledTargets[0];
+  }
+  const selectedTarget = targetFor(selected);
+  const restricted = !!handoffRestriction(selected);
 
   useEffect(() => {
     if (summaryOnlyConfirmKey && sessionKey(selected) !== summaryOnlyConfirmKey) {
@@ -862,7 +916,13 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
     }
   }, [selected, summaryOnlyConfirmKey]);
 
+  function dismiss(): void {
+    dismissing.current = true;
+    onClose();
+  }
+
   function openTabSweepCommand(): void {
+    if (!isFront()) return;
     onClose();
     window.setTimeout(openTabSweepInDashboard, OVERLAY_EXIT_MS);
   }
@@ -870,25 +930,43 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (closing || event.isComposing || document.querySelector("[data-cmux-app-confirmation]")) return;
+      // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+      if (closing || event.isComposing || event.keyCode === 229) return;
+      const navigation = ["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End"].includes(event.key);
+      if (!navigation && event.key !== "Escape" && event.key !== "Tab" && event.key !== "Enter") return;
+      if (!isFront()) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
+        openWhenFound.current = null;
         if (resolveCrsmEscapeAction(query) === "clear-query") {
+          pendingSelectionKeyRef.current = null;
           setQuery("");
           setSelectedIndex(0);
           setScrollTop(0);
           if (listRef.current) listRef.current.scrollTop = 0;
-          setTargetPinned(false);
+          setPinnedTarget(null);
         } else {
-          onClose();
+          dismiss();
         }
         return;
       }
-      // Buttons retain native activation and Tab retains browser focus order.
+      if (event.key === "Tab") {
+        // Preserve native Tab order between the two ends of the dialog.
+        const active = document.activeElement;
+        const first = inputRef.current;
+        const last = sweepButtonRef.current;
+        if (!backdropRef.current?.contains(active) || active === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          event.stopPropagation();
+          (event.shiftKey ? last : first)?.focus();
+        }
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const inList = target?.closest(".cmux-crsm-item") != null;
       if (target !== inputRef.current && !inList) return;
-      if (inList && ["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End"].includes(event.key)) {
+      if (inList && navigation) {
         listKeyboardFocusPendingRef.current = true;
       }
       if (event.key === "ArrowDown") {
@@ -907,6 +985,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
         || event.key === "Home"
         || event.key === "End"
       ) {
+        if (!inList && (event.shiftKey || event.ctrlKey)) return;
         event.preventDefault();
         const key = event.key as CrsmPageJumpKey;
         setSelectedIndex((value) => pageJumpIndex(
@@ -924,143 +1003,196 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
           openTabSweepCommand();
           return;
         }
-        void openSelected();
+        if (searching) openWhenFound.current = query;
+        else void openSelected();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closing, listViewportHeight, listed.length, open, onClose, query, selected, targetKind, enabledTargets]);
+  }, [closing, listViewportHeight, listed.length, open, onClose, query, searching, selected, pinnedTarget, enabledTargets, summaryOnlyConfirmKey]);
 
   useEffect(() => {
     if (listKeyboardFocusPendingRef.current) {
       const item = listRef.current?.querySelector<HTMLButtonElement>(".cmux-crsm-item.is-active");
       if (item) {
-        item.focus();
+        if (isFront()) item.focus();
         listKeyboardFocusPendingRef.current = false;
       }
     }
   }, [selectedIndex, virtualStart, virtualEnd]);
 
+  useLayoutEffect(() => {
+    if (!open) {
+      returnFocus.current = null;
+      return;
+    }
+    const backdrop = backdropRef.current;
+    const root = backdrop?.parentElement;
+    if (!backdrop || !root) return;
+    const previous = document.activeElement;
+    returnFocus.current ??= captureInputFocusReturn();
+    if (!confirmationCovers(root) && isFront()) inputRef.current?.focus();
+    const release = isolateOverlayBackground(root, "overlay", previous instanceof HTMLElement ? previous : null);
+    return () => {
+      release();
+      const active = document.activeElement;
+      if (dismissing.current && (active === document.body || backdrop.contains(active))) returnFocus.current?.();
+      dismissing.current = false;
+    };
+  }, [open]);
+
+  // Enter pressed while a long history is still being searched waits for the result.
   useEffect(() => {
-    if (open && !closing) inputRef.current?.focus();
-  }, [closing, open]);
+    if (searching) return;
+    const wanted = openWhenFound.current;
+    openWhenFound.current = null;
+    if (open && !closing && wanted === query && listed[0] && isFront()) {
+      // Confirmation or retry must use the same result even after hovering a stale row.
+      setSelectedIndex(0);
+      selectedKeyRef.current = sessionKey(listed[0]);
+      void openSelected(listed[0]);
+    }
+  }, [searching, open, closing, query, listed]);
 
   async function openSelected(sessionToOpen = selected): Promise<void> {
-    if (isPreparingLayoutQuit() || !sessionToOpen || !enabledTargets.includes(targetKind)) return;
-    let workspace = activeWorkspace;
-    if (!workspace) {
-      // A window with no workspace — what the Dock opens — had nowhere to put
-      // the session, so the palette closed and nothing happened. Make the
-      // workspace the session is about to live in, in its own directory.
-      const createdId = createWorkspaceAtCwd(sessionToOpen.cwd ?? "", { activate: true });
-      workspace = useWorkspaceListStore.getState().getWorkspace(createdId);
-    }
-    if (!workspace) return;
-    const anchorPane = workspace.panes.find((pane) => pane.sessionId === activePaneId)
-      ?? workspace.panes[0];
-    if (!anchorPane) return;
+    const targetKind = targetFor(sessionToOpen);
+    if (searching || !sessionToOpen || !targetKind || !enabledTargets.includes(targetKind) || !isFront()) return;
+    const requestId = requestIdRef.current;
+    if (isPreparingLayoutQuit() || opening.current === requestId) return;
+    opening.current = requestId;
     const finish = beginLayoutOperation()!;
+    // Grok can be hidden while its session is being checked.
+    const current = () => requestId === requestIdRef.current && !isPreparingLayoutQuit() && serviceVisible(targetKind)
+      && !(sessionToOpen.kind === "grok" && useSettingsStore.getState().launcherHiddenIds.includes("grok-resume"));
     setError(null);
 
     try {
-      const launchEnv: Record<string, string> = targetKind === "agy" ? {} : {
-        MYCMUX_AGENT_KIND: targetKind,
-      };
-      let agentSessionId: string | undefined = sessionToOpen.id;
-      let launchSession = sessionToOpen;
-      const selectedKey = sessionKey(sessionToOpen);
-
-      if (sessionToOpen.kind === targetKind) {
+      let cwd = sessionToOpen.cwd;
+      let agentSessionId: string | undefined;
+      const launchEnv: Record<string, string> = {};
+      const sameKind = sessionToOpen.kind === targetKind;
+      const createHandoff = () => withTimeout(
+        crsmCreateHandoff(sessionToOpen.id, sessionToOpen.kind, targetKind, 20),
+        HANDOFF_TIMEOUT_MS,
+        "CRSM handoff",
+      );
+      if (sameKind) {
         if (isSummaryOnlyClaudeSession(sessionToOpen)) {
+          const focused = await focusHistoryOwner(sessionToOpen, current);
+          if (!current()) return;
+          if (focused) {
+            onClose();
+            return;
+          }
+          const selectedKey = sessionKey(sessionToOpen);
           if (summaryOnlyConfirmKey !== selectedKey) {
             setSummaryOnlyConfirmKey(selectedKey);
             setError("会話記録がないため、要約から新しいセッションを開きます。同じ履歴をもう一度クリックするか、Enter を押してください。");
             return;
           }
-          const result = await withTimeout(
-            crsmCreateHandoff(sessionToOpen.id, sessionToOpen.kind, targetKind, 20),
-            HANDOFF_TIMEOUT_MS,
-            "CRSM handoff",
-          );
+          const result = await createHandoff();
+          if (!current()) return;
           Object.assign(launchEnv, buildCrsmHandoffLaunchEnv(sessionToOpen, targetKind, result.path));
-          agentSessionId = undefined;
         } else {
-          const exact = canFastDirectResume(sessionToOpen)
-            ? sessionToOpen
-            : await resolveDirectResumeSession(sessionToOpen);
-          if (!isTargetKind(exact.kind)) {
-            throw new Error("CRSM returned an unsupported session kind");
+          const folder = await checkedHistoryFolder(sessionToOpen, current);
+          if (!current()) return;
+          if (!folder) {
+            onClose();
+            return;
           }
-          const supportedExact = { ...exact, kind: exact.kind };
-          launchSession = supportedExact;
-          if (exact !== sessionToOpen) {
-            setSessions((prev) => upsertCrsmSession(prev, supportedExact));
-          }
+          cwd = folder.cwd;
+          Object.assign(launchEnv, folder.launchEnv);
+          agentSessionId = sessionToOpen.id;
+          launchEnv.MYCMUX_AGENT_KIND = targetKind;
+          launchEnv.MYCMUX_LAUNCH_KIND = "list-resume";
           launchEnv.MYCMUX_RESUME = targetKind;
-          launchEnv.MYCMUX_SESSION_ID = supportedExact.id;
-          agentSessionId = supportedExact.id;
+          launchEnv.MYCMUX_SESSION_ID = sessionToOpen.id;
         }
       } else {
-        const result = await withTimeout(
-          crsmCreateHandoff(sessionToOpen.id, sessionToOpen.kind, targetKind, 20),
-          HANDOFF_TIMEOUT_MS,
-          "CRSM handoff",
-        );
+        if (handoffRestriction(sessionToOpen)) return;
+        const result = await createHandoff();
+        if (!current()) return;
         Object.assign(launchEnv, buildCrsmHandoffLaunchEnv(sessionToOpen, targetKind, result.path));
-        agentSessionId = undefined;
       }
 
+      let workspace = activeWorkspace;
+      if (!workspace) {
+        const createdId = createWorkspaceAtCwd(cwd ?? "", { activate: true });
+        workspace = useWorkspaceListStore.getState().getWorkspace(createdId);
+      }
+      if (!workspace) return;
+      // No pane is active while the dashboard is open.
+      const here = activePaneId ?? useUiStore.getState().lastActivePaneId;
+      const anchorPane = workspace.panes.find((pane) => pane.sessionId === here)
+        ?? workspace.panes[0];
+      if (!anchorPane) return;
       if (launchEnv.MYCMUX_RESUME === "codex") void warnIfCodexOwnerUnknown();
-      addPaneToWorkspaceWithOptions(workspace.id, anchorPane.id, "right", {
+      const sessionId = addPaneToWorkspaceWithOptions(workspace.id, anchorPane.id, "right", {
         agentId: "shell-starter",
-        label: launchSession.label,
-        cwd: launchSession.cwd,
-        agentKind: launchSession.kind === targetKind ? targetKind : undefined,
+        label: sessionToOpen.label,
+        cwd,
+        agentKind: sameKind ? sessionToOpen.kind : undefined,
         agentSessionId,
         launchEnv,
       });
-      onClose();
+      if (!sessionId) return;
+      // The fading palette still owns focus when the new terminal mounts.
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && backdropRef.current?.contains(active)) active.blur();
+      focusController.requestFocusOnOpen(sessionId);
+      // Release the background in the same commit as the new pane, even on a fast attach.
+      flushSync(() => {
+        const dashboard = useDashboardViewStore.getState();
+        if (dashboard.open) dashboard.close();
+        onClose();
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (current()) setError(err instanceof Error ? err.message : launcherStrings.resumeCheckFailed);
     } finally {
+      if (opening.current === requestId) opening.current = null;
       finish();
     }
   }
 
   if (!mounted) return null;
 
-  // The list has no records for these, so say so instead of letting an absent
-  // conversation read as a lost one.
-  const unlisted = (["grok", "agy"] as const).filter((service) => serviceVisible(service));
+  const showAccountNote = (hasCodexAccount && showCodex && serviceVisible("codex"))
+    || (hasGrokAccount && showGrok && serviceVisible("grok"));
   // Hiding 「続きから」 removes the rows the longer line points at.
   const describeUnlisted = resumeRowsHidden
     ? launcherStrings.listScopeNotListed : launcherStrings.listScopeContinueElsewhere;
   const listScopeLines = [
-    unlisted.length > 0 ? describeUnlisted(unlisted) : null,
-    hasCodexAccount && showCodex && serviceVisible("codex") ? launcherStrings.listScopeCodexAccount : null,
+    serviceVisible("agy") ? describeUnlisted(["agy"]) : null,
+    showAccountNote ? launcherStrings.listScopeAccount : null,
   ].filter((line): line is string => line !== null);
 
   return (
     <div
       className={`cmux-overlay-backdrop${closing ? " is-closing" : ""}`}
+      ref={backdropRef}
+      data-history-palette
+      data-cmux-overlay-root="true"
       style={styles.backdrop}
-      onMouseDown={onClose}
+      onMouseDown={event => { event.preventDefault(); dismiss(); }}
       inert={closing ? true : undefined}
       aria-hidden={closing ? true : undefined}
     >
-      <div className={`cmux-overlay-panel${closing ? " is-closing" : ""}`} style={styles.panel} onMouseDown={(event) => event.stopPropagation()}>
+      <div className={`cmux-overlay-panel${closing ? " is-closing" : ""}`} style={styles.panel}
+        role="dialog" aria-modal="true" aria-label="履歴を検索" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
         <input
           ref={inputRef}
-          autoFocus
           value={query}
           onChange={(event) => {
+            openWhenFound.current = null;
+            pendingSelectionKeyRef.current = null;
+            selectedKeyRef.current = null;
             setQuery(event.target.value);
             setSelectedIndex(0);
             setScrollTop(0);
             if (listRef.current) {
               listRef.current.scrollTop = 0;
             }
-            setTargetPinned(false);
+            setPinnedTarget(null);
           }}
           placeholder="履歴を検索"
           style={styles.input}
@@ -1070,20 +1202,23 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
             <button
               key={kind}
               type="button"
-              className={`cmux-crsm-target-button${targetKind === kind ? " is-active" : ""}`}
+              className={`cmux-crsm-target-button${selectedTarget === kind ? " is-active" : ""}`}
               role="radio"
-              aria-checked={targetKind === kind}
-              tabIndex={targetKind === kind ? 0 : -1}
+              aria-checked={selectedTarget === kind}
+              tabIndex={selectedTarget === kind ? 0 : -1}
+              disabled={restricted && kind !== selected?.kind}
+              style={restricted && kind !== selected?.kind ? { opacity: 0.5 } : undefined}
               onClick={() => {
-                setTargetPinned(true);
-                setTargetKind(kind);
+                if (!restricted) setPinnedTarget(kind);
               }}
             >
               <span style={styles.targetTitle}>{agentTitle(kind)}</span>
               <span style={styles.targetSubtitle}>{agentSubtitle(selected, kind)}</span>
             </button>
           ))}
-          <span style={styles.targetText}>{enabledTargets.length > 0 ? targetSummary(selected, targetKind) : null}</span>
+          <span style={restricted ? { ...styles.targetText, whiteSpace: "normal" } : styles.targetText}>
+            {selectedTarget ? targetSummary(selected, selectedTarget) : null}
+          </span>
         </div>
         <div style={styles.filterRow} role="radiogroup" aria-label={resumeStrings.sessionKind} onKeyDown={moveKindRadio}>
           {sessionFilters.map(([kind, label]) => (
@@ -1101,7 +1236,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                 if (listRef.current) {
                   listRef.current.scrollTop = 0;
                 }
-                setTargetPinned(false);
+                setPinnedTarget(null);
                 cwdFilterTouchedRef.current = true;
                 setCwdFilters([]);
               }}
@@ -1115,16 +1250,17 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
         ) : null}
         {cwdCountsForDisplay.length > 0 ? (
           <div style={styles.cwdRow}>
-            <span style={styles.cwdLabel}>CWD</span>
+            <span style={styles.cwdLabel}>作業フォルダ</span>
             {(showAllCwds ? cwdCountsForDisplay : cwdCountsForDisplay.slice(0, TOP_CWD_CHIPS)).map(([cwd, count]) => {
-              const active = cwdFilters.includes(cwd);
+              const key = cwdFilterKey(cwd);
+              const active = cwdFilters.includes(key);
               return (
                 <button
-                  key={cwd}
+                  key={key}
                   type="button"
                   title={cwd}
                   className={`cmux-crsm-cwd-chip${active ? " is-active" : ""}`}
-                  onClick={() => toggleCwd(cwd)}
+                  onClick={() => toggleCwd(key)}
                 >
                   {shortenCwdForDisplay(cwd)}
                   <span style={styles.cwdCount}>{count}</span>
@@ -1173,16 +1309,17 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
         <div style={styles.mainArea}>
         <div
           ref={listRef}
+          aria-busy={searching}
           style={styles.list}
           onScroll={(event) => {
             setScrollTop(event.currentTarget.scrollTop);
             setListViewportHeight(event.currentTarget.clientHeight || LIST_VIEWPORT_FALLBACK);
           }}
         >
-          {sessions.length === 0 && !error ? (
-            <div className="cmux-crsm-loading">
-              <span className="cmux-spinner" aria-hidden="true" />
-              {STR_LOADING_SESSIONS}
+          {listed.length === 0 && (loadingHistory || sessions.length === 0) && !error ? (
+            <div className="cmux-crsm-loading" role="status">
+              {loadingHistory && <span className="cmux-spinner" aria-hidden="true" />}
+              {loadingHistory ? launcherStrings.resumeLoading : launcherStrings.resumeEmpty}
             </div>
           ) : (
           <div style={{ ...styles.virtualTrack, height: listed.length * ITEM_HEIGHT }}>
@@ -1216,7 +1353,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
               <span style={styles.itemBody}>
                 <span style={styles.itemRow1}>
                   <span style={styles.label} title={session.label}>
-                    {highlightedLabel(session.label, labelMatchRanges.get(sessionKey(session)))}
+                    {labelFor(session)}
                   </span>
                   <span style={styles.itemTimeSingle} title={formatStamp(session.last_activity)}>
                     {formatRelative(session.last_activity)}
@@ -1285,7 +1422,7 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                     <span style={styles.detailCwd} title={selected.cwd}>
                       {selected.cwd}
                     </span>
-                    <span style={styles.detailSourceLabel}>{selected.source}</span>
+                    <span style={styles.detailSourceLabel}>{selected.kind === "grok" || selected.source === "codex-state" ? sourceShort(selected.source) : selected.source}</span>
                   </div>
                   <div style={styles.detailPreview}>
                     {(() => {
@@ -1302,9 +1439,9 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
                             : styles.previewTurnOther;
                         const labelText =
                           turn.role === "user"
-                            ? "USER"
+                            ? "あなた"
                             : turn.role === "assistant"
-                            ? "ASSISTANT"
+                            ? "AI"
                             : "—";
                         const labelStyle =
                           turn.role === "user"
@@ -1376,8 +1513,12 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
           )}
         </div>
         </div>
+        {showCodex && history?.cache?.codexNotice ? (
+          <div style={styles.scopeNote} role="status">{history.cache.codexNotice}</div>
+        ) : null}
         <button
           type="button"
+          ref={sweepButtonRef}
           aria-label="タブ掃除を開く"
           onClick={openTabSweepCommand}
           style={{
@@ -1392,12 +1533,12 @@ export default function CrsmPalette({ open, onClose }: CrsmPaletteProps) {
             background: matchesTabSweepCommand(query) ? "var(--cmux-hover)" : "transparent",
             color: "var(--cmux-text)",
             cursor: "pointer",
-            fontSize: 11,
+            fontSize: "var(--cmux-text-11)",
             textAlign: "left",
           }}
         >
           <span><strong>操作</strong> · タブ掃除を開く</span>
-          <kbd style={{ color: "var(--cmux-text-tertiary)", fontFamily: "inherit", fontSize: 10 }}>{tabSweepShortcut}</kbd>
+          <kbd style={{ color: "var(--cmux-text-tertiary)", fontFamily: "inherit", fontSize: "var(--cmux-text-10)" }}>{tabSweepShortcut}</kbd>
         </button>
       </div>
     </div>
@@ -1436,7 +1577,7 @@ const styles: Record<string, CSSProperties> = {
     borderBottom: "1px solid var(--cmux-border-hairline)",
     background: "color-mix(in srgb, var(--cmux-text) 6%, transparent)",
     color: "var(--cmux-text)",
-    fontSize: 16,
+    fontSize: "var(--cmux-text-16)",
   },
   targetRow: {
     display: "flex",
@@ -1447,19 +1588,19 @@ const styles: Record<string, CSSProperties> = {
     borderBottom: "1px solid var(--cmux-border-hairline)",
   },
   targetTitle: {
-    fontSize: 13,
+    fontSize: "var(--cmux-text-13)",
     fontWeight: 650,
     lineHeight: 1.15,
   },
   targetSubtitle: {
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     lineHeight: 1.2,
     opacity: 0.66,
     whiteSpace: "nowrap",
   },
   targetText: {
     opacity: 0.72,
-    fontSize: 13,
+    fontSize: "var(--cmux-text-13)",
     marginLeft: 2,
     minWidth: 0,
     overflow: "hidden",
@@ -1507,7 +1648,7 @@ const styles: Record<string, CSSProperties> = {
     alignItems: "center",
     gap: 6,
     flexWrap: "wrap",
-    fontSize: 12,
+    fontSize: "var(--cmux-text-12)",
     flexShrink: 0,
   },
   detailTitle: {
@@ -1538,7 +1679,7 @@ const styles: Record<string, CSSProperties> = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     opacity: 0.7,
     flexWrap: "wrap",
     flexShrink: 0,
@@ -1583,7 +1724,7 @@ const styles: Record<string, CSSProperties> = {
   },
   detailPreviewEmpty: {
     opacity: 0.4,
-    fontSize: 12,
+    fontSize: "var(--cmux-text-12)",
     padding: "8px 10px",
   },
   previewTurnUser: {
@@ -1608,28 +1749,28 @@ const styles: Record<string, CSSProperties> = {
     userSelect: "text",
   },
   previewRoleUser: {
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 600,
     letterSpacing: "0.08em",
     color: "color-mix(in srgb, var(--status-working) 85%, var(--cmux-text))",
     marginBottom: 3,
   },
   previewRoleAssistant: {
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 600,
     letterSpacing: "0.08em",
     color: "color-mix(in srgb, var(--status-done) 85%, var(--cmux-text))",
     marginBottom: 3,
   },
   previewRoleOther: {
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 600,
     letterSpacing: "0.08em",
     opacity: 0.5,
     marginBottom: 3,
   },
   previewText: {
-    fontSize: 12,
+    fontSize: "var(--cmux-text-12)",
     lineHeight: 1.5,
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",
@@ -1652,7 +1793,7 @@ const styles: Record<string, CSSProperties> = {
     display: "inline-flex",
     alignItems: "center",
     gap: 4,
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     fontWeight: 600,
     opacity: 0.7,
     letterSpacing: "0.03em",
@@ -1694,7 +1835,7 @@ const styles: Record<string, CSSProperties> = {
     alignItems: "center",
     justifyContent: "center",
     opacity: 0.4,
-    fontSize: 13,
+    fontSize: "var(--cmux-text-13)",
   },
   cwdRow: {
     display: "flex",
@@ -1705,7 +1846,7 @@ const styles: Record<string, CSSProperties> = {
     borderBottom: "1px solid var(--cmux-border-hairline)",
   },
   cwdLabel: {
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     opacity: 0.55,
     letterSpacing: "0.06em",
     marginRight: 2,
@@ -1724,7 +1865,7 @@ const styles: Record<string, CSSProperties> = {
     minWidth: 52,
     padding: "1px 6px",
     borderRadius: 3,
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 500,
     letterSpacing: "0.02em",
     textAlign: "center",
@@ -1747,7 +1888,7 @@ const styles: Record<string, CSSProperties> = {
     display: "flex",
     alignItems: "center",
     gap: 6,
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     opacity: 0.55,
     lineHeight: 1.2,
     minWidth: 0,

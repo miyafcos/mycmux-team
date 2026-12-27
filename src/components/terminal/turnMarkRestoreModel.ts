@@ -198,10 +198,10 @@ export function scanTurnBoundaries(
       // AskUserQuestion uses `❯` for its choice cursor too. Only exclude a
       // choice-shaped row when the surrounding rendered block has its UI
       // footer; a real user prompt may legitimately start with `1.` or Submit.
-      const choiceShaped = /^(?:\d+\.\s|Submit(?: answers)?$|Type something\.?$|Chat about this$)/iu.test(label);
+      const choiceShaped = /^(?:\d+\.\s|Submit(?: answers)?$|Next$|Type something\.?$|Chat about this$)/iu.test(label);
       const nearby = chunk.lines.slice(Math.max(0, index - 12), index + 13);
       const hasChoiceFooter = nearby.some((candidate) =>
-        /(?:Enter to select|(?:↑\/↓|Tab\/Arrow keys) to navigate)/iu.test(candidate.text));
+        /(?:Enter to (?:select|submit|confirm)|Esc to cancel|(?:↑\/↓|Tab\/Arrow keys) to navigate)/iu.test(candidate.text));
       if (choiceShaped && hasChoiceFooter) continue;
       seenLines.add(entry.line);
       boundaries.push({ line: entry.line, label });

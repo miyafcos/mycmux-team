@@ -1,5 +1,9 @@
 //! Additive schema extensions for the AI log cache.
 
+use std::path::Path;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::ailog::price::{PriceTable, DEFAULT_PRICES};
@@ -84,20 +88,22 @@ fn apply_price_catalog(conn: &Connection) -> Result<(), String> {
         )
         .optional()
         .map_err(|err| format!("read price_catalog_version: {err}"))?;
-    if current.as_deref() == Some(PRICE_CATALOG_VERSION) {
-        return Ok(());
-    }
+    let is_v3 = current.as_deref() == Some(PRICE_CATALOG_VERSION);
 
     let tx = super::db::write_transaction(conn)
         .map_err(|err| format!("begin price catalog: {err}"))?;
     crate::ailog::price::seed_defaults(&tx)?;
     let now = chrono::Utc::now().timestamp_millis();
+    let mut changed = tx.execute("DELETE FROM index_state WHERE key='price_defaults_added'", [])
+        .map_err(|e| e.to_string())?;
     for (model, price) in DEFAULT_PRICES {
-        tx.execute(
+        changed += tx.execute(
             "UPDATE price SET input_per_mtok = ?2, output_per_mtok = ?3, \
              cache_read_per_mtok = ?4, cache_write_5m_per_mtok = ?5, \
              cache_write_1h_per_mtok = ?6, updated_at = ?7 \
-             WHERE model = ?1 AND source = 'default'",
+             WHERE model = ?1 AND source = 'default' AND (input_per_mtok<>?2 OR \
+             output_per_mtok<>?3 OR cache_read_per_mtok<>?4 OR \
+             cache_write_5m_per_mtok<>?5 OR cache_write_1h_per_mtok<>?6)",
             params![
                 model,
                 price.input,
@@ -110,12 +116,22 @@ fn apply_price_catalog(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|err| format!("update default price {model}: {err}"))?;
     }
+    if is_v3 && changed == 0 {
+        if !priced_revision_matches(&tx)? {
+            save_cursor(&tx, 0)?;
+        }
+        return tx.commit().map_err(|e| e.to_string());
+    }
     tx.execute(
         "INSERT INTO index_state (key, value) VALUES ('price_generation', '1') \
          ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
         [],
     )
     .map_err(|err| format!("bump price generation: {err}"))?;
+    if is_v3 {
+        save_cursor(&tx, 0)?;
+        return tx.commit().map_err(|e| e.to_string());
+    }
     // Before catalog v3 the Codex parser left cache writes inside ordinary
     // input as well. Correct known legacy caches exactly once, without
     // rereading/removing source logs or touching Claude's disjoint counters.
@@ -135,10 +151,192 @@ fn apply_price_catalog(conn: &Connection) -> Result<(), String> {
         params![PRICE_CATALOG_VERSION],
     )
     .map_err(|err| format!("write price_catalog_version: {err}"))?;
+    save_cursor(&tx, -1)?;
     tx.commit()
         .map_err(|err| format!("commit price catalog: {err}"))?;
     Ok(())
 }
+
+// Keep the v3 marker readable by older versions. Their writes advance the
+// report revision but cannot advance this checkpoint.
+pub(super) fn priced_revision_matches(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM index_state a JOIN index_state b ON a.value=b.value
+         WHERE a.key='report_revision' AND b.key='price_repair_revision')",
+        [],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+pub(super) fn record_priced_revision(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO index_state(key,value)
+         SELECT 'price_repair_revision',value FROM index_state WHERE key='report_revision'",
+        [],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn save_cursor(conn: &Connection, cursor: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO index_state(key,value) VALUES ('price_repair_cursor',?1)",
+        [cursor.to_string()],
+    ).map_err(|e| e.to_string())?;
+    record_priced_revision(conn)
+}
+
+fn repair_cursor(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM index_state WHERE key='price_repair_cursor'",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+const REPRICE_BATCH: usize = 32;
+const MIN_REPRICE_MEMORY: u64 = 1024 * 1024 * 1024;
+
+pub(crate) fn reprice_batch(conn: &Connection) -> Result<bool, String> {
+    let Some(tx) = super::db::try_write_transaction(conn).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let cursor = repair_cursor(&tx)?;
+    if cursor < 0 { return Ok(true); }
+    // Session rowids follow ingestion order and require no offset scan.
+    let sessions = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT rowid,kind,session_id FROM session
+             WHERE rowid>?1 AND kind<>?2 ORDER BY rowid LIMIT ?3",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![cursor, super::KIND_GROK, REPRICE_BATCH as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        }).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    // Resolve rates under the same lock as the writes. Manual edits between
+    // batches must win, even if the worker has waited for memory.
+    let prices = PriceTable::load(&tx)?;
+    for (_, kind, id) in &sessions {
+        super::index::repair_session_price(&tx, kind, id, &prices)?;
+    }
+    let done = sessions.len() < REPRICE_BATCH;
+    save_cursor(&tx, if done { -1 } else { sessions[REPRICE_BATCH - 1].0 })?;
+    super::heavy_aggregate::record_source_mark(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(done)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RepriceStatus {
+    Running,
+    Waiting,
+    Failed,
+    Done,
+}
+
+#[derive(Default)]
+struct RepriceJob {
+    status: Option<RepriceStatus>,
+    force: bool,
+}
+
+impl RepriceJob {
+    fn check_memory(&mut self, available: u64) -> RepriceStatus {
+        let status = if !self.force && available < MIN_REPRICE_MEMORY {
+            RepriceStatus::Waiting
+        } else {
+            RepriceStatus::Running
+        };
+        self.status = Some(status);
+        status
+    }
+}
+
+static JOB: Mutex<RepriceJob> = Mutex::new(RepriceJob { status: None, force: false });
+static WAKE: Condvar = Condvar::new();
+
+pub(crate) fn reprice_status() -> Option<RepriceStatus> {
+    JOB.lock().unwrap_or_else(|e| e.into_inner()).status
+}
+
+pub(crate) fn reprice_now(path: &Path) -> Result<(), String> {
+    let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+    match job.status {
+        Some(RepriceStatus::Waiting) => {
+            job.force = true;
+            job.status = Some(RepriceStatus::Running);
+            WAKE.notify_one();
+        }
+        Some(RepriceStatus::Failed) => {
+            job.status = None;
+            job.force = true;
+            drop(job);
+            schedule_reprice(path);
+            if reprice_status() == Some(RepriceStatus::Failed) {
+                return Err("費用の計算を始められませんでした。もう一度お試しください。".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn schedule_reprice(path: &Path) {
+    let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+    if job.status.is_some() { return; }
+    job.status = Some(RepriceStatus::Running);
+    let path = path.to_path_buf();
+    if std::thread::Builder::new().name("ailog-reprice".into()).spawn(move || {
+        super::heavy_aggregate::lower_priority();
+        let result = run_reprice(&path);
+        let status = match result {
+            Ok(()) => RepriceStatus::Done,
+            Err(_) => {
+                crate::diag::log("[ailog] reprice action=paused reason=database");
+                RepriceStatus::Failed
+            }
+        };
+        JOB.lock().unwrap_or_else(|e| e.into_inner()).status = Some(status);
+        if status == RepriceStatus::Done {
+            crate::livebrief::AgentTelemetry::indexed_costs_changed();
+            super::heavy_aggregate::schedule(&path);
+        }
+    }).is_err() {
+        job.status = Some(RepriceStatus::Failed);
+    }
+}
+
+fn run_reprice(path: &Path) -> Result<(), String> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA busy_timeout=100;")
+        .map_err(|e| e.to_string())?;
+    if repair_cursor(&conn)? < 0 { return Ok(()); }
+    let mut memory = sysinfo::System::new();
+    loop {
+        memory.refresh_memory();
+        {
+            let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+            if job.check_memory(memory.available_memory()) == RepriceStatus::Waiting {
+                let _guard = WAKE.wait_timeout(job, Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+        }
+        match reprice_batch(&conn) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.contains("locked") || e.contains("busy") => {}
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/reprice_tests.rs"]
+mod reprice_tests;
 
 #[cfg(test)]
 mod tests {

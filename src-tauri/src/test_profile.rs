@@ -43,7 +43,30 @@ pub fn get_test_profile() -> Option<String> {
     name().map(str::to_string)
 }
 
+// A process-wide profile would redirect unrelated tests running in parallel.
+#[cfg(test)]
+thread_local! {
+    static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn preview_for_test() -> impl Drop {
+    struct Reset(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREVIEW.set(false);
+        }
+    }
+    assert!(!PREVIEW.replace(true));
+    Reset(std::marker::PhantomData)
+}
+
 pub fn name() -> Option<&'static str> {
+    #[cfg(test)]
+    if PREVIEW.get() {
+        return Some("dev-preview");
+    }
     PROFILE_NAME.get().and_then(|profile| profile.as_deref())
 }
 
@@ -73,9 +96,15 @@ fn runtime_dir_for(profile: Option<&str>, home: PathBuf) -> PathBuf {
     }
 }
 
-/// Profiles use only their own synthetic transcript tree; production keeps the provider's layout.
+/// Profiles use only their own synthetic transcript tree. A trial opened with
+/// MYCMUX_TEST_LIVE_RECORDS=1 finds the conversations it started where production
+/// does; everything that looks there only reads.
+pub(crate) fn has_own_records() -> bool {
+    is_active() && !crate::livebrief::reads_live_records()
+}
+
 pub(crate) fn agent_projects_dir(kind: &str) -> Option<PathBuf> {
-    if is_active() { return Some(runtime_dir().ok()?.join("transcripts").join(kind).join("projects")); }
+    if has_own_records() { return Some(runtime_dir().ok()?.join("transcripts").join(kind).join("projects")); }
     let home = dirs::home_dir()?;
     match kind {
         "claude" => Some(home.join(".claude").join("projects")),
@@ -98,6 +127,99 @@ fn app_data_dir_for(profile: Option<&str>, default_dir: PathBuf) -> PathBuf {
         Some(profile) => default_dir.join("profiles").join(profile),
         None => default_dir,
     }
+}
+
+// The pre-distribution candidate starts directly via WMI. Only its generated
+// names opt into archiving here. Other launchers already own their directories.
+#[cfg(any(windows, test))]
+fn is_direct_trial(name: &str) -> bool {
+    let Some((version, nonce)) = name.strip_prefix("trial-").and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    (4..=8).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit())
+        && nonce.len() == 16 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(any(windows, test))]
+fn prepare_trial_folders(
+    name: &str,
+    roaming: &std::path::Path,
+    local: &std::path::Path,
+) -> std::io::Result<PathBuf> {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+
+    fn create_directory(path: &std::path::Path) -> std::io::Result<bool> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    // Windows junctions are reparse points but may look like directories.
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(e);
+                    }
+                }
+                if meta.is_dir() { Ok(false) } else { Err(e) }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    for root in [roaming, local] {
+        create_directory(root)?;
+        create_directory(&root.join("profiles"))?;
+    }
+    let webview = local.join(format!("EBWebView-{name}"));
+    let owner = std::process::id().to_string();
+    for folder in [roaming.join("profiles").join(name), local.join("profiles").join(name), webview.clone()] {
+        if create_directory(&folder)? {
+            let mut marker = fs::File::create_new(folder.join(".mycmux-test-v1"))?;
+            marker.write_all(owner.as_bytes())?;
+        }
+    }
+    Ok(webview)
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_direct_trial(name: &str) -> std::io::Result<()> {
+    use crate::db::storage::APP_LAYOUT_DIR_PREFIX;
+    use std::io::ErrorKind;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if !is_direct_trial(name) {
+        return Ok(());
+    }
+    let roaming = dirs::data_dir().ok_or(ErrorKind::NotFound)?;
+    let local = dirs::data_local_dir().ok_or(ErrorKind::NotFound)?;
+    let webview = prepare_trial_folders(
+        name,
+        &roaming.join(APP_LAYOUT_DIR_PREFIX),
+        &local.join(APP_LAYOUT_DIR_PREFIX),
+    )?;
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview);
+
+    // The standalone exe has no adjacent scripts. Run the same cleanup as the
+    // launcher, from this build, without any file lookup in the trial directory.
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or(ErrorKind::NotFound)?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = include_str!("../../scripts/test-profile.ps1");
+    let command = format!("& {{\n{script}\n}} -AfterExit {}", std::process::id());
+    if let Err(error) = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"])
+        .arg(command)
+        .env("APPDATA", roaming)
+        .env("LOCALAPPDATA", local)
+        .creation_flags(crate::util::process::CREATE_NO_WINDOW)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+    {
+        crate::diag_warn!("profile", "failed to start profile cleanup: {:?}", error.kind());
+    }
+    Ok(())
 }
 
 /// Filename the window-state plugin saves the main window's geometry under,
@@ -158,6 +280,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_trial_marks_only_its_new_folders_before_webview_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let roaming = root.path().join("roaming");
+        let local = root.path().join("local");
+        let name = "trial-0915-0123456789abcdef";
+        for other in ["dev-preview", "trial-1234", "trial-private-0123456789abcdef", "trial-0915-0123456789abcdeZ"] {
+            assert!(!is_direct_trial(other));
+        }
+        assert!(is_direct_trial(name));
+        let webview = prepare_trial_folders(name, &roaming, &local).unwrap();
+        assert_eq!(webview, local.join(format!("EBWebView-{name}")));
+        for dir in [roaming.join("profiles").join(name), local.join("profiles").join(name), webview] {
+            assert_eq!(std::fs::read_to_string(dir.join(".mycmux-test-v1")).unwrap(), std::process::id().to_string());
+        }
+        let legacy = "trial-0915-0123456789abcdea";
+        let existing = roaming.join("profiles").join(legacy);
+        std::fs::create_dir_all(&existing).unwrap();
+        prepare_trial_folders(legacy, &roaming, &local).unwrap();
+        assert!(!existing.join(".mycmux-test-v1").exists());
+    }
+
+    #[test]
     fn window_state_file_stays_under_the_profile_dir() {
         assert_eq!(window_state_filename_for(None), ".window-state.json");
         assert_eq!(window_state_filename_for(Some("perf3")), "profiles/perf3/.window-state.json");
@@ -190,6 +334,37 @@ mod tests {
         let app_data = PathBuf::from("C:/AppData/com.miyazaki.mycmux");
         assert_eq!(runtime_dir_for(None, home), PathBuf::from("C:/Users/example/.mycmux"));
         assert_eq!(app_data_dir_for(None, app_data), PathBuf::from("C:/AppData/com.miyazaki.mycmux"));
+    }
+
+    #[test]
+    fn preview_scope_does_not_redirect_other_tests() {
+        assert!(!is_active());
+        {
+            let _profile = preview_for_test();
+            assert_eq!(name(), Some("dev-preview"));
+            assert!(!std::thread::spawn(is_active).join().unwrap());
+        }
+        assert!(!is_active());
+    }
+
+    #[test]
+    fn only_a_trial_with_live_records_reads_where_production_does() {
+        let production = agent_projects_dir("claude").unwrap();
+        let _profile = preview_for_test();
+        assert!(has_own_records());
+        assert!(agent_projects_dir("claude").unwrap().ends_with(".mycmux-dev-preview/transcripts/claude/projects"));
+
+        crate::livebrief::LIVE_FOR_TEST.set(true);
+        let (own, live) = (has_own_records(), agent_projects_dir("claude").unwrap());
+        // The installed app can have the same conversation open.
+        let listed = crate::commands::terminal::check_list_session(
+            "claude", "11111111-1111-4111-8111-111111111111", "C:/work", None,
+        );
+        crate::livebrief::LIVE_FOR_TEST.set(false);
+        assert!(!own);
+        assert_eq!(live, production);
+        assert!(matches!(listed, Err(crate::session_list::OpenCheck::MissingRecord)));
+        assert!(runtime_dir().unwrap().ends_with(".mycmux-dev-preview"));
     }
 
     #[test]

@@ -105,6 +105,20 @@
   --cmux-font-size-xs: 11px;
   --cmux-font-size-sm: 12px;
   --cmux-font-size-md: 13px;
+  /* Fixed chrome sizes. The themed root scales them (themeVars.ts). */
+  --cmux-text-10: 10px;
+  --cmux-text-11: 11px;
+  --cmux-text-11-5: 11.5px;
+  --cmux-text-12: 12px;
+  --cmux-text-12-5: 12.5px;
+  --cmux-text-13: 13px;
+  --cmux-text-14: 14px;
+  --cmux-text-15: 15px;
+  --cmux-text-16: 16px;
+  --cmux-text-17: 17px;
+  --cmux-text-18: 18px;
+  --cmux-text-19: 19px;
+  --cmux-text-20: 20px;
   /* UI chrome line-height, driven by the density setting (AppShell overrides
      per uiDensity). "normal" keeps the historical look for "standard". */
   --cmux-line-height-ui: normal;
@@ -112,6 +126,8 @@
      Explicit Japanese faces keep the fallback predictable across platforms;
      this canonical stack is also guarded against the copy in fontAvailability. */
   --cmux-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Meiryo, Roboto, sans-serif;
+  /* What people and AI say to each other. Proportional, whatever the terminal is set to. */
+  --cmux-font-read: "BIZ UDPGothic", "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif;
   --cmux-dash-ui-font: var(--cmux-font-ui);
   --cmux-dash-body-font: var(--cmux-font-mono);
   --cmux-dash-font-size: var(--cmux-font-size-sm);
@@ -121,6 +137,13 @@
   --cmux-read-font-size: 14px;
   --cmux-read-line-height: 1.7;
   --cmux-chat-font-floor: 11px;
+  /* The themed root always sets this; unthemed surfaces keep their own formula. */
+  --cmux-chat-text-size: initial;
+  --cmux-dock-shift: 0px;
+  --cmux-dock-panel-width: 0px;
+  --cmux-toast-right: 16px;
+  --cmux-toast-room: 0px;
+  --cmux-tab-menu-left: 0px;
   --cmux-chat-hairline: 1px;
   --cmux-chat-mark-width: 3px;
   --cmux-chat-meta-line-height: 1.5;
@@ -140,7 +163,6 @@
   --cmux-chat-space-6: 12px;
   --cmux-chat-space-7: 14px;
   --cmux-chat-space-8: 16px;
-  --cmux-chat-tool-indent: 18px;
   --cmux-chat-status-height: 18px;
   --cmux-chat-space-10: 20px;
   --cmux-chat-space-11: 22px;
@@ -154,7 +176,6 @@
   --cmux-chat-nav-size: 26px;
   --cmux-chat-icon-size: 15px;
   --cmux-chat-nav-icon-size: 14px;
-  --cmux-chat-tool-max-height: 280px;
   /* C3f1 step 6: the conversation view's column and surfaces (TrialConversation.css). T3's chat column
      and user turn, derived from each theme's own tokens. The two surfaces are declared again at
      [data-trial-conversation]: a var() inside a custom property resolves where it is declared, and
@@ -283,30 +304,43 @@
   animation: cmux-overlay-panel-in var(--cmux-motion-fast) var(--cmux-ease);
 }
 
-/* See-through mode: for a settings tab whose controls change what is behind
-   the dialog. The scrim and blur come off so the terminal shows, and the panel
-   itself fades until it is hovered or focused — adjust a control, move the
-   pointer off, and the result is on the real terminal. Without this the dialog
-   covers the very thing being adjusted and had to be closed to see it. */
-.cmux-overlay-backdrop[data-see-through="true"] {
+/* Docked settings: the panel stands beside the app (below it in a narrow
+   window), which moves aside at its own size so no terminal is resized. */
+.cmux-overlay-backdrop[data-dock] {
   background: transparent;
   backdrop-filter: none;
+  pointer-events: none;
 }
 
-.cmux-overlay-panel[data-see-through="true"] {
-  opacity: 0.26;
-  transition: opacity var(--cmux-motion-fast) var(--cmux-ease);
+.cmux-overlay-backdrop[data-dock] > .cmux-overlay-panel:not(.is-closing) {
+  pointer-events: auto;
 }
 
-.cmux-overlay-panel[data-see-through="true"]:hover,
-.cmux-overlay-panel[data-see-through="true"]:focus-within {
-  opacity: 1;
+.cmux-overlay-backdrop[data-dock="side"] {
+  justify-content: flex-start !important;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .cmux-overlay-panel[data-see-through="true"] {
-    transition: none;
-  }
+.cmux-overlay-backdrop[data-dock="below"] {
+  align-items: flex-end !important;
+}
+
+/* Focusing something moved past the edge must not scroll the whole app. */
+[data-settings-dock] {
+  overflow: clip !important;
+}
+
+[data-settings-dock="side"] > [data-cmux-app-screen] {
+  transform: translateX(var(--cmux-dock-shift));
+}
+
+/* The far end of a full-width pane can be offscreen. Keep its tab switcher
+   at the near edge, and the portaled list clear of the settings panel. */
+[data-settings-dock="side"] > [data-cmux-app-screen] .pane-tabs-anchor {
+  order: -1;
+}
+
+[data-settings-dock="side"] > .pane-tab-menu {
+  left: max(var(--cmux-tab-menu-left), calc(var(--cmux-dock-panel-width) + 2 * var(--cmux-overlay-gutter))) !important;
 }
 
 .cmux-overlay-backdrop.is-closing {
@@ -393,7 +427,7 @@ body,
   border-radius: 9999px;
   /* Efeito Capsule */
   padding: var(--cmux-space-1) var(--cmux-space-4);
-  font-size: 11px;
+  font-size: var(--cmux-text-11);
   font-weight: 500;
   line-height: 1;
   display: flex;
@@ -524,7 +558,7 @@ div:focus-within > .tab-close-btn,
   color: var(--cmux-text-secondary);
   cursor: pointer;
   padding: 3px 8px;
-  font-size: 12px;
+  font-size: var(--cmux-text-12);
   display: flex;
   align-items: center;
 }
@@ -655,6 +689,10 @@ div:focus-within > .tab-close-btn,
   color: var(--cmux-text-secondary);
   white-space: nowrap;
 }
+/* The name comes before the time and the rest once both do not fit. */
+@container (max-width: 340px) or (max-width: 26em) {
+  .pane-session-state-more { display: none; }
+}
 .pane-session-state[data-session-state="needsHuman"] { color: var(--status-waiting); }
 .pane-session-state[data-session-state="error"] { color: var(--status-error); }
 .cmux-your-turn {
@@ -691,6 +729,31 @@ div:focus-within > .tab-close-btn,
   white-space: nowrap;
 }
 
+.pane-agent-content-switch {
+  display: flex;
+  flex: 0 0 auto;
+  margin-inline: 4px 2px;
+  border: 1px solid var(--cmux-border);
+  border-radius: var(--cmux-radius-md);
+  overflow: hidden;
+}
+.pane-agent-content-switch > button {
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, var(--cmux-text) 72%, var(--cmux-bg-solid));
+  font: var(--cmux-font-size-xs) var(--cmux-font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pane-agent-content-switch > button:hover:not(:disabled) { color: var(--cmux-text); }
+.pane-agent-content-switch > button[aria-pressed="true"] { background: var(--cmux-hover); color: var(--cmux-text); }
+.pane-agent-content-switch > button:disabled { color: var(--cmux-text-tertiary); cursor: default; }
+/* Chosen, but the conversation cannot be drawn yet. */
+.pane-agent-content-switch > button[data-waiting="true"] { text-decoration: underline dotted; text-underline-offset: 3px; }
+.pane-agent-content-switch > button:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: -2px !important; }
+
 .pane-header-close:disabled,
 .pane-place-close:disabled {
   opacity: 0.55;
@@ -701,10 +764,6 @@ div:focus-within > .tab-close-btn,
 .pane-place-close:disabled:hover {
   color: var(--cmux-text-tertiary);
   background: none;
-}
-
-.pane-history-menu-item {
-  padding: 6px 12px;
 }
 
 /* The all-tabs dropdown necessarily floats over pane borders and neighbouring
@@ -779,7 +838,7 @@ div:focus-within > .tab-close-btn,
   border-radius: 3px;
   color: var(--agent-kind-fg);
   background: var(--agent-kind-bg);
-  font-size: 10px;
+  font-size: var(--cmux-text-10);
   font-weight: 500;
   letter-spacing: 0.02em;
   line-height: normal;
@@ -931,7 +990,7 @@ div:focus-within > .tab-close-btn,
   line-height: 1;
   width: auto;
   padding: 0 5px;
-  font-size: 11px;
+  font-size: var(--cmux-text-11);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -1232,13 +1291,13 @@ div:focus-within > .tab-close-btn,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--cmux-text-12);
   font-weight: 650;
 }
 
 .pane-drag-ghost-meta {
   color: var(--cmux-text-tertiary);
-  font-size: 11px;
+  font-size: var(--cmux-text-11);
   font-family: var(--cmux-font-mono);
   flex-shrink: 0;
 }
@@ -1264,7 +1323,7 @@ div:focus-within > .tab-close-btn,
   border-radius: 4px;
   background: color-mix(in srgb, var(--cmux-bg) 86%, var(--pane-dnd-color));
   color: var(--cmux-text);
-  font-size: 11px;
+  font-size: var(--cmux-text-11);
   font-weight: 700;
   font-family: var(--cmux-font-mono);
   line-height: 1.2;
@@ -1401,7 +1460,7 @@ div:focus-within > .tab-close-btn,
 
 .savepoint-write-preview__prompt {
   color: var(--cmux-accent-text);
-  font-size: 18px;
+  font-size: var(--cmux-text-18);
   font-weight: 700;
   line-height: 1;
 }
@@ -1412,7 +1471,7 @@ div:focus-within > .tab-close-btn,
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.35;
-  font-size: 12px;
+  font-size: var(--cmux-text-12);
   font-weight: 620;
 }
 
@@ -1442,7 +1501,7 @@ div:focus-within > .tab-close-btn,
   box-shadow:
     0 8px 24px color-mix(in srgb, black 22%, transparent),
     inset 0 0 0 1px color-mix(in srgb, var(--cmux-accent) 10%, transparent);
-  font-size: 12px;
+  font-size: var(--cmux-text-12);
   font-weight: 650;
   line-height: 1.35;
   text-align: center;
@@ -1508,6 +1567,11 @@ div:focus-within > .tab-close-btn,
   color: var(--cmux-text);
 }
 
+/* The history follows the conversation size too, so Ctrl+wheel over it changes what is seen.
+   Its tool rows stay small. */
+.terminal-transcript-panel:not(.terminal-transcript-panel--tab) :is(.cmux-dashboard-msg:not(.cmux-archive-tool), .cmux-dashboard-markdown) { font-size: var(--cmux-chat-text-size, var(--cmux-font-size-md)); }
+.terminal-transcript-panel:not(.terminal-transcript-panel--tab) .cmux-dashboard-markdown :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; }
+
 .terminal-transcript-panel__body {
   flex: 1;
   min-height: 0;
@@ -1567,6 +1631,7 @@ div:focus-within > .tab-close-btn,
 .cmux-archive-pending { height: 40px; padding: var(--cmux-space-2); box-sizing: border-box; font-size: var(--cmux-font-size-xs); }
 .cmux-archive-body { max-height: 40%; flex-shrink: 0; min-height: 80px; display: flex; flex-direction: column; border-top: 1px solid var(--cmux-border); }
 .cmux-archive-body pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: var(--cmux-space-2); font-size: var(--cmux-font-size-xs); }
+.cmux-archive-body[data-speech] pre { font-size: var(--cmux-chat-text-size, var(--cmux-font-size-xs)); }
 
 .terminal-turn-chip {
   position: absolute;

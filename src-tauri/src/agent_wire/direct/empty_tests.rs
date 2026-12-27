@@ -32,7 +32,7 @@ async fn check_open(case: &str, fresh: bool) {
     let active = home.join("sessions");
     let archive = home.join("archived_sessions");
     match case {
-        "untouched" | "refused" | "appears" | "stale" => {}
+        "untouched" | "refused" | "appears" | "appears-after-warning" | "stale" => {}
         "removed" => fs::create_dir_all(active.join("2026/12/22")).unwrap(),
         "unavailable-home" => {}
         "other" => rollout(&active, Uuid::new_v4()),
@@ -82,7 +82,7 @@ async fn check_open(case: &str, fresh: bool) {
     let status = wire.screen_conversation_status("main", placement, tab, None, true).await.unwrap();
     assert_eq!(status["activity"], "stopped");
     assert_eq!(status["draft"], row.draft);
-    assert_eq!(status["reason"] == "trial_codex_rollout_missing", (fresh && case != "removed-after-check") || case == "appears", "{case}");
+    assert_eq!(status["reason"] == "trial_codex_rollout_missing", (fresh && case != "removed-after-check") || matches!(case, "appears" | "appears-after-warning"), "{case}");
     assert_eq!(status["hasHistory"], true);
     if case == "appears" { rollout(&archive, old); }
     if case == "removed-after-check" {
@@ -101,10 +101,37 @@ async fn check_open(case: &str, fresh: bool) {
             Ok(())
         }).unwrap();
     }
+    let mut connection = BufReader::new(side);
+    let mut op = op;
+    let mut confirmed = None;
+    if fresh || case == "appears-after-warning" {
+        // A display check is not consent. Neither is a confirmation for a different thread.
+        let stale = (case == "stale").then(Uuid::new_v4);
+        let reply = tokio::select! {
+            result = wire.open_thread("main", placement, row.clone(), rpc.clone(), op, stale) => result.unwrap(),
+            _ = rpc::read_frame(&mut connection) => panic!("sent a frame before confirmation: {case}"),
+        };
+        assert_eq!(reply, json!({"tabId":tab, "activity":"stopped", "reason":"trial_codex_rollout_missing",
+            "missingThreadId":old}));
+        confirmed = Some(serde_json::from_value(reply["missingThreadId"].clone()).unwrap());
+        if case == "appears-after-warning" { rollout(&archive, old); }
+        let mut state = wire.lock();
+        assert!(!state.direct.opening.contains_key(&tab) && !state.direct.live.contains_key(&tab));
+        op = Uuid::new_v4();
+        state.store.as_mut().unwrap().edit(|data| {
+            assert_eq!(data.conversations[&tab].thread(), Some(old));
+            assert_eq!(data.conversations[&tab].draft, row.draft);
+            let targets = &mut data.codex_child_mut().unwrap().targets;
+            assert!(!targets.contains(&tab));
+            targets.push(tab);
+            Ok(())
+        }).unwrap();
+        state.direct.opening.insert(tab, op);
+    }
     let expected = if fresh { Uuid::new_v4() } else { old };
     let other = Uuid::new_v4();
     let peer = async {
-        let mut peer = BufReader::new(side);
+        let mut peer = connection;
         let frame = rpc::read_frame(&mut peer).await.unwrap().unwrap();
         assert_eq!(frame["method"], if fresh { "thread/start" } else { "thread/resume" }, "{case}");
         assert_eq!(frame["params"]["model"], "chosen-model");
@@ -125,7 +152,7 @@ async fn check_open(case: &str, fresh: bool) {
         peer.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
         peer
     };
-    let (result, _peer) = tokio::join!(wire.open_thread("main", placement, row.clone(), rpc.clone(), op), peer);
+    let (result, _peer) = tokio::join!(wire.open_thread("main", placement, row.clone(), rpc.clone(), op, confirmed), peer);
     let state = wire.lock();
     let data = state.store.as_ref().unwrap().view().unwrap();
     let saved = &data.conversations[&tab];
@@ -162,6 +189,7 @@ async fn empty_rollout_ambiguous_or_unreadable_evidence_and_archives_still_resum
 #[tokio::test]
 async fn empty_rollout_an_archive_appearing_after_display_prevents_a_new_start() {
     check_open("appears", false).await;
+    check_open("appears-after-warning", false).await;
     check_open("removed-after-check", true).await;
 }
 
@@ -182,7 +210,7 @@ async fn empty_rollout_legacy_conversations_stay_read_only_without_a_file() {
         Ok(())
     }).unwrap();
     let tab = row.tab;
-    assert_eq!(wire.open_thread("main", placement, row, rpc, op).await.unwrap_err(), "trial_legacy_codex");
+    assert_eq!(wire.open_thread("main", placement, row, rpc, op, None).await.unwrap_err(), "trial_legacy_codex");
     let status = wire.screen_conversation_status("main", placement, tab, None, false).await.unwrap();
     assert!(status.get("rolloutPending").is_none());
     assert!(status.get("legacyCodex").is_some());

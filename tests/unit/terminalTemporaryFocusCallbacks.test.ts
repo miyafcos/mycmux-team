@@ -26,12 +26,13 @@ describe("production XTermWrapper search completion callbacks", () => {
     const ref = { current: null as ReturnType<typeof capturePaneFocusReturn> | null };
     const dependencies = { useCallback: (fn: unknown) => fn, focusController, sessionId: "session", capturePaneFocusReturn, captureTemporaryFocusReturn,
       containerRef: { current: container }, searchInputRef: { current: search }, searchFocusReturnRef: ref,
-      setIsSearchOpen: vi.fn(), setSearchQuery: vi.fn(), searchQuery: "query", searchAddonRef: { current: { clearDecorations: vi.fn() } } };
+      setIsSearchOpen: vi.fn(), setSearchQuery: vi.fn(), moveSearch: vi.fn(), searchAddonRef: { current: { clearDecorations: vi.fn() } } };
     callback("openSearch", dependencies)(); search.focus();
-    const finish = callback(name, dependencies); finish({ key: "Escape" }); expect(document.activeElement).toBe(terminal);
+    const escape = { key: "Escape", nativeEvent: new KeyboardEvent("keydown", { key: "Escape" }) };
+    const finish = callback(name, dependencies); finish(escape); expect(document.activeElement).toBe(terminal);
     callback("openSearch", dependencies)(); search.focus();
-    useUiStore.getState().bumpFocusRevision(); finish({ key: "Escape" }); expect(document.activeElement).toBe(search);
-    callback("openSearch", dependencies)(); search.focus(); outside.focus(); finish({ key: "Escape" }); expect(document.activeElement).toBe(outside);
+    useUiStore.getState().bumpFocusRevision(); finish(escape); expect(document.activeElement).toBe(search);
+    callback("openSearch", dependencies)(); search.focus(); outside.focus(); finish(escape); expect(document.activeElement).toBe(outside);
   });
 });
 

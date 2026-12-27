@@ -1,0 +1,11 @@
+{"t":-3541000,"src":"session","id":"session_0001","made":true}
+{"t":-3541000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":-3540000,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":-3539900,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-04T23:01:00.100Z"},"made":true}
+{"t":-3539800,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":-3537000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{}}]},"timestamp":"2026-01-04T23:01:03.000Z"},"made":true}
+{"t":-3536500,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false,"content":"x"}]},"toolUseResult":{"backgroundTaskId":"task_0001"},"timestamp":"2026-01-04T23:01:03.500Z"},"made":true}
+{"t":-3534000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-04T23:01:06.000Z"},"made":true}
+{"t":-3533700,"src":"hook","event":"Stop","background_tasks":[{"type":"shell","status":"running"}],"made":true}
+{"t":-3533000,"src":"record","row":{"type":"system","subtype":"turn_duration","timestamp":"2026-01-04T23:01:07.000Z"},"made":true}
+{"t":-3532800,"src":"own","status":"shell","waitingFor":null,"pid":"p1","at":-10000000,"made":true}

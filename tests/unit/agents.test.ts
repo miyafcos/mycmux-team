@@ -37,6 +37,12 @@ afterEach(() => {
 });
 
 describe("Launch Menu shell wiring", () => {
+  it("names the built-in launcher and shell in Japanese", async () => {
+    const { getAgent } = await import("../../src/lib/agents");
+    expect(getAgent("shell-starter")?.name).toBe("起動メニュー");
+    expect(getAgent("shell")?.name).toBe("シェル");
+  });
+
   it("sources the bash launcher when macOS reports zsh as the default shell", async () => {
     const launcher = await loadLauncherAgent({ command: "/bin/zsh", args: [] }, "MacIntel");
 

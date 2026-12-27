@@ -13,6 +13,21 @@ describe("user message presentation", () => {
   it.each([wrap.replace("</pasted_content id=\"t1", "</pasted_content id=\"t2"), "例 " + wrap, wrap + " と書く", wrap.slice(0, 28)])("keeps literal text %s", text => {
     expect(visibleUserText({ text, bodyRef: null })).toBe(text);
   });
+  it.each(["\n", "\r\n"])("joins the prefix to a verified trailing Claude paste with %j line breaks", nl => {
+    const prefix = "先に入力した文。";
+    const body = "  途中" + nl + "最後  ";
+    const open = nl + nl + '<pasted_content id="8b25">' + nl;
+    const end = nl + '</pasted_content id="8b25">' + nl;
+    const text = prefix + open + body + end;
+    expect(visibleUserText({ text, bodyRef: null })).toBe(prefix + body);
+    const preview = { text: prefix + open + body, bodyRef: "full" };
+    expect(visibleUserText(preview)).toBe(preview.text);
+    expect(visibleUserText({ ...preview, wrappedPaste: true })).toBe(prefix + body);
+    for (const literal of [text.replace("8b25", "8b26"), prefix + open.trimStart() + body + end,
+      prefix + nl + open.trimStart() + body + end, text + "と書く"]) {
+      expect(visibleUserText({ text: literal, bodyRef: null })).toBe(literal);
+    }
+  });
   it("recognizes a paste after an image without altering the text or accepting a mismatched id", () => {
     const body = "  one\r\ntwo\r\nthree\r\nfour  ";
     const text = '[Image #7]\r\n\r\n<pasted_content id="p1">\r\n' + body + '\r\n</pasted_content id="p1">\r\n';

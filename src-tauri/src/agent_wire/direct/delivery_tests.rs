@@ -281,6 +281,57 @@ fn s29_begin_send(
     })
 }
 
+pub(super) fn assert_accepted_draft_cleared(coordinator: &Coordinator, placement: PlacementRef, tab: Uuid) {
+    let status = coordinator.conversation_status("main", placement, tab, None).unwrap();
+    assert_eq!(status["draft"], "");
+    let mut state = coordinator.lock();
+    let store = state.store.as_mut().unwrap();
+    assert!(!store.fail_next_draft_clear);
+    assert!(store.view().unwrap().conversations[&tab].draft.is_empty());
+
+    // An unrelated save must carry the pending clear to disk.
+    let order = store.edit(|data| data.next_close_order()).unwrap();
+    let bytes = std::fs::read(store.directory().join("ledger.json")).unwrap();
+    let saved: super::super::store::Data = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.close_order, order);
+    assert!(saved.conversations[&tab].draft.is_empty());
+}
+
+#[tokio::test]
+async fn trial_save_codex_accepts_once_when_clearing_the_draft_fails() {
+    check_single_codex_send(true).await;
+}
+
+#[tokio::test]
+async fn trial_save_codex_sends_once_after_a_refused_edit() {
+    check_single_codex_send(false).await;
+}
+
+async fn check_single_codex_send(fail_clear: bool) {
+    use std::time::Duration;
+    let (seat, rpc, pipe) = s26_sender();
+    let mut pipe = BufReader::new(pipe);
+    {
+        let mut state = seat.coordinator.lock();
+        let store = state.store.as_mut().unwrap();
+        if fail_clear {
+            store.fail_next_draft_clear = true;
+        } else {
+            let refused = super::super::store::fail_saves_for_test(|| store.edit(|data| data.next_close_order()));
+            assert_eq!(refused, Err("trial_store_save_failed"));
+        }
+    }
+    let request = s29_begin_send(&seat, &rpc, seat.placement, "only once");
+    let sent = tokio::time::timeout(Duration::from_secs(5), rpc::read_frame(&mut pipe)).await.unwrap().unwrap().unwrap();
+    assert_eq!(sent["method"], "turn/start");
+    assert_eq!(sent["params"]["input"][0]["text"], "only once");
+    let reply = json!({"id":sent["id"], "result":{"turn":{"id":"accepted"}}});
+    pipe.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+    assert_eq!(request.await.unwrap().unwrap()["turnId"], "accepted");
+    assert_accepted_draft_cleared(&seat.coordinator, seat.placement, seat.tab);
+    assert!(tokio::time::timeout(Duration::from_millis(150), rpc::read_frame(&mut pipe)).await.is_err());
+}
+
 async fn s29_codex_late_receipt(change: SendChange) {
     let (seat, rpc, pipe) = s26_sender();
     let mut pipe = BufReader::new(pipe);

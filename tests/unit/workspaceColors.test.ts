@@ -79,7 +79,11 @@ describe("workspace color render surfaces stay wired", () => {
     const tabBar = read("src/components/layout/TabBar.tsx");
     expect(tabBar).toContain("color={ws.color}");
     expect(tabBar).toContain("s.setWorkspaceColor");
-    expect(tabBar).toContain("onContextMenu={(e) => onContextMenu(e, ws.id)}");
+    expect(tabBar).toMatch(/onContextMenu=\{\(e\) => \{[^{}]*\bonContextMenu\(e, ws\.id\);\s*\}\}/);
+    expect(tabBar).toContain("onContextMenu={handleContextMenu}");
+    expect(tabBar).toContain("setContextMenu({ workspaceId, x: e.clientX, y: e.clientY })");
+    expect(tabBar).toContain("workspaces.find((ws) => ws.id === contextMenu.workspaceId)");
+    expect(tabBar).toContain("setWorkspaceColor(contextWorkspace.id, color)");
     expect(tabBar).toContain("WorkspaceColorSwatches");
     expect(tabBar).toContain("useDismissOnOutside(Boolean(contextMenu)");
   });

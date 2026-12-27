@@ -23,9 +23,9 @@ def test_pet_defaults_keep_display_opt_in_and_non_repeating_random() -> None:
 def test_pet_rollback_is_a_visible_setting_with_workspace_copy() -> None:
     strings = source("src/components/settings/settingsStrings.ts").split("export const petSettingsStrings = {", 1)[1].split("} as const", 1)[0]
     ui = source("src/components/settings/tabs/PetTab.tsx")
-    assert 'newWsRandom: "使用中のキャラを避けてランダム (既定)"' in strings
-    assert "重なってもよい・以前の方式" in strings
-    assert "そのワークスペースに固定" in strings
+    assert 'newWsRandom: "重ならない"' in strings
+    assert 'newWsRandomRepeat: "重なってもよい"' in strings
+    assert 'newWsNote: "下の候補から決まる"' in strings
     assert '["random", "random-repeat", "fixed"]' in ui
     assert "petSettingsStrings.newWsRandomRepeat" in ui
     assert "新しいタブ" not in strings

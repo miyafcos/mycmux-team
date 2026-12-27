@@ -14,6 +14,7 @@ export const artifactEditorStrings = {
   noSourceFile: "元ファイルなし",
 
   startEdit: "この文書を編集",
+  scriptsDisabled: "中のプログラムは動かしていません",
   openInDesktopApp: "既定のアプリで開く",
   showLocation: "ファイルの場所を表示",
   fileActions: "ファイル操作",

@@ -14,9 +14,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod reconnect;
 mod recovery_heap;
 mod reload_preparation;
-use reload_preparation::Preparation;
+mod unresponsive;
+use reload_preparation::{Preparation, Refusal};
 use recovery_heap::RecoveryHeapSample;
-use reconnect::{RecentStaleAcks, ReconnectDecision, TerminalReconnects};
+use reconnect::{RecentStaleAcks, ReconnectDecision, ReloadRequest, TerminalReconnects};
 
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 static LOG_QUEUE: OnceLock<SyncSender<(String, u64)>> = OnceLock::new();
@@ -64,6 +65,18 @@ fn renderer_clock_ms() -> u64 {
     clock_ms()
 }
 
+/// Milliseconds the PC has been awake. Does not move when its clock is set.
+#[allow(dead_code)] // For the thread that decides the seats.
+pub(crate) fn awake_ms() -> u64 {
+    renderer_clock_ms()
+}
+
+/// The same clock for what the screen times itself, such as how long a tab has been quiet.
+#[tauri::command]
+pub async fn get_awake_ms() -> u64 {
+    awake_ms()
+}
+
 fn renderers() -> &'static Mutex<RendererWatches> {
     RENDERERS.get_or_init(|| Mutex::new(RendererWatches::default()))
 }
@@ -100,10 +113,11 @@ const RENDERER_SILENT: i32 = -101;
 struct RendererFailure {
     webview: String,
     kind: i32,
+    at_ms: u64,
 }
 
 fn enqueue_failure(webview: String, kind: i32) -> bool {
-    FAILURES.get().is_some_and(|queue| queue.try_send(RendererFailure { webview, kind }).is_ok())
+    FAILURES.get().is_some_and(|queue| queue.try_send(RendererFailure { webview, kind, at_ms: renderer_clock_ms() }).is_ok())
 }
 
 fn terminal_reconnects() -> std::sync::MutexGuard<'static, HashMap<String, TerminalReconnects>> {
@@ -126,30 +140,31 @@ pub(crate) fn admit_terminal_reconnect(webview: &str, session: &str) -> Result<(
     };
     let mut views = terminal_reconnects();
     let reconnect = views.entry(webview.to_owned()).or_insert_with(|| TerminalReconnects::new(now_ms));
-    let suppressed = |until| Err(format!("terminal_reconnect_suppressed:{until}"));
     match reconnect.request(now_ms, session, stale_acks) {
         ReconnectDecision::Attach => Ok(()),
-        ReconnectDecision::Suppress => suppressed(reconnect.retry_after_ms(now_ms)),
-        ReconnectDecision::Reload if enqueue_failure(webview.to_owned(), RECONNECT_CLUSTER) => {
-            suppressed(reconnect.retry_after_ms(now_ms))
-        }
-        ReconnectDecision::Reload => {
+        ReconnectDecision::Reload if !enqueue_failure(webview.to_owned(), RECONNECT_CLUSTER) => {
             // If the watchdog is unavailable, keep the individual recovery usable.
-            reconnect.reload_pending = false;
+            reconnect.reload_pending = None;
             Ok(())
         }
+        ReconnectDecision::Reload | ReconnectDecision::Suppress => Err(reconnect.suppression(now_ms)),
     }
 }
 
-fn auto_failure_active(label: &str, kind: i32, now_ms: u64) -> bool {
+pub(crate) fn take_reconnect_notice(label: &str) -> Option<u64> {
+    terminal_reconnects().get_mut(label)?.take_pause_notice(renderer_clock_ms())
+}
+
+#[tauri::command]
+pub async fn resume_terminal_reconnects(window: tauri::Window, until: u64) -> bool {
+    terminal_reconnects().get_mut(window.label()).is_some_and(|view| view.resume(until))
+}
+
+fn auto_failure_active(label: &str, kind: i32, _now_ms: u64) -> bool {
     match kind {
-        RECONNECT_CLUSTER => terminal_reconnects().get(label).is_some_and(|view| view.reload_pending),
-        RENDERER_SILENT => {
-            let loading = terminal_reconnects().get(label)
-                .is_some_and(|view| view.is_loading(now_ms));
-            !loading && renderers().lock().unwrap_or_else(|p| p.into_inner()).views.get(label)
-                .is_some_and(|watch| watch.silent && watch.last_visible_progress.is_some())
-        }
+        RECONNECT_CLUSTER => terminal_reconnects().get(label).is_some_and(|view| view.reload_pending.is_some()),
+        // Delayed IPC can hide a responsive page for minutes.
+        RENDERER_SILENT => false,
         _ => true,
     }
 }
@@ -165,7 +180,7 @@ fn recovery_started(label: &str, now_ms: u64, pause_reconnects: bool, lines: &mu
 
 fn recovery_gave_up(label: &str) {
     if let Some(view) = terminal_reconnects().get_mut(label) {
-        view.reload_pending = false;
+        view.reload_pending = None;
     }
 }
 
@@ -197,7 +212,7 @@ pub(crate) struct ReloadBudget {
     attempts: VecDeque<u64>,
     pending: Option<i32>,
     gave_up: bool,
-    preparation: Option<Preparation>,
+    preparation: Option<(Preparation, Option<ReloadRequest>)>,
 }
 
 fn should_replace_failure(pending: Option<i32>, kind: i32) -> bool {
@@ -275,64 +290,83 @@ fn reload_renderer<T>(
     reload()
 }
 
-/// A rebuild throws the page away. When the newest unsent input-box text of a
-/// window exceeds the memory cap, wait for an edit that fits. Notify once
-/// per unsaved period while keeping the automatic retry pending.
-fn hold_for_unsaved_drafts(app: &AppHandle, label: &str, lines: &mut Vec<String>) -> bool {
-    let Some(state) = app.try_state::<crate::AppState>() else { return false };
-    let before = lines.len();
-    let held = hold_while_unsaved(&state.window_registry.reload_drafts, label, lines);
-    if lines.len() != before { notify_reload_held(app, label, reload_preparation::NO_DRAFT); }
-    held
-}
-
-fn hold_while_unsaved(
-    drafts: &crate::reload_drafts::ReloadDraftStore,
-    label: &str,
-    lines: &mut Vec<String>,
-) -> bool {
-    if !drafts.has_unsaved(label) { return false; }
-    if drafts.note_deferral(label) {
-        lines.push(format!(
-            "[watchdog] automatic renderer reload held webview={label} reason=unsaved_drafts"
-        ));
-    }
-    true
-}
-
 /// Do not spend a recovery attempt while the page is flushing or if no fresh
 /// confirmation arrives. Embedded Web tabs have no composer or layout publisher.
 fn automatic_preparation(
-    app: &AppHandle, label: &str, budget: &mut ReloadBudget, now_ms: u64, lines: &mut Vec<String>,
+    app: &AppHandle, label: &str, kind: i32, budget: &mut ReloadBudget, now_ms: u64, lines: &mut Vec<String>,
 ) -> Option<bool> {
+    let state = app.try_state::<crate::AppState>();
+    let drafts = state.as_ref().map(|s| &s.window_registry.reload_drafts);
+    automatic_preparation_with(label, kind, budget, now_ms, lines, drafts, |budget, request| {
+        let view = app.get_webview(label)?;
+        if renderer_window_label(&view) != label { return Some(Ok(false)); }
+        match budget.preparation.as_ref() {
+            Some((ticket, _)) => ticket.poll(label, false),
+            None => match Preparation::start(app, label, false) {
+                Ok(ticket) => { budget.preparation = Some((ticket, request)); None }
+                Err(error) => Some(Err(error)),
+            },
+        }
+    }, |payload| { let _ = app.emit("mycmux://reload-held", payload); })
+}
+
+fn automatic_preparation_with(
+    label: &str, kind: i32, budget: &mut ReloadBudget, now_ms: u64, lines: &mut Vec<String>,
+    drafts: Option<&crate::reload_drafts::ReloadDraftStore>,
+    prepare: impl FnOnce(&mut ReloadBudget, Option<ReloadRequest>) -> Option<Result<bool, Refusal>>,
+    emit: impl FnOnce(serde_json::Value),
+) -> Option<bool> {
+    let request = terminal_reconnects().get(label).and_then(|view| view.reload_pending);
+    if kind == RECONNECT_CLUSTER && request.is_none() { return Some(false); }
+    // A previous document's preparation must never decide a newer request.
+    if budget.preparation.as_ref().is_some_and(|(_, id)| *id != request) {
+        budget.preparation = None;
+    }
+    if let Some(warn) = drafts.and_then(|store| store.note_deferral(label)) {
+        budget.preparation = None;
+        lines.push(format!(
+            "[watchdog] automatic renderer reload held webview={label} reason=unsaved_drafts layout_reason=not_checked drafts_reason=unsaved_drafts"
+        ));
+        notify_reload_held(label, warn.then_some(reload_preparation::NO_DRAFT), request, now_ms, emit);
+        return if kind == RECONNECT_CLUSTER { Some(false) } else { None };
+    }
     budget.expire_attempts(now_ms);
-    if budget.too_soon(now_ms) || budget.attempts.len() >= MAX_RELOADS {
-        return Some(true); // poll() will defer the attempt or report exhaustion.
+    if budget.attempts.len() >= MAX_RELOADS {
+        // poll() reports exhaustion only once, but every waiting document needs its own release.
+        if request.is_some() {
+            lines.push(format!(
+                "[watchdog] automatic renderer reload held webview={label} reason=reload_budget layout_reason=not_checked drafts_reason=not_checked"
+            ));
+            notify_reload_held(label, None, request, now_ms, emit);
+        }
+        return Some(true);
     }
-    let view = app.get_webview(label)?;
-    if renderer_window_label(&view) != label { return Some(true); }
-    let outcome = match budget.preparation.as_ref() {
-        Some(ticket) => ticket.poll(label, false)?,
-        None => match Preparation::start(app, label, false) {
-            Ok(ticket) => { budget.preparation = Some(ticket); return None; }
-            Err(error) => Err(error),
-        },
-    };
-    if let Some(mut ticket) = budget.preparation.take() {
-        if outcome.is_ok() { ticket.navigating(); }
-    }
-    if let Err(reason) = outcome {
-        recovery_gave_up(label);
-        notify_reload_held(app, label, reason);
-        lines.push(format!("[watchdog] automatic renderer reload held webview={label} reason={reason}"));
+    if budget.too_soon(now_ms) { return Some(true); }
+    let outcome = prepare(budget, request)?;
+    let ticket = budget.preparation.take();
+    if let Err(Refusal { message, layout, drafts }) = outcome {
+        drop(ticket);
+        notify_reload_held(label, Some(message), request, now_ms, emit);
+        lines.push(format!("[watchdog] automatic renderer reload held webview={label} reason={message} layout_reason={layout} drafts_reason={drafts}"));
         return Some(false);
     }
+    if let Some((mut ticket, _)) = ticket { ticket.navigating(); }
     Some(true)
 }
 
-fn notify_reload_held(app: &AppHandle, label: &str, reason: &str) {
-    let message = format!("自動再読み込みを見送りました。{reason}");
-    let _ = app.emit("mycmux://reload-held", serde_json::json!({ "label": label, "message": message }));
+fn notify_reload_held(
+    label: &str, reason: Option<&str>, request: Option<ReloadRequest>, now_ms: u64,
+    emit: impl FnOnce(serde_json::Value),
+) {
+    let held = request.filter(|&id| terminal_reconnects().get_mut(label)
+        .is_some_and(|view| view.reload_held(id, now_ms)));
+    if reason.is_none() && held.is_none() { return; }
+    let message = reason.map(|reason| format!("自動再読み込みを見送りました。{reason}")).unwrap_or_default();
+    emit(serde_json::json!({
+        "label": label, "message": message,
+        "documentId": held.map(|id| id.document.to_string()),
+        "requestId": held.map(|id| id.request.to_string()),
+    }));
 }
 
 // The owning window is relevant only to readiness at reload time.
@@ -353,6 +387,7 @@ pub(crate) struct ReloadUiResult {
 struct ManualReload {
     window: Option<String>,
     allow_draft_loss: bool,
+    allow_silent: bool,
     /// Filled in by the main thread when `window` is omitted: the windows that are
     /// visible and not minimized. Until then the watchdog does not touch the request.
     visible: Option<Vec<String>>,
@@ -361,13 +396,37 @@ struct ManualReload {
 
 const NO_VISIBLE_WINDOW: &str = "表示中の窓がありません。--window で指定してください";
 
+fn menu_result(result: &ReloadUiResult, label: &str) -> &'static str {
+    if result.reloaded.iter().any(|name| name == label) { return "reloaded"; }
+    match result.failed.get(label).map(String::as_str) {
+        Some(reason) if reason.starts_with(reload_preparation::NO_DRAFT) => "unsaved",
+        Some(reload_preparation::NO_LAYOUT) => "layout",
+        Some(reason) if reason.starts_with("renderer reload cooldown:") => "cooldown",
+        _ => "failed",
+    }
+}
+
+#[tauri::command]
+pub async fn reload_current_window(window: tauri::Window, allow_draft_loss: bool) -> &'static str {
+    // A menu click proves liveness. Never substitute an older in-memory layout.
+    let label = window.label();
+    match request_reload(Some(label.into()), allow_draft_loss, false).await {
+        Ok(result) => menu_result(&result, label),
+        Err(_) => "failed",
+    }
+}
+
 pub(crate) async fn reload_ui(window: Option<String>, allow_draft_loss: bool) -> Result<ReloadUiResult, String> {
+    request_reload(window, allow_draft_loss, true).await
+}
+
+async fn request_reload(window: Option<String>, allow_draft_loss: bool, allow_silent: bool) -> Result<ReloadUiResult, String> {
     if allow_draft_loss && window.is_none() {
         return Err("書きかけを破棄する場合は --window で対象を指定してください。".into());
     }
     let (reply, response) = tokio::sync::oneshot::channel();
     MANUAL_RELOADS.get().ok_or("renderer watchdog unavailable")?
-        .try_send(ManualReload { window, allow_draft_loss, visible: None, reply }).map_err(|_| "renderer reload queue unavailable")?;
+        .try_send(ManualReload { window, allow_draft_loss, allow_silent, visible: None, reply }).map_err(|_| "renderer reload queue unavailable")?;
     tokio::time::timeout(Duration::from_secs(20), response).await
         .map_err(|_| "renderer reload timed out")?
         .map_err(|_| "renderer watchdog unavailable")?
@@ -433,11 +492,17 @@ fn note_no_target(result: &mut ReloadUiResult) {
     result.failed.insert("window".into(), NO_VISIBLE_WINDOW.into());
 }
 
+enum ManualCheck {
+    Challenge(Preparation),
+    Backup((String, u64)),
+}
+
 struct ManualJob {
     reply: tokio::sync::oneshot::Sender<Result<ReloadUiResult, String>>,
     result: ReloadUiResult,
     allow_draft_loss: bool,
-    pending: Vec<(String, Preparation)>,
+    allow_silent: bool,
+    pending: Vec<(String, ManualCheck)>,
 }
 
 fn reload_requested_windows(
@@ -447,6 +512,8 @@ fn reload_requested_windows(
     cooldown: &mut ManualReloadCooldown,
     now_ms: u64,
     lines: &mut Vec<String>,
+    frozen: &mut unresponsive::Recovery,
+    main_late: bool,
     mut reloaded: impl FnMut(&str),
 ) {
     for request in requests {
@@ -455,15 +522,21 @@ fn reload_requested_windows(
             choose_visible_windows_on_main_thread(app, request);
             continue;
         }
-        let ManualReload { window, visible, allow_draft_loss, reply } = request;
-        let mut job = ManualJob { reply, allow_draft_loss, result: ReloadUiResult::default(), pending: Vec::new() };
+        let ManualReload { window, visible, allow_draft_loss, allow_silent, reply } = request;
+        let mut job = ManualJob { reply, allow_draft_loss, allow_silent, result: ReloadUiResult::default(), pending: Vec::new() };
         let targets = requested_main_webviews(window, || visible.unwrap_or_default(), |label| {
             app.get_webview(label).map(|view| ((), renderer_window_label(&view)))
         });
         if targets.is_empty() { note_no_target(&mut job.result); }
         for (label, view) in targets {
-            let ticket = view.ok_or("unknown window label")
-                .and_then(|()| Preparation::start(app, &label, allow_draft_loss));
+            let ticket = view.ok_or("unknown window label").and_then(|()| {
+                if allow_silent {
+                    if let Some(document) = frozen.backup_document(&label) {
+                        return Ok(ManualCheck::Backup(document));
+                    }
+                }
+                Preparation::start(app, &label, allow_draft_loss).map(ManualCheck::Challenge).map_err(|error| error.message)
+            });
             match ticket {
                 Ok(ticket) => job.pending.push((label, ticket)),
                 Err(reason) => { job.result.failed.insert(label, reason.into()); }
@@ -475,22 +548,57 @@ fn reload_requested_windows(
     for mut job in std::mem::take(jobs) {
         if job.reply.is_closed() { continue; }
         job.pending.retain_mut(|(label, ticket)| {
-            let Some(receipt) = ticket.poll(label, job.allow_draft_loss) else { return true };
+            let state = app.try_state::<crate::AppState>();
+            let registry = state.as_ref().map(|state| &state.window_registry);
+            let backup = |document: &(String, u64)| {
+                let registry = registry.ok_or(reload_preparation::NO_RECEIPT)?;
+                frozen.manual_backup(app, registry, label, document, main_late, job.allow_draft_loss)
+                    .map(|(page, kind)| (!page.losses.is_empty(), Some((page, kind))))
+            };
+            let receipt = match ticket {
+                ManualCheck::Backup(document) => backup(document),
+                ManualCheck::Challenge(probe) => {
+                    let Some(result) = probe.poll(label, job.allow_draft_loss) else { return true };
+                    let result = result.map_err(|error| error.message);
+                    match probe.response() {
+                        Some(false) if job.allow_silent && result == Err(reload_preparation::NO_RECEIPT) =>
+                            backup(&probe.document),
+                        _ => {
+                            if probe.response() == Some(true) { frozen.answered(label, &probe.document, now_ms); }
+                            result.map(|lost| (lost, None))
+                        }
+                    }
+                }
+            };
             let reload = (|| -> Result<(), String> {
-                let lost_draft = receipt.map_err(|reason| {
+                let (lost_draft, fallback) = receipt.map_err(|reason| {
                     if reason == reload_preparation::NO_DRAFT {
                         format!("{reason} 破棄して続けるには reload-ui --window {label} --discard-unsaved-drafts を指定してください。")
                     } else { reason.to_owned() }
                 })?;
                 let view = app.get_webview(label).ok_or("unknown window label")?;
-                cooldown.admit(label, now_ms)?;
+                if let Some((page, kind)) = &fallback {
+                    if matches!(ticket, ManualCheck::Challenge(probe) if probe.response() != Some(false)) {
+                        return Err(reload_preparation::NO_RECEIPT.into());
+                    }
+                    cooldown.admit(label, now_ms)?;
+                    let message = unresponsive::notice(*kind, &page.losses);
+                    if !registry.is_some_and(|registry| registry.mark_reloading(label, page, message)) {
+                        return Err(reload_preparation::NO_LAYOUT.into());
+                    }
+                } else {
+                    cooldown.admit(label, now_ms)?;
+                    if let (true, ManualCheck::Challenge(probe)) = (lost_draft, &*ticket) {
+                        if !registry.is_some_and(|r| unresponsive::mark_pending_send(r, label, &probe.document)) {
+                            return Err(reload_preparation::NO_LAYOUT.into());
+                        }
+                    }
+                }
                 recovery_started(label, now_ms, false, lines);
-                let state = app.try_state::<crate::AppState>();
-                let registry = state.as_ref().map(|state| &state.window_registry);
-                let result = reload_renderer(registry, label, label, || view.reload());
+                let result = frozen.reload(registry, label, label, now_ms, fallback, || view.reload());
                 lines.push(format!("[watchdog] renderer reload webview={label} source=manual success={}", result.is_ok()));
                 result.map_err(|error| error.to_string())?;
-                ticket.navigating();
+                if let ManualCheck::Challenge(probe) = ticket { probe.navigating(); }
                 reloaded(label);
                 if lost_draft { job.result.unsaved_drafts.push(label.clone()); }
                 job.result.reloaded.push(label.clone());
@@ -515,21 +623,27 @@ fn forget_pending_auto_failure(budgets: &mut HashMap<String, ReloadBudget>, labe
 fn recover_renderers(
     app: &AppHandle,
     budgets: &mut HashMap<String, ReloadBudget>,
+    frozen: &mut unresponsive::Recovery,
     failures: impl Iterator<Item = RendererFailure>,
     now_ms: u64,
     lines: &mut Vec<String>,
 ) {
     for failure in failures {
-        if app.get_webview(&failure.webview).is_some() && auto_failure_active(&failure.webview, failure.kind, now_ms) {
+        if !auto_failure_active(&failure.webview, failure.kind, now_ms) { continue; }
+        if frozen.capture(app, &failure) {
+            forget_pending_auto_failure(budgets, &failure.webview);
+            recovery_gave_up(&failure.webview);
+            continue;
+        }
+        if app.get_webview(&failure.webview).is_some() {
             budgets.entry(failure.webview).or_default().failed(failure.kind);
         }
     }
     budgets.retain(|label, _| app.get_webview(label).is_some());
     for (label, budget) in budgets.iter_mut() {
         budget.discard_inactive(|kind| auto_failure_active(label, kind, now_ms));
-        if budget.pending.is_none() { continue; }
-        if hold_for_unsaved_drafts(app, label, lines) { budget.preparation = None; continue; }
-        match automatic_preparation(app, label, budget, now_ms, lines) {
+        let Some(kind) = budget.pending else { continue; };
+        match automatic_preparation(app, label, kind, budget, now_ms, lines) {
             None => continue,
             Some(false) => { budget.manual_reload_done(); continue; }
             Some(true) => {}
@@ -542,7 +656,7 @@ fn recover_renderers(
                     let state = app.try_state::<crate::AppState>();
                     let registry = state.as_ref().map(|state| &state.window_registry);
                     let window_label = renderer_window_label(&webview);
-                    let result = reload_renderer(registry, webview.label(), &window_label, || webview.reload());
+                    let result = frozen.reload(registry, webview.label(), &window_label, now_ms, None, || webview.reload());
                     lines.push(format!(
                         "[webview2] renderer reload webview={label} kind={kind} attempt={attempt}/{MAX_RELOADS} success={} error={:?} source={}",
                         result.is_ok(), result.err().map(|error| error.to_string()), recovery_source(kind)
@@ -550,7 +664,6 @@ fn recover_renderers(
                 }
             }
             Some(RecoveryDecision::GiveUp { kind }) => {
-                recovery_gave_up(label);
                 lines.push(format!(
                     "[webview2] renderer recovery give up webview={label} kind={kind} limit={MAX_RELOADS}/10min"
                 ));
@@ -730,6 +843,7 @@ pub struct TerminalDiagnostic {
     requested: Option<String>,
     actual: Option<String>,
     reason: Option<String>,
+    stall: Option<String>,
     exception: Option<String>,
     freeze: Option<TerminalFreezeSample>,
     recovery_id: Option<String>,
@@ -807,6 +921,7 @@ impl TerminalDiagnostic {
                     | "count_dispose_result" | "count_dispose_failed" | "count_retry" | "count_exhausted"
                     | "count_fallback_ready" | "count_stall" | "count_start" | "count_end" | "count_failed"
                     | "count_aborted" | "count_window_evicted" | "count_tool_disclosure_evicted"
+                    | "count_headless_prompt_mismatch"
                     | "count_exception_error" | "count_exception_type_error"
                     | "count_exception_range_error" | "count_exception_unknown") || ["paint", "manual", "channel"].iter().any(|reason|
                         ["start", "end", "failed", "aborted", "stall"].iter().any(|event|
@@ -833,11 +948,18 @@ impl TerminalDiagnostic {
         for (key, value) in &self.numbers {
             if ["term", "visible", "focused", "budget", "victim", "requester", "attempt", "dom_ready",
                 "dispose_ok", "budget_protected", "generation", "received_end", "parsed_end", "reused",
+                "resync_failures", "resync_pending", "suppressed_ms", "no_new_output",
                 "observed_at_ms", "coalesced"].contains(&key.as_str()) {
                 line.push_str(&format!(" {key}={value}"));
             }
         }
         if self.kind == "progress" && self.event == "stall" {
+            if reason == "channel" {
+                let stall = match self.stall.as_deref() {
+                    Some("channel") => "channel", Some("write") => "write", _ => "unknown",
+                };
+                line.push_str(&format!(" stall={stall}"));
+            }
             for key in ["generation", "received_end", "parsed_end"] {
                 if !self.numbers.contains_key(key) {
                     line.push_str(&format!(" {key}=unknown"));
@@ -870,18 +992,17 @@ pub struct RendererHeartbeat {
     progress: Option<RendererProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input: Option<RendererInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_document: Option<(String, u64)>,
 }
 
-// Process-wide observations. Each UI-thread GotFocus handler stamps its own
-// category with the next sequence number. Reading the largest stamp at sample
-// time keeps the kind and sequence together even during a notification.
+// One atomic snapshot keeps the sequence, kind and owner together without
+// locking in GotFocus. Only canonical window indices may enter diagnostics.
 const FOCUS_KINDS: [&str; 4] = ["main", "main-child", "other", "other-child"];
 pub(crate) static NATIVE_FOCUS: NativeFocus = NativeFocus::new();
 
 pub(crate) struct NativeFocus {
-    #[cfg(any(windows, test))]
-    next_seq: AtomicU64,
-    last_seq_by_kind: [AtomicU64; FOCUS_KINDS.len()],
+    last: AtomicU64,
     registration_failures: AtomicU64,
     spare_created: AtomicU64,
     spare_adopted: AtomicU64,
@@ -890,9 +1011,7 @@ pub(crate) struct NativeFocus {
 impl NativeFocus {
     const fn new() -> Self {
         Self {
-            #[cfg(any(windows, test))]
-            next_seq: AtomicU64::new(1),
-            last_seq_by_kind: [const { AtomicU64::new(0) }; FOCUS_KINDS.len()],
+            last: AtomicU64::new(0),
             registration_failures: AtomicU64::new(0),
             spare_created: AtomicU64::new(0),
             spare_adopted: AtomicU64::new(0),
@@ -901,15 +1020,23 @@ impl NativeFocus {
 
     #[cfg(any(windows, test))]
     fn observer(&self, window: &str, label: &str) -> impl Fn() + '_ {
-        // Resolve the slot once, before registration. Never retain a label or tab ID.
-        let kind = match (window, label.starts_with("web-pane-")) {
+        let kind: u64 = match (window, label.starts_with("web-pane-")) {
             ("main", false) => 0,
             ("main", true) => 1,
             (_, false) => 2,
             (_, true) => 3,
         };
-        let slot = &self.last_seq_by_kind[kind];
-        move || slot.store(self.next_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed)
+        let index = if crate::commands::window::is_valid_child_window_label(window) {
+            window[crate::commands::window::CHILD_WINDOW_LABEL_PREFIX.len()..].parse::<u32>().unwrap_or(0)
+        } else {
+            0
+        };
+        let owner = (kind << 32) | u64::from(index);
+        move || {
+            let _ = self.last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                Some((((previous >> 34) + 1) << 34) | owner)
+            });
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -926,15 +1053,19 @@ impl NativeFocus {
         self.spare_adopted.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn latest(&self) -> (&'static str, u64) {
-        let mut latest = ("unknown", 0);
-        for (kind, slot) in FOCUS_KINDS.into_iter().zip(&self.last_seq_by_kind) {
-            let seq = slot.load(Ordering::Relaxed);
-            if seq > latest.1 {
-                latest = (kind, seq);
-            }
+    fn latest(&self) -> (&'static str, u64, String) {
+        let last = self.last.load(Ordering::Relaxed);
+        if last == 0 {
+            return ("unknown", 0, "unknown".into());
         }
-        latest
+        let kind = ((last >> 32) & 3) as usize;
+        let index = last as u32;
+        let window = match (kind, index) {
+            (0 | 1, _) => "main".into(),
+            (_, 0) => "unknown".into(),
+            _ => format!("{}{index}", crate::commands::window::CHILD_WINDOW_LABEL_PREFIX),
+        };
+        (FOCUS_KINDS[kind], last >> 34, window)
     }
 }
 
@@ -964,12 +1095,12 @@ impl RendererInput {
             | "textarea" | "button" | "select" | "iframe" | "embed" | "editable" => self.active.as_str(),
             _ => "other",
         };
-        let (last, seq) = native.latest();
+        let (last, seq, window) = native.latest();
         format!(
             " active={active} keydown={} prevented={} synthetic={} doc_keydown={} pointerdown={} \
              beforeinput={} composing={} grouping={} body_inert={} modal={} \
              field_clicks={} unfocused_field_clicks={} \
-             last_wv2={last} wv2_seq={seq} wv2_reg_fail={} spare_created={} spare_adopted={}",
+             wv2_window={window} last_wv2={last} wv2_seq={seq} wv2_reg_fail={} spare_created={} spare_adopted={}",
             self.keydown, self.prevented, self.synthetic, self.doc_keydown, self.pointerdown,
             self.beforeinput, self.composing, self.grouping, self.body_inert, self.modal,
             self.field_clicks, self.unfocused_field_clicks,
@@ -1025,6 +1156,7 @@ const RENDERER_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 struct RendererWatch {
     last_seen_ms: u64,
     silent: bool,
+    hidden: bool,
     last_sample_ms: Option<u64>,
     last_long_sample_ms: Option<u64>,
     last_visible_progress: Option<RendererProgress>,
@@ -1035,10 +1167,15 @@ impl RendererWatch {
         Self {
             last_seen_ms: now_ms,
             silent: false,
+            hidden: false,
             last_sample_ms: None,
             last_long_sample_ms: None,
             last_visible_progress: None,
         }
+    }
+
+    fn long_visible_gap(&self, now_ms: u64) -> bool {
+        self.silent && !self.hidden && now_ms.saturating_sub(self.last_seen_ms) >= unresponsive::WARN_MS
     }
 
     fn poll(&mut self, now_ms: u64) -> Option<String> {
@@ -1059,7 +1196,8 @@ impl RendererWatch {
 
     fn heartbeat(&mut self, heartbeat: &RendererHeartbeat, now_ms: u64) -> Vec<String> {
         let mut lines = Vec::new();
-        if std::mem::take(&mut self.silent) {
+        let returning = std::mem::take(&mut self.silent);
+        if returning {
             lines.push(format!(
                 "[watchdog] renderer back after {}s",
                 now_ms.saturating_sub(self.last_seen_ms) / 1000
@@ -1071,9 +1209,14 @@ impl RendererWatch {
                 now_ms.saturating_sub(self.last_seen_ms).saturating_sub(RENDERER_HEARTBEAT_INTERVAL_MS)
             });
             progress.timer_delay_ms = progress.timer_delay_ms.min(awake_delay);
+            if returning {
+                lines.push(format!("[watchdog] renderer resumed timer_delay_ms={} pending_invokes={}",
+                    progress.timer_delay_ms, heartbeat.pending_invokes));
+            }
         }
         self.last_seen_ms = now_ms;
-        self.last_visible_progress = progress.filter(|_| heartbeat.visibility == "visible");
+        self.hidden = heartbeat.visibility != "visible";
+        self.last_visible_progress = progress.filter(|_| !self.hidden);
         if let Some(progress) = progress {
             if progress.timer_delay_ms >= RENDERER_STALL_SAMPLE_MS
                 || progress.longest_frame_ms >= RENDERER_STALL_SAMPLE_MS
@@ -1157,7 +1300,7 @@ impl RendererWatches {
                 lines.push(format!("{line} webview={label}"));
                 // A legacy/hidden 120s heartbeat log can be normal daemon throttling.
                 if watch.last_visible_progress.is_some() {
-                    self.silence_failures.push(RendererFailure { webview: label.clone(), kind: RENDERER_SILENT });
+                    self.silence_failures.push(RendererFailure { webview: label.clone(), kind: RENDERER_SILENT, at_ms: now_ms });
                 }
             }
         }
@@ -1196,6 +1339,12 @@ pub async fn report_renderer_heartbeat(
         if heartbeat.heap_used_mib.is_some_and(|value| !value.is_finite() || value < 0.0)
             || !heartbeat.max_long_task_ms.is_finite() || heartbeat.max_long_task_ms < 0.0 {
             return Err("invalid renderer heartbeat measurements".to_string());
+        }
+        if let Some(document) = &heartbeat.ready_document {
+            if let Some(state) = caller.try_state::<crate::AppState>() {
+                // A delayed heartbeat must not count as a reply from a replacement page.
+                if !state.window_registry.report_renderer_ready(caller.label(), document) { return Ok(()); }
+            }
         }
         let lines = renderers().lock().unwrap_or_else(|p| p.into_inner())
             .heartbeat(caller.label(), &heartbeat, renderer_clock_ms());
@@ -1274,8 +1423,11 @@ pub(crate) fn start(app: AppHandle) {
                 if let Some(state) = view.try_state::<crate::AppState>() {
                     state.window_registry.begin_close_intent_document(view.label());
                 }
-                terminal_reconnects().entry(view.label().into()).or_default()
-                    .document_started(renderer_clock_ms());
+                let now = renderer_clock_ms();
+                terminal_reconnects().entry(view.label().into()).or_default().document_started(now);
+                // A child can stall before its first heartbeat or publication.
+                renderers().lock().unwrap_or_else(|p| p.into_inner()).views
+                    .entry(view.label().into()).or_insert_with(|| RendererWatch::new(now));
             }
         })
         .build();
@@ -1294,6 +1446,7 @@ pub(crate) fn start(app: AppHandle) {
         .name("mycmux-watchdog".to_string())
         .spawn(move || {
             let mut recoveries = HashMap::new();
+            let mut frozen = unresponsive::Recovery::default();
             let mut manual_cooldown = ManualReloadCooldown::default();
             let mut manual_jobs = Vec::new();
             let mut main = Probe::new(3000);
@@ -1313,10 +1466,13 @@ pub(crate) fn start(app: AppHandle) {
                     lines.extend(watches.poll(recovery_now_ms, |label| app.get_webview(label).is_some()));
                     std::mem::take(&mut watches.silence_failures)
                 };
-                recover_renderers(&app, &mut recoveries,
+                recover_renderers(&app, &mut recoveries, &mut frozen,
                     failure_receiver.try_iter().chain(silent), recovery_now_ms, &mut lines);
+                frozen.poll(&app, &mut recoveries, &mut manual_cooldown, recovery_now_ms,
+                    main.delay.announced, &mut lines);
                 reload_requested_windows(&app, manual_receiver.try_iter(), &mut manual_jobs, &mut manual_cooldown,
-                    recovery_now_ms, &mut lines, |label| forget_pending_auto_failure(&mut recoveries, label));
+                    recovery_now_ms, &mut lines, &mut frozen, main.delay.announced,
+                    |label| forget_pending_auto_failure(&mut recoveries, label));
                 terminal_reconnects().retain(|label, _| app.get_webview(label).is_some());
                 recovery_heap::expire(renderer_clock_ms(), &mut lines);
                 transcript_reads.poll(now_ms, &mut lines);
@@ -1413,6 +1569,7 @@ fn free_ram_mib() -> Option<u64> {
 pub(crate) fn register_process_failed(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2ProcessFailedEventArgs2, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
@@ -1425,6 +1582,7 @@ pub(crate) fn register_process_failed(webview: &tauri::Webview) {
         webview.window().label(),
         webview.label()
     );
+    let is_shell = webview.label() == webview.window().label();
     let got_focus = NATIVE_FOCUS.observer(webview.window().label(), webview.label());
     let webview_label = webview.label().to_string();
     let posted_label = label.clone();
@@ -1449,7 +1607,8 @@ pub(crate) fn register_process_failed(webview: &tauri::Webview) {
                 "[webview2] ProcessFailed kind={kind:?} exit_code={exit_code:?} {event_label}"
             ));
             if let Some(kind) = kind.filter(|kind| {
-                *kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0
+                (is_shell && *kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0)
+                    || *kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0
                     || *kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
                     || *kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED.0
             }) {
@@ -1557,12 +1716,19 @@ fn forget_pending_auto_failure(budgets: &mut HashMap<String, MacReloadBudget>, l
 fn recover_renderers(
     app: &AppHandle,
     budgets: &mut HashMap<String, MacReloadBudget>,
+    frozen: &mut unresponsive::Recovery,
     failures: impl Iterator<Item = RendererFailure>,
     now_ms: u64,
     lines: &mut Vec<String>,
 ) {
     for failure in failures {
-        if app.get_webview(&failure.webview).is_some() && auto_failure_active(&failure.webview, failure.kind, now_ms) {
+        if !auto_failure_active(&failure.webview, failure.kind, now_ms) { continue; }
+        if frozen.capture(app, &failure) {
+            forget_pending_auto_failure(budgets, &failure.webview);
+            recovery_gave_up(&failure.webview);
+            continue;
+        }
+        if app.get_webview(&failure.webview).is_some() {
             budgets.entry(failure.webview.clone()).or_default().failed(failure);
         }
     }
@@ -1571,8 +1737,7 @@ fn recover_renderers(
         recovery.pending.retain(|failure| app.get_webview(&failure.webview).is_some()
             && auto_failure_active(&failure.webview, failure.kind, now_ms));
         let Some(failure) = recovery.pending.front() else { recovery.budget.manual_reload_done(); continue; };
-        if hold_for_unsaved_drafts(app, &failure.webview, lines) { recovery.budget.preparation = None; continue; }
-        match automatic_preparation(app, &failure.webview, &mut recovery.budget, now_ms, lines) {
+        match automatic_preparation(app, &failure.webview, failure.kind, &mut recovery.budget, now_ms, lines) {
             None => continue,
             Some(false) => { recovery.pending.pop_front(); recovery.budget.manual_reload_done(); continue; }
             Some(true) => {}
@@ -1586,7 +1751,7 @@ fn recover_renderers(
                     let state = app.try_state::<crate::AppState>();
                     let registry = state.as_ref().map(|state| &state.window_registry);
                     let window_label = renderer_window_label(&view);
-                    let result = reload_renderer(registry, view.label(), &window_label, || view.reload());
+                    let result = frozen.reload(registry, view.label(), &window_label, now_ms, None, || view.reload());
                     lines.push(format!(
                         "[webkit] renderer reload webview={label} kind={kind} attempt={attempt}/{MAX_RELOADS} success={} error={:?} source={}",
                         result.is_ok(), result.err().map(|error| error.to_string()), recovery_source(kind)
@@ -1594,7 +1759,6 @@ fn recover_renderers(
                 }
             }
             Some((label, RecoveryDecision::GiveUp { kind })) => {
-                recovery_gave_up(&label);
                 lines.push(format!(
                     "[webkit] renderer recovery give up webview={label} kind={kind} limit={MAX_RELOADS}/10min"
                 ));
@@ -1698,7 +1862,7 @@ mod mac_tests {
     use super::*;
 
     fn failure(label: &str) -> RendererFailure {
-        RendererFailure { webview: label.into(), kind: 1 }
+        RendererFailure { webview: label.into(), kind: 1, at_ms: 0 }
     }
 
     #[test]
@@ -1726,7 +1890,7 @@ mod mac_tests {
             let window = budgets.entry(label.into()).or_default();
             window.failed(failure(label));
             assert!(matches!(window.poll(0), Some((_, RecoveryDecision::Reload { attempt: 1, .. }))));
-            window.failed(RendererFailure { webview: label.into(), kind: 2 });
+            window.failed(RendererFailure { webview: label.into(), kind: 2, at_ms: 0 });
         }
         forget_pending_auto_failure(&mut budgets, "main");
         assert!(budgets.get_mut("main").unwrap().poll(60_000).is_none());
@@ -1943,12 +2107,28 @@ mod tests {
         assert_eq!(view.request(47_000, "second", true), ReconnectDecision::Reload);
         budget.failed(RECONNECT_CLUSTER);
         // A returning heartbeat makes silence inactive while the cooldown runs.
-        budget.discard_inactive(|kind| kind == RECONNECT_CLUSTER && view.reload_pending);
+        budget.discard_inactive(|kind| kind == RECONNECT_CLUSTER && view.reload_pending.is_some());
         assert_eq!(view.request(59_999, "first", true), ReconnectDecision::Suppress);
         assert_eq!(budget.poll(60_000), Some(RecoveryDecision::Reload { attempt: 2, kind: RECONNECT_CLUSTER }));
         view.recovery_started(60_000);
         view.document_started(60_001);
         assert_eq!(view.request(60_002, "first", true), ReconnectDecision::Attach);
+    }
+
+    #[test]
+    fn the_window_menu_can_only_offer_discard_for_a_draft_refusal() {
+        let mut result = ReloadUiResult::default();
+        result.reloaded.push("other".into());
+        assert_eq!(menu_result(&result, "main"), "failed");
+        for (reason, expected) in [
+            (reload_preparation::NO_RECEIPT, "failed"), (reload_preparation::NO_LAYOUT, "layout"),
+            ("renderer reload cooldown: try again in 1 second", "cooldown"),
+            (reload_preparation::NO_DRAFT, "unsaved"),
+        ] {
+            result.failed.insert("main".into(), reason.into());
+            assert_eq!(menu_result(&result, "main"), expected);
+        }
+        assert_eq!(menu_result(&result, "other"), "reloaded");
     }
 
     #[test]
@@ -1961,28 +2141,110 @@ mod tests {
         assert_eq!(requested_main_webviews(Some("web-pane-preview".into()), visible, lookup), vec![("web-pane-preview".to_owned(), None)]);
     }
 
+    fn request_cluster(label: &str, at: u64) -> ReloadRequest {
+        let mut views = terminal_reconnects();
+        let view = views.entry(label.into()).or_insert_with(|| TerminalReconnects::new(0));
+        assert_eq!(view.request(at - 2_000, "first", true), ReconnectDecision::Attach);
+        assert_eq!(view.request(at, "second", true), ReconnectDecision::Reload);
+        view.reload_pending.unwrap()
+    }
+
+    #[test]
+    fn every_exhausted_cluster_releases_the_wait_even_when_poll_is_silent() {
+        let label = "exhausted-cluster";
+        let mut budget = ReloadBudget::default();
+        let mut lines = Vec::new();
+        for at in [0, 60_000, 120_000] {
+            budget.failed(RECONNECT_CLUSTER);
+            let Some(RecoveryDecision::Reload { attempt, .. }) = budget.poll(at) else { panic!() };
+            recovery_started(label, at, attempt >= MAX_RELOADS, &mut lines);
+        }
+        {
+            let mut views = terminal_reconnects();
+            let view = views.get_mut(label).unwrap();
+            view.document_started(120_001);
+            let until = view.take_pause_notice(120_002).unwrap();
+            assert!(view.resume(until));
+        }
+        for at in [170_000, 230_000] {
+            let id = request_cluster(label, at);
+            budget.failed(RECONNECT_CLUSTER);
+            let mut events = Vec::new();
+            assert_eq!(automatic_preparation_with(label, RECONNECT_CLUSTER, &mut budget, at, &mut lines, None,
+                |_, _| panic!("no attempt available"), |payload| events.push(payload)), Some(true));
+            assert_eq!(budget.poll(at), (at == 170_000).then_some(RecoveryDecision::GiveUp { kind: RECONNECT_CLUSTER }));
+            assert_eq!(events, vec![serde_json::json!({
+                "label": label, "message": "",
+                "documentId": id.document.to_string(), "requestId": id.request.to_string(),
+            })]);
+            let mut views = terminal_reconnects();
+            let view = views.get_mut(label).unwrap();
+            assert_eq!(view.request(at + 2_000, "second", true), ReconnectDecision::Attach);
+            assert_eq!(view.request(at + 4_000, "first", true), ReconnectDecision::Attach);
+        }
+        assert_eq!(budget.attempts.len(), MAX_RELOADS);
+        terminal_reconnects().remove(label);
+    }
+
+    #[test]
+    fn a_cooldown_keeps_the_wait_until_the_preparation_is_actually_held() {
+        let label = "waiting-cluster";
+        let mut budget = ReloadBudget::default();
+        budget.failed(1);
+        budget.poll(0).unwrap();
+        let id = request_cluster(label, 50_000);
+        budget.failed(RECONNECT_CLUSTER);
+        let mut lines = Vec::new();
+        assert_eq!(automatic_preparation_with(label, RECONNECT_CLUSTER, &mut budget, 50_000, &mut lines, None,
+            |_, _| panic!("too early"), |_| panic!("still pending")), Some(true));
+        assert_eq!(budget.poll(50_000), None);
+        assert_eq!(terminal_reconnects()[label].reload_pending, Some(id));
+        let mut events = Vec::new();
+        assert_eq!(automatic_preparation_with(label, RECONNECT_CLUSTER, &mut budget, 60_000, &mut lines, None,
+            |_, _| Some(Err(Refusal::expired(false))), |payload| events.push(payload)), Some(false));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["requestId"], id.request.to_string());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("layout_reason=no_response drafts_reason=no_response"));
+        assert_eq!(terminal_reconnects().remove(label).unwrap().reload_pending, None);
+    }
+
     #[test]
     fn an_automatic_reload_waits_while_the_newest_draft_could_not_be_kept() {
         use crate::reload_drafts::{PutOutcome, ReloadDraftStore, MAX_ENTRY_BYTES};
+        let label = "unsaved-cluster";
         let drafts = ReloadDraftStore::default();
-        let mut lines = Vec::new();
-        assert!(!hold_while_unsaved(&drafts, "main", &mut lines));
-        assert_eq!(drafts.put("main", "tab", 1, Some("fits".into()), 0), PutOutcome::Stored);
-        assert!(!hold_while_unsaved(&drafts, "main", &mut lines));
-        assert!(lines.is_empty());
-        // The newest text of a tab does not fit: no automatic reload, logged once.
+        let ready = |window: &str| {
+            let mut lines = Vec::new();
+            assert_eq!(automatic_preparation_with(window, 1, &mut ReloadBudget::default(), 0, &mut lines,
+                Some(&drafts), |_, _| Some(Ok(false)), |_| panic!("no unsaved draft")), Some(true));
+            assert!(lines.is_empty());
+        };
+        ready(label);
+        assert_eq!(drafts.put(label, "tab", 1, Some("fits".into()), 0), PutOutcome::Stored);
+        ready(label);
         let huge = "x".repeat(MAX_ENTRY_BYTES + 1);
-        assert_eq!(drafts.put("main", "tab", 2, Some(huge), 0), PutOutcome::TooLarge);
-        assert!(hold_while_unsaved(&drafts, "main", &mut lines));
-        assert!(hold_while_unsaved(&drafts, "main", &mut lines));
-        assert_eq!(lines, vec![
-            "[watchdog] automatic renderer reload held webview=main reason=unsaved_drafts".to_owned()
-        ]);
-        // Only that window waits.
-        assert!(!hold_while_unsaved(&drafts, "mycmux-w1", &mut lines));
-        // The hold ends when the text fits again.
-        assert_eq!(drafts.put("main", "tab", 3, Some("short".into()), 0), PutOutcome::Stored);
-        assert!(!hold_while_unsaved(&drafts, "main", &mut lines));
+        assert_eq!(drafts.put(label, "tab", 2, Some(huge), 0), PutOutcome::TooLarge);
+        let mut lines = Vec::new();
+        let mut events = Vec::new();
+        for at in [60_000, 120_000] {
+            let id = request_cluster(label, at);
+            assert_eq!(automatic_preparation_with(label, RECONNECT_CLUSTER, &mut ReloadBudget::default(), at,
+                &mut lines, Some(&drafts), |_, _| panic!("unsaved draft"), |payload| events.push(payload)), Some(false));
+            let event = events.last().unwrap();
+            assert_eq!(event["documentId"], id.document.to_string());
+            assert_eq!(event["requestId"], id.request.to_string());
+        }
+        assert_eq!(lines, vec![format!(
+            "[watchdog] automatic renderer reload held webview={label} reason=unsaved_drafts layout_reason=not_checked drafts_reason=unsaved_drafts"
+        ); 2]);
+        assert_eq!(events.len(), 2);
+        assert!(events[0]["message"].as_str().unwrap().contains(reload_preparation::NO_DRAFT));
+        assert_eq!(events[1]["message"], "");
+        ready("other-window");
+        assert_eq!(drafts.put(label, "tab", 3, Some("short".into()), 0), PutOutcome::Stored);
+        ready(label);
+        terminal_reconnects().remove(label);
     }
 
     #[test]
@@ -2052,14 +2314,14 @@ mod tests {
                 "coalesced": 3, "count_context_loss": 2, "count_manual_failed": 1, "count_private": 5,
                 "count_exception_error": 1, "count_exception_type_error": 2,
                 "count_exception_range_error": 3, "count_exception_unknown": 4,
-                "count_exception_unapproved": 5
+                "count_headless_prompt_mismatch": 6, "count_exception_unapproved": 5
             }
         })).unwrap();
         let line = sample.line("main").unwrap();
         assert!(line.starts_with("[terminal-diagnostic] event=coalesced webview=main session=abcdef12"));
         for counter in ["coalesced=3", "count_context_loss=2", "count_manual_failed=1",
             "count_exception_error=1", "count_exception_type_error=2", "count_exception_range_error=3",
-            "count_exception_unknown=4"] {
+            "count_exception_unknown=4", "count_headless_prompt_mismatch=6"] {
             assert!(line.split_whitespace().any(|field| field == counter), "{counter}");
         }
         assert!(!line.contains("private"));
@@ -2078,6 +2340,7 @@ mod tests {
             focus: true,
             progress: None,
             input: None,
+            ready_document: None,
         }
     }
 
@@ -2187,23 +2450,40 @@ mod tests {
     }
 
     #[test]
+    fn focus_diagnostics_bind_the_owner_to_the_event_without_logging_tab_names() {
+        let native = NativeFocus::new();
+        let input = RendererInput::default();
+        let first = native.observer("mycmux-w2", "web-pane-private");
+        let second = native.observer("mycmux-w45", "web-pane-private");
+        first();
+        assert!(input.fields(&native).contains("wv2_window=mycmux-w2 last_wv2=other-child wv2_seq=1 "));
+        second();
+        assert!(input.fields(&native).contains("wv2_window=mycmux-w45 last_wv2=other-child wv2_seq=2 "));
+        native.observer("mycmux-w2-private", "web-pane-private")();
+        assert!(input.fields(&native).contains("wv2_window=unknown last_wv2=other-child wv2_seq=3 "));
+        assert!(!input.fields(&native).contains("private"));
+        native.observer("main", "main")();
+        assert!(input.fields(&native).contains("wv2_window=main last_wv2=main wv2_seq=4 "));
+    }
+
+    #[test]
     fn focus_diagnostics_sequence_tracks_each_notification_even_for_the_same_kind() {
         let native = NativeFocus::new();
         let main = native.observer("main", "main");
         let child = native.observer("private-window", "web-pane-private-tab");
         let input = RendererInput::default();
-        assert_eq!(native.latest(), ("unknown", 0));
+        assert_eq!(native.latest(), ("unknown", 0, "unknown".into()));
         main();
-        assert_eq!(native.latest(), ("main", 1));
+        assert_eq!(native.latest(), ("main", 1, "main".into()));
         main();
-        assert_eq!(native.latest(), ("main", 2));
+        assert_eq!(native.latest(), ("main", 2, "main".into()));
         child();
         let fields = input.fields(&native);
         assert!(fields.ends_with("last_wv2=other-child wv2_seq=3 wv2_reg_fail=0 spare_created=0 spare_adopted=0"));
         assert!(!fields.contains("private"));
         assert_eq!(input.fields(&native), fields);
         main();
-        assert_eq!(native.latest(), ("main", 4));
+        assert_eq!(native.latest(), ("main", 4, "main".into()));
     }
 
     #[test]
@@ -2265,7 +2545,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].starts_with("[renderer] "));
         assert!(first[0].contains("focus=false webview=main"));
-        assert!(first[0].contains("active=xterm keydown=3 prevented=1 synthetic=1 doc_keydown=2 pointerdown=4 beforeinput=1 composing=true grouping=true body_inert=true modal=false field_clicks=2 unfocused_field_clicks=1 last_wv2="));
+        assert!(first[0].contains("active=xterm keydown=3 prevented=1 synthetic=1 doc_keydown=2 pointerdown=4 beforeinput=1 composing=true grouping=true body_inert=true modal=false field_clicks=2 unfocused_field_clicks=1 wv2_window="));
 
         sample.input = Some(RendererInput { active: "private\ntext".into(), pointerdown: 1, ..Default::default() });
         let click = watches.heartbeat("main", &sample, 30_000);
@@ -2306,6 +2586,46 @@ mod tests {
         assert!(watches.poll(120_000, |_| false).is_empty());
         assert!(watches.views.is_empty());
     }
+    #[test]
+    fn a_hidden_page_cannot_trigger_a_blocked_layout_notice() {
+        let mut watch = RendererWatch::new(0);
+        let mut sample = heartbeat();
+        watch.heartbeat(&sample, 100);
+        watch.poll(120_099);
+        assert!(!watch.long_visible_gap(120_099));
+        watch.poll(120_100);
+        assert!(watch.long_visible_gap(120_100));
+        sample.visibility = "hidden".into();
+        watch.heartbeat(&sample, 120_101);
+        watch.poll(500_000);
+        assert!(!watch.long_visible_gap(500_000));
+        sample.visibility = "visible".into();
+        watch.heartbeat(&sample, 500_000);
+        assert!(!watch.long_visible_gap(500_001));
+    }
+
+    #[test]
+    fn heartbeat_only_gaps_log_both_timing_and_backlog_but_never_reload() {
+        for gap in [64, 46, 73, 55, 496, 509, 98, 81] {
+            let mut watches = RendererWatches::default();
+            let mut sample = heartbeat();
+            sample.progress = Some(RendererProgress {
+                timer_delay_ms: 42, longest_frame_ms: 0,
+                work_kind: RendererWork::Unknown, work_ms: 0,
+            });
+            sample.pending_invokes = 30;
+            watches.heartbeat("main", &sample, 0);
+            assert_eq!(watches.poll(45_000, |_| true).len(), 1);
+            assert_eq!(watches.silence_failures.len(), 1);
+            assert!(watches.silence_failures.iter().all(|event|
+                !auto_failure_active(&event.webview, event.kind, gap * 1000)));
+            let lines = watches.heartbeat("main", &sample, gap * 1000);
+            assert!(lines.iter().any(|line| line.contains(&format!("renderer back after {gap}s"))));
+            assert!(lines.iter().any(|line| format_with_memory(line, "768")
+                .contains("timer_delay_ms=42 pending_invokes=30 webview=main free_ram_mib=768")));
+        }
+    }
+
     #[test]
     fn visible_renderer_logs_an_early_gap_and_measured_work_on_return() {
         let mut watches = RendererWatches::default();
@@ -2404,6 +2724,11 @@ mod tests {
         })).unwrap();
         assert_eq!(legacy.pending_invokes, 7);
         assert_eq!(legacy.pending_tickets, 0);
+        assert!(legacy.ready_document.is_none());
+        let mut ready = serde_json::to_value(heartbeat()).unwrap();
+        ready["readyDocument"] = serde_json::json!(["publisher", 7]);
+        let parsed: RendererHeartbeat = serde_json::from_value(ready).unwrap();
+        assert_eq!(parsed.ready_document, Some(("publisher".into(), 7)));
     }
 
     #[test]
@@ -2434,6 +2759,29 @@ mod tests {
         assert!(line.contains("attempt=2"));
         assert!(!line.contains("secret"));
         assert!(!line.contains("OSC"));
+    }
+
+    #[test]
+    fn terminal_diagnostic_distinguishes_stalls_and_keeps_only_known_fields() {
+        for (value, expected) in [("channel", "channel"), ("write", "write"), ("private input", "unknown")] {
+            let sample: TerminalDiagnostic = serde_json::from_value(serde_json::json!({
+                "kind": "progress", "event": "stall", "session": "private title",
+                "reason": "channel", "stall": value,
+                "numbers": {"resync_failures": 6, "resync_pending": 1, "suppressed_ms": 42_000, "private text": 3},
+            })).unwrap();
+            let line = sample.line("main").unwrap();
+            assert!(line.contains("reason=channel"));
+            assert!(line.contains(&format!("stall={expected}")));
+            assert!(line.contains("resync_failures=6"));
+            assert!(line.contains("resync_pending=1"));
+            assert!(line.contains("suppressed_ms=42000"));
+            assert!(!line.contains("private"));
+        }
+        let end: TerminalDiagnostic = serde_json::from_value(serde_json::json!({
+            "kind": "recovery", "event": "end", "session": "abcdef12",
+            "reason": "channel", "numbers": {"no_new_output": 1},
+        })).unwrap();
+        assert!(end.line("main").unwrap().contains("no_new_output=1"));
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { confirm } from "../lib/appConfirmation";
 import { useWorkspaceListStore } from "./workspaceListStore";
+import { closeContext } from "./closedPaneStore";
 import {
   acknowledgeAccountDrafts, agentWireTrialBoot, answerTrialRequest, cancelTrialClose, confirmFreshTrialClose, confirmTrialClose, finalizeTrialClose,
   interruptTrialTurn, observeTrialClose, prepareTrialClose, readTrialConversation, readTrialHistory, readTrialPlacement, releaseLostTrialClose,
@@ -19,9 +20,9 @@ import { parseMarkdown } from "../components/dashboard/markdownModel";
 import { combineTrialHistory, projectTrialHistory, type TrialHistoryPage } from "../lib/trialHistory";
 import type { ConversationRef, WireAnswer, WireHistoryBoundary, WireNotice, WireRequest } from "../lib/agentWireTypes";
 import {
-  TRIAL_ACCOUNT_SWITCHING, TRIAL_CONVERSATION_SENDING, TRIAL_LIFECYCLE_BUSY, trialAccountSwitchingMessage,
+  TRIAL_ACCOUNT_SWITCHING, TRIAL_CONVERSATION_SENDING, TRIAL_LIFECYCLE_BUSY, TRIAL_STORE_SAVE_FAILED, trialAccountSwitchingMessage,
   trialAcpAgentOf, trialAcpDefaultMessage, trialAcpError, trialCancelUnconfirmedCloseMessage, trialConversationSendingMessage,
-  trialClaudeError, trialLifecycleBusyMessage, trialWriterBusyMessage,
+  trialClaudeError, trialLifecycleBusyMessage, trialStoreSaveFailedMessage, trialWriterBusyMessage,
 } from "../lib/agentWireLifecycle";
 
 interface History {
@@ -75,10 +76,15 @@ interface TrialEntry {
   ownsLive?: boolean;
   stopped?: boolean;
   rollout?: "pending" | "missing";
+  /** Only an explicit send refused by the owner of this thread can authorize a replacement. */
+  replaceMissing?: { threadId: string; allocation: string };
+  statusFailed?: boolean;
+  transcriptUnreadable?: boolean;
   legacyCodex?: LegacyCodex;
   terminalOpen?: boolean;
   draft?: string;
   draftDirty?: boolean;
+  draftRevision?: symbol;
   hasHistory?: boolean;
   /** A conversation whose child is not running: its saved transcript, as rows (C3a step 6). A live one has them in `live`. */
   savedRows?: TrialItem[];
@@ -127,7 +133,8 @@ const statusRequests = new Map<string, number>();
 // The notices the window heard last, with the time each one came: a notice that waits for a status read to end is
 // applied later, and the time of a turn is when its notice came, not when it was applied (F1A3-19).
 const notices: { notice: WireNotice; at: number }[] = [];
-const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+type DraftTimer = ReturnType<typeof setTimeout>;
+const draftTimers = new Map<string, { idle: DraftTimer; limit?: DraftTimer }>();
 const draftWrites = new Map<string, Promise<void>>();
 const draftCloseHolds = new Map<string, number>();
 // The operation id of a start that is not done yet: one per place and agent, so a start of one agent that failed (and kept its
@@ -225,6 +232,7 @@ export function trialError(error: unknown, agent?: TrialAgent, replaying = false
   if (switching) return switching;
   if (code.includes(TRIAL_CONVERSATION_SENDING)) return trialConversationSendingMessage;
   if (code.includes(TRIAL_LIFECYCLE_BUSY)) return trialLifecycleBusyMessage;
+  if (code.includes(TRIAL_STORE_SAVE_FAILED) || code.includes("trial_close_save_failed")) return trialStoreSaveFailedMessage;
   // A close that could not tell the turn was interrupted (C3a step 5b): the same words for a tab, a window or a place.
   // Only the ACP conversations return it (Codex never does), so a Codex tab's words stay what they were.
   if ((!agent || agent === "gemini" || agent === "grok") && code.includes("trial_cancel_unconfirmed")) return trialCancelUnconfirmedCloseMessage;
@@ -232,6 +240,7 @@ export function trialError(error: unknown, agent?: TrialAgent, replaying = false
     || (!agent && (code.startsWith("trial_claude_") || /_claude(-codex)?$/.test(code)));
   const port = agent === "claude-codex" || (!agent && code.endsWith("_claude-codex")) ? "claude-codex" : "claude";
   if (claude) {
+    if (code === "trial_claude_transcript_unreadable") return "会話のコピーを読み取れません。書きかけの文はこのタブに残ります。";
     if (isRecoveryReason(code)) return recoveryMessages[code].replaceAll("Codex", trialAgentNames[port]);
     const reason = trialClaudeError(code, port);
     if (reason) return reason;
@@ -257,6 +266,7 @@ export function trialError(error: unknown, agent?: TrialAgent, replaying = false
   // Gemini and Grok: every refusal that names an agent is said with its name, before the sentences that name Codex.
   const acpWords = acp ? trialAcpError(code, acp, replaying) : undefined;
   if (acpWords) return acpWords;
+  if (!acp && code.includes("trial_store_capacity")) return "会話の記録が上限に達しました。文を短くするか、ほかの会話を閉じてから、もう一度お試しください。";
   if (!acp && code.includes("trial_native_cli_not_open")) return "この環境では、会話の表示から Codex をまだ起動できません。";
   if (code.includes("trial_cwd_unavailable")) return "作業フォルダを開けません。フォルダを確認してから続けてください。";
   if (!acp && code.includes("trial_cli_version_unverified")) return "この版の Codex では、操作を許可できるか確認できません。";
@@ -320,6 +330,10 @@ async function settleVanishedClose(tabId: string, operation: string): Promise<vo
   }
 }
 
+function isRetryableSaveError(error: unknown): boolean {
+  return (error instanceof Error ? error.message : error) === TRIAL_STORE_SAVE_FAILED;
+}
+
 export async function refreshTrialWindow(): Promise<boolean> {
   if (!agentWireTrialBoot()) return false;
   const id = ++windowRequest;
@@ -360,17 +374,21 @@ export async function refreshTrialWindow(): Promise<boolean> {
       if (row.pendingClose && !row.busy && !present.has(tabId)) void settleVanishedClose(tabId, row.pendingClose);
     }
     return true;
-  } catch {
-    if (id === windowRequest) useTrialConversationStore.setState({
+  } catch (error) {
+    // A temporary file lock cannot invalidate a placement already published by this window.
+    // Commands still verify the document, placement and writer in Rust.
+    if (id === windowRequest && state().ready && isRetryableSaveError(error)) {
+      useTrialConversationStore.setState({ refreshing: false });
+    } else if (id === windowRequest) useTrialConversationStore.setState({
       ready: false, refreshing: false, placementError: "タブの表示場所と閉じた履歴を確認できませんでした。",
     });
     return false;
   }
 }
 
-/** Refusals that pass by themselves: an account switch (R3-010) and a send that is starting (review F-05). */
+/** The next save may proceed after a switch, a send or a close finishes. */
 const passingWords = new Set<string | undefined>([
-  ...Object.keys(TRIAL_ACCOUNT_SWITCHING).map(code => trialAccountSwitchingMessage(code)), trialConversationSendingMessage,
+  ...Object.keys(TRIAL_ACCOUNT_SWITCHING).map(code => trialAccountSwitchingMessage(code)), trialConversationSendingMessage, trialLifecycleBusyMessage,
 ]);
 
 interface AccountChange { agent: string; uncertain?: boolean }
@@ -380,6 +398,7 @@ function retireWriter(row: TrialEntry): Partial<TrialEntry> {
   const live = row.live && { ...row.live, rateLimits: undefined, error: undefined,
     status: { ...row.live.status, tokenUsage: null, pending: [], activeTurnId: null } };
   return { live, ownsLive: false, stopped: true, checking: false, error: undefined, rollout: undefined,
+    replaceMissing: undefined, transcriptUnreadable: undefined,
     accountChange: Symbol(), sendAfterResume: undefined, sendAfterStop: undefined, recovery: undefined, recoveryGeneration: undefined,
     claudeCancel: undefined,
     ...idleHistory, historyError: undefined, history: row.history && { ...row.history, lease: undefined },
@@ -458,7 +477,7 @@ function accountChanged(change: AccountChange) {
   }
   useTrialConversationStore.setState({ entries });
   for (const [tab, row] of Object.entries(state().entries)) {
-    if (row.draftDirty && !draftWrites.has(tab)) scheduleDraft(tab, 400);
+    if (row.draftDirty && !draftWrites.has(tab)) scheduleDraft(tab);
   }
 }
 
@@ -608,7 +627,7 @@ export function retainTrialWindow() {
     });
     const listener = listen<WireNotice | { accountChanged: AccountChange } | { codexRecovery: CodexRecoveryNotice }
       | { claudeRecovery: CodexRecoveryNotice }
-      | { accountDrafts: { operation: string; action: "flush" | "release" } }>("mycmux://agent-wire-notice", ({ payload }) => {
+      | { accountDrafts: { operation: string; action: "flush" | "release"; quit?: boolean } }>("mycmux://agent-wire-notice", ({ payload }) => {
       if (!active) return;
       if ("codexRecovery" in payload) {
         onCodexRecovery(payload.codexRecovery);
@@ -619,9 +638,9 @@ export function retainTrialWindow() {
         return;
       }
       if ("accountDrafts" in payload) {
-        const { operation, action } = payload.accountDrafts;
-        if (action === "flush") void flushAccountDrafts(operation);
-        else releaseAccountDrafts(operation);
+        const { operation, action, quit } = payload.accountDrafts;
+        if (action === "flush") void flushAccountDrafts(operation, quit);
+        else releaseAccountDrafts(operation, quit);
         return;
       }
       if ("accountChanged" in payload) {
@@ -668,19 +687,27 @@ async function checkStoppedRollout(tab: string, id: number, old: TrialEntry, ope
   const generation = agentWireTrialBoot()?.generation;
   let missing = false;
   let refused = false;
+  let failed = false;
   try {
     const status = await readTrialConversation(tab, undefined, true);
     if ("conversation" in status || status.tabId !== tab || status.activity !== "stopped") return;
     missing = status.reason === "trial_codex_rollout_missing";
     refused = status.reason === "trial_resume_refused";
-  } catch {
-    // Failure to confirm absence leaves the usual history reader to explain read errors.
+  } catch (error) {
+    // A new layout can retire this slow read before its placement notice reaches the window.
+    const reason = error instanceof Error ? error.message : error;
+    if (reason === "trial_conversation_not_found" || reason === "trial_placement_unconfirmed") return;
+    failed = true;
   }
   const row = getEntry(tab);
   if (statusRequests.get(tab) !== id || !watchers.has(tab) || row.rollout !== "pending" || !row.stopped || row.closing
     || !state().ready || state().accountSwitch || generation !== agentWireTrialBoot()?.generation
     || !state().tabs.some(item => item.tabId === tab && item.allocation === allocation
       && item.place.workspaceId === workspaceId && item.place.paneId === paneId)) return;
+  if (failed && !row.busy) {
+    statusReadFailed(tab);
+    return;
+  }
   changeEntry(tab, { rollout: missing ? "missing" : undefined,
     ...(refused && !row.error && !row.busy ? { error: trialError("trial_resume_refused", "codex") } : {}) });
   if (!missing) autoHistory(tab, old, opening, false);
@@ -695,16 +722,37 @@ function replacedClaudeOwner(old: ConversationRef, next?: ConversationRef) {
   return !!next && next.tabId === old.tabId && next.threadId === old.threadId && !sameSubscription(old, next);
 }
 
-async function syncTrialConversation(tab: string, opening = false): Promise<void> {
+function statusReadFailed(tab: string) {
+  const row = getEntry(tab);
+  changeEntry(tab, { statusFailed: true, ownsLive: false, stopped: false, checking: false,
+    recovery: row.recovery === "trial_recovery_held_start" ? row.recovery : undefined,
+    rollout: undefined, replaceMissing: undefined, ...idleHistory, turnTimes: retainedTurnTimes(row.turnTimes),
+    sendAfterResume: undefined, sendAfterStop: undefined });
+}
+
+export async function retryTrialStatus(tab: string) {
+  const row = getEntry(tab);
+  if (!row.statusFailed || row.busy || row.checking || row.closing || !state().ready || state().accountSwitch) return;
+  changeEntry(tab, { statusFailed: false });
+  await syncTrialConversation(tab, true);
+}
+
+async function syncTrialConversation(tab: string, opening = false, sent?: string): Promise<void> {
+  // Layout updates and repeated stop notices must not retry a failed read on the user's behalf.
+  if (getEntry(tab).statusFailed) return;
   const id = (statusRequests.get(tab) ?? 0) + 1;
   statusRequests.set(tab, id);
   changeEntry(tab, { checking: true });
   try {
     const before = getEntry(tab);
+    const saving = before.draftDirty || draftWrites.has(tab);
     const status = await readTrialConversation(tab, before.ownsLive ? before.live?.status.sequence : undefined);
     const target = state().tabs.find(t => t.tabId === tab);
     if (statusRequests.get(tab) !== id || !target) return;
     const old = getEntry(tab);
+    // A save can finish while the status snapshot is still on its way.
+    const draft = saving || old.draftDirty || before.draftRevision !== old.draftRevision || (sent !== undefined && status.draft === sent)
+      ? old.draft : status.draft;
     const claude = trialAgentIsClaudePort(target.agent);
     if ("conversation" in status) {
       const late = sameSubscription(old.claudeCancel?.owner, status.conversation);
@@ -761,12 +809,13 @@ async function syncTrialConversation(tab: string, opening = false): Promise<void
         && sameSubscription({ ...waiting.conversation, subscriptionId: writer.subscriptionId }, writer);
       const newOwner = !old.ownsLive || !sameSubscription(old.live?.status.conversation, live.status.conversation);
       changeEntry(tab, { live, turnTimes: times, ownsLive: true, stopped: false, rollout: undefined, hasHistory: status.hasHistory, history,
+        replaceMissing: undefined, transcriptUnreadable: undefined,
         recovery: undefined, recoveryGeneration: undefined, sendAfterStop: undefined, retiredClaude: undefined, claudeCancel: undefined,
         ...(old.claudeCancel ? { error: afterClaudeInterrupt(old) } : {}),
         terminalOpen: status.terminalOpen, verifiedVersion: status.verifiedVersion, questionDrafts: keepQuestionDrafts(old, live),
         ...(newOwner ? { ...idleHistory, historyError: undefined, historyChanged: !!history && !sameHistory } : {}),
         ...(renewed ? { sendAfterResume: { ...waiting, conversation: writer } } : {}),
-        savedRows: undefined, draft: old.draftDirty ? old.draft : status.draft, checking: false });
+        savedRows: undefined, draft, checking: false });
       // The refusal may have arrived between the start reply and the first status read.
       if (refused && old.sendAfterResume) {
         changeEntry(tab, { sendAfterResume: undefined });
@@ -788,20 +837,27 @@ async function syncTrialConversation(tab: string, opening = false): Promise<void
       const legacy = status.reason === "trial_legacy_codex";
       const recovery = claude && status.reason === "trial_claude_disconnected" ? "trial_connection_lost"
         : claude && status.reason === `trial_conversation_stop_unconfirmed_${target.agent}` ? "trial_connection_stop_failed"
-        : isRecoveryReason(status.reason) ? status.reason : undefined;
+        : isRecoveryReason(status.reason) ? status.reason
+        // A child lost before the first tab binding cannot be named by a per-tab read.
+        : old.recovery === "trial_recovery_held_start" && !legacy ? old.recovery : undefined;
       const generation = status.recoveryGeneration ?? old.recoveryGeneration ?? old.live?.status.conversation.generation;
       const newCut = recovery && (!old.recovery || (old.recoveryGeneration && generation !== old.recoveryGeneration));
       const waiting = newCut ? undefined : old.sendAfterStop;
       const unconfirmed = claude && (recovery === "trial_connection_stopping" || recovery === "trial_connection_stop_failed");
       const stopped = !unconfirmed && (status.activity === "stopped" || recovery === "trial_recovery_held");
+      const transcriptUnreadable = claude && status.reason === "trial_claude_transcript_unreadable";
+      const replaceMissing = !newCut && old.draft === draft && old.replaceMissing?.allocation === target.allocation
+        ? old.replaceMissing : undefined;
+      const missing = status.reason === "trial_codex_rollout_missing" || (status.rolloutPending && !!replaceMissing);
       const rollout = stopped && !legacy && (!recovery || recovery === "trial_connection_stopped")
-        && (agentOfTab(tab) ?? "codex") === "codex"
-        ? status.reason === "trial_codex_rollout_missing" ? "missing" : status.rolloutPending ? "pending" : undefined
+        && (target.agent ?? "codex") === "codex"
+        ? missing ? "missing" : status.rolloutPending ? "pending" : undefined
         : undefined;
       // A read started during shutdown also belongs to the old history boundary.
       const cancelHistory = old.ownsLive || (old.historyLoading && !old.stopped && stopped);
       changeEntry(tab, { ...(newCut ? retireWriter(old) : {}),
-        ownsLive: false, stopped, rollout, hasHistory: status.hasHistory, claudeCancel,
+        ownsLive: false, stopped, rollout, hasHistory: status.hasHistory, claudeCancel, transcriptUnreadable,
+        replaceMissing: rollout === "missing" ? replaceMissing : undefined,
         ...(rollout ? { ...idleHistory, historyError: undefined } : {}),
         recovery, recoveryGeneration: recovery ? generation : undefined,
         sendAfterStop: recovery === "trial_connection_stopping" ? waiting : undefined,
@@ -814,9 +870,9 @@ async function syncTrialConversation(tab: string, opening = false): Promise<void
         savedRows: claude && !status.transcript?.length ? old.savedRows
           // The reply still running is not in the transcript, and the first of these reads already dropped `live`.
           : savedTranscriptItems(status.transcript, claude ? old.live?.items ?? old.savedRows : undefined, old.live?.omitted),
-        ...(status.reason && !legacy && !recovery && !rollout ? { error: trialError(status.reason, agentOfTab(tab)) } : {}),
+        ...(status.reason && !legacy && !recovery && !rollout && !transcriptUnreadable ? { error: trialError(status.reason, agentOfTab(tab)) } : {}),
         ...((claude || status.reason) && status.transcript?.length ? { live: undefined } : {}),
-        draft: old.draftDirty ? old.draft : status.draft, checking: false });
+        draft, checking: false });
       if (rollout === "pending") void checkStoppedRollout(tab, id, old, opening);
       if (waiting && status.activity === "stopped" && status.hasHistory && watchers.has(tab)
         && (recovery === "trial_connection_stopped" || recovery === "trial_connection_lost")
@@ -830,9 +886,13 @@ async function syncTrialConversation(tab: string, opening = false): Promise<void
       if ("conversation" in status) recoverHistoryGap(tab);
     }
   } catch (error) {
-    if (statusRequests.get(tab) === id) changeEntry(tab, { ownsLive: false, stopped: false, checking: false, rollout: undefined,
-      ...idleHistory, turnTimes: retainedTurnTimes(getEntry(tab).turnTimes),
-      sendAfterResume: undefined, sendAfterStop: undefined, error: trialError(error, agentOfTab(tab)) });
+    if (statusRequests.get(tab) === id && isRetryableSaveError(error)) {
+      // An exclusive hold may outlast the failed write. Keep the current editor available
+      // for a retry, without turning a successful receipt into a send failure.
+      changeEntry(tab, { checking: false });
+      return;
+    }
+    if (statusRequests.get(tab) === id) statusReadFailed(tab);
   }
   await finishResumedSend(tab);
 }
@@ -856,6 +916,16 @@ export function useTrialEntry(tab: string, visible = true) {
   return useTrialConversationStore(current => current.entries[tab] ?? emptyEntry);
 }
 
+/** Closed or transferred tabs can still have entries in this page's cache. */
+export function hasUnsavedTrialInput({ tabs, entries } = state()): boolean {
+  return tabs.some(({ tabId }) => {
+    const row = entries[tabId];
+    return row && (row.draftDirty || row.sendAfterStop || row.sendAfterResume
+      || row.questionDrafts && Object.values(row.questionDrafts).some(answers =>
+        Object.values(answers).some(answer => answer.text || answer.selected?.length || answer.other)));
+  });
+}
+
 function cancelWaitingSend(tab: string) {
   const row = getEntry(tab);
   if (row.sendAfterResume || row.sendAfterStop) changeEntry(tab, { sendAfterResume: undefined, sendAfterStop: undefined });
@@ -864,25 +934,34 @@ function cancelWaitingSend(tab: string) {
 export function editTrialDraft(tab: string, draft: string) {
   const row = getEntry(tab);
   if (state().accountSwitch || row.closing || row.legacyCodex) return;
-  changeEntry(tab, { draft, draftDirty: true, sendAfterResume: undefined, sendAfterStop: undefined });
-  scheduleDraft(tab, 400);
+  changeEntry(tab, { draft, draftDirty: true, draftRevision: Symbol(), replaceMissing: undefined,
+    sendAfterResume: undefined, sendAfterStop: undefined });
+  scheduleDraft(tab);
 }
 
-/** How long a draft refused by an account switch or a send waits before it is tried again (review F-01, F-05). */
 export const TRIAL_DRAFT_SWITCH_RETRY_MS = 2000;
 
-function scheduleDraft(tab: string, delay: number) {
-  clearTimeout(draftTimers.get(tab));
+function scheduleDraft(tab: string, retry = false) {
+  const pending = draftTimers.get(tab);
+  clearTimeout(pending?.idle);
   // An oversized draft stays dirty. A close or account switch still requires a successful save.
   if (trialAgentIsClaudePort(agentOfTab(tab)) && trialClaudeDraftTooLarge(getEntry(tab).draft)) {
+    clearTimeout(pending?.limit);
     draftTimers.delete(tab);
     return;
   }
-  draftTimers.set(tab, setTimeout(() => { void flushTrialDraft(tab).catch(() => {}); }, delay));
+  const flush = () => { void flushTrialDraft(tab).catch(() => {}); };
+  // Continuous typing moves the idle timer, never the first edit's deadline.
+  draftTimers.set(tab, {
+    idle: setTimeout(flush, retry ? TRIAL_DRAFT_SWITCH_RETRY_MS : 400),
+    limit: pending?.limit ?? (retry ? undefined : setTimeout(flush, 1000)),
+  });
 }
 
 function flushTrialDraft(tab: string): Promise<void> {
-  clearTimeout(draftTimers.get(tab));
+  const pending = draftTimers.get(tab);
+  clearTimeout(pending?.idle);
+  clearTimeout(pending?.limit);
   draftTimers.delete(tab);
   const prev = draftWrites.get(tab) ?? Promise.resolve();
   const write = prev.catch(() => {}).then(async () => {
@@ -893,32 +972,35 @@ function flushTrialDraft(tab: string): Promise<void> {
     const now = getEntry(tab);
     changeEntry(tab, {
       ...(now.draft === text ? { draftDirty: false } : {}),
-      ...(now.error !== undefined && passingWords.has(now.error) ? { error: undefined } : {}),
+      ...(now.error === trialStoreSaveFailedMessage || (now.error !== undefined && passingWords.has(now.error)) ? { error: undefined } : {}),
     });
   });
   draftWrites.set(tab, write);
   return write.catch(error => {
     const words = trialError(error, agentOfTab(tab));
     changeEntry(tab, { error: words });
-    // An account switch holds every conversation's draft (R3-010). The switch of another agent may
-    // end without telling this window (nothing of its own changed), so the draft is tried again; so
-    // is a draft refused while its conversation was being sent.
-    if (passingWords.has(words) && getEntry(tab).draftDirty && !draftTimers.has(tab)
-      && state().tabs.some(row => row.tabId === tab)) scheduleDraft(tab, TRIAL_DRAFT_SWITCH_RETRY_MS);
+    // A peer's switch or close may end without notifying this window.
+    if (draftWrites.get(tab) === write && passingWords.has(words) && getEntry(tab).draftDirty && !draftTimers.has(tab)
+      && state().tabs.some(row => row.tabId === tab)) scheduleDraft(tab, true);
     throw error;
   }).finally(() => {
     if (draftWrites.get(tab) === write) draftWrites.delete(tab);
   });
 }
 
-function releaseAccountDrafts(operation: string) {
+function releaseAccountDrafts(operation: string, quit = false) {
   if (state().accountSwitch !== operation) return;
   useTrialConversationStore.setState({ accountSwitch: undefined });
+  if (quit) {
+    for (const { tabId } of state().tabs) {
+      if (getEntry(tabId).draftDirty) scheduleDraft(tabId);
+    }
+  }
   // The switch may have stopped a child even when the account stayed the same.
   void refreshTrialWindow();
 }
 
-async function flushAccountDrafts(operation: string) {
+async function flushAccountDrafts(operation: string, quit = false) {
   if (state().accountSwitch) return;
   useTrialConversationStore.setState({ accountSwitch: operation });
   for (const tab of Object.keys(state().entries)) {
@@ -930,7 +1012,8 @@ async function flushAccountDrafts(operation: string) {
   try {
     await acknowledgeAccountDrafts(operation, writes.every(result => result.status === "fulfilled"));
   } catch {
-    releaseAccountDrafts(operation);
+    // Quit holds the editor until the user decides, even if the acknowledgement timed out.
+    if (!quit) releaseAccountDrafts(operation);
   }
 }
 
@@ -975,11 +1058,14 @@ export async function openTrialConversation(
 ): Promise<void> {
   if (!state().ready || state().accountSwitch || (tab && getEntry(tab).closing)) return;
   const before = tab ? getEntry(tab) : undefined;
-  if (before?.legacyCodex || before?.recovery === "trial_connection_unsaved" || before?.recovery === "trial_recovery_held_start") return;
+  if (before?.statusFailed || before?.transcriptUnreadable || before?.legacyCodex || before?.recovery === "trial_connection_unsaved") return;
   const kind = agent ?? (tab ? agentOfTab(tab) : undefined);
   const retry = before?.claudeCancel;
   if (retry && (send || !trialAgentIsClaudePort(kind))) return;
   const codex = (kind ?? "codex") === "codex";
+  // Only an explicit start can recheck a previous child that belonged to another tab.
+  const recheck = before?.recovery === "trial_recovery_held_start";
+  if (recheck && (!codex || send)) return;
   const account = kind === "claude" ? claudeAccount : codexAccount;
   const current = () => tab ? !getEntry(tab).legacyCodex && getEntry(tab).accountChange === before?.accountChange
     && (!retry || (sameSubscription(getEntry(tab).claudeCancel?.owner, retry.owner)
@@ -1005,9 +1091,28 @@ export async function openTrialConversation(
   try {
     if (tab) await flushTrialDraft(tab);
     if (!current() || state().accountSwitch) return;
-    const result = await startTrialConversation(place, operation.id, tab, undefined, kind);
+    const confirmation = before?.replaceMissing;
+    const replaceMissingThread = codex && tab && send && confirmation && confirmation.allocation === send.allocation
+      && before?.rollout === "missing" && before.draft === send.draft && getEntry(tab).replaceMissing === confirmation
+      ? confirmation.threadId : undefined;
+    const result = await startTrialConversation(place, operation.id, tab, undefined, kind, replaceMissingThread);
     if (!current() || state().accountSwitch) return;
     const id = result.tabId ?? result.conversation?.tabId ?? tab;
+    if (tab && codex && result.reason === "trial_codex_rollout_missing") {
+      if (id !== tab || !result.missingThreadId) throw new Error("trial_conversation_reference_stale");
+      // Retire any background discovery still pending for this tab. Only a second send may create a thread.
+      statusRequests.set(tab, (statusRequests.get(tab) ?? 0) + 1);
+      startOperations.delete(key);
+      changeEntry(tab, { stopped: true, ownsLive: false, checking: false, rollout: "missing", ...idleHistory,
+        ...(recheck ? { recovery: undefined, recoveryGeneration: undefined } : {}),
+        historyError: undefined, sendAfterResume: undefined, sendAfterStop: undefined,
+        replaceMissing: send && getEntry(tab).draft === send.draft
+          ? { threadId: result.missingThreadId, allocation: send.allocation } : undefined });
+      return;
+    }
+    if (tab && (result.reason === "trial_recovery_held_start" || result.reason === "trial_claude_transcript_unreadable")) {
+      throw new Error(result.reason);
+    }
     if ((result.reason === "trial_login_required" && (!id || tab)) || result.reason === "trial_legacy_codex") {
       throw new Error(result.reason);
     }
@@ -1023,10 +1128,12 @@ export async function openTrialConversation(
       const old = before?.live?.status.conversation ?? before?.retiredClaude;
       // A verified thread/start can replace a missing recording. Still require a new subscription,
       // then match the full returned reference to the live status before consuming this send.
-      const replaced = codex && old && next && result.replacedThreadId === old.threadId
-        && (old.generation !== next.generation || old.subscriptionId !== next.subscriptionId);
-      if (!next || id !== tab || next.tabId !== tab || (old && (old.tabId !== tab || sameSubscription(old, next)
-        || (next.threadId !== old.threadId && !replaced)))) {
+      const replaced = codex && !!replaceMissingThread && result.replacedThreadId === replaceMissingThread;
+      const expected = old?.threadId ?? replaceMissingThread;
+      if (!next || id !== tab || next.tabId !== tab || (result.replacedThreadId && !replaced)
+        || (old && (old.tabId !== tab || sameSubscription(old, next)))
+        || (expected && next.threadId !== expected && (!replaced || expected !== replaceMissingThread
+          || (old && old.generation === next.generation && old.subscriptionId === next.subscriptionId)))) {
         throw new Error("trial_conversation_reference_stale");
       }
       // A stopped status captured before this start must not erase the queued send.
@@ -1044,6 +1151,10 @@ export async function openTrialConversation(
     if (state().accountSwitch && words === codexLoginRequired) return;
     const reason = error instanceof Error ? error.message : error;
     if (codex && !tab && reason === "trial_connection_unsaved") startOperations.delete(key);
+    if (tab && trialAgentIsClaudePort(kind) && reason === "trial_claude_transcript_unreadable") {
+      changeEntry(tab, { transcriptUnreadable: true, recovery: undefined, sendAfterResume: undefined, sendAfterStop: undefined });
+      return;
+    }
     if (tab && isRecoveryReason(reason)) {
       changeEntry(tab, { recovery: reason, sendAfterResume: undefined, sendAfterStop: undefined, ownsLive: false });
       await syncTrialConversation(tab);
@@ -1112,7 +1223,9 @@ async function actOnTrial(tab: string, action: (live: TrialConversationState) =>
       changeEntry(tab, { error: trialError(error, agentOfTab(tab), row.live.status.replaying === true) });
     }
   } finally {
-    await syncTrialConversation(tab);
+    // The first snapshot after acceptance may still echo the text from before the send.
+    const sent = getEntry(tab).acceptedSend !== row.acceptedSend ? row.draft : undefined;
+    await syncTrialConversation(tab, false, sent);
     // The read tells whether the conversation is still reading its saved turns, which a busy writer's words depend on.
     if (failed && getEntry(tab).accountChange === row.accountChange) {
       changeEntry(tab, { error: trialError(failure, agentOfTab(tab), getEntry(tab).live?.status.replaying === true) });
@@ -1127,7 +1240,7 @@ export async function submitTrialDraft(tab: string): Promise<void> {
   const claude = trialAgentIsClaudePort(agent);
   if (claude && (trialAgentUnavailableReason(agentWireTrialBoot(), agent)
     || trialClaudeDraftTooLarge(row.draft))) return;
-  if (row.legacyCodex || row.recovery === "trial_connection_unsaved" || row.recovery === "trial_recovery_held_start") return;
+  if (row.statusFailed || row.transcriptUnreadable || row.legacyCodex || row.recovery === "trial_connection_unsaved" || row.recovery === "trial_recovery_held_start") return;
   if (claude && row.recovery === "trial_connection_stop_failed") return;
   // A message continues a stopped conversation, whichever agent it is with.
   if (row.stopped || row.recovery === "trial_connection_stopping") {
@@ -1159,11 +1272,10 @@ export async function submitTrialDraft(tab: string): Promise<void> {
     const accepted = getEntry(tab);
     if (accepted.accountChange !== row.accountChange) return;
     if ((agentOfTab(tab) ?? "codex") === "codex") clearCodexSignIn(tab);
-    // A normal send clears the saved draft in Rust. An addition to a running turn still needs a draft write.
-    const clearDraft = accepted.draft === draft;
-    const saveEmpty = live.status.activity === "turning";
-    changeEntry(tab, { acceptedSend: Symbol(), accountNotice: undefined, ...(clearDraft ? { draft: "", draftDirty: saveEmpty } : {}) });
-    if (clearDraft && saveEmpty) await flushTrialDraft(tab);
+    // Rust owns the clear for both sends and additions, including any retry after acceptance.
+    const acceptedSend = Symbol();
+    changeEntry(tab, { acceptedSend, accountNotice: undefined,
+      ...(accepted.draft === draft ? { draft: "", draftDirty: false, draftRevision: acceptedSend } : {}) });
   });
 }
 
@@ -1399,7 +1511,8 @@ export async function closeTrialConversation(tab: AgentWireTabProjection) {
     let result;
     if (!operation) {
       const scope = { kind: "trialTab", tabId: tab.tabId, allocation: tab.allocation } as const;
-      const prepared = await prepareTrialClose(scope, [], false);
+      const { from } = closeContext([tab.tabId], "button");
+      const prepared = await prepareTrialClose(scope, [], false, undefined, from);
       operation = prepared.operation;
       // A running non-Codex conversation is interrupted before the close.
       const agent = tab.agent ?? "codex";
@@ -1407,7 +1520,7 @@ export async function closeTrialConversation(tab: AgentWireTabProjection) {
         && (["sending", "turning", "awaitingAnswer"] as const).some(activity => activity === row.live?.status.activity);
       const question = `${trialAgentNames[agent]} のタブを閉じますか？` + (working ? "\n今の応答を途中で止めてから閉じます。" : "");
       if (!(await confirm(question, { title: "タブを閉じる", okLabel: "閉じる" }))) return;
-      result = await confirmFreshTrialClose(prepared, () => [], () => prepareTrialClose(scope, [], false),
+      result = await confirmFreshTrialClose(prepared, () => [], () => prepareTrialClose(scope, [], false, undefined, from),
         fresh => { operation = fresh.operation; });
     } else {
       try {

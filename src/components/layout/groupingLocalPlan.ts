@@ -1,4 +1,5 @@
 import { fallbackAttributeGrouping } from "./attributeGrouping";
+import { preferredTabName } from "../../lib/autoNameOwnership";
 import { paneRegistry } from "../../lib/paneEvidence";
 import { useAiSettingsStore } from "../../stores/aiSettingsStore";
 import { evidenceAnalysis, evidenceRole } from "./evidenceGrouping";
@@ -356,7 +357,7 @@ function presetLayout(
     const column = columns.filter(column => column.residentRows + column.panes.length < TAB_GROUPING_MAX_PANES_PER_COLUMN)
       .sort((left, right) => left.residentRows + left.panes.length - right.residentRows - right.panes.length)[0];
     column.panes.push({
-      title: sanitizeGroupingName(tab.displayName ?? tab.label) ?? `${title} ${index + 1}`,
+      title: sanitizeGroupingName(preferredTabName(tab) ?? "") ?? `${title} ${index + 1}`,
       role: roles.get(tab.id) ?? "unspecified", tabIds: [tab.id],
     });
   });
@@ -411,8 +412,8 @@ export function buildPresetGroupingPlan(scan: GroupingScan, strategy: GroupingPr
   const kept = scan.tabs.filter(tab => !selectedIds.has(tab.id)).map(tab => tab.id);
   const groups: GroupingGroup[] = [{
     groupId: `local-${strategy}-selected`, title, disposition: "reorganize", adopted: true,
-    destination: destination ? { kind: "existing_workspace", workspaceId: destination.id,
-      ...(destination.nameSource === "auto" ? { nameEdited: true as const, proposedName: title } : {}) }
+    // An existing workspace keeps its name and who named it: nobody typed one here.
+    destination: destination ? { kind: "existing_workspace", workspaceId: destination.id }
       : { kind: "new_workspace", proposedName: title, nameEdited: true },
     layout: presetLayout(destination, selected, title, roles), tabIds: selected.map(tab => tab.id),
   }];

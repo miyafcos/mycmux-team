@@ -3,7 +3,7 @@ import type { PtyMetadataSnapshot, SessionOutputSnapshot } from "../../lib/ipc";
 import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import type { PaneMetadata } from "../../stores/paneMetadataStore";
 import { attentionCategory, type SessionAttention } from "../../stores/sessionAttentionStore";
-import type { AskQuestionSessionState } from "../../stores/askQuestionStore";
+import { isSeatRunning } from "../../lib/seat";
 import { petAssignmentSettings } from "../../stores/petSettingsStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { choosePetAssignment, petRandomFromSeed, planPetAssignments, type PetAssignmentSettings } from "../../lib/petAssignment";
@@ -11,11 +11,12 @@ import type { Pane, PaneTab, Workspace } from "../../types";
 import { aiProviderDef, type AiProviderId } from "../../lib/aiModels";
 import { aiSettingsStrings } from "../settings/settingsStrings";
 import {
-  isIgnoredPromptDecoration,
+  hasFallbackQuestion, isIgnoredPromptDecoration, type SweepQuestion,
 } from "./tabSweep";
 import { processStatusReasonForTab } from "./socketCommands";
 import { normalizeDisplayAgentKind, resolveDisplayAgentKind } from "../../lib/agentDisplayKind";
 import type { SessionHistoryStatus } from "../../lib/sessionTitles";
+import { shownName } from "../../lib/autoNameOwnership";
 
 /**
  * Benchmarked on 2026-08-29 with the measured 19-tab prompt and luna/medium.
@@ -28,22 +29,27 @@ export const TAB_GROUPING_TAIL_CONCURRENCY = 4;
 export const TAB_GROUPING_WAIT_BUDGET_MS = 10_000;
 export const TAB_GROUPING_OPEN_EVENT = "mycmux:tab-grouping-open" as const;
 export const TAB_GROUPING_NAME_MAX = 20;
+/** Columns the suggested plans of the other presets use. */
 export const TAB_GROUPING_MAX_COLUMNS = 4;
+/** Columns a workspace may have when a plan is checked, edited or applied. */
+export const TAB_GROUPING_MAX_APPLY_COLUMNS = 10;
 export const TAB_GROUPING_MAX_PANES_PER_COLUMN = 4;
 export const TAB_GROUPING_PLAN_MIN = 2;
 export const TAB_GROUPING_PLAN_MAX = 3;
 
-export type GroupingStrategy = "attribute" | "active_watch" | "main_sessions" | "project" | "role" | "minimal_move" | "mixed";
+export type GroupingStrategy = "kind" | "attribute" | "active_watch" | "main_sessions" | "project" | "role" | "minimal_move" | "mixed";
 export type GroupingPresetStrategy = Extract<GroupingStrategy, "active_watch" | "main_sessions" | "attribute">;
-export type GroupingPreset = "recommended" | GroupingPresetStrategy;
-export const GROUPING_PRESET_STORAGE_KEY = "mycmux.groupingPrecompute.requestedStrategy.v1";
+export type GroupingPreset = "kind" | "recommended" | GroupingPresetStrategy;
+// A new key: whatever was chosen before 0.91.5, the first opening is 「種類ごと」.
+export const GROUPING_PRESET_STORAGE_KEY = "mycmux.groupingPreset.v2";
 
 export function readGroupingPreset(): GroupingPreset {
   try {
     const value = typeof localStorage === "undefined" ? null : localStorage.getItem(GROUPING_PRESET_STORAGE_KEY);
-    return value === "active_watch" || value === "main_sessions" || value === "attribute" ? value : "recommended";
+    return value === "recommended" || value === "active_watch" || value === "main_sessions" || value === "attribute"
+      ? value : "kind";
   } catch {
-    return "recommended";
+    return "kind";
   }
 }
 
@@ -64,7 +70,8 @@ export type GroupingWarningCode =
 
 export type GroupingDestination =
   | { kind: "new_workspace"; proposedName: string; nameEdited?: true }
-  | { kind: "existing_workspace"; workspaceId: string; nameEdited?: true; proposedName?: string }
+  /** `autoNamed`: the name the user gave does not follow, even if the new one reads the same. */
+  | { kind: "existing_workspace"; workspaceId: string; nameEdited?: true; autoNamed?: true; proposedName?: string }
   | { kind: "current_locations" };
 
 export interface GroupingLayoutPane {
@@ -112,6 +119,8 @@ export interface GroupingPlan {
   groups: GroupingGroup[];
   unassignedTabIds: string[];
   warnings: GroupingWarning[];
+  /** Empty launch menus closed in the same step as the move. */
+  closeTabIds?: string[];
 }
 
 export interface GroupingAttention {
@@ -174,7 +183,7 @@ export interface GroupingScanSource {
   readTail: (sessionId: string, lines: number) => Promise<string[]>;
   now: number;
   attentionBySession?: Readonly<Record<string, SessionAttention | undefined>>;
-  questionsBySession?: Readonly<Record<string, Pick<AskQuestionSessionState, "screen" | "stopReason"> | undefined>>;
+  questionsBySession?: Readonly<Record<string, SweepQuestion | undefined>>;
   seenAttentionByTab?: Map<string, string>;
   /**
    * The local instant plan builds a scan from the stores alone, with no IPC, so
@@ -372,6 +381,50 @@ function tabIndex(workspaces: readonly Workspace[]): Map<string, { workspace: Wo
   return result;
 }
 
+function groupingPositions(workspaces: readonly Workspace[]) {
+  return workspaces.flatMap((workspace) => {
+    const panes = new Map(workspace.panes.map((pane) => [pane.id, pane]));
+    const columns = reconcileSplitColumnsForPanes(workspace.splitColumns, [...panes.keys()]);
+    return columns.flatMap((column, columnIndex) => column.flatMap((paneId, row) => {
+      const pane = panes.get(paneId);
+      return pane?.tabs.map((tab, index) => ({
+        tab, workspaceId: workspace.id, paneId, columnIndex, row, index, front: tab.id === pane.activeTabId,
+      })) ?? [];
+    }));
+  });
+}
+
+/**
+ * Rebuilding a pane gives it a fresh ID even when all its tabs stay put.
+ * A plan by kind keeps the pane of a pinned tab but still lays it out anew.
+ */
+export function groupingTabMoves(before: readonly Workspace[], after: readonly Workspace[], byKind = false) {
+  const previous = new Map(groupingPositions(before).map((item) => [item.tab.id, item]));
+  return groupingPositions(after).flatMap((to) => {
+    const from = previous.get(to.tab.id);
+    if (!from) return [];
+    const samePlace = from.columnIndex === to.columnIndex && from.row === to.row;
+    if (from.workspaceId === to.workspaceId && ((from.paneId === to.paneId && (!byKind || samePlace))
+      || (samePlace && from.index === to.index && from.front === to.front))) return [];
+    return [{ from, to }];
+  });
+}
+
+/** A rename or equalizing the columns can be the only change in a plan by kind. */
+export function groupingHasChanges(plan: GroupingPlan, before: readonly Workspace[], transaction: LayoutTransaction): boolean {
+  if (transaction.expected.movedTabIds.length || plan.closeTabIds?.length) return true;
+  if (plan.strategy !== "kind") return false;
+  const uneven = (sizes: readonly number[] = []) => sizes.some((size) => size !== sizes[0]);
+  return transaction.workspaces.some((workspace, index) => {
+    const old = before[index];
+    if (!old || old.id !== workspace.id || old.name !== workspace.name || old.nameSource !== workspace.nameSource) return true;
+    return (uneven(old.columnWidths) && !uneven(workspace.columnWidths))
+      || Boolean(old.rowHeightsPerCol?.some((sizes, i) => uneven(sizes) && !uneven(workspace.rowHeightsPerCol?.[i])))
+      || Boolean(old.splitColumns?.some((column, i) => column.length !== workspace.splitColumns?.[i]?.length))
+      || workspace.panes.some((pane, i) => old.panes[i]?.label !== pane.label);
+  });
+}
+
 export function findTabLocation(workspaces: readonly Workspace[], tabId: string): TabLocation | null {
   for (const workspace of workspaces) {
     for (const pane of workspace.panes) {
@@ -518,8 +571,13 @@ export async function scanGroupingContext(
             : matchingId(tabKind, tab.agentSessionId, tab.claudeSessionId);
           const attention = source.attentionBySession?.[tab.sessionId];
           const question = source.questionsBySession?.[tab.sessionId];
-          const kind = attention?.kind;
-          const waiting: GroupingAttention["waiting"] = question && (question.screen !== null || question.stopReason !== null)
+          // The seat decides; the older values only cover a conversation not decided yet.
+          const seat = attention?.seat;
+          const kind = !seat ? attention?.kind
+            : seat.kind === "needs_answer" ? (seat.ask?.kind === "approval" ? "approval" : "input")
+              : seat.kind === "limit" ? "rate_limited"
+                : seat.kind === "error" || seat.kind === "cut" ? "error" : null;
+          const waiting: GroupingAttention["waiting"] = hasFallbackQuestion(seat, question)
             ? "question"
             : kind === "input" || kind === "approval" || kind === "error" || kind === "rate_limited" ? kind : null;
           tabs.push({
@@ -539,7 +597,7 @@ export async function scanGroupingContext(
             column: columnIndex + 1,
             lastOutputAt: source.lastOutputBySession[tab.sessionId] ?? null,
             attention: {
-              working: attention?.uiState === "working" || metadata?.agentStatus === "working",
+              working: seat ? isSeatRunning(seat) : attention?.uiState === "working" || metadata?.agentStatus === "working",
               waiting,
               // The same unread-completion predicate used by agent dormancy.
               unreadCompletion: attentionCategory(tab.id, attention, seenAttentionByTab) === "done",
@@ -1248,10 +1306,13 @@ export function validateEditedPlan(
   }
   const adoptedNameError = uniqueStrings(adoptedNewNames, "新ワークスペース名");
   if (adoptedNameError) errors.push(adoptedNameError);
-  for (const name of adoptedNewNames) {
+  // A plan by kind renames and empties workspaces, so the engine compares the
+  // names that are left after it.
+  for (const name of plan.strategy === "kind" ? [] : adoptedNewNames) {
     if (existingNames.has(name)) errors.push(`「${name}」は別のワークスペースで使用中です。別の名前を選んでください`);
   }
   plan.unassignedTabIds.forEach(note);
+  plan.closeTabIds?.forEach(note);
   for (const id of allowed) {
     if ((appearances.get(id) ?? 0) !== 1) errors.push(`タブ ${id} の出現回数が1ではありません`);
   }
@@ -1294,14 +1355,14 @@ export function classifyStale(
       issues.push({
         code: "session_mismatch",
         tabId: entry.tabId,
-        message: `ワークスペース「${live.workspace.name}」にあるタブのセッションが分析後に変わりました`,
+        message: `ワークスペース「${shownName(live.workspace.name)}」にあるタブのセッションが分析後に変わりました`,
       });
     }
     if (live.workspace.id !== entry.workspaceId || live.pane.id !== entry.paneId) {
       issues.push({
         code: "tab_moved",
         tabId: entry.tabId,
-        message: `分析後にタブの場所が変わりました。現在のワークスペースは「${live.workspace.name}」です`,
+        message: `分析後にタブの場所が変わりました。現在のワークスペースは「${shownName(live.workspace.name)}」です`,
       });
     }
   }

@@ -160,6 +160,36 @@ fn is_codex_context_noise(root: &Value, payload: &Value, text: &str) -> bool {
         || trimmed.starts_with("# AGENTS.md instructions")
 }
 
+// A paste appended to typed text starts with two newlines. Do not trim
+// the typed prefix or the pasted body, even at the join.
+pub fn claude_paste_parts(text: &str) -> Option<(&str, &str)> {
+    fn before_newline(s: &str) -> Option<&str> {
+        s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n'))
+    }
+    const OPEN: &str = "<pasted_content id=\"";
+    let (prefix, id, body) = text.match_indices(OPEN).find_map(|(i, _)| {
+        let prefix = &text[..i];
+        let prefix = if i == 0 { prefix } else { before_newline(before_newline(prefix)?)? };
+        let (id, rest) = text[i + OPEN.len()..].split_once('"')?;
+        if id.is_empty() || id.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>')) {
+            return None;
+        }
+        let body = rest.strip_prefix(">\r\n").or_else(|| rest.strip_prefix(">\n"))?;
+        Some((prefix, id, body))
+    })?;
+    let body = before_newline(body).unwrap_or(body);
+    let (body, closing) = body.rsplit_once("\n</pasted_content id=\"")?;
+    if closing.strip_suffix("\">")? != id { return None; }
+    Some((prefix, body.strip_suffix('\r').unwrap_or(body)))
+}
+
+pub(crate) fn claude_preview_body(text: String) -> String {
+    match claude_paste_parts(&text) {
+        Some((prefix, body)) => format!("{prefix}{body}"),
+        None => text,
+    }
+}
+
 pub fn extract_claude_visible_text(value: &Value) -> Option<(String, String)> {
     extract_claude_text(value, true)
 }
@@ -180,7 +210,13 @@ fn extract_claude_text(value: &Value, preview: bool) -> Option<(String, String)>
         .unwrap_or(kind)
         .to_string();
     let parts = extract_visible_text_parts(message.get("content")?);
-    let text = strip_claude_injected_context(&parts.join("\n"));
+    let text = parts.join("\n");
+    let text = if preview && kind == "user" && role == "user" {
+        claude_preview_body(text)
+    } else {
+        text
+    };
+    let text = strip_claude_injected_context(&text);
     if is_claude_context_noise(&text) {
         return None;
     }
@@ -196,6 +232,28 @@ fn extract_claude_text(value: &Value, preview: bool) -> Option<(String, String)>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_preview_joins_a_pasted_tail_before_shortening() {
+        let body = "文".repeat(1500);
+        let input = format!("開始\n\n<pasted_content id=\"8b25\">\n{body}\n</pasted_content id=\"8b25\">\n");
+        let row = json!({"type":"user","message":{"role":"user","content":input}});
+        let (_, shown) = extract_claude_visible_text(&row).unwrap();
+        assert_eq!(shown, trim_preview(&format!("開始{body}"), 1200));
+    }
+
+    #[test]
+    fn claude_preview_only_unwraps_a_verified_user_paste() {
+        let paste = "<pasted_content id=\"p\">\r\n本文\r\n</pasted_content id=\"p\">";
+        let row = |role: &str, text: &str| json!({"type":role,"message":{"role":role,"content":text}});
+        assert_eq!(extract_claude_visible_text(&row("user", paste)).unwrap().1, "本文");
+        assert_eq!(extract_claude_handoff_text(&row("user", paste)).unwrap().1, trim_transcript(paste, None));
+        assert_eq!(extract_claude_visible_text(&row("assistant", paste)).unwrap().1, trim_preview(paste, 1200));
+        for text in ["<pasted_content の使い方".to_owned(), format!("例\n{paste}"),
+            format!("{paste} と書く"), paste.replacen("\"p\"", "\"q\"", 1)] {
+            assert_eq!(extract_claude_visible_text(&row("user", &text)).unwrap().1, trim_preview(&text, 1200));
+        }
+    }
 
     #[test]
     fn claude_extraction_skips_tool_results() {

@@ -205,6 +205,18 @@ describe("cliAccountStore", () => {
     expect(mockedSwitch).toHaveBeenCalledWith("claude", profileId, true);
   });
 
+  it("refreshes the inventory and cached usage only after a removal succeeds", async () => {
+    const store = useCliAccountStore.getState();
+    mockedRemove.mockRejectedValueOnce("cli_account.error.profile_not_found").mockResolvedValueOnce(undefined);
+    mockedList.mockResolvedValueOnce(snapshot([profile])).mockResolvedValueOnce(snapshot([]));
+    await expect(store.remove("claude", profile.id)).resolves.toBe(false);
+    expect(usageFetch).not.toHaveBeenCalled();
+    expect(useCliAccountStore.getState().profiles).toEqual([profile]);
+    await expect(store.remove("claude", profile.id)).resolves.toBe(true);
+    expect(usageFetch).toHaveBeenCalledExactlyOnceWith(false, undefined, { afterSwitch: true });
+    expect(useCliAccountStore.getState().profiles).toEqual([]);
+  });
+
   it("drops out-of-order fetch responses", async () => {
     const older = deferred<CliAccountsSnapshot>(); const newer = deferred<CliAccountsSnapshot>();
     mockedList.mockImplementationOnce(() => older.promise).mockImplementationOnce(() => newer.promise);

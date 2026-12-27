@@ -6,6 +6,7 @@ import { ChatColumn } from "../../src/components/dashboard/ChatColumn";
 import { DashboardCardRow } from "../../src/components/dashboard/DashboardCardRow";
 import type { DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
 import { readSessionStatusSignals } from "../../src/lib/sessionStatusSignals";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 vi.mock("../../src/components/dashboard/useTranscriptHistory", () => ({ useArchiveDescriptor: () => null }));
 vi.mock("../../src/components/dashboard/ChatTranscript", () => ({ ChatTranscript: () => null }));
@@ -19,10 +20,19 @@ const button = "[data-dashboard-background-work]";
 const popup = "[data-dashboard-background-list]";
 
 function card(runningBackground: typeof zero, {
-  agentKind = "claude", known = true, wakeups = 0, done = true,
+  agentKind = "claude", known = true, wakeups = 0, done = false,
 } = {}): DashboardCardModel {
   const sessionId = "terminal", agentSessionId = "conversation";
+  const total = runningBackground.command + runningBackground.agent + runningBackground.monitor;
+  // The backend counts exactly only for Claude Code and claude-codex.
+  const work = { count: total, shown: known && agentKind.startsWith("claude") ? total : total ? null : 0,
+    kinds: [
+      { kind: "command" as const, count: runningBackground.command },
+      { kind: "subagent" as const, count: runningBackground.agent },
+      { kind: "monitor" as const, count: runningBackground.monitor },
+    ].filter(item => item.count > 0) };
   return {
+    seat: sampleSeat(done ? total ? "background" : "ended" : "working", { turn_active: !done, work }),
     tab: { type: "terminal", id: "tab", sessionId, agentKind, agentSessionId },
     label: "Worker", workspace: { name: "Workspace" }, paneIndex: 0, tabIndex: 0,
     telemetryHealth: "live", agentKind, now, lastActivityAt: now, noUpdateMinutes: null,
@@ -70,15 +80,15 @@ describe("dashboard background work", () => {
   }
   const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>(button));
 
-  it("shows only running counts next to both completion marks and updates from three to one to zero", () => {
+  it("counts beside a running reply from three to one to zero, and keeps counting after it", () => {
     for (const [work, label] of [[zero, ""], [one, "1件"], [three, "3件"], [one, "1件"], [zero, ""]] as const) {
       render(card(work, { wakeups: 1 }));
       expect(buttons().map(b => b.textContent)).toEqual(label ? [label, label] : []);
-      for (const selector of [".cmux-dash-row-status", ".cmux-dashboard-chat-header-meta"]) {
-        const area = host.querySelector(selector)!;
-        expect(area.querySelector('[data-dashboard-status="done"]')).not.toBeNull();
-        expect(area.querySelector(button)?.textContent ?? "").toBe(label);
-      }
+    }
+    render(card(three, { done: true }));
+    expect(buttons().map(b => b.textContent)).toEqual(["3件", "3件"]);
+    for (const selector of [".cmux-dash-row-status", ".cmux-dashboard-chat-header-meta"]) {
+      expect(host.querySelector(selector)!.querySelector('[aria-label="実行中の処理 3 件"]')).not.toBeNull();
     }
   });
 
@@ -89,28 +99,6 @@ describe("dashboard background work", () => {
       expect(host.querySelector(".cmux-dash-row-preview .cmux-dashboard-count")).toBeNull();
       expect(host.textContent).not.toContain("バックグラウンド作業");
       expect(buttons().map(b => b.textContent)).toEqual(work.command ? ["1件", "1件"] : []);
-    }
-  });
-
-  it.each(["claude", "claude-codex"])("shows verified work during the first-record wait after /clear in %s", agentKind => {
-    const item = card({ ...zero, monitor: 1 }, { agentKind, done: false, wakeups: 1 });
-    item.telemetryHealth = "unavailable";
-    Object.assign(item.brief!, {
-      telemetryHealth: "unavailable", telemetryDetail: "recordNotFound",
-      lastSuccessfulReadAt: null, lastEventAt: null, latestInstruction: null, updatedAt: now,
-    });
-    render(item);
-    expect(buttons().map(b => b.textContent)).toEqual(["1件", "1件"]);
-    act(() => buttons()[0].click());
-    expect([...host.querySelectorAll(`${popup} li`)].map(li => li.textContent)).toEqual(["監視"]);
-
-    for (const change of [
-      { updatedAt: now - 30_001 },
-      { telemetryDetail: "readFailed" },
-      { agentSessionId: "another-session" },
-    ]) {
-      render({ ...item, brief: { ...item.brief!, ...change } });
-      expect(buttons()).toHaveLength(0);
     }
   });
 
@@ -131,7 +119,7 @@ describe("dashboard background work", () => {
     for (const b of buttons()) {
       expect(b.querySelector("svg")).not.toBeNull();
       expect(b.textContent).toBe("");
-      expect(b.title).toBe("実行中の処理（件数不明）");
+      expect(b.title).toBe("処理を実行中");
       expect(b.getAttribute("aria-label")).toBe(b.title);
     }
     act(() => buttons()[0].click());

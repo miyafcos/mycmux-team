@@ -408,6 +408,8 @@ const TrialLogLine = memo(function TrialLogLine({ row, hit, view, onToggle, show
     if (!row.count) return <div className="trial-turn">{label}</div>;
     return <div className="trial-turn" data-trial-fold={row.id}>
       <button {...openButton}>{label}</button>
+      {/* A failure shows also while the record is closed. */}
+      {!row.open && row.failed > 0 && <span className="trial-fold__failed">失敗 {row.failed} 件</span>}
       <TrialAnimatedHeight>
         <div id={region} className="trial-fold__rows" hidden={!row.open}>
           <div className="trial-reply-counts"><span className="trial-fold__count">作業 {row.count} 件</span>{counts}</div>

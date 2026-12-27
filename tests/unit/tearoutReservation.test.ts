@@ -87,7 +87,7 @@ async function openWindow(label: string) {
     const key = `${options?.target?.label ?? label}:${event}`, callbacks = listeners.get(key) ?? new Set();
     callbacks.add(callback); listeners.set(key, callbacks); return () => { callbacks.delete(callback); };
   } }));
-  vi.doMock("@tauri-apps/api/window", () => ({ getAllWindows: async () => [...windows.keys()].map(label => ({ label })) }));
+  vi.doMock("../../src/lib/liveWindows", () => ({ liveWindowLabels: async () => [...windows.keys()] }));
   vi.doMock("../../src/lib/tearout/sessionAttachment", () => ({ rememberTearoutDormantSessions: () => {}, expectTearoutAttachments: (ids: string[]) => {
     for (const id of ids) channels.set(id, label);
     return { ready: label === "B" && stage === "attachment" ? delay.promise : Promise.resolve(), dispose: () => {} };

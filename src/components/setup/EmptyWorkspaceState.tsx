@@ -173,7 +173,7 @@ export default function EmptyWorkspaceState({ variant, onOpenSetup }: EmptyWorks
           <span
             style={{
               fontFamily: "var(--cmux-font-mono)",
-              fontSize: 20,
+              fontSize: "var(--cmux-text-20)",
               fontWeight: 600,
               letterSpacing: "0.04em",
               color: "var(--cmux-text)",
@@ -187,7 +187,7 @@ export default function EmptyWorkspaceState({ variant, onOpenSetup }: EmptyWorks
           <h1
             style={{
               margin: 0,
-              fontSize: 15,
+              fontSize: "var(--cmux-text-15)",
               fontWeight: 600,
               color: "var(--cmux-text)",
               fontFamily: "var(--cmux-font-mono)",
@@ -243,27 +243,29 @@ export default function EmptyWorkspaceState({ variant, onOpenSetup }: EmptyWorks
           </button>
         </div>
 
-        <p
-          style={{
-            margin: 0,
-            fontSize: "var(--cmux-font-size-xs)",
-            color: "var(--cmux-text-tertiary)",
-          }}
-        >
-          {strings.shortcutHintPrefix}
-          <kbd
+        {newWorkspaceShortcut && (
+          <p
             style={{
-              fontFamily: "var(--cmux-font-mono)",
-              border: "1px solid var(--cmux-border)",
-              borderRadius: 4,
-              padding: "1px 5px",
-              color: "var(--cmux-text-secondary)",
+              margin: 0,
+              fontSize: "var(--cmux-font-size-xs)",
+              color: "var(--cmux-text-tertiary)",
             }}
           >
-            {formatShortcutLabel(newWorkspaceShortcut)}
-          </kbd>
-          {strings.shortcutHintSuffix}
-        </p>
+            {strings.shortcutHintPrefix}
+            <kbd
+              style={{
+                fontFamily: "var(--cmux-font-mono)",
+                border: "1px solid var(--cmux-border)",
+                borderRadius: 4,
+                padding: "1px 5px",
+                color: "var(--cmux-text-secondary)",
+              }}
+            >
+              {formatShortcutLabel(newWorkspaceShortcut)}
+            </kbd>
+            {strings.shortcutHintSuffix}
+          </p>
+        )}
       </section>
     </div>
   );

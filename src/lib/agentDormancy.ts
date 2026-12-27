@@ -1,5 +1,6 @@
 import type { AgentSessionKind, Pane, PaneTab } from "../types";
-import type { SessionAttentionKind, WindowFragment } from "./ipc";
+import type { WindowFragment } from "./ipc";
+import type { Seat } from "./seat";
 
 // 2026-07-30 作者の裁定: 120 → 60。mycmux 再起動直後のワークスペース巡回で
 // 復活した claude/codex が RAM を占有する時間窓を半減する (localStorage
@@ -21,16 +22,13 @@ export function dormantAgentDescription(mark: { kind: string; dormant: boolean }
 }
 
 export function classifyDormancyNotifications(input: {
-  attentionKind?: SessionAttentionKind;
   unseenCompletion: boolean;
   notificationCount: number;
-  workDoneCount: number;
   waiting: boolean;
   hasQuestion: boolean;
 }): DormancyNotificationState {
-  if (input.waiting || input.hasQuestion || input.notificationCount > 0
-    || (input.attentionKind && ["input", "approval", "error", "rate_limited"].includes(input.attentionKind))) return "blocking";
-  return input.unseenCompletion || input.workDoneCount > 0 ? "completion_only" : "none";
+  if (input.waiting || input.hasQuestion || input.notificationCount > 0) return "blocking";
+  return input.unseenCompletion ? "completion_only" : "none";
 }
 
 export interface DormantResumeIdentity {
@@ -38,7 +36,12 @@ export interface DormantResumeIdentity {
   resumeSessionId: string;
 }
 
+export type DormancyWork = "held" | "clear" | "unknown" | "expired";
+
 export interface DormantSessionCandidate {
+  seat?: Seat | null;
+  recordWork?: DormancyWork;
+  hasDraft?: boolean;
   agentKind: AgentSessionKind | null;
   resumeSessionId: string | null;
   visible: boolean;
@@ -46,10 +49,7 @@ export interface DormantSessionCandidate {
   processStatus: "working" | "idle" | null;
   processName: string | null;
   processStatusAt: number | null;
-  agentStatus: "working" | "waiting" | "done" | "idle" | null;
-  agentStatusFresh: boolean;
   hasAttention: boolean;
-  rateLimited: boolean;
   screenWorking: boolean;
   lastActivityAt: number;
   thresholdMs: number;
@@ -63,6 +63,15 @@ export interface DormancyObservation {
   processStatusAt: number | null;
   semanticFingerprint: string | null;
   lastActivityAt: number;
+}
+
+export type DormancyPressureMode = "off" | "notify" | "auto";
+
+/** Older settings have only the switch and the six thresholds. */
+export function dormancyPressureModeOf(
+  mode: DormancyPressureMode | null | undefined, enabled: boolean,
+): DormancyPressureMode {
+  return mode ?? (enabled ? "notify" : "off");
 }
 
 export interface DormancyPressureSettings {
@@ -88,6 +97,7 @@ export const DEFAULT_DORMANCY_PRESSURE_SETTINGS: Readonly<DormancyPressureSettin
 export interface DormancyPressureSample {
   availableMemoryMiB: number | null;
   paneCount: number;
+  liveOnly?: boolean;
 }
 
 /** Include other windows' published seats; the live local copy wins during moves. */
@@ -127,7 +137,7 @@ export function normalizeDormancyPressureSettings(input: Partial<DormancyPressur
   const panePressureCount = positive("panePressureCount");
   const pressureIdleMinutes = positive("pressureIdleMinutes");
   return {
-    enabled: typeof input.enabled === "boolean" ? input.enabled : true,
+    enabled: input.enabled !== false,
     memoryPressureMiB,
     severeMemoryMiB: Math.min(memoryPressureMiB, positive("severeMemoryMiB")),
     panePressureCount,
@@ -137,31 +147,61 @@ export function normalizeDormancyPressureSettings(input: Partial<DormancyPressur
   };
 }
 
-/** Pure policy: pressure can propose an earlier stop, never authorize it. */
+/** The backend counts these children only while it has evidence they are running. */
+export function hasRunningChildWork(seat: Seat): boolean {
+  return seat.work.kinds.some(({ kind, count }) => count > 0
+    && (kind === "subagent" || kind === "workflow" || kind === "teammate" || kind === "cloud_session"));
+}
+
+/** Record expiry applies only to leftover tasks, never to a turn or a scheduled return. */
+export function dormancyWork({ seat, recordWork }: DormantSessionCandidate): DormancyWork {
+  if (recordWork === "held" || seat?.scheduled || seat?.turn_active || seat?.ask) return "held";
+  if (seat && (hasRunningChildWork(seat)
+    || !["ended", "idle", "stopped", "unknown", "background"].includes(seat.kind))) return "held";
+  if (seat && (seat.kind === "background" || (seat.work.count ?? 0) > 0)
+    && recordWork !== "expired") return "held";
+  if (!seat || seat.kind === "unknown" || seat.work.count === null || recordWork === "unknown") return "unknown";
+  return "clear";
+}
+
+export function dormancyPressureStage(
+  { availableMemoryMiB: memory, paneCount }: DormancyPressureSample,
+  settings: DormancyPressureSettings,
+  mode: DormancyPressureMode,
+): DormancyStage {
+  if (mode === "off" || memory === null || !Number.isFinite(memory) || memory < 0) return "time_only";
+  if (memory <= settings.severeMemoryMiB || paneCount >= settings.severePaneCount) return "severe";
+  return memory <= settings.memoryPressureMiB || paneCount >= settings.panePressureCount ? "pressure" : "normal";
+}
+
 export function evaluateDormancy(
   session: DormantSessionCandidate,
   now: number,
   sample: DormancyPressureSample,
   input: DormancyPressureSettings = DEFAULT_DORMANCY_PRESSURE_SETTINGS,
+  choice: DormancyPressureMode | null = null,
+  approved = false,
 ): DormancyDecision {
   const settings = normalizeDormancyPressureSettings(input);
+  const mode = dormancyPressureModeOf(choice, settings.enabled);
   const memory = sample.availableMemoryMiB;
   const memoryAvailable = memory !== null && Number.isFinite(memory) && memory >= 0;
-  let stage: DormancyStage = "time_only";
-  if (settings.enabled && memoryAvailable) {
-    stage = memory! <= settings.severeMemoryMiB || sample.paneCount >= settings.severePaneCount ? "severe"
-      : memory! <= settings.memoryPressureMiB || sample.paneCount >= settings.panePressureCount ? "pressure" : "normal";
-  }
+  const stage = dormancyPressureStage(sample, settings, mode);
   const thresholdMs = stage === "pressure" || stage === "severe"
     ? Math.min(session.thresholdMs, (stage === "severe" ? settings.severeIdleMinutes : settings.pressureIdleMinutes) * 60_000)
     : session.thresholdMs;
-  const action = resolveDormantAction({ ...session, thresholdMs }, now);
+  const pressure = stage === "pressure" || stage === "severe";
+  const unknown = dormancyWork(session) === "unknown";
+  const auto = mode === "auto";
+  const action = auto && !memoryAvailable && !approved ? "none"
+    : resolveDormantAction({ ...session, thresholdMs }, now, approved || pressure);
   const candidate = action === "kill" || action === "saveTranscript";
   return { stage, thresholdMs, action, candidate, memoryAvailable,
-    requiresConfirmation: candidate && (stage === "pressure" || stage === "severe") };
+    requiresConfirmation: candidate && !approved && pressure && (!auto || unknown) };
 }
 
 const frontendWriteAt = new Map<string, number>();
+const frontendTypedAt = new Map<string, number>();
 
 export function resolveRenderedTabId(pane: Pick<Pane, "activeTabId" | "tabs">): string | null {
   return pane.tabs.find((tab) => tab.id === pane.activeTabId)?.id
@@ -207,15 +247,14 @@ export function readDormantThresholdMs(): number {
 }
 
 /** Persist a UI-selected timeout and notify the active dormancy sweep immediately. */
-export function writeDormantMinutes(minutes: number): number {
+export function writeDormantMinutes(minutes: number): number | null {
   const normalized = resolveDormantMinutes(String(minutes));
   try {
     window.localStorage.setItem(AGENT_DORMANT_MINUTES_STORAGE_KEY, String(normalized));
-    window.dispatchEvent(new Event(AGENT_DORMANCY_SETTINGS_EVENT));
   } catch {
-    // Storage can be unavailable in restricted WebViews. Keep the caller's UI
-    // deterministic by returning the normalized value even when persistence fails.
+    return null;
   }
+  window.dispatchEvent(new Event(AGENT_DORMANCY_SETTINGS_EVENT));
   return normalized;
 }
 
@@ -236,13 +275,6 @@ export function isEffectivelyWorking(
   return candidate.processStatus === "working" && !isAgentRestProcess(candidate.processName);
 }
 
-export function hasFreshAgentWork(
-  candidate: Pick<DormantSessionCandidate, "agentStatus" | "agentStatusFresh">,
-): boolean {
-  return candidate.agentStatusFresh
-    && (candidate.agentStatus === "working" || candidate.agentStatus === "waiting");
-}
-
 export function hasBlockingDormancyAttention(candidate: DormantSessionCandidate): boolean {
   if (candidate.notificationState === "blocking") return true;
   if (candidate.notificationState === "completion_only") return candidate.allowUnreadCompletion !== true;
@@ -252,19 +284,21 @@ export function hasBlockingDormancyAttention(candidate: DormantSessionCandidate)
 export function resolveDormantAction(
   candidate: DormantSessionCandidate,
   now: number,
+  reviewUnknown = false,
 ): DormantAction {
   const eligible = candidate.thresholdMs > 0
     && (candidate.agentKind === "claude" || candidate.agentKind === "codex")
     && Boolean(candidate.resumeSessionId)
     && !candidate.visible
+    && !candidate.hasDraft
     && !hasBlockingDormancyAttention(candidate)
-    && !candidate.rateLimited
     && !candidate.screenWorking
-    && !hasFreshAgentWork(candidate)
     && !isEffectivelyWorking(candidate)
     && now - candidate.lastActivityAt >= candidate.thresholdMs;
   if (!eligible) return "none";
   if (candidate.mounted) return "evictCache";
+  const work = dormancyWork(candidate);
+  if (work === "held" || (work === "unknown" && !reviewUnknown)) return "none";
   if (candidate.notificationState === "completion_only" && !candidate.completionTranscriptSaved) return "saveTranscript";
   return "kill";
 }
@@ -356,14 +390,70 @@ export function hasWorkingScreenEvidence(lines: readonly string[]): boolean {
     || /\bRunning\s+\d+\s+(?:shell\s+)?commands?\b/i.test(screen);
 }
 
-export function markSessionFrontendActivity(sessionId: string, at: number = Date.now()): void {
+// Tabs that have had a terminal, in this run or in the run that saved the layout.
+// Only these have an earlier conversation to continue when they are opened again.
+const startedSessions = new Set<string>();
+
+export function markSessionStarted(sessionId: string): void {
+  startedSessions.add(sessionId);
+}
+
+export function hasSessionStarted(sessionId: string): boolean {
+  return startedSessions.has(sessionId);
+}
+
+/** `typed` is false for what the terminal writes by itself, such as the report that it lost the focus. */
+export function markSessionFrontendActivity(sessionId: string, at: number = Date.now(), typed = true): void {
   frontendWriteAt.set(sessionId, at);
+  if (typed) frontendTypedAt.set(sessionId, at);
 }
 
 export function getSessionFrontendActivity(sessionId: string): number | undefined {
   return frontendWriteAt.get(sessionId);
 }
 
+export function getSessionTypedAt(sessionId: string): number | undefined {
+  return frontendTypedAt.get(sessionId);
+}
+
 export function clearSessionFrontendActivity(sessionId: string): void {
   frontendWriteAt.delete(sessionId);
+  frontendTypedAt.delete(sessionId);
+}
+
+// Unread receipts disappear when read. The fact that the process was stopped must survive that.
+const DORMANT_SESSION = "mycmux.dormantSession.v1:";
+const DORMANT_CHANGED = "mycmux:dormant-session-changed";
+
+export function sessionDormant(sessionId: string, conversationId: string | null): boolean {
+  try {
+    return Boolean(conversationId && window.localStorage.getItem(DORMANT_SESSION + sessionId) === conversationId);
+  } catch {
+    return false;
+  }
+}
+
+export function onDormancyChanged(changed: () => void): () => void {
+  const stored = (event: StorageEvent) => { if (event.key?.startsWith(DORMANT_SESSION)) changed(); };
+  window.addEventListener(DORMANT_CHANGED, changed);
+  window.addEventListener("storage", stored);
+  return () => {
+    window.removeEventListener(DORMANT_CHANGED, changed);
+    window.removeEventListener("storage", stored);
+  };
+}
+
+export function clearSessionDormancy(sessionId: string): void {
+  try {
+    if (!window.localStorage.getItem(DORMANT_SESSION + sessionId)) return;
+    window.localStorage.removeItem(DORMANT_SESSION + sessionId);
+    window.dispatchEvent(new Event(DORMANT_CHANGED));
+  } catch {
+    // Storage may be unavailable when starting a terminal.
+  }
+}
+
+export function recordSessionDormancy(sessionId: string, conversationId: string): void {
+  window.localStorage.setItem(DORMANT_SESSION + sessionId, conversationId);
+  window.dispatchEvent(new Event(DORMANT_CHANGED));
 }

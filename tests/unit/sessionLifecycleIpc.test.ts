@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createSession, killSession, SessionClosedError, getCurrentSessionEpoch } from "../../src/lib/ipc";
 
-const backend = vi.hoisted(() => ({ invoke: vi.fn(), nextContext: 0 }));
+const backend = vi.hoisted(() => ({ invoke: vi.fn(), nextContext: 0, syncTabs: vi.fn() }));
+vi.mock("../../src/lib/seatTabs", () => ({ syncSeatTabsForGrok: backend.syncTabs }));
 const invoke = backend.invoke;
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -32,6 +33,73 @@ beforeEach(() => {
 });
 
 describe("session create/kill ordering", () => {
+  it("waits for tab owners before Grok latest, but not for the conversation picker", async () => {
+    const pending = deferred();
+    backend.syncTabs.mockImplementationOnce(async () => { await pending.promise; return true; });
+    const env = { MYCMUX_LAUNCH_TARGET: "grok-resume" };
+    const opening = createSession("latest", "shell", [], 80, 24, () => {}, undefined, env);
+    await vi.waitFor(() => expect(backend.syncTabs).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    expect(calls()).toEqual([]);
+    pending.resolve();
+    await opening;
+    expect(invoke).toHaveBeenCalledWith("create_session", expect.objectContaining({ grokTabsReady: true }));
+
+    backend.syncTabs.mockResolvedValueOnce(false);
+    await createSession("unreachable", "shell", [], 80, 24, () => {}, undefined, env, false,
+      { backgroundOnly: true, reason: "background" });
+    expect(invoke).toHaveBeenCalledWith("create_session", expect.objectContaining({ grokTabsReady: false, backgroundOnly: true }));
+
+    await createSession("picker", "shell", [], 80, 24, () => {}, undefined, { ...env, MYCMUX_RESUME: "grok" });
+    expect(backend.syncTabs).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls.at(-1)?.[1]).not.toHaveProperty("grokTabsReady");
+  });
+
+  it.each([
+    { command: "grok", flag: "--continue", ready: true },
+    { command: "C:\\tools\\Grok.cmd", flag: "-c", ready: false },
+  ])("passes tab availability for a direct Grok $flag launch", async ({ command, flag, ready }) => {
+    backend.syncTabs.mockResolvedValueOnce(ready);
+    await createSession("direct", command, [flag], 80, 24, () => {});
+    expect(invoke).toHaveBeenCalledWith("create_session", expect.objectContaining({ grokTabsReady: ready }));
+
+    await createSession("prompt", command, ["--", flag], 80, 24, () => {});
+    expect(invoke.mock.calls.at(-1)?.[1]).not.toHaveProperty("grokTabsReady");
+  });
+
+  it("dates an empty Grok restore only for the matching saved conversation and account", async () => {
+    const { useWorkspaceListStore } = await import("../../src/stores/workspaceListStore");
+    const { RESTORE_BOUNDARY_LABEL } = await import("../../src/components/terminal/terminalTurnMarkers");
+    const previous = useWorkspaceListStore.getState().workspaces;
+    const tab = {
+      id: "grok-tab", sessionId: "pty-grok", type: "terminal" as const, agentId: "shell-starter",
+      agentKind: "grok" as const, agentSessionId: "saved", agentAccountId: "grok-A",
+    };
+    const restore = async (id: string, account: string) => {
+      await createSession(tab.sessionId, "shell", [], 80, 24, () => {}, undefined, {
+        MYCMUX_RESUME: "grok", MYCMUX_SESSION_ID: id, MYCMUX_TAB_ID: tab.id, MYCMUX_LAUNCH_ACCOUNT: account,
+      });
+      return invoke.mock.calls.at(-1)?.[1];
+    };
+    const workspace = {
+      id: "w", name: "Home", gridTemplateId: "1x1" as const, status: "running" as const, createdAt: 123,
+      splitColumns: [["p"]], panes: [{ id: "p", sessionId: tab.sessionId, agentId: tab.agentId, activeTabId: tab.id, tabs: [tab] }],
+    };
+    try {
+      useWorkspaceListStore.setState({ workspaces: [workspace] });
+      expect(await restore("saved", "grok-A")).toMatchObject({ grokNoTurnsSince: 123 });
+      expect(await restore("other", "grok-A")).not.toHaveProperty("grokNoTurnsSince");
+      expect(await restore("saved", "grok-B")).not.toHaveProperty("grokNoTurnsSince");
+      const replayed = { ...tab, turnMarks: [{ label: RESTORE_BOUNDARY_LABEL, at: 135, lines_from_bottom: 2 }] };
+      useWorkspaceListStore.setState({ workspaces: [{ ...workspace, panes: [{ ...workspace.panes[0], tabs: [replayed] }] }] });
+      expect(await restore("saved", "grok-A")).toMatchObject({ grokNoTurnsSince: 123 });
+      const used = { ...tab, turnMarks: [...replayed.turnMarks, { label: "one", at: 150, lines_from_bottom: 1 }] };
+      useWorkspaceListStore.setState({ workspaces: [{ ...workspace, panes: [{ ...workspace.panes[0], tabs: [used] }] }] });
+      expect(await restore("saved", "grok-A")).not.toHaveProperty("grokNoTurnsSince");
+    } finally {
+      useWorkspaceListStore.setState({ workspaces: previous });
+    }
+  });
+
   it("does not commit a background attach epoch over the visible renderer", async () => {
     await start("background-race");
     const epoch = getCurrentSessionEpoch("background-race");

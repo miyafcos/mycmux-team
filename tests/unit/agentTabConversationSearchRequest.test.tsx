@@ -142,10 +142,13 @@ vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class { activate(): vo
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class { activate(): void {} dispose(): void {} } }));
 
 
+import { markSessionFrontendActivity } from "../../src/lib/agentDormancy";
+import { observeSessionInput } from "../../src/lib/inputLineDraft";
 import XTermWrapper from "../../src/components/terminal/XTermWrapper";
 import PaneTabBar from "../../src/components/workspace/PaneTabBar";
 import { terminalPaneStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { agentTabStrings } from "../../src/components/terminal/agentTabStrings";
+import { DetachedContentSwitch } from "../../src/components/terminal/ContentSwitch";
 import { TERMINAL_SEARCH_EVENT } from "../../src/components/terminal/terminalSearchEvents";
 import { evictTerminalCache } from "../../src/components/terminal/terminalCache";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -178,6 +181,9 @@ const archivePage = (): TranscriptPage => ({
   reachedStart: true, reachedFence: true, diagnostics: [],
 });
 const panel = () => host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+const segment = (view: "terminal" | "conversation") =>
+  host.querySelectorAll<HTMLButtonElement>(".pane-agent-content-switch > button")[view === "terminal" ? 0 : 1]!;
+const shownWord = () => host.querySelector(".pane-agent-content-switch > [aria-pressed=true]")?.textContent;
 const reply = () => host.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer-input")!;
 const transcriptSearch = () => host.querySelector<HTMLInputElement>("[data-transcript-search-input]");
 const terminalSearch = () => host.querySelector<HTMLInputElement>("[data-terminal-search] input");
@@ -209,6 +215,13 @@ async function render(kind: "claude" | "grok" = "claude", empty = false, withHea
     }, { timeout: 10000 });
   }
 }
+async function openMenu() {
+  await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${terminalPaneStrings.paneActions}"]`)!.click());
+  const menu = document.querySelector<HTMLElement>(".pane-actions-menu")!;
+  expect(menu).not.toBeNull();
+  return menu;
+}
+
 async function requestSearch(id = sessionId) {
   await act(async () => window.dispatchEvent(new CustomEvent(TERMINAL_SEARCH_EVENT, { detail: { sessionId: id } })));
 }
@@ -220,6 +233,7 @@ async function key(target: Element, options: KeyboardEventInit = {}) {
 }
 function expectVisibleConversationSearch() {
   expect(transcriptSearch()).not.toBeNull();
+  expect(panel().querySelector(".terminal-transcript-panel__head[data-tab-search-open] [data-transcript-search-input]")).toBe(transcriptSearch());
   expect(document.activeElement).toBe(transcriptSearch());
   expect(host.querySelector("[data-terminal-search]")).toBeNull();
 }
@@ -288,6 +302,62 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe("conversation destinations in the pane menu", () => {
+  it.each(["first", "images"] as const)("lands on the requested message from the %s action", async action => {
+    const page = archivePage();
+    page.items = ["First request", "Request with a picture", "Latest request"].map((text, index) => ({
+      ...page.items[0], kind: "user" as const, text, occurrenceId: `archive:${index}:0`,
+      sourceStart: String(index), sourceEnd: String(index + 1),
+    }));
+    page.items[1].images = [{ id: "menu-picture", mime: "image/png" }];
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string, ...rest: any[]) => {
+      if (command === "open_transcript_history" || command === "read_transcript_history_page") return page;
+      if (command === "read_transcript_history_image") return new ArrayBuffer(1);
+      return base(command, ...rest);
+    });
+    vi.stubGlobal("IntersectionObserver", undefined);
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:menu-picture"; }
+      static revokeObjectURL() {}
+    });
+    vi.spyOn(await import("../../src/lib/attachmentPreviews"), "thumbnail").mockResolvedValue(new Blob(["preview"]));
+    await render("claude", false, true);
+
+    await vi.waitFor(() => expect(panel().querySelectorAll(".cmux-archive-log [data-archive-row]")).toHaveLength(3));
+    // jsdom has no layout. Start with only the last message in view.
+    const log = panel().querySelector<HTMLElement>(".cmux-archive-log")!;
+    const rows = [...log.querySelectorAll<HTMLElement>("[data-archive-row]")];
+    const height = log.getBoundingClientRect().height;
+    expect(height).toBeGreaterThan(0);
+    Object.defineProperties(log, { clientHeight: { value: height }, scrollHeight: { value: height * rows.length } });
+    log.scrollTop = height * 2;
+    rows.forEach((row, index) => {
+      row.getBoundingClientRect = () => new DOMRect(0, index * height - log.scrollTop, 720, height);
+    });
+    expect(rows[2].getBoundingClientRect().top).toBe(0);
+
+    const menu = await openMenu();
+    const entry = menu.querySelector<HTMLButtonElement>(`[data-pane-action="conversation-${action}"]`)!;
+    expect(entry.textContent).toBe(action === "first" ? "会話の最初へ" : "会話の画像");
+    await act(async () => entry.click());
+    if (action === "images") {
+      const thumbnail = document.querySelector<HTMLButtonElement>('.cmux-image-gallery [aria-label="画像1を拡大"]')!;
+      expect(thumbnail.querySelector("img")).not.toBeNull();
+      await act(async () => thumbnail.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="この発言へ移動"]')!.click());
+      expect(document.querySelector(".cmux-image-gallery")).toBeNull();
+    }
+    const target = action === "first" ? 0 : 1;
+    expect(log.scrollTop).toBe(target * height);
+    expect(log.contains(rows[target])).toBe(true);
+    expect(rows[target].getBoundingClientRect().top).toBe(log.getBoundingClientRect().top);
+    expect(rows[target].textContent).toContain(page.items[target].text);
+    expect(useDashboardViewStore.getState().userTurnRequests[tabId]).toBeUndefined();
+    expectNoPtyWrites();
+  }, 15000);
+});
+
 describe("conversation search requests through the running terminal", () => {
   it("1: routes the menu event into visible conversation search and keeps typed text out of the PTY", async () => {
     await render();
@@ -308,8 +378,12 @@ describe("conversation search requests through the running terminal", () => {
   }, 15000);
 
   it("3: refocuses the already open conversation search without replacing or clearing it", async () => {
-    await render();
-    await act(async () => host.querySelector<HTMLButtonElement>(".agent-tab-search-toggle")!.click());
+    await render("claude", false, true);
+    expect(panel().querySelector(".terminal-transcript-panel__head")).toBeNull();
+    const menu = await openMenu();
+    const search = menu.querySelector<HTMLButtonElement>('[data-pane-action="search"]')!;
+    expect(search.textContent).toBe(agentTabStrings.search);
+    await act(async () => search.click());
     expectVisibleConversationSearch();
     await typeInFocusedSearch("Fixture");
     const input = transcriptSearch();
@@ -437,11 +511,15 @@ describe("legacy conversation search keeps the terminal covered", () => {
     expectCoveredSearch(input);
     await release();
     await vi.waitFor(() => {
-      const mark = host.querySelector('.cmux-archive-notice [data-dashboard-status="error"]');
-      expect(mark).not.toBeNull();
-      expect(mark?.getAttribute("aria-label")).toBe(error === "recordMissing" ? "この会話の記録はまだ見つかりません" : "会話を読み取れませんでした。再試行できます");
-      expect(mark?.closest("[hidden]")).toBeNull();
-      expect(host.querySelector(".terminal-transcript-panel__head .agent-tab-archive-status")).toBeNull();
+      const empty = panel().querySelector('.cmux-dashboard-chat-empty[data-dashboard-chat-empty="unavailable"][role="status"]');
+      expect(empty).not.toBeNull();
+      expect(empty!.querySelector("span")?.textContent).toBe(error === "recordMissing"
+        ? "この会話の記録はまだ見つかりません" : "会話を読み取れませんでした。再試行できます");
+      expect(empty!.closest("[hidden]")).toBeNull();
+      expect(empty!.querySelector("button")?.textContent).toBe("もう一度開く");
+      expect(empty!.querySelector("button")?.disabled).toBe(false);
+      expect(panel().querySelector(".cmux-conversation-notice")).toBeNull();
+      expect(panel().querySelector(".terminal-transcript-panel__head .agent-tab-archive-status")).toBeNull();
     }, { timeout: 10000 });
     expectCoveredSearch(input);
   }, 20000);
@@ -527,13 +605,21 @@ describe("C1a conversation focus and search regressions", () => {
     await render("grok", true);
     const terminal = host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
     await act(async () => terminal.focus());
+    // A terminal under the conversation is inert, so keeping its input means keeping it in front.
+    markSessionFrontendActivity(sessionId);
+    observeSessionInput(sessionId, "unfinished line");
     await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [{
       eventId: "recovered", sourceRevision: 1, occurredAt: Date.now(), sourceByteStart: 0, sourceByteEnd: 10,
       kind: { type: "userMessage", kind: "taskStart", text: "recovered record", digest: "recovered" },
     }] } }));
-    await vi.waitFor(() => expect(reply()).not.toBeNull());
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 120)); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)); });
+    expect(reply()).toBeNull();
+    expect(terminal.closest("[inert]")).toBeNull();
     expect(document.activeElement).toBe(terminal);
+    // Sent. The reply takes over once nothing more is typed.
+    observeSessionInput(sessionId, "\r");
+    await vi.waitFor(() => { expect(reply()).not.toBeNull(); expect(document.activeElement).toBe(reply()); }, { timeout: 5000 });
+    expect(terminal.closest("[inert]")).not.toBeNull();
     expectNoPtyWrites();
   }, 15000);
 
@@ -614,13 +700,6 @@ describe("C1a conversation focus and search regressions", () => {
 
 describe("C1a visible header and history menu", () => {
   const historyPanel = () => host.querySelector<HTMLElement>(".terminal-transcript-panel:not(.terminal-transcript-panel--tab)");
-  async function openMenu() {
-    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${terminalPaneStrings.paneActions}"]`)!.click());
-    const menu = document.querySelector<HTMLElement>(".pane-actions-menu")!;
-    expect(menu).not.toBeNull();
-    return menu;
-  }
-
   it.each(["conversation", "fallback"] as const)("B09 opens menu history from %s and keeps the running terminal", async view => {
     if (view === "fallback") useSettingsStore.setState({ conversationHistoryMode: "legacy" });
     await render("claude", view === "fallback", true);
@@ -631,7 +710,8 @@ describe("C1a visible header and history menu", () => {
     await vi.waitFor(() => expect(entry.getAttribute("aria-disabled")).toBe("false"));
     await act(async () => entry.click());
     await vi.waitFor(() => expect(historyPanel()).not.toBeNull());
-    expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
+    // Opening history is not a choice of view.
+    expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
     expect(panel()).toBeNull();
     expect(host.querySelector(".xterm-helper-textarea")).toBe(terminal);
     expect(instance.dispose).not.toHaveBeenCalled();
@@ -643,11 +723,13 @@ describe("C1a visible header and history menu", () => {
     expect(historyPanel()).toBe(first);
     await act(async () => historyPanel()!.querySelector<HTMLButtonElement>(".terminal-transcript-panel__close")!.click());
     expect(historyPanel()).toBeNull();
+    expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
+    if (view === "conversation") await vi.waitFor(() => expect(panel()).not.toBeNull());
   }, 15000);
 
 
   it.each(["empty", "missing", "unsupported", "unreadable", "partial", "loading"] as const)(
-    "RB-03 disables both ineffective switches during %s fallback", async reason => {
+    "RB-03 lets the chosen conversation be taken back during %s fallback", async reason => {
       useSettingsStore.setState({ conversationHistoryMode: "legacy" });
       useAgentTabViewStore.setState({ views: { [tabId]: "conversation" } });
       let release = () => {};
@@ -682,19 +764,20 @@ describe("C1a visible header and history menu", () => {
         } else if (reason === "unreadable") {
           expect(host.querySelector('[data-agent-tab-fallback="unreadable"]')?.textContent).toBe(agentTabStrings.fallback.unreadable);
         }
-        const button = host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!;
+        const button = segment("terminal");
         const menu = await openMenu();
         const action = menu.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
         const setView = vi.spyOn(useAgentTabViewStore.getState(), "setView");
         const unavailable = "会話の記録を読めるようになると、会話の表示に戻ります";
-        expect.soft(button.disabled || button.getAttribute("aria-disabled") === "true").toBe(true);
-        expect.soft(button.getAttribute("title")).toBe(unavailable);
-        expect.soft(button.getAttribute("aria-label")).toBe(agentTabStrings.toConversation);
-        expect.soft(action.getAttribute("aria-disabled")).toBe("true");
-        expect.soft(action.getAttribute("title")).toBe(unavailable);
-        expect.soft(action.textContent).toBe(agentTabStrings.toConversation);
-        await act(async () => { button.click(); action.click(); });
-        expect.soft(setView).not.toHaveBeenCalled();
+        expect.soft(button.disabled).toBe(false);
+        expect.soft(shownWord()).toBe("端末");
+        expect(button.getAttribute("aria-pressed")).toBe("true");
+        expect(segment("conversation").getAttribute("aria-pressed")).toBe("false");
+        expect(segment("conversation").dataset.waiting).toBe("true");
+        expect(segment("conversation").title).toBe(agentTabStrings.contentSwitchWaiting);
+        expect(segment("conversation").getAttribute("aria-description")).toBe(segment("conversation").title);
+        expect.soft(action.getAttribute("aria-disabled")).not.toBe("true");
+        expect.soft(action.textContent).toBe(agentTabStrings.toTerminal);
         expect.soft(host.querySelector(`[data-agent-tab-fallback="${reason}"]`)).not.toBeNull();
         expect(useAgentTabViewStore.getState().views[tabId]).toBe("conversation");
         if (reason === "empty" || reason === "unreadable" || reason === "loading") {
@@ -712,25 +795,49 @@ describe("C1a visible header and history menu", () => {
           await vi.waitFor(() => expect(panel()).not.toBeNull());
           expect.soft(button.disabled).toBe(false);
           expect.soft(button.getAttribute("aria-disabled")).not.toBe("true");
-          expect.soft(button.getAttribute("title")).toBe(agentTabStrings.toTerminal);
-          expect.soft(button.getAttribute("aria-label")).toBe(agentTabStrings.toTerminal);
+          expect.soft(shownWord()).toBe("会話");
+          expect.soft(segment("conversation").disabled).toBe(false);
+          expect(segment("conversation").dataset.waiting).toBeUndefined();
+          expect(segment("conversation").getAttribute("title")).toBeNull();
+          expect(segment("conversation").getAttribute("aria-description")).toBeNull();
           expect.soft(action.getAttribute("aria-disabled")).not.toBe("true");
           expect.soft(action.getAttribute("title")).not.toBe(unavailable);
           expect(action.textContent).toBe(agentTabStrings.toTerminal);
+        } else {
+          await act(async () => button.click());
+          expect(setView).toHaveBeenCalledExactlyOnceWith(tabId, "terminal");
         }
         expectNoPtyWrites();
       } finally { release(); }
     }, 15000,
   );
 
+  it.each(["heading", "menu"] as const)("RB-03 goes back to the terminal from the %s before any record exists", async entry => {
+    useSettingsStore.setState({ conversationHistoryMode: "legacy" });
+    useAgentTabViewStore.setState({ views: { [tabId]: "conversation" } });
+    await render("claude", true, true);
+    await vi.waitFor(() => expect(host.querySelector('[data-agent-tab-fallback="empty"]')).not.toBeNull());
+    const menu = await openMenu();
+    const button = entry === "heading" ? segment("terminal")
+      : menu.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
+    await act(async () => button.click());
+    expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
+    expect(shownWord()).toBe("端末");
+    expectNoPtyWrites();
+  }, 15000);
+
   it("RB-03 also disables the implicit conversation choice during empty fallback", async () => {
     await render("grok", true, true);
     const setView = vi.spyOn(useAgentTabViewStore.getState(), "setView");
-    const button = host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!;
+    const button = segment("conversation");
     const menu = await openMenu();
     const action = menu.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
     expect.soft(button.disabled || button.getAttribute("aria-disabled") === "true").toBe(true);
     expect.soft(action.getAttribute("aria-disabled")).toBe("true");
+    expect.soft(button.getAttribute("title")).toBe("会話の記録を読めるようになると、会話の表示に戻ります");
+    expect(button.getAttribute("aria-description")).toBe(button.title);
+    expect(action.title).toBe(button.title);
+    expect(action.getAttribute("aria-description")).toBe(button.title);
     await act(async () => { button.click(); action.click(); });
     expect.soft(setView).not.toHaveBeenCalled();
     expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
@@ -741,12 +848,12 @@ describe("C1a visible header and history menu", () => {
     await render("claude", false, true);
     await act(async () => useAgentTabViewStore.getState().setView(tabId, "terminal"));
     const menu = await openMenu();
-    const button = entry === "heading" ? host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!
+    const button = entry === "heading" ? segment("conversation")
       : menu.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
     const setView = vi.spyOn(useAgentTabViewStore.getState(), "setView");
     expect(button.disabled).toBe(false);
     expect(button.getAttribute("aria-disabled")).not.toBe("true");
-    expect(button.getAttribute("aria-label") ?? button.textContent).toBe(agentTabStrings.toConversation);
+    expect(button.textContent).toBe(entry === "heading" ? "会話" : agentTabStrings.toConversation);
     await act(async () => button.click());
     expect(setView).toHaveBeenCalledExactlyOnceWith(tabId, "conversation");
     await vi.waitFor(() => expect(panel()).not.toBeNull());
@@ -760,14 +867,14 @@ describe("C1a visible header and history menu", () => {
     await vi.waitFor(() => expect(history.getAttribute("aria-disabled")).toBe("false"));
     await act(async () => history.click());
     await vi.waitFor(() => expect(historyPanel()).not.toBeNull());
-    expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
+    expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
     const reopened = await openMenu();
-    const button = entry === "heading" ? host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!
+    const button = entry === "heading" ? segment("conversation")
       : reopened.querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
     const setView = vi.spyOn(useAgentTabViewStore.getState(), "setView");
     expect(button.disabled).toBe(false);
     expect(button.getAttribute("aria-disabled")).not.toBe("true");
-    expect(button.getAttribute("aria-label") ?? button.textContent).toBe(agentTabStrings.toConversation);
+    expect(button.textContent).toBe(entry === "heading" ? "会話" : agentTabStrings.toConversation);
     await act(async () => button.click());
     expect(setView).toHaveBeenCalledExactlyOnceWith(tabId, "conversation");
     await vi.waitFor(() => { expect(panel()).not.toBeNull(); expect(historyPanel()).toBeNull(); });
@@ -776,8 +883,7 @@ describe("C1a visible header and history menu", () => {
 
   it("B10 labels the header and menu from actual content through fallback and recovery", async () => {
     await render("grok", true, true);
-    const switchButton = () => host.querySelector<HTMLButtonElement>(".pane-agent-content-switch")!;
-    expect(switchButton().getAttribute("aria-label")).toBe(agentTabStrings.toConversation);
+    expect(shownWord()).toBe("端末");
     const menu = await openMenu();
     const action = menu.querySelector<HTMLElement>('[data-pane-action="agent-tab-content"]')!;
     expect(action.textContent).toBe(agentTabStrings.toConversation);
@@ -787,12 +893,85 @@ describe("C1a visible header and history menu", () => {
       eventId: "header-recovery", sourceRevision: 1, occurredAt: Date.now(), sourceByteStart: 0, sourceByteEnd: 10,
       kind: { type: "userMessage", kind: "taskStart", text: "recovered record", digest: "recovered" },
     }] } }));
-    expect(switchButton().getAttribute("aria-label")).toBe(agentTabStrings.toTerminal);
+    expect(shownWord()).toBe("会話");
+    expect(segment("conversation").dataset.waiting).toBeUndefined();
+    expect(action.getAttribute("aria-description")).toBeNull();
     expect(action.textContent).toBe(agentTabStrings.toTerminal);
     expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
     await act(async () => action.click());
     expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
-    expect(switchButton().getAttribute("aria-label")).toBe(agentTabStrings.toConversation);
+    expect(shownWord()).toBe("端末");
+    expectNoPtyWrites();
+  }, 15000);
+});
+
+describe("a readable conversation that waits for a line in the terminal", () => {
+  async function waitForLine() {
+    await render("grok", true, true);
+    const terminal = host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
+    await act(async () => terminal.focus());
+    markSessionFrontendActivity(sessionId);
+    observeSessionInput(sessionId, "unfinished line");
+    await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [{
+      eventId: "held", sourceRevision: 1, occurredAt: Date.now(), sourceByteStart: 0, sourceByteEnd: 10,
+      kind: { type: "userMessage", kind: "taskStart", text: "a record to read", digest: "held" },
+    }] } }));
+    expect(panel()).toBeNull();
+    return terminal;
+  }
+
+  it.each([
+    ["default", "heading"], ["default", "menu"], ["default", "detached"],
+    ["chosen", "heading"], ["chosen", "menu"], ["chosen", "detached"],
+  ] as const)("shows the %s conversation asked for from the %s, and goes back", async (choice, entry) => {
+    if (choice === "chosen") {
+      useSettingsStore.setState({ agentTabContent: "terminal" });
+      useAgentTabViewStore.setState({ views: { [tabId]: "conversation" } });
+    }
+    const terminal = await waitForLine();
+    const aside = document.body.appendChild(document.createElement("div"));
+    const detached = createRoot(aside);
+    try {
+      if (entry === "detached") await act(async () => detached.render(
+        <DetachedContentSwitch tab={useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0]} />));
+      const words = () => [...(entry === "detached" ? aside : host).querySelectorAll<HTMLButtonElement>(".pane-agent-content-switch > button")];
+      const menuEntry = async () => (await openMenu()).querySelector<HTMLButtonElement>('[data-pane-action="agent-tab-content"]')!;
+      expect(words()[1].disabled).toBe(false);
+      expect(words()[1].title).toBe(agentTabStrings.contentSwitchHeld);
+      expect(words()[1].getAttribute("aria-description")).toBe(agentTabStrings.contentSwitchHeld);
+      let asked: HTMLButtonElement = words()[1];
+      if (entry === "menu") {
+        asked = await menuEntry();
+        expect(asked.textContent).toBe(agentTabStrings.toConversation);
+        expect(asked.getAttribute("aria-disabled")).not.toBe("true");
+      }
+      await act(async () => asked.click());
+      await act(async () => { await import("../../src/components/terminal/AgentTabConversationControls"); });
+      await vi.waitFor(() => { expect(panel()).not.toBeNull(); expect(reply()).not.toBeNull(); });
+      if (entry !== "menu") expect(document.activeElement).toBe(reply());
+      expect(words()[1].getAttribute("aria-pressed")).toBe("true");
+      expect(words()[1].getAttribute("title")).toBeNull();
+      // Asking for it is not a new choice.
+      expect(useAgentTabViewStore.getState().views[tabId]).toBe(choice === "chosen" ? "conversation" : undefined);
+
+      const back = entry === "menu" ? await menuEntry() : words()[0];
+      if (entry === "menu") expect(back.textContent).toBe(agentTabStrings.toTerminal);
+      await act(async () => back.click());
+      expect(panel()).toBeNull();
+      expect(terminal.closest("[inert]")).toBeNull();
+      expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
+      expectNoPtyWrites();
+    } finally {
+      await act(async () => detached.unmount());
+      aside.remove();
+    }
+  }, 15000);
+
+  it("drops its waiting mark with the panel that waited", async () => {
+    await waitForLine();
+    expect(useAgentTabViewStore.getState().waitingTabs).toEqual({ [tabId]: true });
+    await act(async () => segment("terminal").click());
+    expect(useAgentTabViewStore.getState().waitingTabs).toEqual({});
     expectNoPtyWrites();
   }, 15000);
 });
@@ -808,12 +987,17 @@ describe("C1a-B20 notices while real tab search is open", () => {
     await requestSearch();
     await typeInFocusedSearch("F");
     await vi.waitFor(() => {
-      const notice = host.querySelector<HTMLElement>(".cmux-archive-notice[role=status]");
+      const notice = panel().querySelector(".cmux-conversation-notice[role=status]");
       expect(notice).not.toBeNull();
-      expect(notice!.querySelector('[role="img"]')?.getAttribute("aria-label")).toContain("記録の読み取りが混み合っています");
+      expect(notice!.querySelector("span")?.textContent).toBe("記録の読み取りが混み合っています。少し待ってからもう一度お試しください");
+      expect(notice!.querySelector("button")?.textContent).toBe("もう一度開く");
       expect(notice!.closest("[hidden]")).toBeNull();
+      expect(notice!.nextElementSibling?.getAttribute("role")).toBe("log");
+      expect(panel().querySelector("[data-archive-row]")?.textContent).toContain("Fixture response");
     });
-    expect(host.querySelector(".agent-tab-navigation")?.hasAttribute("hidden")).toBe(true);
+    expectVisibleConversationSearch();
+    expect(transcriptSearch()!.value).toBe("F");
+    expect(panel().querySelector(".agent-tab-navigation")).toBeNull();
     expectNoPtyWrites();
   }, 15000);
 });

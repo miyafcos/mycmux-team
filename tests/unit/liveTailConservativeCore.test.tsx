@@ -10,11 +10,12 @@ import { __resetPtyReadGenerationsForTests, ptyReadGeneration } from "../../src/
 import { loadLiveTailTargets } from "../../src/lib/liveTail/targets";
 import { acquireLiveTailConsumer, disposeLiveTailObserver, LIVE_TAIL_VISIBILITY_NUDGE_MS, useLiveTailStore, type LiveTailState, type LiveTailsResponse } from "../../src/stores/liveTailStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
-import { formatLiveTailAgo } from "../../src/lib/liveTail/stateLine";
+import { formatElapsedSince } from "../../src/lib/duration";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Workspace } from "../../src/types";
 
 const core = vi.hoisted(() => ({ invoke: vi.fn() }));
+import { sidebarSample } from "../helpers/attentionSeats";
 vi.mock("@tauri-apps/api/core", async original => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke: core.invoke,
   Channel: class { id = 1; onmessage = (_data: unknown) => {}; },
@@ -79,16 +80,16 @@ async function checkViews(response: LiveTailsResponse) {
 }
 async function checkAge(observedAt: number) {
   await expandIdle();
-  const attention = useSessionAttentionStore.getState().attentionBySession.A;
-  const waiting = attention.uiState === "waiting";
-  expect.soft(row()?.querySelector(".live-tail-badge")?.textContent ?? null).toBe(waiting ? "回答待ち" : null);
+  const seat = useSessionAttentionStore.getState().seatBySession.A;
+  const waiting = seat.kind === "needs_answer";
+  expect.soft(row()?.querySelector(".live-tail-badge")?.textContent ?? null).toBe(waiting ? "要回答" : null);
   expect.soft(state.entries.A.evidence.observation.observedAt).toBe(observedAt);
   await showTooltip();
   const tooltip = document.querySelector('[role="tooltip"]');
   expect.soft(tooltip?.querySelector(".live-tail-evidence")).toBeNull();
-  expect.soft(tooltip?.querySelector(".live-tail-fact")?.textContent).toBe(waiting ? "回答待ち"
-    : attention.kind === "done" ? `完了 · ${formatLiveTailAgo(Date.now() - attention.stateSince)}`
-      : state.entries.A.evidence.observation.crop.state === "done" ? "完了" : "入力待ち");
+  expect.soft(tooltip?.querySelector(".live-tail-fact")?.textContent).toBe(waiting ? "要回答"
+    : seat.kind === "ended" ? `返答終了 · ${formatElapsedSince(Date.now(), seat.turn_ended_at!)}前`
+      : seat.kind === "working" ? "作業中" : "待機");
   if (state.entries.A.evidence.observation.crop.readable) expect.soft(tooltip?.querySelector(".live-tail-popup-rows--previous")).not.toBeNull();
 }
 async function showTooltip() {
@@ -96,12 +97,17 @@ async function showTooltip() {
   await act(async () => row()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await act(async () => row()!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
 }
-async function changeAttention(uiState: "idle" | "done" | "working" | "waiting") {
-  const previous = useSessionAttentionStore.getState().attentionBySession;
-  await act(async () => useSessionAttentionStore.setState({ attentionBySession: { ...previous,
-    A: { ...previous.A, kind: uiState === "done" ? "done" : "none", uiState,
-      stateSince: Date.now(), sessionRevision: previous.A.sessionRevision + 1, occurrenceOrder: previous.A.occurrenceOrder + 1 },
-  } }));
+async function changeAttention(state: "idle" | "ended" | "working" | "needs_answer") {
+  const { attentionBySession, seatBySession } = useSessionAttentionStore.getState();
+  const previous = attentionBySession.A;
+  const { seat, uiState } = sidebarSample(state);
+  await act(async () => useSessionAttentionStore.setState({
+    seatBySession: { ...seatBySession, A: seat },
+    attentionBySession: { ...attentionBySession,
+      A: { ...previous, kind: state === "ended" ? "done" : "none", uiState,
+        stateSince: Date.now(), sessionRevision: previous.sessionRevision + 1, occurrenceOrder: previous.occurrenceOrder + 1 },
+    },
+  }));
 }
 beforeEach(async () => {
   disposeLiveTailObserver(); __resetHeadlessBufferCacheForTests(); __resetPtyReadGenerationsForTests();
@@ -127,10 +133,13 @@ beforeEach(async () => {
   // Warm real dynamic imports and decode/parser paths before using fake time.
   await loadLiveTailTargets(); await readPaneTail("A", 40); __resetHeadlessBufferCacheForTests(); reads = []; peak = 0;
   vi.useFakeTimers(); vi.setSystemTime(start);
-  useSessionAttentionStore.setState({ attentionBySession: Object.fromEntries(ids.map(id => [id, {
-    sessionId: id, sessionEpoch: epoch, sessionRevision: 1, attentionId: null, kind: "none", detail: null,
-    uiState: id === "ordinary-idle" ? "idle" : "working", stateSince: start, occurrenceOrder: 1,
-  }])) });
+  useSessionAttentionStore.setState({
+    seatBySession: Object.fromEntries(ids.map(id => [id, sidebarSample(id === "ordinary-idle" ? "idle" : "working", start).seat])),
+    attentionBySession: Object.fromEntries(ids.map(id => [id, {
+      sessionId: id, sessionEpoch: epoch, sessionRevision: 1, attentionId: null, kind: "none", detail: null,
+      uiState: id === "ordinary-idle" ? "idle" : "working", stateSince: start, occurrenceOrder: 1,
+    }])),
+  });
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => root.render(<ConnectedScene />));
@@ -145,10 +154,10 @@ afterEach(async () => {
 
 describe("stage C conservative screen authority, real API and rendered sidebar", () => {
   it.each([
-    { initial: "error", next: "error", attention: "done" },
+    { initial: "error", next: "error", attention: "ended" },
     { initial: "error", next: "healthy", attention: "idle" },
     { initial: "unreadable", next: "error", attention: "idle" },
-    { initial: "unreadable", next: "healthy", attention: "done" },
+    { initial: "unreadable", next: "healthy", attention: "ended" },
   ] as const)("N7 $initial → same-epoch $attention → $next", async ({ initial, next, attention }) => {
     backend.get("A")!.failed = initial === "unreadable";
     await act(async () => { release = acquireLiveTailConsumer("sidebar"); }); await step();
@@ -176,8 +185,8 @@ describe("stage C conservative screen authority, real API and rendered sidebar",
     await step(6_000); const later = api(); await step(); await checkViews(await later);
     expect.soft(reads.filter(value => value.id === "A")).toHaveLength(starts);
     expect.soft(starts).toBe(before + 1);
-    if (next === "error") expect.soft(row()?.querySelector(".live-tail-badge")?.textContent).toBe("エラー");
-    else expect.soft(row()?.querySelector(".live-tail-badge")).toBeNull();
+    // A failure that only shows on screen badges no row; the seat says when a reply failed.
+    expect.soft(row()?.querySelector(".live-tail-badge")).toBeNull();
     await showTooltip();
     expect.soft(document.querySelector('[role="tooltip"] .live-tail-evidence')).toBeNull();
     expect.soft(document.querySelector('[role="tooltip"] .live-tail-popup-rows')?.textContent)
@@ -185,7 +194,7 @@ describe("stage C conservative screen authority, real API and rendered sidebar",
   });
   it("a single rejected revalidation settles as unreadable without idle retries", async () => {
     const first = api(); await step(); await first;
-    vi.setSystemTime(Date.now() + 2_001); await changeAttention("done");
+    vi.setSystemTime(Date.now() + 2_001); await changeAttention("ended");
     const observedAt = state.entries.A.evidence.observation.observedAt; await checkAge(observedAt);
     const before = reads.filter(value => value.id === "A").length;
     backend.get("A")!.failed = true;
@@ -211,7 +220,7 @@ describe("stage C conservative screen authority, real API and rendered sidebar",
     const first = api(); await step(); await first;
     vi.setSystemTime(Date.now() + 2_001); await changeAttention("idle");
     const revalidation = held = deferred<ArrayBuffer>(); const request = api(); await step(1_500); await request;
-    vi.setSystemTime(Date.now() + 1); await changeAttention("waiting");
+    vi.setSystemTime(Date.now() + 1); await changeAttention("needs_answer");
     revalidation.resolve(frame(backend.get("A")!.text)); await step();
     const observedAt = state.entries.A.evidence.observation.observedAt; await checkAge(observedAt);
     const before = reads.filter(value => value.id === "A").length;
@@ -224,7 +233,7 @@ describe("stage C conservative screen authority, real API and rendered sidebar",
     backend.get("A")!.text = healthyScreen;
     const first = api(); await step(); await first;
     const observedAt = state.entries.A.evidence.observation.observedAt, before = reads.filter(value => value.id === "A").length;
-    vi.setSystemTime(Date.now() + 2_001); await changeAttention("done");
+    vi.setSystemTime(Date.now() + 2_001); await changeAttention("ended");
     const next = api(); await step(); await checkViews(await next); await checkAge(observedAt);
     await step(6_000); const later = api(); await step(); await checkViews(await later); await checkAge(observedAt);
     expect.soft(reads.filter(value => value.id === "A")).toHaveLength(before);

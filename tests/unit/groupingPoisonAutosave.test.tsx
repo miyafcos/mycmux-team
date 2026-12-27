@@ -243,7 +243,7 @@ async function expectPoisonSealsPersistence(): Promise<void> {
   expect(persistenceMocks.savePersistentData).not.toHaveBeenCalled();
   expect(persistenceMocks.confirm).toHaveBeenCalledWith(
     "ワークスペースを保存できていません。保存せずに終了しますか？",
-    expect.objectContaining({ kind: "warning" }),
+    expect.objectContaining({ kind: "warning", cancelLabel: "戻る", okLabel: "このまま終了" }),
   );
   expect(persistenceMocks.destroy).not.toHaveBeenCalled();
 }

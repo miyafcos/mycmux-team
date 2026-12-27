@@ -3,11 +3,12 @@
 // 状態だった。文言はここに集約し、行の名前は KEYBINDING_DEFINITIONS 側が持つ。
 export const keybindingStrings = {
   title: "キーボードショートカット",
-  restoreDefaults: "既定に戻す",
+  restoreDefaults: "すべて初期設定に戻す",
   done: "閉じる",
-  hint: "「変更」を押してからキーを押します。Backspace か Delete で解除します。",
-  conflictHeading: "重複しているショートカット:",
-  rebind: "変更",
   reset: "戻す",
-  pressKeys: "キーを押してください…",
+  cancel: "やめる",
+  none: "使わない",
+  pressKeys: "キーを押す…",
+  jump: "番号のワークスペースへ",
+  clash: (names: readonly string[]) => `${names.map((name) => `「${name}」`).join("")}と重なっている`,
 } as const;

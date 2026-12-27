@@ -136,6 +136,7 @@ async function currentAnalysis() {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   harness.pending = [];
   __resetGroupingPrecomputeForTests();
   __resetGroupingRuntimeForTests();
@@ -166,26 +167,6 @@ afterEach(async () => {
 });
 
 describe("grouping preset controls", () => {
-  it("shows the attribute option, retains the local plan while pending, and replaces it with the completed attribute plan even with Jev off", async () => {
-    useJevSettingsStore.setState({ enabled: false });
-    await mount();
-    await click(preset("attribute"));
-    await vi.waitFor(() => {
-      expect(firstPlan()?.getAttribute("data-strategy")).toBe("attribute");
-      expect(harness.pending.at(-1)?.strategy).toBe("attribute");
-    }, { timeout: 10_000 });
-    expect(document.getElementById("grouping-preset-description")?.textContent).toBe(tabGroupingStrings.strategyAttributeDescription);
-    expect(localStorage.getItem(GROUPING_PRESET_STORAGE_KEY)).toBe("attribute");
-    const analysis = await currentAnalysis();
-    if (analysis.parsed.status !== "ok") throw new Error("No analysis");
-    const final = { ...analysis.parsed.plans[0], planId: "attribute-final", strategy: "attribute" as const,
-      title: "属性でまとめる", rationale: "属性の判定済みの案" };
-    analysis.parsed.plans.unshift(final);
-    await act(async () => harness.pending.at(-1)!.resolve({ kind: "ready", analysis, generatedAt: Date.now() }));
-    await vi.waitFor(() => expect(firstPlan()?.textContent).toContain("属性の判定済みの案"), { timeout: 10_000 });
-    expect(firstPlan()?.textContent).not.toContain("判定待ち");
-  });
-
   it("applies the fixed-only attribute fallback without renaming existing workspaces and restores it on Undo", async () => {
     useAiSettingsStore.setState({ aiEnabled: false });
     localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "attribute");
@@ -210,9 +191,9 @@ describe("grouping preset controls", () => {
     expect(useWorkspaceListStore.getState().workspaces).toEqual(saved);
   });
 
-  it("shows four chips, defaults to recommended, and immediately shows the requested plan while AI is pending", async () => {
+  it("shows four chips without the attribute one, and immediately shows the requested plan while AI is pending", async () => {
     await mount();
-    expect([...document.querySelectorAll('[data-grouping-preset]')].map(button => button.textContent)).toEqual(["おすすめ", "稼働中だけ", "メインだけ", "属性でまとめる"]);
+    expect([...document.querySelectorAll('[data-grouping-preset]')].map(button => button.textContent)).toEqual(["種類ごと", "おすすめ", "稼働中だけ", "メインだけ"]);
     expect(preset("recommended").getAttribute("aria-pressed")).toBe("true");
     await click(preset("active_watch"));
     expect(preset("active_watch").getAttribute("aria-pressed")).toBe("true");
@@ -268,11 +249,12 @@ describe("grouping preset controls", () => {
     expect(firstPlan()?.getAttribute("data-strategy")).toBe("active_watch");
   });
 
-  it("treats an unknown saved strategy as recommended", async () => {
+  it("opens on the plan by kind whatever an older version had saved, and on an unknown value", async () => {
+    localStorage.setItem("mycmux.groupingPrecompute.requestedStrategy.v1", "active_watch");
     localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "unknown");
     await mount();
-    expect(preset("recommended").getAttribute("aria-pressed")).toBe("true");
-    expect(firstPlan()?.getAttribute("data-strategy")).toBe("minimal_move");
+    expect(preset("kind").getAttribute("aria-pressed")).toBe("true");
+    expect(firstPlan()?.getAttribute("data-strategy")).toBe("kind");
   });
 
   it("shows an empty active plan with both confirmation and apply disabled when AI is off", async () => {

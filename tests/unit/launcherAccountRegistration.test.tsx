@@ -8,7 +8,7 @@ import { DELEGATION_QUERY_TIMEOUT_MS } from "../../src/components/dashboard/dele
 const mocks = vi.hoisted(() => ({
   list: vi.fn(), tokens: vi.fn(), homes: vi.fn(), begin: vi.fn(), home: vi.fn(),
   window: "main", emitTo: vi.fn(), focusWindow: vi.fn(),
-  getAllWindows: vi.fn(), getWindowFragments: vi.fn(), getWindowTabIndex: vi.fn<() => Promise<WindowTabIndex[]>>(),
+  liveWindowLabels: vi.fn(), getWindowFragments: vi.fn(), getWindowTabIndex: vi.fn<() => Promise<WindowTabIndex[]>>(),
   listeners: new Set<() => void>(),
   replies: new Set<(event: { payload: unknown }) => void>(),
   reply: "opened" as string | null,
@@ -23,10 +23,7 @@ vi.mock("../../src/lib/ipc", () => ({
   startClaudeSetupToken: mocks.begin, focusWindow: mocks.focusWindow, OPEN_DASHBOARD_EVENT: "mycmux://open-dashboard",
   getWindowFragments: mocks.getWindowFragments, getWindowTabIndex: mocks.getWindowTabIndex,
 }));
-vi.mock("@tauri-apps/api/window", async importOriginal => ({
-  ...await importOriginal<typeof import("@tauri-apps/api/window")>(),
-  getAllWindows: mocks.getAllWindows,
-}));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: mocks.liveWindowLabels }));
 vi.mock("@tauri-apps/api/event", () => ({
   emitTo: mocks.emitTo,
   listen: vi.fn(async (name: string, notify: (event: { payload: unknown }) => void) => {
@@ -86,7 +83,7 @@ beforeEach(() => {
       notify({ payload: { requestId: payload.requestId, fromWindow: target.label, reason: mocks.reply } });
     }
   });
-  mocks.getAllWindows.mockResolvedValue([{ label: "main" }, { label: "mycmux-w-fixture" }]);
+  mocks.liveWindowLabels.mockResolvedValue(["main", "mycmux-w-fixture"]);
   mocks.getWindowFragments.mockResolvedValue([]);
   mocks.getWindowTabIndex.mockResolvedValue([windowIndex("main", true)]);
   host = document.createElement("div");
@@ -164,8 +161,7 @@ describe("launcher management navigation", () => {
 
   it("routes a detached launcher to one live window with settings after main closes", async () => {
     mocks.window = "mycmux-w1";
-    mocks.getAllWindows.mockResolvedValue(["mycmux-w1", "mycmux-w2", "mycmux-w3", "mycmux-w5", "mycmux-w6"]
-      .map(label => ({ label })));
+    mocks.liveWindowLabels.mockResolvedValue(["mycmux-w1", "mycmux-w2", "mycmux-w3", "mycmux-w5", "mycmux-w6"]);
     mocks.getWindowTabIndex.mockResolvedValue([
       windowIndex("mycmux-w1", false), windowIndex("mycmux-w2", false), windowIndex("mycmux-w3", true, true),
       windowIndex("mycmux-w4", true), windowIndex("mycmux-w5", true), windowIndex("mycmux-w6", true),
@@ -190,7 +186,7 @@ describe("launcher management navigation", () => {
 
   it("shows a management error in the detached launcher when no live window has settings", async () => {
     mocks.window = "mycmux-w1";
-    mocks.getAllWindows.mockResolvedValue([{ label: "mycmux-w1" }, { label: "mycmux-w2" }]);
+    mocks.liveWindowLabels.mockResolvedValue(["mycmux-w1", "mycmux-w2"]);
     mocks.getWindowTabIndex.mockResolvedValue([
       { window_label: "mycmux-w2", pending: false, workspaces: [] },
       windowIndex("mycmux-w3", true),
@@ -207,8 +203,8 @@ describe("launcher management navigation", () => {
   it("reports that the management window closed during delivery", async () => {
     mocks.window = "mycmux-w1";
     const peer = "mycmux-w2";
-    mocks.getAllWindows.mockResolvedValueOnce(["main", mocks.window, peer].map(label => ({ label })))
-      .mockResolvedValue([mocks.window, peer].map(label => ({ label })));
+    mocks.liveWindowLabels.mockResolvedValueOnce(["main", mocks.window, peer])
+      .mockResolvedValue([mocks.window, peer]);
     mocks.getWindowTabIndex.mockResolvedValue([windowIndex("main", true), windowIndex(peer, true)]);
     mocks.focusWindow.mockRejectedValueOnce(new Error("window closed"));
     await render();
@@ -223,8 +219,8 @@ describe("launcher management navigation", () => {
   it("chooses the next ready window once when main disappears before delivery from a detached launcher", async () => {
     mocks.window = "mycmux-w1";
     const peer = "mycmux-w2";
-    mocks.getAllWindows.mockResolvedValueOnce(["main", mocks.window, peer].map(label => ({ label })))
-      .mockResolvedValue([mocks.window, peer].map(label => ({ label })));
+    mocks.liveWindowLabels.mockResolvedValueOnce(["main", mocks.window, peer])
+      .mockResolvedValue([mocks.window, peer]);
     mocks.getWindowTabIndex.mockResolvedValueOnce([windowIndex("main", true), windowIndex(peer, true)])
       .mockResolvedValue([windowIndex(peer, true)]);
     mocks.emitTo.mockRejectedValueOnce(new Error("fixture main disappeared"));
@@ -261,14 +257,14 @@ describe("launcher management navigation", () => {
     await render();
     await show("claude");
     vi.useFakeTimers();
-    let resolveList!: (rows: { label: string }[]) => void;
-    mocks.getAllWindows.mockReturnValueOnce(new Promise(resolve => { resolveList = resolve; }))
-      .mockResolvedValueOnce([{ label: "main" }]);
+    let resolveList!: (rows: string[]) => void;
+    mocks.liveWindowLabels.mockReturnValueOnce(new Promise(resolve => { resolveList = resolve; }))
+      .mockResolvedValueOnce(["main"]);
     await click(S.accountManagement);
     expect(mocks.getWindowTabIndex).not.toHaveBeenCalled();
     await act(async () => vi.advanceTimersByTimeAsync(DELEGATION_QUERY_TIMEOUT_MS));
     await act(async () => resolveList([]));
-    expect(mocks.getAllWindows).toHaveBeenCalledTimes(2);
+    expect(mocks.liveWindowLabels).toHaveBeenCalledTimes(2);
     expect(mocks.getWindowTabIndex).toHaveBeenCalledOnce();
     expect(mocks.emitTo).toHaveBeenCalledOnce();
     expect(mocks.focusWindow).toHaveBeenCalledExactlyOnceWith("main", { accountManagementSubscription: fixtureSubscription });
@@ -316,13 +312,13 @@ describe("launcher management navigation", () => {
     stopSettings();
     mocks.window = "mycmux-w-fixture";
     stopSettings = registerAccountManagementSettings();
-    mocks.getAllWindows.mockResolvedValueOnce([{ label: "main" }, { label: mocks.window }])
+    mocks.liveWindowLabels.mockResolvedValueOnce(["main", mocks.window])
       .mockRejectedValue(new Error("fixture window list unavailable"));
     mocks.focusWindow.mockRejectedValueOnce(new Error("fixture main closed"));
     await render();
     await show("claude");
     await click(S.accountManagement);
-    expect(mocks.getAllWindows).toHaveBeenCalledTimes(3);
+    expect(mocks.liveWindowLabels).toHaveBeenCalledTimes(3);
     expect(mocks.emitTo).toHaveBeenCalledOnce();
     expect(mocks.focusWindow).toHaveBeenCalledExactlyOnceWith("main", { accountManagementSubscription: fixtureSubscription });
     expect(mocks.ui.requestSettingsTab).not.toHaveBeenCalled();
@@ -332,7 +328,7 @@ describe("launcher management navigation", () => {
   it.each([null, "invalid-result"])("does not retry delivery when the reply is uncertain (%s)", async reply => {
     mocks.window = "mycmux-w1";
     mocks.reply = reply;
-    mocks.getAllWindows.mockResolvedValue(["main", mocks.window, "mycmux-w2"].map(label => ({ label })));
+    mocks.liveWindowLabels.mockResolvedValue(["main", mocks.window, "mycmux-w2"]);
     mocks.getWindowTabIndex.mockResolvedValue([windowIndex("main", true), windowIndex("mycmux-w2", true)]);
     await render();
     await show("claude");
@@ -340,7 +336,7 @@ describe("launcher management navigation", () => {
     await click(S.accountManagement);
     await act(async () => vi.advanceTimersByTimeAsync(ACCOUNT_MANAGEMENT_TIMEOUT_MS));
     expect(mocks.emitTo).toHaveBeenCalledOnce();
-    expect(mocks.getAllWindows).toHaveBeenCalledOnce();
+    expect(mocks.liveWindowLabels).toHaveBeenCalledOnce();
     expect(mocks.focusWindow).not.toHaveBeenCalled();
     expect(mocks.ui.requestSettingsTab).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(S.accountManagementFailed);
@@ -359,7 +355,7 @@ describe("launcher management navigation", () => {
 
   it("reads a single display index and never fetches workspace fragments to choose a recipient", async () => {
     mocks.window = "mycmux-w1";
-    mocks.getAllWindows.mockResolvedValue([{ label: mocks.window }, { label: "mycmux-w2" }]);
+    mocks.liveWindowLabels.mockResolvedValue([mocks.window, "mycmux-w2"]);
     mocks.getWindowFragments.mockResolvedValue([{ window_label: "mycmux-w2", workspaces: [], settings_available: true }]);
     mocks.getWindowTabIndex.mockResolvedValue([windowIndex("mycmux-w2", true)]);
     await render();
@@ -378,14 +374,14 @@ describe("launcher management navigation", () => {
 
   it("retries a failed window index once and sends to exactly one ready window", async () => {
     mocks.window = "mycmux-w1";
-    mocks.getAllWindows.mockResolvedValue([{ label: mocks.window }, { label: "mycmux-w2" }]);
+    mocks.liveWindowLabels.mockResolvedValue([mocks.window, "mycmux-w2"]);
     mocks.getWindowTabIndex.mockRejectedValueOnce(new Error("fixture index unavailable"))
       .mockResolvedValue([windowIndex("mycmux-w2", true)]);
     await render();
     await show("claude");
     await click(S.accountManagement);
     expect(mocks.getWindowTabIndex).toHaveBeenCalledTimes(2);
-    expect(mocks.getAllWindows).toHaveBeenCalledOnce();
+    expect(mocks.liveWindowLabels).toHaveBeenCalledOnce();
     expect(mocks.emitTo).toHaveBeenCalledExactlyOnceWith(
       { kind: "Webview", label: "mycmux-w2" }, "mycmux://open-dashboard", {
       accountProvider: "claude", sourceWindow: mocks.window, targetWindow: "mycmux-w2",
@@ -398,7 +394,7 @@ describe("launcher management navigation", () => {
 
   it.each(["windows", "index"] as const)("shows an error after two failures reading %s", async list => {
     mocks.window = "mycmux-w1";
-    const read = list === "windows" ? mocks.getAllWindows : mocks.getWindowTabIndex;
+    const read = list === "windows" ? mocks.liveWindowLabels : mocks.getWindowTabIndex;
     const error = new Error("fixture list unavailable");
     read.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
     await render();
@@ -494,7 +490,7 @@ it("shows a saved Claude choice in two visible launchers without moving focus or
 it.each(["opened", "refused"])("F3-09 ignores a matching %s response at the deadline before its timer runs", async reason => {
   mocks.window = "mycmux-w1";
   mocks.reply = null;
-  mocks.getAllWindows.mockResolvedValue(["main", mocks.window, "mycmux-w2"].map(label => ({ label })));
+  mocks.liveWindowLabels.mockResolvedValue(["main", mocks.window, "mycmux-w2"]);
   mocks.getWindowTabIndex.mockResolvedValue([windowIndex("main", true), windowIndex("mycmux-w2", true)]);
   await render();
   await show("claude");
@@ -512,7 +508,7 @@ it.each(["opened", "refused"])("F3-09 ignores a matching %s response at the dead
     }
   });
   expect(mocks.focusWindow).not.toHaveBeenCalled();
-  expect(mocks.getAllWindows).toHaveBeenCalledOnce();
+  expect(mocks.liveWindowLabels).toHaveBeenCalledOnce();
   expect(mocks.emitTo).toHaveBeenCalledOnce();
   expect(host.querySelector('[role="alert"]')).toBeNull();
 
@@ -547,7 +543,7 @@ it("F3-11 keeps the latest successful press clear when the first press times out
 it("F3-02 opens locally once if settings become available before focus rejects a replaced destination", async () => {
   mocks.window = "mycmux-w1";
   const child = "mycmux-w2";
-  mocks.getAllWindows.mockResolvedValue([mocks.window, child].map(label => ({ label })));
+  mocks.liveWindowLabels.mockResolvedValue([mocks.window, child]);
   mocks.getWindowTabIndex.mockResolvedValue([windowIndex(child, true)]);
   mocks.focusWindow.mockImplementationOnce(async () => {
     stopSettings();
@@ -560,6 +556,6 @@ it("F3-02 opens locally once if settings become available before focus rejects a
   expect(mocks.ui.requestSettingsTab).toHaveBeenCalledExactlyOnceWith("usage", "claude");
   expect(mocks.focusWindow).toHaveBeenCalledExactlyOnceWith(child, { accountManagementSubscription: fixtureSubscription });
   expect(mocks.emitTo).toHaveBeenCalledOnce();
-  expect(mocks.getAllWindows).toHaveBeenCalledOnce();
+  expect(mocks.liveWindowLabels).toHaveBeenCalledOnce();
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });

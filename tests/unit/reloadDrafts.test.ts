@@ -1,16 +1,29 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearLauncherDraft, setLauncherDraft } from "../../src/lib/launcherDrafts";
 import { restorableText, sessionDraft, forgetSessionDraft, observeSessionInput } from "../../src/lib/inputLineDraft";
+import { discardArtifactDraft, putArtifactDraft } from "../../src/stores/artifactDraftStore";
+import { useTrialConversationStore } from "../../src/stores/trialConversationStore";
+import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import { DASHBOARD_INBOX_COLUMN_ID } from "../../src/stores/dashboardViewStore";
+import { usePeerWindowTabsStore } from "../../src/components/dashboard/peerWindowTabsStore";
+import { restoreStoppedDraft } from "../../src/components/dashboard/replyImages";
+import type { WindowTabIndex } from "../../src/lib/ipc";
+import { logicalSessionId } from "../../src/lib/logicalSessionId";
+import type { MentionToken } from "../../src/lib/mentionModel";
 import { flushReloadDrafts, reloadDraftGeneration, installReloadDraftPersistence } from "../../src/lib/reloadDrafts";
 import { isRecoverablePaneSend, useComposerStore } from "../../src/stores/composerStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Workspace } from "../../src/types";
 import { reloadDraftMemory as memory } from "./fixtures/reloadDraftMemory";
 
+const resume = vi.hoisted(() => vi.fn<(until: number) => Promise<boolean>>());
+const report = vi.hoisted(() => vi.fn<(document: number, seq: number, kinds: string[]) => Promise<void>>());
 vi.mock("../../src/lib/ipc", async importOriginal => ({
   ...await importOriginal<typeof import("../../src/lib/ipc")>(),
   ...(await import("./fixtures/reloadDraftMemory")).reloadDraftIpc,
+  putReloadLosses: report,
+  resumeTerminalReconnects: resume,
 }));
 
 const TAB = "tab-id";
@@ -61,6 +74,309 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("data a frozen page would lose", () => {
+  async function startPage() {
+    const result = { ...await memory.load(), document: 8 };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    stop = installReloadDraftPersistence();
+    await settle();
+  }
+
+  beforeEach(() => {
+    report.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    stop?.();
+    stop = undefined;
+    discardArtifactDraft("preview");
+    useTrialConversationStore.setState({ tabs: [], entries: {} });
+    useComposerStore.setState({ dashboardOptimisticMessagesBySession: {} });
+    __resetToastStoreForTests();
+    useWorkspaceListStore.setState({ activeWorkspaceId: null });
+  });
+
+  it("leaves the one-time recovery message for the mount that survives startup", async () => {
+    const result = { ...await memory.load(), document: 5, recoveryMessage: "画面が応答しなくなったため、読み直しました" };
+    const load = vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    const dispose = installReloadDraftPersistence();
+    dispose();
+    stop = installReloadDraftPersistence();
+    await settle();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().toasts.map(item => item.message)).toEqual(["画面が応答しなくなったため、読み直しました"]);
+  });
+
+  it("keeps the reconnect action after the ordinary recovery notice expires", async () => {
+    const recoveryMessage = "画面が応答しなくなったため、読み直しました";
+    const result = { ...await memory.load(), document: 6, recoveryMessage, reconnectPause: 700_000 };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    stop = installReloadDraftPersistence();
+    await settle();
+    expect(useToastStore.getState().toasts).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(useToastStore.getState().toasts).toMatchObject([{ persistent: true, action: { label: "つなぎ直す" } }]);
+  });
+
+  it.each([
+    "画面が終了したため、読み直しました。貼った画像は戻せませんでした",
+    "画面が応答しなくなったため、読み直しました。貼った画像は戻せませんでした",
+    "送った文が届いたか確認できませんでした。端末の入力欄を見てください。",
+  ])("keeps a loss or delivery warning until dismissed (%s)", async recoveryMessage => {
+    const result = { ...await memory.load(), document: 6, recoveryMessage };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    stop = installReloadDraftPersistence();
+    await settle();
+    await vi.advanceTimersByTimeAsync(9_000);
+    const { toasts, dismissToast } = useToastStore.getState();
+    expect(toasts).toMatchObject([{ message: recoveryMessage, persistent: true }]);
+    dismissToast(toasts[0].id);
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it("offers to reconnect only the paused window on the new page", async () => {
+    const result = { ...await memory.load(), document: 6, reconnectPause: 700_000 };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    resume.mockResolvedValueOnce(true);
+    stop = installReloadDraftPersistence();
+    await settle();
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts.map(toast => toast.message)).toEqual(["端末とのつなぎ直しを止めました。「つなぎ直す」を押してください"]);
+    expect(toasts[0].action?.label).toBe("つなぎ直す");
+    expect(resume).not.toHaveBeenCalled();
+    toasts[0].action!.run();
+    await settle();
+    expect(resume).toHaveBeenCalledExactlyOnceWith(700_000);
+    await reloadDocument();
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+  });
+
+  it("checks every local tab for unsaved input even when the affected tab is not selected", async () => {
+    const workspaces = layout();
+    const pane = workspaces[0].panes[0];
+    for (let index = 1; index < 45; index++) {
+      pane.tabs.push({ id: "tab-" + index, sessionId: "session-" + index, agentId: "terminal" });
+    }
+    useWorkspaceListStore.setState({ workspaces });
+    await startPage();
+    const composer = useComposerStore.getState();
+    composer.setDashboardImages("session-44", [new File(["sample"], "sample.png")]);
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["image"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.setDashboardImages("session-44", []);
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it("requires consent for a background launch menu and invalidates it on further edits", async () => {
+    const workspaces = layout();
+    workspaces[0].panes[0].tabs.push({ id: "menu", sessionId: "menu-session", agentId: "shell-starter", type: "launcher" });
+    useWorkspaceListStore.setState({ workspaces });
+    await startPage();
+    try {
+      setLauncherDraft("elsewhere", "query", "other window");
+      expect(await flushReloadDrafts()).toBe(true);
+      setLauncherDraft("menu", "query", "command");
+      expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["launcher"]);
+      expect(await flushReloadDrafts()).toBe(false);
+      const revision = reloadDraftGeneration();
+      setLauncherDraft("menu", "query", "command --option");
+      expect(reloadDraftGeneration()).toBeGreaterThan(revision);
+      expect(JSON.stringify(report.mock.calls)).not.toContain("command");
+      setLauncherDraft("menu", "query", "");
+      expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), []);
+      expect(await flushReloadDrafts()).toBe(true);
+    } finally {
+      clearLauncherDraft("menu");
+      clearLauncherDraft("elsewhere");
+    }
+  });
+
+  it("reports a dirty document immediately, with no file name or content, until discarded", async () => {
+    await startPage();
+    const draft = { owner: TAB, sourcePath: "notes.md", sourceMtimeMs: null, content: "local", dirty: true, revision: 1 };
+    putArtifactDraft("preview", draft);
+    putArtifactDraft("preview", { ...draft, content: "new text", revision: 2 });
+    expect(report.mock.calls).toEqual([[8, expect.any(Number), []], [8, expect.any(Number), ["artifact"]]]);
+    expect(await flushReloadDrafts()).toBe(false);
+    discardArtifactDraft("preview");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), []);
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it("tracks only this window's images and inbox, sending one snapshot per change", async () => {
+    const composer = useComposerStore.getState();
+    composer.setDraft(DASHBOARD_INBOX_COLUMN_ID, "unsent");
+    await startPage();
+    const image = new File(["image data"], "private.png");
+    composer.setDraft(DASHBOARD_INBOX_COLUMN_ID, "edited");
+    composer.setDashboardImages("elsewhere", [image]);
+    composer.setDashboardImages(SESSION, [image]);
+    composer.clearDraft(DASHBOARD_INBOX_COLUMN_ID);
+    useWorkspaceListStore.setState({ workspaces: [] });
+    expect(report.mock.calls.map(([, , kinds]) => kinds)).toEqual([["inbox"], ["image", "inbox"], ["image"], []]);
+    expect(memory.calls).toEqual([]);
+  });
+
+  it("distinguishes a moved terminal line from both saved and unsavable sends in flight", async () => {
+    await startPage();
+    const composer = useComposerStore.getState();
+    const saved = composer.beginPaneSend(SESSION, "backed up");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["sending"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    expect(memory.kept(TAB)?.pending).toEqual([{ id: saved.id, text: saved.text }]);
+    composer.finishPaneSend(saved, "sent");
+    expect(await flushReloadDrafts()).toBe(true);
+    composer.markSessionUnpersisted(SESSION);
+    composer.setDraft(SESSION, "local only");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["terminal"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.clearDraft(SESSION);
+    const sending = composer.beginPaneSend(SESSION, "local only");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["sending"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.finishPaneSend(sending, "sent");
+    expect(report.mock.calls.map(([, , kinds]) => kinds)).toEqual([[], ["sending"], [], ["terminal"], [], ["sending"], []]);
+    expect(memory.sentText()).not.toContain("local only");
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it("stops reporting a saved send awaiting manual restoration only once the last send settles", async () => {
+    await startPage();
+    const composer = useComposerStore.getState();
+    const first = composer.beginPaneSend(SESSION, "stopped");
+    const next = composer.beginPaneSend(SESSION, "next");
+    composer.finishPaneSend(first, "restore-later");
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.finishPaneSend(next, "sent");
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(report.mock.calls.map(([, , kinds]) => kinds)).toEqual([[], ["sending"], []]);
+    expect(memory.kept(TAB)?.pending).toEqual([{ id: first.id, text: first.text }]);
+  });
+
+  it("does not lose a dashboard send while the destination is still answering", async () => {
+    await startPage();
+    const composer = useComposerStore.getState();
+    const id = composer.addDashboardOptimisticMessage(SESSION, "sending");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["sending"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.setDashboardOptimisticMessageState(SESSION, id, "sent");
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), []);
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it.each([
+    { draft: "draft", draftDirty: true },
+    { sendAfterStop: { allocation: "a", draft: "after stop" } },
+    { sendAfterResume: { allocation: "a", draft: "after resume",
+      conversation: { generation: "1", subscriptionId: "sub", tabId: TAB, threadId: "thread" } } },
+    { questionDrafts: { request: { question: { text: "unfinished", other: true } } } },
+    { questionDrafts: { request: { question: { text: "", other: false, selected: ["first"] } } } },
+  ])("protects local trial conversation input until saved or released (%#)", async entry => {
+    await startPage();
+    useTrialConversationStore.setState({ entries: { [TAB]: entry } });
+    expect(report).toHaveBeenCalledTimes(1);
+    useTrialConversationStore.setState({ tabs: [{ tabId: TAB, allocation: "a", activity: "ready",
+      hasHistory: false, place: { workspaceId: "workspace", paneId: "pane" } }] });
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), ["trial"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    useTrialConversationStore.setState({ entries: { [TAB]: { draft: "saved", draftDirty: false } } });
+    expect(report).toHaveBeenLastCalledWith(8, expect.any(Number), []);
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it("retries only the latest snapshot and stops observing on disposal", async () => {
+    await startPage();
+    report.mockRejectedValueOnce(new Error("unavailable"));
+    useComposerStore.getState().setDraft(DASHBOARD_INBOX_COLUMN_ID, "text");
+    await settle();
+    report.mockRejectedValueOnce(new Error("still unavailable"));
+    useComposerStore.getState().clearDraft(DASHBOARD_INBOX_COLUMN_ID);
+    await settle();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(report.mock.calls[3]).toEqual(report.mock.calls[2]);
+    expect(report.mock.calls[2][1]).toBeGreaterThan(report.mock.calls[1][1]);
+    expect(report.mock.calls.map(([, , kinds]) => kinds)).toEqual([[], ["inbox"], [], []]);
+    stop!();
+    stop = undefined;
+    useComposerStore.getState().setDraft(DASHBOARD_INBOX_COLUMN_ID, "after disposal");
+    expect(report).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([true, false])("names a tab whose last edits never reached the saved draft (prior copy=%s)", async saved => {
+    const workspaces = layout();
+    workspaces[0].panes[0].tabs[0].label = "Example";
+    useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: workspaces[0].id });
+    if (saved) memory.setEntry(TAB, {
+      sessionId: SESSION, text: "older", pending: [{ id: "send", text: "queued" }],
+    });
+    stop = installReloadDraftPersistence();
+    await settle();
+    const composer = useComposerStore.getState();
+    composer.setDraft(SESSION, "new");
+    composer.setDraft(SESSION, "newer");
+    expect(memory.marks).toEqual([{ tabId: TAB, seq: expect.any(Number), payload: null }]);
+    await vi.advanceTimersByTimeAsync(149);
+    expect(memory.sentText()).not.toContain("new");
+
+    // A terminated renderer cannot run the cleanup flush. Read only what had arrived.
+    const atExit = await memory.load();
+    vi.spyOn(memory, "load").mockResolvedValueOnce(atExit);
+    newDocument();
+    stop = installReloadDraftPersistence();
+    await settle();
+    useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: workspaces[0].id });
+    const restored = useComposerStore.getState();
+    expect(restored.draftBySession[SESSION]).toBe(saved ? "older" : undefined);
+    expect(restored.paneSendsBySession[SESSION]?.map(send => send.text)).toEqual(saved ? ["queued"] : undefined);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(useToastStore.getState().toasts).toMatchObject([
+      { message: "「Example」で最後に打った分は戻せませんでした", persistent: true },
+    ]);
+  });
+
+  it("clears the pending edit on a normal flush and on a clear before the first save", async () => {
+    await startPage();
+    const composer = useComposerStore.getState();
+    composer.setDraft(SESSION, "first");
+    composer.clearDraft(SESSION);
+    expect(memory.calls).toEqual([{ tabId: TAB, seq: expect.any(Number), payload: null }]);
+    expect(memory.calls[0].seq).toBeGreaterThan(memory.marks[0].seq);
+    expect((await memory.load()).entries).toEqual([]);
+    composer.setDraft(SESSION, "second");
+    expect(memory.marks).toHaveLength(2);
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(memory.calls[1].seq).toBeGreaterThan(memory.marks[1].seq);
+    expect(memory.kept(TAB)?.text).toBe("second");
+    expect((await memory.load()).entries[0].stale).toBeFalsy();
+    expect(report.mock.calls.map(([, , kinds]) => kinds)).toEqual([[]]);
+  });
+
+  it.each([true, false])("announces the recovery once and warns only for a restored stale draft (same session=%s)", async same => {
+    const recoveryMessage = "画面が応答しなくなったため、読み直しました";
+    const payload = JSON.stringify({ sessionId: same ? SESSION : "other", text: "older", pending: [] });
+    const result = { nextSeq: 7, document: 9, recoveryMessage, entries: [{ tabId: TAB, payload, stale: true }] };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    const workspaces = layout();
+    workspaces[0].panes[0].tabs[0].label = "Example";
+    useWorkspaceListStore.setState({ workspaces: [] });
+    stop = installReloadDraftPersistence();
+    await settle();
+    useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: null });
+    expect(useToastStore.getState().toasts.map(toast => toast.message)).toEqual([recoveryMessage]);
+    useWorkspaceListStore.setState({ activeWorkspaceId: workspaces[0].id });
+    await flushReloadDrafts();
+    const messages = useToastStore.getState().toasts.map(toast => toast.message);
+    expect(messages.filter(message => message === recoveryMessage)).toHaveLength(1);
+    expect(messages.filter(message => message.includes("Example") && message.includes("最後に打った分は戻せませんでした")))
+      .toHaveLength(same ? 1 : 0);
+    expect(useComposerStore.getState().draftBySession[SESSION]).toBe(same ? "older" : undefined);
+    __resetToastStoreForTests();
+    useWorkspaceListStore.setState({ activeWorkspaceId: null });
+    useWorkspaceListStore.setState({ activeWorkspaceId: workspaces[0].id });
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+});
+
 describe("drafts across a renderer reload", () => {
   it.each(["text", "recipient", "image"] as const)("protects an inbox %s without persisting it", async kind => {
     stop = installReloadDraftPersistence();
@@ -103,6 +419,32 @@ describe("drafts across a renderer reload", () => {
     expect(await flushReloadDrafts()).toBe(true);
     expect(useComposerStore.getState().dashboardImagesBySession[SESSION]).toEqual([image]);
     expect(memory.calls).toHaveLength(0);
+  });
+
+  it("returns the last full second of input to all 45 tabs, including after an interrupted restore", async () => {
+    const workspaces = layout();
+    const pane = workspaces[0].panes[0];
+    pane.tabs[0].agentId = "claude";
+    for (let i = 1; i < 45; i++) {
+      pane.tabs.push({ id: "tab-" + i, sessionId: "session-" + i, agentId: i < 20 ? "claude" : "terminal" });
+    }
+    useWorkspaceListStore.setState({ workspaces });
+    stop = installReloadDraftPersistence();
+    await settle();
+    for (const tab of pane.tabs) useComposerStore.getState().setDraft(tab.sessionId, "入力 " + tab.id);
+    await vi.advanceTimersByTimeAsync(1000);
+    for (const tab of pane.tabs) expect(memory.kept(tab.id)?.text).toBe("入力 " + tab.id);
+
+    newDocument();
+    stop = installReloadDraftPersistence();
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    newDocument();
+    stop = installReloadDraftPersistence();
+    await settle();
+    useWorkspaceListStore.setState({ workspaces });
+    expect(useComposerStore.getState().draftBySession).toEqual(
+      Object.fromEntries(pane.tabs.map(tab => [tab.sessionId, "入力 " + tab.id])),
+    );
   });
 
   it("batches edits and restores the composer text and queued sends without storing the terminal line", async () => {
@@ -232,6 +574,143 @@ describe("drafts across a renderer reload", () => {
     await reloadDocument();
     expect(useComposerStore.getState().paneSendsBySession[SESSION]).toBeUndefined();
     expect(memory.kept(TAB)).toBeNull();
+  });
+});
+
+describe("recipients of a draft, and drafts that no tab saves", () => {
+  const other: MentionToken = { kind: "session", logicalSessionId: logicalSessionId("other-tab"), sessionId: "other-pty",
+    labelSnapshot: "ひかりスタ" };
+  const everyone: MentionToken = { kind: "working-all", labelSnapshot: "動いてる全員" };
+  const peer: WindowTabIndex[] = [{ window_label: "mycmux-w1", pending: false, workspaces: [{ id: "peer", name: "Peer",
+    panes: [{ id: "peer-pane", tabs: [{ tab_id: "other-tab", session_id: "other-pty", agent_id: "terminal", pty_alive: true }] }] }] }];
+  const mentions = () => useComposerStore.getState().mentionTokensBySession[SESSION];
+  const reported = () => report.mock.lastCall?.[2];
+
+  async function startReportingPage() {
+    report.mockReset().mockResolvedValue(undefined);
+    const result = { ...await memory.load(), document: 8 };
+    vi.spyOn(memory, "load").mockResolvedValueOnce(result);
+    stop = installReloadDraftPersistence();
+    await settle();
+  }
+
+  afterEach(() => {
+    usePeerWindowTabsStore.getState().acceptIndex([]);
+    useComposerStore.setState({ dashboardOptimisticMessagesBySession: {} });
+    __resetToastStoreForTests();
+  });
+
+  it("gives a draft back with the recipients it was written for", async () => {
+    stop = installReloadDraftPersistence();
+    await settle();
+    const composer = useComposerStore.getState();
+    composer.setDraft(SESSION, "for another tab");
+    composer.addMentionToken(SESSION, other);
+    composer.addMentionToken(SESSION, everyone);
+    expect(await flushReloadDrafts()).toBe(true);
+    for (let rebuild = 0; rebuild < 2; rebuild++) {
+      await reloadDocument();
+      expect(useComposerStore.getState().draftBySession[SESSION]).toBe("for another tab");
+      expect(mentions()).toEqual([other, everyone]);
+    }
+    const before = reloadDraftGeneration();
+    useComposerStore.getState().removeMentionToken(SESSION, other);
+    expect(reloadDraftGeneration()).toBeGreaterThan(before);
+    await reloadDocument();
+    expect(mentions()).toEqual([everyone]);
+    useComposerStore.getState().clearDraft(SESSION);
+    useComposerStore.getState().clearMentionTokens(SESSION);
+    await settle();
+    expect(memory.kept(TAB)).toBeNull();
+  });
+
+  it.each(["no text yet", "a line moved from the terminal"])("keeps the recipients chosen with %s", async kind => {
+    stop = installReloadDraftPersistence();
+    await settle();
+    const composer = useComposerStore.getState();
+    if (kind !== "no text yet") {
+      composer.markSessionUnpersisted(SESSION);
+      composer.setDraft(SESSION, "terminal line");
+    }
+    composer.addMentionToken(SESSION, other);
+    await flushReloadDrafts();
+    await reloadDocument();
+    expect(mentions()).toEqual([other]);
+    expect(useComposerStore.getState().draftBySession[SESSION]).toBeUndefined();
+    expect(memory.sentText()).not.toContain("terminal line");
+  });
+
+  it("reads back only recipients that name a target", async () => {
+    memory.setEntry(TAB, { sessionId: SESSION, text: "kept", pending: [],
+      mentions: [null, "x", { kind: "session", labelSnapshot: "no id" }, { kind: "unknown", labelSnapshot: "x" }, everyone] });
+    stop = installReloadDraftPersistence();
+    await settle();
+    expect(useComposerStore.getState().draftBySession[SESSION]).toBe("kept");
+    expect(mentions()).toEqual([everyone]);
+  });
+
+  it.each(["text", "recipient", "image"] as const)("asks before losing the %s for a tab of another window", async kind => {
+    await startReportingPage();
+    usePeerWindowTabsStore.getState().acceptIndex(peer);
+    const composer = useComposerStore.getState();
+    const before = reloadDraftGeneration();
+    if (kind === "text") composer.setDraft("other-pty", "for the other window");
+    if (kind === "recipient") composer.addMentionToken("other-pty", everyone);
+    if (kind === "image") composer.setDashboardImages("other-pty", [new File(["demo"], "example.png")]);
+    expect(reloadDraftGeneration()).toBeGreaterThan(before);
+    expect(reported()).toEqual([kind === "image" ? "image" : "unsent"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    expect(memory.calls).toHaveLength(0);
+    // The column of a closed tab is out of reach, and so is what was in it.
+    usePeerWindowTabsStore.getState().acceptIndex([]);
+    expect(reported()).toEqual([]);
+    expect(await flushReloadDrafts()).toBe(true);
+    usePeerWindowTabsStore.getState().acceptIndex(peer);
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.clearDraft("other-pty");
+    composer.clearMentionTokens("other-pty");
+    composer.setDashboardImages("other-pty", []);
+    expect(await flushReloadDrafts()).toBe(true);
+  });
+
+  it("asks before losing a message that only its failed bubble holds", async () => {
+    await startReportingPage();
+    const composer = useComposerStore.getState();
+    const id = composer.addDashboardOptimisticMessage(SESSION, "not sent");
+    composer.setDashboardOptimisticMessageState(SESSION, id, "failed", "offline");
+    expect(reported()).toEqual(["unsent"]);
+    expect(await flushReloadDrafts()).toBe(false);
+    // Back in the reply box it is saved like any other draft.
+    composer.setDraft(SESSION, "not sent", id);
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(memory.kept(TAB)?.text).toBe("not sent");
+    // Sent from there, changed or not, or thrown away: the bubble left behind holds nothing to lose.
+    composer.setDraft(SESSION, "not sent, changed");
+    composer.clearDraft(SESSION);
+    expect(reported()).toEqual([]);
+    expect(await flushReloadDrafts()).toBe(true);
+    // Sent again from the bubble, it is the only copy once more.
+    composer.requestDashboardOptimisticRetry(SESSION, id);
+    composer.setDashboardOptimisticMessageState(SESSION, id, "failed", "offline");
+    expect(reported()).toEqual(["unsent"]);
+  });
+
+  it("asks before losing a draft that only a notice can give back", async () => {
+    await startReportingPage();
+    const composer = useComposerStore.getState();
+    composer.setDraft(SESSION, "typed meanwhile");
+    expect(restoreStoppedDraft(SESSION, "stopped", { text: "first" })).toBe(false);
+    expect(reported()).toEqual(["unsent"]);
+    const give = useToastStore.getState().toasts.at(-1)!.action!.run;
+    // Put away, the notice still holds it.
+    __resetToastStoreForTests();
+    give();
+    expect(await flushReloadDrafts()).toBe(false);
+    composer.clearDraft(SESSION);
+    give();
+    expect(useComposerStore.getState().draftBySession[SESSION]).toBe("first");
+    expect(reported()).toEqual([]);
+    expect(await flushReloadDrafts()).toBe(true);
   });
 });
 

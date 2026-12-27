@@ -359,6 +359,6 @@ impl Interactions {
     }
 }
 
-fn fits(prompt: &Prompt) -> bool {
+pub(super) fn fits(prompt: &Prompt) -> bool {
     serde_json::to_vec(prompt).is_ok_and(|encoded| encoded.len() <= MAX_CARD_BYTES)
 }

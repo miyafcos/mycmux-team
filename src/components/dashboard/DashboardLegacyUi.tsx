@@ -1,6 +1,6 @@
 // Frozen presentation for the terminal transcript, outside the dashboard.
 import type { ButtonHTMLAttributes } from "react";
-import { CheckCheck, CircleCheck, CircleDashed, CircleHelp, Hourglass, ListChecks, LoaderCircle, MessageCircleQuestion, Moon, Pause, Search, Square, TimerOff, TriangleAlert, XCircle, type LucideIcon } from "lucide-react";
+import { CheckCheck, CircleCheck, CircleDashed, CircleHelp, ListChecks, LoaderCircle, MessageCircleQuestion, Moon, Pause, Square, TimerOff, TriangleAlert, XCircle, type LucideIcon } from "lucide-react";
 import type { DashboardDisplayState } from "./dashboardModel";
 import { dashboardStrings } from "./dashboardStrings";
 import { stateLabels } from "./stateLabels";
@@ -10,7 +10,7 @@ export type DashboardStatus = DashboardDisplayState | "needsReview" | "notStarte
 export const dashboardStatusIcons: Record<DashboardStatus, LucideIcon> = {
   needsHuman: MessageCircleQuestion, needsReview: TriangleAlert, error: XCircle,
   running: LoaderCircle, noUpdate: TimerOff, done: CircleCheck, acknowledged: CheckCheck,
-  idle: Pause, stopped: Square, delegated: Hourglass, delegationUnknown: Search,
+  idle: Pause, stopped: Square,
   unknown: CircleHelp, notStarted: CircleDashed, dormant: Moon, sending: LoaderCircle,
   sent: CheckCheck, failed: XCircle,
 };
@@ -41,9 +41,7 @@ export function LegacyDashboardStatusLabel({ label }: { label: string }) {
               : label === dashboardStrings.stateDone || label === dashboardStrings.manualDoneBadge ? "acknowledged"
                 : label === dashboardStrings.stateNoUpdate ? "noUpdate"
                   : label === dashboardStrings.stateError ? "error"
-                    : label === dashboardStrings.stateDelegated ? "delegated"
-                      : label === dashboardStrings.stateDelegationUnknown ? "delegationUnknown"
-                        : "unknown";
+                    : "unknown";
   return <LegacyDashboardStatusMark state={state} label={label} />;
 }
 

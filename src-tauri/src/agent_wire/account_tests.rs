@@ -39,7 +39,7 @@ fn closed_conversations(coordinator: &Coordinator) -> Vec<(AgentKind, Uuid)> {
         for agent in AgentKind::ALL {
             let row = conversation(agent, data.accounts.get(agent).account, true);
             let order = data.next_close_order()?;
-            data.closed_tabs.insert(row.tab, store::ClosedTab { window: "main".into(), tab: row.tab, order });
+            data.closed_tabs.insert(row.tab, store::ClosedTab { display: None, window: "main".into(), tab: row.tab, order });
             rows.push((agent, row.tab));
             data.conversations.insert(row.tab, row);
         }
@@ -116,14 +116,14 @@ fn samehome_closed_history_survives_uncertainty_crashes_and_old_generations() {
         let tab = row.tab;
         coordinator.lock().store.as_mut().unwrap().edit(|data| {
             let order = data.next_close_order()?;
-            data.closed_tabs.insert(tab, store::ClosedTab { window: "main".into(), tab, order });
+            data.closed_tabs.insert(tab, store::ClosedTab { display: None, window: "main".into(), tab, order });
             data.conversations.insert(tab, row.clone());
             Ok(())
         }).unwrap();
         let check = |c: &Coordinator| {
             let state = c.lock();
             let data = state.store.as_ref().unwrap().view().unwrap();
-            assert_eq!(data.closed_head("main").map(|h| h.tab), Some(tab), "{agent:?}");
+            assert_eq!(data.closed_head().map(|h| h.tab), Some(tab), "{agent:?}");
             assert_eq!(data.conversations[&tab].session, row.session);
             assert_eq!(data.conversations[&tab].draft, row.draft);
         };
@@ -145,7 +145,7 @@ fn c3g_a_switch_retires_only_the_affected_writer_and_preserves_closed_order() {
     let coordinator = boot_at(&runtime);
     let rows = closed_conversations(&coordinator);
     let before = accounts(&coordinator);
-    let head = || coordinator.lock().store.as_ref().unwrap().view().unwrap().closed_head("main").map(|row| row.tab);
+    let head = || coordinator.lock().store.as_ref().unwrap().view().unwrap().closed_head().map(|row| row.tab);
     // The newest closed tab stays the newest across both switches.
     let newest = rows.last().unwrap().1;
     assert_eq!(head(), Some(newest));
@@ -506,14 +506,14 @@ fn c3g_each_agent_s_refusals_before_the_write_keep_its_generation() {
     };
     let shared = [
         ERR_ACCOUNTS_UNAVAILABLE, ERR_BACKUP_FAILED, ERR_LIVE_LOGIN_UNAVAILABLE, ERR_NEEDS_RELOGIN,
-        ERR_PROFILE_NOT_FOUND, ERR_REGISTRY_SAVE_FAILED, ERR_SNAPSHOT_INVALID, ERR_SNAPSHOT_PROVIDER_MISMATCH,
-        ERR_SNAPSHOT_UNAVAILABLE, ALREADY_ACTIVE,
+        ERR_PROFILE_NOT_FOUND, ERR_REGISTRY_SAVE_FAILED, ERR_SNAPSHOT_FOREIGN, ERR_SNAPSHOT_INVALID,
+        ERR_SNAPSHOT_PROVIDER_MISMATCH, ERR_SNAPSHOT_UNAVAILABLE, ALREADY_ACTIVE,
     ];
     let own = |agent| -> Vec<&str> {
         match agent {
             AgentKind::Codex => vec![ERR_CODEX_CONFIG_UNREADABLE, ERR_CODEX_CREDENTIALS_STORE_UNSUPPORTED,
                 ERR_CODEX_IDENTITY_INVALID, ERR_CODEX_IDENTITY_UNREADABLE],
-            AgentKind::Claude => vec![ERR_CLAUDE_IDENTITY_INVALID, ERR_CLAUDE_IDENTITY_UNREADABLE, ERR_SNAPSHOT_FOREIGN],
+            AgentKind::Claude => vec![ERR_CLAUDE_IDENTITY_INVALID, ERR_CLAUDE_IDENTITY_UNREADABLE],
             AgentKind::Grok => vec![ERR_GROK_AUTH_LOCK_TIMEOUT, ERR_GROK_AUTH_LOCK_UNAVAILABLE,
                 ERR_GROK_IDENTITY_INVALID, ERR_GROK_IDENTITY_UNREADABLE],
             AgentKind::Gemini | AgentKind::ClaudeCodex => vec![],

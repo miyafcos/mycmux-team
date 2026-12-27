@@ -258,6 +258,26 @@ describe("physical terminal screen serialization", () => {
 });
 
 describe("browser/headless parity and legacy reads", () => {
+  it("reads output at the top of a tall cleared screen in both dashboard tail paths", async () => {
+    const size = { cols: 80, rows: 200 };
+    const live = new LiveTerminal({ ...size, allowProposedApi: true });
+    terminals.push(live); liveTerms.set("parity", live);
+    const text = "previous\x1b[2J\x1b[H完了しました";
+    await write(live, text);
+    const data = encoder.encode(text);
+    const snapshot = { data, startOffset: 0, endOffset: data.length };
+    const replay = await getHeadlessBufferLines("parity", snapshot, 40, Date.now(), size);
+    expect([getTerminalBufferLines("parity", 40), replay]).toEqual([["完了しました"], ["完了しました"]]);
+
+    // A completely blank screen must not pull that line back from distant history.
+    const padding = "\r\n".repeat(size.rows);
+    await write(live, padding);
+    const blank = encoder.encode(text + padding);
+    const next = { data: blank, startOffset: 0, endOffset: blank.length };
+    expect(getTerminalBufferLines("parity", 40)).toEqual([]);
+    expect(await getHeadlessBufferLines("parity", next, 40, Date.now(), size)).toEqual([]);
+  });
+
   it.each([19045, 22631])("matches live Windows ConPTY build %i before and after resize", async buildNumber => {
     const live = new LiveTerminal({ cols: 10, rows: 5, allowProposedApi: true,
       windowsPty: { backend: "conpty", buildNumber }, theme: useThemeStore.getState().theme.terminal });

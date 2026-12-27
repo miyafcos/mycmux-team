@@ -2,17 +2,17 @@
     use tempfile::tempdir;
 
     #[test]
-    fn locate_falls_back_to_latest_when_requested_id_has_no_transcript() {
+    fn locate_rejects_a_missing_requested_id_even_when_another_transcript_exists() {
         let temp = tempdir().unwrap();
         let projects = temp.path();
         let project_dir = projects.join(sanitize_project_dir("C:/work/demo"));
         fs::create_dir_all(&project_dir).unwrap();
         fs::write(project_dir.join("real-session.jsonl"), "{}\n").unwrap();
 
-        let (path, session_id) =
-            crate::agent_transcript::locate_claude_transcript(projects, "C:/work/demo", Some("ghost-session")).unwrap();
-        assert_eq!(session_id, "real-session");
-        assert!(path.ends_with("real-session.jsonl"));
+        let error = crate::agent_transcript::locate_claude_transcript(
+            projects, "C:/work/demo", Some("ghost-session"),
+        ).unwrap_err();
+        assert!(error.contains("Session transcript ghost-session.jsonl not found"));
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { homeDir } from "@tauri-apps/api/path";
 import { confirm } from "../lib/appConfirmation";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
+import { preflightPaneClose } from "../lib/paneClosePreflight";
 import { createWorkspaceAtCwd } from "../lib/workspaceBootstrap";
 import {
   beginCliLogin,
@@ -29,7 +30,7 @@ import {
 } from "../lib/cliAccounts";
 import { evictTerminalCache } from "../components/terminal/terminalCache";
 import type { Pane, PaneTab } from "../types";
-import { listGeminiAccounts } from "../lib/geminiAccounts";
+import { checkGeminiLogin, listGeminiAccounts } from "../lib/geminiAccounts";
 import { useCliAccountStore } from "./cliAccountStore";
 import { useDashboardViewStore } from "./dashboardViewStore";
 import { useGeminiAccountStore } from "./geminiAccountStore";
@@ -145,9 +146,13 @@ function openLoginTab(home: string | undefined, label: string, launchEnv: Record
 const GEMINI_LOGIN_POLL_MS = 5_000;
 let geminiWatch = 0;
 
-function tabIsOpen(sessionId: string): boolean {
-  return useWorkspaceListStore.getState().workspaces.some(workspace =>
-    workspace.panes.some(pane => pane.tabs.some(tab => tab.sessionId === sessionId)));
+function geminiLoginTarget(sessionId: string) {
+  for (const workspace of useWorkspaceListStore.getState().workspaces) {
+    for (const pane of workspace.panes) {
+      const tab = pane.tabs.find(candidate => candidate.sessionId === sessionId && candidate.ephemeral);
+      if (tab) return { kind: "tab", workspaceId: workspace.id, paneId: pane.id, tabId: tab.id } as const;
+    }
+  }
 }
 
 /**
@@ -156,20 +161,20 @@ function tabIsOpen(sessionId: string): boolean {
  */
 function watchGeminiLogin(sessionId: string): void {
   const watch = ++geminiWatch;
-  // Undefined until the first read; null while signed out or unreadable then.
+  // An unreadable store says nothing about the previous sign-in.
   let previous: string | null | undefined;
   let switched = useGeminiAccountStore.getState().lastSwitch;
   const poll = async () => {
     const atStart = useGeminiAccountStore.getState().lastSwitch;
     const accounts = await listGeminiAccounts().catch(() => null);
-    if (watch !== geminiWatch || !tabIsOpen(sessionId) || accounts?.supported === false) return;
+    if (watch !== geminiWatch || !geminiLoginTarget(sessionId) || accounts?.supported === false) return;
     const live = accounts?.live;
     // A switch made in the settings changes the account without a sign-in.
     const { busy, lastSwitch } = useGeminiAccountStore.getState();
     const bySwitch = busy !== null || lastSwitch !== switched;
     switched = atStart;
     if (live?.error) {
-      previous ??= null;
+      if (live.present) previous ??= null;
     } else if (live) {
       const signedIn = live.present ? live.matched_profile_id ?? live.email ?? "" : null;
       if (!bySwitch && signedIn !== null && previous !== undefined && signedIn !== previous) {
@@ -183,14 +188,49 @@ function watchGeminiLogin(sessionId: string): void {
   void poll();
 }
 
+function offerGeminiClose(sessionId: string, message: string, kind: "info" | "warning"): void {
+  let closing = false;
+  useToastStore.getState().pushToast(message, kind, {
+    label: "タブを閉じる",
+    run: async () => {
+      if (closing) return;
+      closing = true;
+      try {
+        await closeGeminiLoginTab(sessionId);
+      } finally {
+        closing = false;
+      }
+    },
+  }, undefined, 60_000);
+}
+
+async function closeGeminiLoginTab(sessionId: string): Promise<void> {
+  const { closePaneOperation } = await import("../lib/paneCloseOperation");
+  const target = geminiLoginTarget(sessionId);
+  if (target) {
+    const result = await closePaneOperation(target, "ui", { loginSessionId: sessionId });
+    // The shared close handles cancellation, timeouts and stop failures.
+    if (result.status !== "refused") return;
+  }
+  const current = geminiLoginTarget(sessionId);
+  if (!current) {
+    useToastStore.getState().pushToast("このウィンドウには、ログインのタブがもうありません。", "warning");
+    return;
+  }
+  // A sibling reserved by another close only makes this look like the last tab.
+  const plan = preflightPaneClose(useWorkspaceListStore.getState().workspaces, current);
+  const reason = isPreparingLayoutQuit() ? "終了の準備中です。終了を取り消してから、もう一度お試しください。"
+    : !plan.ok && plan.reason === "last" ? "最後のタブです。先に別のタブを作成してください。"
+    : "タブの状態が変わったか、ほかのタブを閉じている可能性があります。もう一度お試しください。";
+  // The toast host dismisses the clicked action immediately.
+  offerGeminiClose(sessionId, `Gemini のタブを閉じられません。${reason}`, "warning");
+}
+
 // The tab stays: agy is a session the user may want to keep talking to.
 function announceGeminiLogin(sessionId: string, email: string | null): void {
-  useToastStore.getState().pushToast(
+  offerGeminiClose(sessionId,
     `Gemini に${email ? `「${email}」で` : ""}ログインしました。ログインに使ったタブは一時のタブで、次の起動には残りません。`,
     "info",
-    { label: "タブを閉じる", run: () => closeLoginTab(sessionId) },
-    undefined,
-    60_000,
   );
   void useGeminiAccountStore.getState().fetch();
   // A cache-only read would keep the previous account's Gemini row.
@@ -203,6 +243,18 @@ export async function openGeminiLogin(): Promise<boolean> {
   if (openingGemini) return false;
   openingGemini = true;
   try {
+    try {
+      await checkGeminiLogin();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : error;
+      useToastStore.getState().pushToast(
+        message === "Gemini account switching is disabled while a test profile is active"
+          ? "試用版では Gemini にログインし直せません。"
+          : "Gemini のログインを開始できませんでした。設定を開き直してください。",
+        "error",
+      );
+      return false;
+    }
     const home = await homeDir().catch(() => undefined);
     const tab = openLoginTab(home, "Gemini ログイン (一時)", { MYCMUX_LAUNCH_TARGET: "agy" });
     if (tab) {

@@ -106,6 +106,80 @@ fn is_shell_process(name: &str) -> bool {
     )
 }
 
+/// A close check must see children launched since the last monitor tick, without
+/// publishing a partial observation as the session's regular metadata.
+pub(crate) fn close_process_snapshot(
+    manager: &SessionManager,
+    ids: Vec<String>,
+) -> HashMap<String, PtyMetadata> {
+    let live_root = |id: &str| {
+        if !manager.is_running(id) { return None; }
+        let (epoch, _, pid) = manager.intervention_observation(id)?;
+        let root = pid.filter(|&pid| pid != 0)?;
+        Some((epoch, Pid::from_u32(root)))
+    };
+    let targets: HashMap<_, _> = ids.into_iter()
+        .filter_map(|id| live_root(&id).map(|owner| (id, owner)))
+        .collect();
+    if targets.is_empty() { return HashMap::new(); }
+
+    // The child PIDs are not known yet. List once without reading command lines or CWDs.
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let observed_at = crate::session_state::unix_epoch_millis();
+    let children = build_child_index(&sys);
+    targets.into_iter().filter_map(|(id, (session_epoch, root))| {
+        let foreground = deepest_child_pid(&sys, &children, root);
+        let name = get_foreground_process_name(&sys, foreground).filter(|s| !s.is_empty())?;
+        let agent = find_agent_descendant(&sys, &children, root);
+        let status_pid = agent.map(|(_, pid)| pid).unwrap_or(foreground);
+        let started_at = sys.process(status_pid)?.start_time().checked_mul(1_000)
+            .and_then(|ms| i64::try_from(ms).ok());
+        let (process_status, process_status_at) =
+            process_status_from_observation(Some(&name), started_at, agent.is_some());
+        if live_root(&id) != Some((session_epoch, root)) { return None; }
+        let row = PtyMetadata {
+            session_epoch,
+            process_name: Some(name),
+            process_status,
+            process_status_at,
+            agent_active: agent.is_some(),
+            observed_at: Some(observed_at),
+            ..PtyMetadata::unobserved(id.clone())
+        };
+        Some((id, row))
+    }).collect()
+}
+
+// A shell switch can happen between monitor ticks. Only the process tree at
+// drop time can justify using cmd quotes for a name bash would expand.
+pub(crate) fn is_cmd_foreground(root: u32) -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    cmd_at_prompt(Pid::from_u32(root), &build_child_index(&sys), |pid| {
+        sys.process(pid)?.name().to_str()
+    })
+}
+
+fn cmd_at_prompt<'a>(
+    mut pid: Pid,
+    children: &HashMap<Pid, Vec<Pid>>,
+    name: impl Fn(Pid) -> Option<&'a str>,
+) -> bool {
+    // A child of an agent or one of several siblings need not own the prompt.
+    for _ in 0..=children.len() {
+        let Some(shell) = name(pid).filter(|s| is_shell_process(s)) else { return false };
+        let mut next = children.get(&pid).into_iter().flatten().copied()
+            .filter(|id| !name(*id).is_some_and(is_system_process));
+        let Some(child) = next.next() else { return shell.eq_ignore_ascii_case("cmd.exe") };
+        if next.next().is_some() { return false; }
+        pid = child;
+    }
+    false
+}
+
 /// Shared metadata store, read by the socket API and the live brief.
 pub type MetadataStore = Arc<DashMap<String, PtyMetadata>>;
 
@@ -176,17 +250,21 @@ fn write_detected_agent_session_mapping(
 /// would otherwise win every scan and resume a stale conversation).
 mod detection;
 pub(crate) mod hybrid_process;
+mod codex_owners;
 mod codex_rollout;
 mod git_branch;
 mod runner;
+mod shell;
 mod transcripts;
 
 use detection::*;
-pub(crate) use detection::{session_id_from_args, agent_kind_from_process, build_child_index,
+pub(crate) use detection::{codex_fork_source, session_id_from_args, agent_kind_from_process, build_child_index,
     find_agent_descendant, session_id_from_agent_args, DetectedAgentKind};
 use codex_rollout::*;
 use git_branch::*;
 pub use runner::start_monitor;
+pub(super) use runner::MonitorWake;
+pub(super) use shell::ShellActivity;
 #[cfg(test)]
 pub(crate) use runner::{publish_monitor_observation, publish_monitor_observation_checked};
 #[cfg(test)]
@@ -202,11 +280,20 @@ mod tests;
 pub(crate) struct ObservationOwner {
     pub epoch: u64,
     live: Arc<Mutex<bool>>,
+    shell: Arc<ShellActivity>,
     store: MetadataStore,
     id: String,
 }
 impl ObservationOwner {
-    pub(crate) fn new(epoch: u64, id: String, store: MetadataStore) -> Self { Self { epoch, id, store, live: Arc::new(Mutex::new(true)) } }
+    pub(super) fn new(epoch: u64, id: String, store: MetadataStore, shell: Arc<ShellActivity>) -> Self {
+        Self { epoch, id, store, live: Arc::new(Mutex::new(true)), shell }
+    }
+
+    // Both the monitor and the store's reader can report output as activity.
+    pub(super) fn activity_output(&self, output: Option<u64>) -> Option<u64> {
+        self.shell.activity_output(output)
+    }
+
     pub(crate) fn publish(&self, apply: impl FnOnce()) -> bool {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         if !*live { return false; }

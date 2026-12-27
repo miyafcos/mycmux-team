@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_state::seat_hub::{ConversationKey, SeatHub};
 
 /// System/infrastructure processes to skip when detecting the foreground process.
 pub(super) fn is_system_process(name: &str) -> bool {
@@ -121,6 +122,7 @@ enum AgentDetectionSource {
 struct AgentDescendantCandidate {
     kind: DetectedAgentKind,
     pid: Pid,
+    first_agent: Pid,
     depth: usize,
     source: AgentDetectionSource,
     has_session_id: bool,
@@ -415,6 +417,7 @@ pub(super) fn launched_conversation(
     manager: &SessionManager,
     pane: &str,
     kind: DetectedAgentKind,
+    process: (u32, u64),
     argument_id: Option<String>,
     left: impl Fn(&str) -> bool,
 ) -> Option<(String, String)> {
@@ -422,11 +425,11 @@ pub(super) fn launched_conversation(
         value == kind.display_kind()
             || (value == "claude-codex" && kind == DetectedAgentKind::Claude)
     };
-    // A new process has nothing abandoned yet, but the request stays left.
-    let current = manager.current_requested_conversation(pane).filter(&fits);
-    let id = argument_id
-        .filter(|id| !left(id))
-        .or_else(|| current.map(|(_, id)| id).filter(|id| !left(id)))?;
+    let Some(id) = argument_id.filter(|id| !left(id)) else {
+        return manager.requested_conversation_for_process(pane, process)
+            .filter(&fits)
+            .filter(|(_, id)| !left(id));
+    };
     let kind = manager
         .requested_conversation(pane)
         .filter(&fits)
@@ -583,7 +586,9 @@ pub(super) const SUCCESSOR_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) struct SuccessorWatch {
     rival_present: bool,
     /// A record made before this may belong to another Codex.
-    rival_until: Option<std::time::SystemTime>,
+    pub(super) rival_until: Option<std::time::SystemTime>,
+    // A neighbour exiting or getting its number cannot resolve a contested Enter.
+    pub(super) ambiguous_enter: Option<(CodexProcessIdentity, u64)>,
     found_none_at: Option<std::time::SystemTime>,
 }
 
@@ -624,6 +629,52 @@ pub(super) fn follow_codex_successor(
         .map(|id| AgentSessionAttribution::new("codex", id))
         .unwrap_or_else(|| pinned.clone());
     confirm_agent_session_switch(pending, pane, agent_pid, Some(&pinned), Some(proposed))
+}
+
+/// Update the overlap even on a cached miss. A late record from that interval
+/// needs a matching submission. The narrower launch search is handled separately.
+pub(super) fn late_codex_search(
+    watch: &mut SuccessorWatch,
+    started: std::time::SystemTime,
+    now: std::time::SystemTime,
+    rival: bool,
+    submitted: Option<crate::pty::session::CodexSubmission>,
+) -> Option<(std::time::SystemTime, Option<crate::pty::session::CodexSubmission>)> {
+    // The tick that first misses the rival still covers what it wrote last.
+    if rival || watch.rival_present {
+        watch.rival_until = Some(now);
+    }
+    watch.rival_present = rival;
+    if let (Some(until), Some(sent)) = (watch.rival_until, submitted) {
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(sent.at);
+        if at >= started && at <= until {
+            // The file itself can predate Enter. Match the timestamp of its first user row.
+            return Some((started, Some(sent)));
+        }
+    }
+    if rival {
+        return None;
+    }
+    Some((watch.rival_until.map_or(started, |at| at.max(started)), None))
+}
+
+/// A matched record outranks a launcher or cache guess, never a verified hook.
+pub(super) fn codex_pane_conversation(
+    exact: Option<String>,
+    mappings: &HashMap<String, AgentSessionMapping>,
+    cache: &HashMap<String, DetectedAgentCacheEntry>,
+    pane: &str,
+    agent_pid: Pid,
+    excluded: &HashSet<String>,
+    decided: Option<String>,
+) -> Option<String> {
+    preferred_known_agent_session_id(decided.or(exact), mappings, cache, pane, agent_pid, DetectedAgentKind::Codex, excluded)
+}
+
+/// A number found by the record alone is shown but never saved as the pane's
+/// identity, so the seats are told of it here.
+pub(super) fn bind_record_conversation(hub: &SeatHub, pane: &str, account_id: Option<String>, id: &str) {
+    hub.bind(pane, ConversationKey { kind: "codex".into(), id: id.to_string(), account_id });
 }
 
 /// Whether a Codex outside this pane runs in the same folder.
@@ -950,12 +1001,72 @@ pub(super) fn mapping_kind_is_grounded_in_detected_process(
 
 pub(super) use crate::util::ids::is_uuid_like;
 
+// Only the subcommand makes a UUID the source of a fork. A prompt or a
+// directory named "fork" must not hide a resume ID.
+fn codex_fork_args(args: &[String]) -> Option<&[String]> {
+    if !args.iter().any(|arg| arg == "fork") {
+        return None;
+    }
+    // Process snapshots include the executable. The launch guard passes just its arguments.
+    let leaf = |i: usize| {
+        args.get(i)
+            .and_then(|arg| arg.trim_matches('"').rsplit(['/', '\\']).next())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let mut i = 0usize;
+    if matches!(leaf(0).as_str(), "cmd" | "cmd.exe") {
+        i = 1;
+        while args.get(i).is_some_and(|arg| arg.starts_with('/') && !arg.eq_ignore_ascii_case("/c")) {
+            i += 1;
+        }
+        if !args.get(i).is_some_and(|arg| arg.eq_ignore_ascii_case("/c")) {
+            return None;
+        }
+        i += 1;
+    }
+    i += match leaf(i).as_str() {
+        "node" | "node.exe" | "bun" | "bun.exe" => 2,
+        "codex" | "codex.exe" | "codex.cmd" | "codex.js" => 1,
+        _ => 0,
+    };
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        match arg.as_str() {
+            "--" => return None,
+            "-c" | "--config" | "--enable" | "--disable" | "-C" | "--cd" | "--add-dir"
+            | "-m" | "--model" | "-p" | "--profile" | "-s" | "--sandbox" | "-a" | "--ask-for-approval"
+            | "--local-provider" | "--remote" | "--remote-auth-token-env" | "--env" => i += 1,
+            "-i" | "--image" => {
+                while args.get(i).is_some_and(|path| !path.starts_with('-')) {
+                    i += 1;
+                }
+            }
+            flag if flag.starts_with('-') => {}
+            word => return (word == "fork").then_some(&args[i..]),
+        }
+    }
+    None
+}
+
+pub(crate) fn codex_fork_source(args: &[String]) -> Option<&str> {
+    let id = match codex_fork_args(args)? {
+        [flag, id, ..] if flag == "--no-alt-screen" => id,
+        [id, ..] => id,
+        [] => return None,
+    };
+    is_uuid_like(id).then_some(id.as_str())
+}
+
 /// Extract the exact session id from the agent process's own command line
 /// (`--session-id <uuid>` / `--resume <uuid>` / a bare uuid positional for
 /// `codex resume <uuid>`). This is pane-exact, unlike the mtime-newest
 /// `detect_*_session_id(cwd)` scan which cross-contaminates panes that share
 /// a CWD (multiple agents in ~ all get whichever session wrote last).
 pub(crate) fn session_id_from_args(args: &[String], allow_bare_uuid: bool) -> Option<String> {
+    if allow_bare_uuid && codex_fork_args(args).is_some() {
+        return None;
+    }
     let forks_session = args
         .iter()
         .any(|arg| arg.eq_ignore_ascii_case("--fork-session"));
@@ -1026,7 +1137,21 @@ pub(crate) fn find_agent_descendant(
     child_index: &HashMap<Pid, Vec<Pid>>,
     root_pid: Pid,
 ) -> Option<(DetectedAgentKind, Pid)> {
-    find_agent_descendant_with(child_index, root_pid, |pid| {
+    find_pane_agent(sys, child_index, root_pid, None)
+}
+
+pub(super) fn find_pane_agent(
+    sys: &System,
+    child_index: &HashMap<Pid, Vec<Pid>>,
+    root_pid: Pid,
+    snapshot: Option<&crate::pty::manager::AgentIdentitySnapshot>,
+) -> Option<(DetectedAgentKind, Pid)> {
+    let hooked = |pid: Pid| {
+        cfg!(target_os = "macos") && snapshot.is_some_and(|s| sys.process(pid).is_some_and(|process| {
+            s.hook_for_process("codex", pid.as_u32(), process.start_time()).is_some()
+        }))
+    };
+    find_agent_descendant_with(child_index, root_pid, hooked, |pid| {
         let (kind, source) = agent_detection_from_process(sys, pid)?;
         let has_session_id =
             session_id_from_agent_args(sys, pid, kind == DetectedAgentKind::Codex).is_some();
@@ -1039,6 +1164,7 @@ pub(crate) fn find_agent_descendant(
 fn find_agent_descendant_with<F>(
     child_index: &HashMap<Pid, Vec<Pid>>,
     root_pid: Pid,
+    hooked: impl Fn(Pid) -> bool,
     mut detect: F,
 ) -> Option<(DetectedAgentKind, Pid)>
 where
@@ -1046,9 +1172,9 @@ where
 {
     let mut candidates = Vec::new();
     let mut visited: HashSet<Pid> = HashSet::new();
-    let mut stack = vec![(root_pid, 0usize)];
+    let mut stack = vec![(root_pid, 0usize, None)];
 
-    while let Some((pid, depth)) = stack.pop() {
+    while let Some((pid, depth, mut first_agent)) = stack.pop() {
         if !visited.insert(pid) {
             continue;
         }
@@ -1056,35 +1182,61 @@ where
             candidates.push(AgentDescendantCandidate {
                 kind,
                 pid,
+                first_agent: *first_agent.get_or_insert(pid),
                 depth,
                 source,
                 has_session_id,
             });
         }
         if let Some(children) = child_index.get(&pid) {
-            stack.extend(children.iter().copied().map(|child| (child, depth + 1)));
+            stack.extend(children.iter().copied().map(|child| (child, depth + 1, first_agent)));
         }
     }
 
-    select_agent_descendant(&candidates, child_index)
+    select_agent_descendant(&candidates, child_index, hooked, codex_job_stopped)
         .map(|candidate| (candidate.kind, candidate.pid))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn codex_job_stopped(pid: Pid) -> bool {
+    // sysinfo can retain the initial BSD status across SIGTSTP and SIGCONT.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    let copied = unsafe {
+        libc::proc_pidinfo(pid.as_u32() as i32, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
+    };
+    copied == size && unsafe { info.assume_init() }.pbi_status == libc::SSTOP
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn codex_job_stopped(_: Pid) -> bool {
+    false
 }
 
 fn select_agent_descendant(
     candidates: &[AgentDescendantCandidate],
     child_index: &HashMap<Pid, Vec<Pid>>,
+    hooked: impl Fn(Pid) -> bool,
+    stopped: impl Fn(Pid) -> bool,
 ) -> Option<AgentDescendantCandidate> {
     use std::cmp::Reverse;
 
     // Identity comes from the nearest agent, never from the foreground tool.
-    let nearest = candidates.iter().copied().min_by_key(|candidate| {
-        (
-            candidate.depth,
-            Reverse(candidate.source),
-            Reverse(candidate.has_session_id),
-            candidate.pid.as_u32(),
-        )
-    })?;
+    let rank = |candidate: &AgentDescendantCandidate| {
+        (candidate.depth, Reverse(candidate.source), Reverse(candidate.has_session_id), candidate.pid.as_u32())
+    };
+    let mut nearest = candidates.iter().copied().min_by_key(rank)?;
+    // Only independent jobs can replace a stopped resume. A native hook
+    // belongs to the job of its wrapper, not to a sibling with a resume ID.
+    let jobs = candidates.iter().copied()
+        .filter(|c| c.kind == DetectedAgentKind::Codex && c.first_agent == c.pid);
+    if nearest.kind == DetectedAgentKind::Codex && jobs.clone().nth(1).is_some() {
+        let hooked_job = candidates.iter()
+            .find(|c| c.kind == DetectedAgentKind::Codex && hooked(c.pid))
+            .map(|c| c.first_agent);
+        nearest = jobs.min_by_key(|c| (stopped(c.pid), Some(c.pid) != hooked_job, rank(c)))
+            .unwrap_or(nearest);
+    }
     if nearest.source == AgentDetectionSource::ExecutableName {
         return Some(nearest);
     }
@@ -1129,6 +1281,46 @@ fn select_agent_descendant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_record_is_looked_for_only_while_no_other_codex_could_have_written_it() {
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let mut watch = SuccessorWatch::default();
+        let mut look = |now, rival| {
+            let search = late_codex_search(&mut watch, at(100), at(now), rival, None);
+            (search.is_some(), search.map(|(floor, _)| floor))
+        };
+        assert_eq!(look(200, false), (true, Some(at(100))));
+        assert_eq!(look(210, true), (false, None));
+        // What was made up to the tick that first misses it may be the other one's.
+        assert_eq!(look(220, false), (true, Some(at(220))));
+        assert_eq!(look(230, false), (true, Some(at(220))));
+    }
+
+    #[test]
+    fn a_hookless_codex_gets_no_number_while_another_could_have_written_the_record() {
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let mut watch = SuccessorWatch::default();
+        let mut pane = |now, rival| {
+            let decided = late_codex_search(&mut watch, at(100), at(now), rival, None)
+                .and_then(|(from, _)| (from <= at(210)).then(|| "theirs".to_string()));
+            codex_pane_conversation(None, &HashMap::new(), &HashMap::new(), "pty", Pid::from_u32(7), &HashSet::new(), decided)
+        };
+        assert_eq!(pane(210, true), None);
+        assert_eq!(pane(220, false), None, "made while the other one ran");
+    }
+
+    #[test]
+    fn a_record_found_conversation_reaches_the_seats_and_its_reply_ends() {
+        let hub = SeatHub::default();
+        bind_record_conversation(&hub, "pty", None, "mine");
+        for kind in ["task_started", "task_complete"] {
+            let row = serde_json::json!({"type": "event_msg", "payload": {"type": kind, "last_agent_message": "x"}});
+            hub.send("pty", Some("mine"), crate::session_state::seat_event::SeatEvent::Record(row));
+        }
+        let seat = hub.seat("pty").expect("the pane shows the conversation");
+        assert_eq!((seat.kind, seat.review), (crate::session_state::seat::SeatKind::Ended, true));
+    }
 
     #[test]
     fn explicit_hybrid_process_repairs_old_claude_mapping_without_changing_session() {
@@ -1325,7 +1517,7 @@ mod tests {
                 .iter()
                 .find(|process| process.parent == 0)
                 .unwrap();
-            let selected = find_agent_descendant_with(&index, Pid::from_u32(root.pid), |pid| {
+            let selected = find_agent_descendant_with(&index, Pid::from_u32(root.pid), |_| false, |pid| {
                 let process = processes
                     .iter()
                     .find(|process| process.pid == pid.as_u32())?;
@@ -1393,6 +1585,7 @@ mod tests {
         let node_with_codex_script = AgentDescendantCandidate {
             kind: DetectedAgentKind::Codex,
             pid: Pid::from_u32(20),
+            first_agent: Pid::from_u32(20),
             depth: 2,
             source: AgentDetectionSource::InterpreterScript,
             has_session_id: false,
@@ -1400,15 +1593,40 @@ mod tests {
         let codex_child = AgentDescendantCandidate {
             kind: DetectedAgentKind::Codex,
             pid: Pid::from_u32(30),
+            first_agent: node_with_codex_script.pid,
             depth: 3,
             source: AgentDetectionSource::ExecutableName,
             has_session_id: false,
         };
         let children = HashMap::from([(node_with_codex_script.pid, vec![codex_child.pid])]);
         let selected =
-            select_agent_descendant(&[node_with_codex_script, codex_child], &children).unwrap();
+            select_agent_descendant(&[node_with_codex_script, codex_child], &children, |_| false, |_| false).unwrap();
         assert_eq!(selected.kind, DetectedAgentKind::Codex);
         assert_eq!(selected.pid, codex_child.pid);
+    }
+
+    #[test]
+    fn a_stopped_resume_yields_to_a_running_codex_job_and_fg_restores_it() {
+        let job = |pid, has_session_id| AgentDescendantCandidate {
+            kind: DetectedAgentKind::Codex,
+            pid: Pid::from_u32(pid),
+            first_agent: Pid::from_u32(pid),
+            depth: 1,
+            source: AgentDetectionSource::ExecutableName,
+            has_session_id,
+        };
+        let a = job(11, true);
+        let b = job(12, false);
+        let tool = AgentDescendantCandidate { first_agent: a.pid, depth: 2, ..job(13, true) };
+        let select = |stopped: &[Pid], hook| {
+            select_agent_descendant(&[a, b, tool], &HashMap::new(),
+                |p| Some(p) == hook, |p| stopped.contains(&p)).unwrap().pid
+        };
+        assert_eq!(select(&[], None), a.pid);
+        assert_eq!(select(&[a.pid], Some(a.pid)), b.pid);
+        assert_eq!(select(&[], Some(b.pid)), b.pid);
+        assert_eq!(select(&[a.pid, b.pid], Some(b.pid)), b.pid);
+        assert_eq!(select(&[b.pid], Some(b.pid)), a.pid);
     }
 
     #[test]
@@ -1416,6 +1634,7 @@ mod tests {
         let shallow_executable = AgentDescendantCandidate {
             kind: DetectedAgentKind::Codex,
             pid: Pid::from_u32(10),
+            first_agent: Pid::from_u32(10),
             depth: 1,
             source: AgentDetectionSource::ExecutableName,
             has_session_id: false,
@@ -1423,12 +1642,13 @@ mod tests {
         let deep_interpreter = AgentDescendantCandidate {
             kind: DetectedAgentKind::Claude,
             pid: Pid::from_u32(40),
+            first_agent: Pid::from_u32(40),
             depth: 4,
             source: AgentDetectionSource::InterpreterScript,
             has_session_id: false,
         };
         let selected =
-            select_agent_descendant(&[shallow_executable, deep_interpreter], &HashMap::new())
+            select_agent_descendant(&[shallow_executable, deep_interpreter], &HashMap::new(), |_| false, |_| false)
                 .unwrap();
         assert_eq!(selected.kind, DetectedAgentKind::Codex);
     }
@@ -1466,7 +1686,7 @@ mod tests {
             .iter()
             .find(|process| process.parent == 0)
             .unwrap();
-        find_agent_descendant_with(&children, Pid::from_u32(root.pid), |pid| {
+        find_agent_descendant_with(&children, Pid::from_u32(root.pid), |_| false, |pid| {
             let process = processes
                 .iter()
                 .find(|process| process.pid == pid.as_u32())?;
@@ -1621,6 +1841,44 @@ mod tests {
                 Some((kind, Pid::from_u32(1000 - pid)))
             );
         }
+    }
+
+    #[test]
+    fn only_a_codex_fork_subcommand_excludes_the_source_number() {
+        let id = |args: &[&str]| {
+            session_id_from_args(&args.iter().copied().map(str::to_owned).collect::<Vec<_>>(), true)
+        };
+        for args in [
+            &["codex", "fork", CODEX_SESSION, "summarize"][..],
+            &["fork", CODEX_SESSION],
+            &["-c", "key=value", "fork", CODEX_SESSION],
+            &["/bin/node", "/bin/codex.js", "-c", "key=value", "--disable", "feature", "fork", CODEX_SESSION],
+            &[r"C:\bin\CODEX.CMD", "--config=key=value", "fork", CODEX_SESSION],
+            &["cmd.exe", "/d", "/s", "/C", "codex.cmd", "--disable", "feature", "fork", CODEX_SESSION],
+            &["cmd", "/c", "node.exe", r"C:\bin\codex.js", "fork", CODEX_SESSION],
+        ] {
+            assert_eq!(id(args), None, "{args:?}");
+        }
+        for args in [
+            &["codex", "resume", CODEX_SESSION, "fork"][..],
+            &["codex", "exec", "resume", CODEX_SESSION, "fork"],
+            &["resume", CODEX_SESSION, "explain fork"],
+            &["/fork/codex", "-C", "fork", "resume", CODEX_SESSION],
+            &["node", "/fork/bin/codex", "--add-dir", "fork", "resume", CODEX_SESSION],
+            &["cmd", "/c", "codex.cmd", "--profile", "fork", "resume", CODEX_SESSION],
+            &["codex", "--", "fork", CODEX_SESSION],
+        ] {
+            assert_eq!(id(args).as_deref(), Some(CODEX_SESSION), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_claude_fork_still_keeps_its_explicit_destination() {
+        let source = "24680000-0000-4000-8000-000000000003";
+        let target = "24680000-0000-4000-8000-000000000004";
+        let args = ["claude", "--resume", source, "--fork-session", "--session-id", target, "fork"]
+            .map(str::to_owned);
+        assert_eq!(session_id_from_args(&args, false).as_deref(), Some(target));
     }
 
     #[test]

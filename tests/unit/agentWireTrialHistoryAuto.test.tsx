@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { projectTrialHistory } from "../../src/lib/trialHistory";
-import { loadTrialHistory, refreshTrialWindow, retainTrialWindow, useTrialConversationStore, useTrialEntry } from "../../src/stores/trialConversationStore";
+import { editTrialDraft, hasUnsavedTrialInput, loadTrialHistory, refreshTrialWindow, retainTrialWindow, useTrialConversationStore, useTrialEntry } from "../../src/stores/trialConversationStore";
 import { acpStatus, agentSaid, bootOf, cleanup, mountConversation, native, notice, projectionOf, ref } from "./agentWireC3aS6Fixtures";
 
 vi.mock("@tauri-apps/api/core", async original => ({ ...(await original<object>()), invoke: vi.fn(), isTauri: () => false }));
@@ -38,6 +38,31 @@ function gate() {
   const pending = new Promise<ReturnType<typeof page>>(done => { resolve = done; });
   return { pending, resolve };
 }
+
+it("reloads the trial composer from its last acknowledged draft without resending it", async () => {
+  const live = projectionOf("codex", id);
+  const original = await mountConversation(live, tabId => acpStatus(tabId));
+  vi.useFakeTimers();
+  try {
+    act(() => editTrialDraft(id, "保存できた文"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    const write = original.calls().find(([name, args]) =>
+      name === "agent_wire_status" && args.request.action === "draft");
+    expect(write?.[1].request).toMatchObject({ tab: id, draft: "保存できた文" });
+    expect(hasUnsavedTrialInput()).toBe(false);
+    // The next edit has not reached the app when this page stops.
+    act(() => useTrialConversationStore.setState({ entries: {
+      [id]: { ...entry(), draft: "保存できた文の続き", draftDirty: true },
+    } }));
+    expect(hasUnsavedTrialInput()).toBe(true);
+    await cleanup();
+    const restored = await mountConversation(live, tabId => acpStatus(tabId, { draft: String(write![1].request.draft) }));
+    expect(restored.element.querySelector("textarea")?.value).toBe("保存できた文");
+    expect(restored.calls().some(([name]) => name === "agent_wire_send")).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("opens the stopped tail automatically, continues a pending read and renews a stale lease at the same older edge", async () => {
   const requests: unknown[][] = [];

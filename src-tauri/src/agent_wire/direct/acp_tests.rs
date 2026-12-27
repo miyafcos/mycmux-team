@@ -476,6 +476,31 @@ async fn c3a_s5a_the_models_and_settings_of_the_new_session_are_held_in_the_stat
 
 // ---- 5c: sending --------------------------------------------------------------------------------
 
+async fn accepted_acp_send_with_failed_draft_clear(agent: AgentKind) {
+    let room = room(&[(7001, 71, Ends::WhenAsked)]);
+    let (opened, mut side, _) = open_new(&room, agent, 7001, "sess-1", version_of(agent), json!({})).await;
+    room.coordinator.lock().store.as_mut().unwrap().fail_next_draft_clear = true;
+    let receipt = send(&room, &opened, "only once").await.unwrap();
+    assert_eq!(receipt["turnId"], "acp-turn-1");
+    let prompt = prompt_of(&mut side).await;
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "only once");
+    super::tests::assert_accepted_draft_cleared(&room.coordinator, room.placement, opened.tab);
+    side.reply_to(&prompt, json!({"stopReason": "end_turn"})).await;
+    until("the turn ends", || activity(&room, &opened) == "ready").await;
+    assert_eq!(count(&opened, "turnStarted"), 1);
+    side.quiet().await;
+}
+
+#[tokio::test]
+async fn trial_save_gemini_accepts_once_when_clearing_the_draft_fails() {
+    accepted_acp_send_with_failed_draft_clear(AgentKind::Gemini).await;
+}
+
+#[tokio::test]
+async fn trial_save_grok_accepts_once_when_clearing_the_draft_fails() {
+    accepted_acp_send_with_failed_draft_clear(AgentKind::Grok).await;
+}
+
 #[tokio::test]
 async fn c3a_s5a_turns_are_numbered_by_mycmux_for_each_conversation() {
     let room = room(&[(7001, 71, Ends::WhenAsked)]);
@@ -1357,21 +1382,33 @@ async fn c3a_s5b_a_turn_that_hears_nothing_is_marked_and_a_new_notice_takes_the_
 #[tokio::test]
 async fn c3a_s5b_the_mark_is_not_set_outside_a_turn_or_while_an_answer_is_waited_for() {
     let room = room(&[(7001, 71, Ends::WhenAsked)]);
-    room.coordinator.lock().silence_wait = Duration::from_millis(150);
+    // A short wall-clock timeout can expire before the fake child's approval reaches the turn.
+    // Drive the same silence check only once each state is established.
+    let wait = room.coordinator.lock().silence_wait;
     let (opened, mut side, _) = open_new(&room, AgentKind::Gemini, 7001, "sess-1", "1.5.24", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(room.coordinator.sweep_silence(Instant::now() + wait), None);
     assert_eq!(status(&room, &opened)["noResponse"], json!(false), "no turn runs");
     send(&room, &opened, "go").await.unwrap();
     let prompt = prompt_of(&mut side).await;
     side.send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/request_permission", "params": permission("sess-1", "tc-1")})).await;
-    until("the card", || pending(&room, &opened).len() == 1).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(status(&room, &opened)["noResponse"], json!(false), "the agent waits for the person, not the other way round");
+    let card = only_card(&room, &opened).await;
+    let waiting = Instant::now();
+    for interval in 1..=4 {
+        assert_eq!(room.coordinator.sweep_silence(waiting + wait * interval), Some(wait));
+        assert_eq!(status(&room, &opened)["noResponse"], json!(false), "the agent waits for the person, not the other way round");
+    }
     assert_eq!(count(&opened, "noResponse"), 0);
-    let card = pending(&room, &opened)[0].clone();
+
+    let before_answer = Instant::now();
     respond(&room, &opened, &card["requestId"], Answer::Decline).await.unwrap();
     let _ = side.frame().await;
-    until("the answer was waited for and nothing came", || status(&room, &opened)["noResponse"] == json!(true)).await;
+    // Resolving the card starts a full interval again, regardless of the time spent waiting.
+    room.coordinator.sweep_silence(before_answer + wait - Duration::from_millis(1));
+    assert_eq!(status(&room, &opened)["noResponse"], json!(false));
+    assert_eq!(count(&opened, "noResponse"), 0);
+    room.coordinator.sweep_silence(Instant::now() + wait);
+    assert_eq!(status(&room, &opened)["noResponse"], json!(true));
+    assert_eq!(count(&opened, "noResponse"), 1);
     side.reply_to(&prompt, json!({"stopReason": "end_turn"})).await;
     until("the turn ends", || activity(&room, &opened) == "ready").await;
 }
@@ -2197,6 +2234,30 @@ async fn a_checked_version_is_allowed_once_only_for_a_request_read_whole() {
         respond(&room, &opened, &card["requestId"], Answer::Accept).await.unwrap();
         assert_eq!(side.frame().await["result"]["outcome"]["optionId"], "allow");
     }
+}
+
+#[tokio::test]
+async fn a_gemini_question_too_large_for_its_card_can_only_be_declined() {
+    let room = room(&[(7001, 71, Ends::WhenAsked)]);
+    let (opened, mut side, _) = open_new(&room, AgentKind::Gemini, 7001, "sess-1", "1.5.24", json!({})).await;
+    send(&room, &opened, "go").await.unwrap();
+    let _prompt = prompt_of(&mut side).await;
+    let id = "interaction_pick";
+    let mut params = permission("sess-1", id);
+    params["toolCall"] = json!({"toolCallId": id, "name": "ask_user_question", "title": "Pick one",
+        "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(256 * 1024)}}]});
+    side.send(json!({"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": params})).await;
+    let card = only_card(&room, &opened).await;
+    assert_eq!(count(&opened, "approval"), 1);
+    assert_eq!(count(&opened, "question"), 0);
+    assert_eq!(card["canAccept"], false);
+    assert_eq!(card["reason"], "長すぎて画面に全部出せないため、許可できません。");
+    assert!(card["questions"].is_null() && card.to_string().len() < 1024);
+    let answers = BTreeMap::from([(id.to_owned(), vec!["Allow".to_owned()])]);
+    assert!(respond(&room, &opened, &card["requestId"], Answer::Respond { answers }).await.is_err());
+    assert!(respond(&room, &opened, &card["requestId"], Answer::Accept).await.is_err());
+    respond(&room, &opened, &card["requestId"], Answer::Decline).await.unwrap();
+    assert_eq!(side.frame().await["result"], json!({"outcome": {"outcome": "cancelled"}}));
 }
 
 #[tokio::test]

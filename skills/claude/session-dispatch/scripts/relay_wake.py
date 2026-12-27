@@ -82,6 +82,9 @@ def live_bridge(pulse=lambda: None, *, timeout=10):
 
     def transport(command, payload):
         try:
+            # Older CLIs forward the wake request without adding their socket timeout.
+            if command == "pane.send_text":
+                payload = {**payload, "replyTimeoutMs": max(1, int(timeout * 1000))}
             return cli.send_request(command, payload)
         finally:
             try:
@@ -251,6 +254,8 @@ def read_reply(reply):
     if reply.get("ok") is True and reply.get("confirmed") is True:
         return "woken", ""
     if reply.get("enterWritten") is True:
+        if reply.get("queued") is True:
+            return "unconfirmed", "順番待ちに入りました。今の返事が終わると送られます。"
         return "unconfirmed", "起こした (未確認)"
     if reply.get("sent") is False:
         if reply.get("textWritten") is True:

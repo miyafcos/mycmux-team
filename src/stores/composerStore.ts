@@ -1,7 +1,8 @@
+import { flushSync } from "react-dom";
 import { create } from "zustand";
 import type { ArchiveImage, LiveSessionBrief } from "../lib/livebrief";
 import { handoffImagePreviews } from "../lib/attachmentPreviews";
-import { matchComposerMessage } from "../lib/composerMessageMatch";
+import { matchCodexImageMessage, matchComposerMessage } from "../lib/composerMessageMatch";
 import { useLiveBriefStore } from "./liveBriefStore";
 import { mentionTokenKey, type MentionToken } from "../lib/mentionModel";
 
@@ -24,6 +25,7 @@ export interface PaneSendDraft {
 interface PaneSend extends PaneSendDraft {
   // Local recovery only. Never include the question in saved or transferred drafts.
   answerGuard?: ComposerQuestionGuard;
+  awaitingResult: boolean;
   moved: boolean;
   transfers?: readonly symbol[];
   provisional?: symbol;
@@ -34,7 +36,7 @@ export interface PaneSendTransfer {
   finish: (committed: boolean) => void;
 }
 
-export type PaneSendResult = "sent" | "unconfirmed" | "restore";
+export type PaneSendResult = "sent" | "unconfirmed" | "restore" | "restore-later";
 
 const NO_PANE_SENDS: readonly PaneSend[] = [];
 
@@ -78,6 +80,8 @@ export interface DashboardOptimisticMessage {
   createdAt: number;
   state: DashboardOptimisticMessageState;
   error: string | null;
+  /** The text of a failed send went back to the reply field, so this bubble is not its only copy. */
+  returned?: boolean;
 }
 
 // A failed or unacknowledged send can outlive its column. Bound full-size
@@ -137,6 +141,8 @@ export const DASHBOARD_IMAGE_DRAFT_WARNING = "ダッシュボードの列に未�
  */
 interface ComposerState {
   /** All editors for a PTY share the interval from final approval to actual close completion. */
+  closingByWindow: ReadonlyMap<string, string[]>;
+  setWindowClosing: (label: string, ids: string[]) => void;
   closingSessions: ReadonlySet<string>;
   draftBySession: Record<string, string>;
   /** Memory only. Never serialize clipboard images into shared text drafts. */
@@ -170,7 +176,8 @@ interface ComposerState {
   dashboardRetryBySession: Record<string, DashboardRetryRequest | undefined>;
   restoredMessageBySession: Record<string, string | undefined>;
   setDraft: (sessionId: string, text: string, restoredMessageId?: string) => void;
-  clearDraft: (sessionId: string) => void;
+  /** `takenFromFieldFor` names the bubble that is about to send the field's text itself. */
+  clearDraft: (sessionId: string, takenFromFieldFor?: string) => void;
   addMentionToken: (sessionId: string, token: MentionToken) => void;
   removeMentionToken: (sessionId: string, token: MentionToken) => void;
   clearMentionTokens: (sessionId: string) => void;
@@ -179,7 +186,7 @@ interface ComposerState {
   setQuestionGuard: (sessionId: string, guard: ComposerQuestionGuard | null) => void;
   addDashboardOptimisticMessage: (sessionId: string, text: string, images?: readonly File[], retryTarget?: ComposerRetryTarget) => string;
   setDashboardOptimisticMessageState: (sessionId: string, messageId: string, state: DashboardOptimisticMessageState, error?: string | null, failureReason?: string) => void;
-  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number; occurrenceId?: string; images?: readonly ArchiveImage[]; keepImages?: boolean }[]) => void;
+  collapseDashboardOptimisticMessages: (sessionId: string, transcriptMessages: readonly { text: string; occurredAt: number; occurrenceId?: string; images?: readonly ArchiveImage[]; codexImageCount?: number; keepImages?: boolean }[]) => void;
   requestDashboardOptimisticRetry: (sessionId: string, messageId: string) => void;
   consumeDashboardOptimisticRetry: (sessionId: string, requestId: number) => void;
 }
@@ -226,7 +233,28 @@ export function dashboardRetryBusy(state: ComposerState, sessionId: string): boo
   return state.closingSessions.has(sessionId) || !!state.pendingBySession[sessionId] || !!state.dashboardRetryBySession[sessionId];
 }
 
+const recentReplyInputs = new WeakSet<HTMLTextAreaElement>();
+
+function isRepeatedReplyInput(sessionId: string, text: string): boolean {
+  const field = globalThis.document?.activeElement;
+  if (!field || !(field instanceof HTMLTextAreaElement) || field.dataset.dashboardComposerSession !== sessionId
+    || field.value !== text) return false;
+  if (recentReplyInputs.has(field)) return true;
+  recentReplyInputs.add(field);
+  window.setTimeout(() => recentReplyInputs.delete(field), 0);
+  return false;
+}
+
 export const useComposerStore = create<ComposerState>((set, get) => ({
+  closingByWindow: new Map(),
+  setWindowClosing: (label, ids) => set(state => {
+    const previous = state.closingByWindow.get(label) ?? [];
+    if (previous.length === ids.length && previous.every((id, i) => id === ids[i])) return state;
+    const closingByWindow = new Map(state.closingByWindow);
+    if (ids.length) closingByWindow.set(label, ids);
+    else closingByWindow.delete(label);
+    return { closingByWindow, closingSessions: new Set([...closingByWindow.values()].flat()) };
+  }),
   closingSessions: new Set(),
   draftBySession: {},
   dashboardImagesBySession: {},
@@ -253,7 +281,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
         paneSendsBySession: {
           ...state.paneSendsBySession,
           [sessionId]: [...(state.paneSendsBySession[sessionId] ?? NO_PANE_SENDS),
-            { ...draft, answerGuard, moved: false, transfers: transfers ? [...transfers] : undefined, savable }],
+            { ...draft, answerGuard, awaitingResult: true, moved: false, transfers: transfers ? [...transfers] : undefined, savable }],
         },
       };
     });
@@ -263,9 +291,10 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     const current = state.paneSendsBySession[sessionId]?.find(draft => draft.id === id);
     // The destination owns the draft once the transfer finishes.
     if (!current || current.moved) return state;
-    if (current.transfers?.length && result !== "sent") {
+    if (result === "restore-later" || (current.transfers?.length && result !== "sent")) {
       return { paneSendsBySession: updatePaneSends(state.paneSendsBySession, [sessionId],
-        drafts => drafts.map(draft => draft === current ? { ...draft, moved: true } : draft)) };
+        drafts => drafts.map(draft => draft === current
+          ? { ...draft, awaitingResult: false, moved: !!current.transfers?.length } : draft)) };
     }
     const paneSendsBySession = updatePaneSends(state.paneSendsBySession, [sessionId],
       drafts => drafts.filter(draft => draft !== current));
@@ -315,7 +344,7 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     for (const draft of drafts) {
       const prior = paneSendsBySession[draft.sessionId] ?? NO_PANE_SENDS;
       if (prior.some(current => current.id === draft.id)) continue;
-      paneSendsBySession[draft.sessionId] = [...prior, { ...draft, moved: true, provisional }];
+      paneSendsBySession[draft.sessionId] = [...prior, { ...draft, awaitingResult: false, moved: true, provisional }];
     }
     return { paneSendsBySession };
   }),
@@ -378,14 +407,26 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
   dashboardEchoImages: {},
   dashboardRetryBySession: {},
   restoredMessageBySession: {},
-  setDraft: (sessionId, text, restoredMessageId) => set((state) => ({
-    ...(isStaleEmptyAnswer(state, sessionId) && withoutAnswer(state, sessionId)),
-    draftBySession: { ...state.draftBySession, [sessionId]: text },
-    draftRevisionBySession: { ...state.draftRevisionBySession, [sessionId]: Symbol() },
-    restoredMessageBySession: state.restoredMessageBySession[sessionId] === restoredMessageId
-      ? state.restoredMessageBySession : { ...state.restoredMessageBySession, [sessionId]: restoredMessageId },
-  })),
-  clearDraft: (sessionId) => set((state) => {
+  setDraft: (sessionId, text, restoredMessageId) => {
+    const publish = () => set((state) => ({
+      ...(isStaleEmptyAnswer(state, sessionId) && withoutAnswer(state, sessionId)),
+      draftBySession: { ...state.draftBySession, [sessionId]: text },
+      draftRevisionBySession: { ...state.draftRevisionBySession, [sessionId]: Symbol() },
+      restoredMessageBySession: state.restoredMessageBySession[sessionId] === restoredMessageId
+        ? state.restoredMessageBySession : { ...state.restoredMessageBySession, [sessionId]: restoredMessageId },
+      ...(restoredMessageId !== undefined && { dashboardOptimisticMessagesBySession: {
+        ...state.dashboardOptimisticMessagesBySession,
+        [sessionId]: (state.dashboardOptimisticMessagesBySession[sessionId] ?? []).map(message =>
+          message.id === restoredMessageId ? { ...message, returned: true } : message),
+      } }),
+    }));
+    // During a burst, commit the controlled value before the reply menu updates.
+    // Otherwise each draft effect leaves another update pending at the next input.
+    if (restoredMessageId === undefined && get().draftBySession[sessionId] !== text && isRepeatedReplyInput(sessionId, text)) {
+      flushSync(publish);
+    } else publish();
+  },
+  clearDraft: (sessionId, takenFromFieldFor) => set((state) => {
     if (!(sessionId in state.draftBySession)) return state;
     const draftBySession = { ...state.draftBySession };
     const restoredMessageBySession = { ...state.restoredMessageBySession };
@@ -393,7 +434,14 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     delete restoredMessageBySession[sessionId];
     const draftRevisionBySession = { ...state.draftRevisionBySession };
     delete draftRevisionBySession[sessionId];
-    return { draftBySession, restoredMessageBySession, draftRevisionBySession };
+    return {
+      draftBySession, restoredMessageBySession, draftRevisionBySession,
+      ...(takenFromFieldFor !== undefined && { dashboardOptimisticMessagesBySession: {
+        ...state.dashboardOptimisticMessagesBySession,
+        [sessionId]: (state.dashboardOptimisticMessagesBySession[sessionId] ?? []).map(message =>
+          message.id === takenFromFieldFor ? { ...message, returned: undefined } : message),
+      } }),
+    };
   }),
   addMentionToken: (sessionId, token) => set((state) => {
     const current = state.mentionTokensBySession[sessionId] ?? [];
@@ -478,7 +526,9 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
       for (const [i, message] of remaining.entries()) {
         const eligible = message.state !== "failed" && transcript.occurredAt >= message.createdAt;
         if (!eligible) continue;
-        const kind = matchComposerMessage(message.text, transcript.text);
+        const kind = transcript.codexImageCount === undefined
+          ? matchComposerMessage(message.text, transcript.text)
+          : matchCodexImageMessage(message.text, transcript.text, transcript.codexImageCount);
         if (kind === "exact") { match = i; break; }
         if (kind === "rewritten" && match < 0) match = i;
       }
@@ -503,9 +553,11 @@ export const useComposerStore = create<ComposerState>((set, get) => ({
     const message = current.find((item) => item.id === messageId);
     if (!message || !canRetryDashboardMessage(message)) return state;
     const createdAt = Date.now();
+    // The reply field can still hold these words; then a refusal again leaves them there.
+    const returned = state.draftBySession[sessionId] === message.text ? message.returned : undefined;
     const dashboardOptimisticMessagesBySession = {
       ...state.dashboardOptimisticMessagesBySession,
-      [sessionId]: current.map((item) => item.id === messageId ? { ...item, createdAt, state: "sending" as const, error: null, failureReason: undefined } : item),
+      [sessionId]: current.map((item) => item.id === messageId ? { ...item, createdAt, state: "sending" as const, error: null, failureReason: undefined, returned } : item),
     };
     return {
       dashboardOptimisticMessagesBySession,

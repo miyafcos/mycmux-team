@@ -20,6 +20,9 @@ import type { LiveSessionBrief, UserMessageKind } from "../../src/lib/livebrief"
 import type { NamingMaterial } from "../../src/lib/autoNameMaterial";
 import type { PaneTab } from "../../src/types";
 import { actions, endings, envelope, fixtureEvents, fixtureMaterial, makeTab, makeWorkspace, materialFor, matrix, nextFamilies, punctuation, targets, tasks, user, write, writeMatrixReport } from "./helpers/autoNamingInvariants";
+// The placeholder is saved but never shown, so these naming checks read the saved value for it.
+const shortName = (tab: Parameters<typeof getTabDisplayLabel>[0]) => tab.displayName?.startsWith(UNKNOWN_AUTO_NAME) ? tab.displayName : getTabDisplayLabel(tab);
+const fullName = (tab: Parameters<typeof getTabDisplayFullLabel>[0]) => tab.displayName?.startsWith(UNKNOWN_AUTO_NAME) ? tab.displayName : getTabDisplayFullLabel(tab);
 
 const fake = vi.hoisted(() => ({ invoke: vi.fn(), confirm: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async importOriginal => ({ ...await importOriginal<typeof import("@tauri-apps/api/core")>(), invoke: fake.invoke }));
@@ -58,7 +61,7 @@ function compositeOracle(context: NativeContext, id: string, reader: string, inp
     accepted ??= candidate;
     pending = candidate === accepted ? undefined : pending?.name === candidate ? pending : { name: candidate, readyAt: at + 10_000 };
     if (pending && at >= pending.readyAt) { accepted = pending.name; pending = undefined; }
-    const known = accepted !== unknown, next = known ? accepted + "・ほか1" : unknown;
+    const known = accepted !== unknown, next = accepted;
     if (workspace === next) proposal = undefined;
     else {
       if (proposal?.name !== next) proposal = { name: next, since: at, observed: at, count: 1 };
@@ -68,7 +71,7 @@ function compositeOracle(context: NativeContext, id: string, reader: string, inp
       }
     }
     expected.set(at, { pane: accepted, workspace, candidate: next, jobs: 2, unknown: known ? 1 : 2,
-      description: known ? `${accepted} 1件: ${accepted}\n${unknown} 1件` : `${unknown} 2件` });
+      description: known ? `${accepted} 1件: ${accepted}\n名前を決められないタブ 1件` : "名前を決められないタブ 2件" });
   }
   const checks: Array<{ label: string; actual: unknown; expected: unknown }> = [];
   const equal = (label: string, actual: unknown, want: unknown) => checks.push({ label, actual, expected: want });
@@ -84,7 +87,7 @@ function compositeOracle(context: NativeContext, id: string, reader: string, inp
   for (const w of workspaceWrites) {
     equal("every workspace write at " + w.at, w.name, expected.get(w.at)!.workspace); equal("workspace provenance", w.source, "auto");
   }
-  equal("final short pane name", getTabDisplayLabel(tabs[0]), expected.get(snapshots.at(-1)!.at)!.pane);
+  equal("final short pane name", shortName(tabs[0]), expected.get(snapshots.at(-1)!.at)!.pane);
   const failures = checks.filter(c => !isDeepStrictEqual(c.actual, c.expected));
   Object.assign(nativeResults.at(-1)!, { compositeOracle: { reader, observed: [...observed], expected: [...expected], checks: checks.length, failures } });
   expect(failures, id + " composite oracle").toEqual([]);
@@ -181,7 +184,7 @@ async function nativeCase(id: string, jobs: Array<{ tab?: Partial<PaneTab>; mate
     }
     await scheduler.runNow();
     meaningsAt.set(at, structuredClone(new Map(useAutoNameRuntimeStore.getState().meanings)));
-    snapshots.push({ at, previous: jobs.map((_, index) => useAutoNameRuntimeStore.getState().meanings.get(id + "-" + index)?.staleSince !== undefined), names: useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.slice(0, jobs.length).map(tab => getTabDisplayFullLabel(tab)) });
+    snapshots.push({ at, previous: jobs.map((_, index) => useAutoNameRuntimeStore.getState().meanings.get(id + "-" + index)?.staleSince !== undefined), names: useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.slice(0, jobs.length).map(tab => fullName(tab)) });
     const current = useWorkspaceListStore.getState().workspaces[0], summary = aggregateWorkspaceName(current, useAutoNameRuntimeStore.getState().meanings);
     workspaceSnapshots.push({ at, name: current.name, candidate: summary.name, jobs: summary.jobs, unknown: summary.unknown,
       description: useAutoNameRuntimeStore.getState().descriptions.get(id) ?? "" });
@@ -191,7 +194,7 @@ async function nativeCase(id: string, jobs: Array<{ tab?: Partial<PaneTab>; mate
     for (const at of schedule) await run(at);
     const after = useWorkspaceListStore.getState().workspaces[0];
     nativeResults.push({ id, verification: id.startsWith("witness-") || id.startsWith("injected-") ? "intentional-mutation" : "ordinary",
-      names: after.panes[0].tabs.slice(0, jobs.length).map(tab => ({ full: getTabDisplayFullLabel(tab), short: getTabDisplayLabel(tab) })),
+      names: after.panes[0].tabs.slice(0, jobs.length).map(tab => ({ full: fullName(tab), short: shortName(tab) })),
       workspace: after.name, writes, reads, snapshots, workspaceWrites, workspaceSnapshots });
     await check({ tabs: after.panes[0].tabs.slice(0, jobs.length), workspaceName: after.name, writes, reads, snapshots, workspaceWrites, workspaceSnapshots, meaningsAt, run });
     expect(violations, "forbidden fields, including restored transient writes").toEqual([]);
@@ -280,7 +283,7 @@ it("B11 generated frontend: mixed workspace invalidation retains held weights", 
       { material: (at, tab) => materialFor(tab, at < 180_000 || state === "fresh" ? "解説スライドを作る" : state === "held-control" ? "続きをお願いします" : undefined) },
       ...Array.from({ length: unknown }, () => ({ material: (_at: number, tab: PaneTab) => materialFor(tab) })),
     ], ({ workspaceName, workspaceWrites }) => {
-      const expected = "解説スライド制作・ほか" + (unknown + 2);
+      const expected = "解説スライド制作";
       expect(workspaceName).toBe(expected);
       for (const write of workspaceWrites.filter(w => w.at >= 420_000)) expect(write.name).toBe(expected);
     },
@@ -394,7 +397,7 @@ it("B12 generated parity: complete controls preserve deadlines and missing histo
       expect(traces[2].final!.jobs).toBe(2);
     }
   });
-}, 60_000);
+}, 240_000); // 900 cases for three readers: about 8 s on a quiet machine, 77 s on a busy PC.
 
 it.runIf(process.env.B11_FORBIDDEN_MUTATION_WITNESS === "1")("B11 F7 injected: a forbidden-field change fails the real generated matrix", async () => {
   await matrix("B11-F7-injected-mutation", ["initialPrompt", "commandArgv"], async (field, i) => {
@@ -456,9 +459,9 @@ it("generated native: nearest project identity", async () => {
     const children = ["数学", "国語", "理科"];
     await nativeCase("project-" + i, children.map((child, index) => ({ tab: { cwd: "/fixture/child-" + index },
       material: (_at, tab) => materialFor(tab, parent + separator + "スライドを制作する") })), ({ tabs }) => {
-      children.forEach((child, index) => expect(getTabDisplayLabel(tabs[index])).toContain(child));
-      expect(new Set(tabs.map(tab => namePrefix(getTabDisplayLabel(tab)))).size).toBe(children.length);
-      expect(tabs.every(tab => !/・\d+$/.test(getTabDisplayLabel(tab)))).toBe(true);
+      children.forEach((child, index) => expect(shortName(tabs[index])).toContain(child));
+      expect(new Set(tabs.map(tab => namePrefix(shortName(tab)))).size).toBe(children.length);
+      expect(tabs.every(tab => !/・\d+$/.test(shortName(tab)))).toBe(true);
     }, [{ label: parent, section: "subjects", path: "/fixture" }, ...children.map((child, index) => ({ label: parent + "/" + child, section: "subjects", path: "/fixture/child-" + index }))]);
   });
 }, 60_000);
@@ -466,7 +469,7 @@ it("generated native: nearest project identity", async () => {
 it("generated native: complete nouns", async () => {
   await matrix("native-nouns", ["きのこ", "たけのこ", "いのしし", "もののけ", "つのぶえ", "ほのぼの", "のり"], async (noun, i) => {
     await nativeCase("clip-" + i, [{ material: (_at, tab) => materialFor(tab, "小学校低学年向け理科の" + noun + "の観察記録を制作する") }], ({ tabs }) => {
-      expect(getTabDisplayLabel(tabs[0])).toContain(noun + "の観察記録");
+      expect(shortName(tabs[0])).toContain(noun + "の観察記録");
     });
   });
 }, 60_000);
@@ -487,7 +490,7 @@ it("generated native: exhausted arrangements and unknown reservations never keep
       (index === size - 1 ? "動画ではなく" : "") + "数学スライドの解説ページ" + "甲乙丙丁戊己"[index] + "を確認する") }));
     await nativeCase("collision-" + i, jobs, ({ tabs, writes }) => {
       expect(tabs[size - 1].displayName).not.toContain("動画編集");
-      expect(new Set(tabs.map(tab => getTabDisplayLabel(tab)).filter(name => !name.startsWith(UNKNOWN_AUTO_NAME))).size).toBe(tabs.filter(tab => !getTabDisplayLabel(tab).startsWith(UNKNOWN_AUTO_NAME)).length);
+      expect(new Set(tabs.map(tab => shortName(tab)).filter(name => !name.startsWith(UNKNOWN_AUTO_NAME))).size).toBe(tabs.filter(tab => !shortName(tab).startsWith(UNKNOWN_AUTO_NAME)).length);
       for (const commit of writes.filter(commit => commit.at >= 70_000)) expect(commit.name).not.toContain("動画編集");
     });
   });
@@ -497,21 +500,21 @@ it("generated native: unknown reservations and stable additions", async () => {
   await matrix("native-unknown", [2, 4].flatMap(size => [UNKNOWN_AUTO_NAME, UNKNOWN_AUTO_NAME + "・1", UNKNOWN_AUTO_NAME + "・2"].map(reservation => ({ size, reservation }))), async ({ size, reservation }, i) => {
     await nativeCase("unknown-" + i, [...Array.from({ length: size }, () => ({ material: (_at: number, tab: PaneTab) => materialFor(tab) })),
       { tab: { label: "legacy readable", labelSource: undefined, displayName: reservation, displayNameSource: "auto" }, material: (_at: number, tab: PaneTab) => materialFor(tab) }], async ({ tabs, run }) => {
-      const initial = tabs.slice(0, size).map(tab => getTabDisplayLabel(tab));
+      const initial = tabs.slice(0, size).map(tab => shortName(tab));
       expect(initial.every(name => name === UNKNOWN_AUTO_NAME)).toBe(true);
-      expect(getTabDisplayLabel(tabs[size])).toBe(reservation);
+      expect(shortName(tabs[size])).toBe(reservation);
       const ws = useWorkspaceListStore.getState().workspaces[0], added = makeTab("0-added-" + i);
       useWorkspaceListStore.setState({ workspaces: [{ ...ws, panes: [{ ...ws.panes[0], tabs: [added, ...ws.panes[0].tabs] }] }] });
       await run(420_000);
       // Exact IDs, rather than positions, must retain their reservations.
-      tabs.slice(0, size).forEach((tab, index) => expect(getTabDisplayLabel(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === tab.id)!)).toBe(initial[index]));
+      tabs.slice(0, size).forEach((tab, index) => expect(shortName(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === tab.id)!)).toBe(initial[index]));
       const automaticIds = new Set([added.id, ...tabs.slice(0, size).map(tab => tab.id)]);
       const addedTabs = useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.filter(tab => automaticIds.has(tab.id));
-      expect(addedTabs.every(tab => getTabDisplayLabel(tab) === UNKNOWN_AUTO_NAME)).toBe(true);
+      expect(addedTabs.every(tab => shortName(tab) === UNKNOWN_AUTO_NAME)).toBe(true);
       const live = useWorkspaceListStore.getState().workspaces[0];
       useWorkspaceListStore.setState({ workspaces: [{ ...live, panes: [{ ...live.panes[0], tabs: live.panes[0].tabs.filter(tab => tab.id !== tabs[0].id) }] }] });
       await run(480_000);
-      tabs.slice(1, size).forEach((tab, index) => expect(getTabDisplayLabel(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === tab.id)!)).toBe(initial[index + 1]));
+      tabs.slice(1, size).forEach((tab, index) => expect(shortName(useWorkspaceListStore.getState().workspaces[0].panes[0].tabs.find(t => t.id === tab.id)!)).toBe(initial[index + 1]));
     });
   });
 }, 60_000);
@@ -600,9 +603,9 @@ it("generated native: identical child labels preserve registered parent identity
   await matrix("native-project-identity", ["企画", "サンプル企画", "共通授業企画"], async (parent, i) => {
     await nativeCase("identity-" + i, ["甲", "乙"].map((suffix, index) => ({ tab: { cwd: "/fixture/parent-" + index + "/src" },
       material: (_at, tab) => materialFor(tab, parent + "のスライドを制作する") })), ({ tabs }) => {
-      tabs.forEach((tab, index) => { const name = getTabDisplayLabel(tab);
+      tabs.forEach((tab, index) => { const name = shortName(tab);
         if (!name.startsWith(UNKNOWN_AUTO_NAME)) { expect(name).toContain(parent + "甲乙"[index]); expect(name).toContain("数学"); expect(name).not.toMatch(/・\d+$/); } });
-      expect(new Set(tabs.map(tab => getTabDisplayLabel(tab))).size).toBe(2);
+      expect(new Set(tabs.map(tab => shortName(tab))).size).toBe(2);
     }, [{ section: "subjects", label: parent, path: "/fixture" }, ...["甲", "乙"].map((suffix, index) => ({ section: "subjects", label: parent + suffix + "/数学", path: "/fixture/parent-" + index }))]);
   });
 });

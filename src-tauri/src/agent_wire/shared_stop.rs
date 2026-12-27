@@ -33,7 +33,7 @@ pub(super) struct Scope {
 
 impl Scope {
     fn capture(state: &Inner) -> Option<Self> {
-        let data = state.store.as_ref()?.view().ok()?;
+        let data = state.store.as_ref()?.last_known();
         let child = data.codex_child()?;
         if child.operation.is_nil() || child.generation.is_nil()
             || !matches!(child.phase, Phase::Observed { pid, birth } if pid != 0 && birth != 0)
@@ -69,6 +69,34 @@ pub(super) trait Source {
     /// The wait for the group to finish belongs in `wait_for_stop`.
     fn request_stop(&mut self, scope: &Scope) -> Result<(), &'static str>;
     fn wait_for_stop(&mut self, scope: &Scope) -> Result<StoppedGroup, &'static str>;
+}
+
+impl Inner {
+    /// A failed save cannot invalidate handles already owned here. It can never
+    /// authorize a stop by PID alone, a new writer, or an account switch.
+    pub(super) fn exit_records(&self) -> Result<&super::store::Data, &'static str> {
+        let store = self.store.as_ref().ok_or("trial_store_unavailable")?;
+        match store.view() {
+            Ok(data) => Ok(data),
+            Err(error) => {
+                let data = store.last_known();
+                if !store.pending_verification() || !data.children.iter().all(|(&slot, child)| {
+                    if store.slot_from_earlier_boot(slot) { return false; }
+                    if slot == ChildSlot::CODEX {
+                        matches!(child.phase, Phase::Observed { pid, .. } if self.direct.holds_child(child.generation, pid))
+                    } else if slot.agent.claude_port() {
+                        self.direct.holds_claude(slot, child.operation, child.generation)
+                    } else {
+                        self.direct.acp.get(&slot).is_some_and(|owner| owner.generation == child.generation
+                            && owner.operation == child.operation)
+                    }
+                }) {
+                    return Err(error);
+                }
+                Ok(data)
+            }
+        }
+    }
 }
 
 impl Coordinator {
@@ -114,7 +142,7 @@ impl ClaudeStops {
         let mut live = state.direct.claude_writers();
         live.retain(|(slot, _)| in_scope(*slot));
         if live.is_empty() && !store.has_current_non_codex_child() { return Ok(stops); }
-        let data = store.view()?;
+        let data = if agent.is_none() { state.exit_records()? } else { store.view()? };
         for (&slot, child) in &data.children {
             if !slot.agent.claude_port() || !in_scope(slot) || store.slot_from_earlier_boot(slot) { continue; }
             stops.include(slot, child, state.direct.claude_preparing(slot),
@@ -152,7 +180,7 @@ impl ClaudeStops {
             coordinator.stop_claude_slot(slot, operation)?;
             let state = coordinator.lock();
             let store = state.store.as_ref().ok_or("trial_store_unavailable")?;
-            if store.view()?.children.contains_key(&slot)
+            if store.last_known().children.contains_key(&slot)
                 || state.direct.claude_writers().iter().any(|(key, _)| *key == slot)
             {
                 return Err(super::stop_unconfirmed(slot.agent));
@@ -181,7 +209,7 @@ impl Lifecycle {
         let (lease, scope, earlier_children, mine, claude) = {
             let mut state = if include_claude { coordinator.lock_after_claude_stop()? } else { coordinator.lock() };
             let store = state.store.as_ref().ok_or("trial_store_unavailable")?;
-            let data = store.view()?;
+            let data = if agent.is_none() { state.exit_records()? } else { store.view()? };
             let in_scope = |slot: &ChildSlot| agent.map_or(true, |agent| slot.agent == agent);
             let pending = in_scope(&ChildSlot::CODEX) && data.codex_child().is_some();
             let mut earlier_children = Vec::new();
@@ -274,14 +302,13 @@ impl Lifecycle {
         if observed != scope || !self.matches_scope(&state, &scope) {
             return Err(STOP_UNCONFIRMED);
         }
-        state.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data| {
-            data.set_codex_child(None);
-            Ok(())
-        })?;
+        let store = state.store.as_mut().ok_or("trial_store_unavailable")?;
+        store.record_stopped(ChildSlot::CODEX, scope.child.operation)?;
+        let saved = if self.agent.is_some() { store.flush_pending() } else { Ok(()) };
         // All of this generation's live targets were covered by the proof.
         // The durable conversations and their history are still available.
         state.direct.reset_codex();
-        Ok(())
+        saved
     }
 
     fn matches_scope(&self, state: &Inner, scope: &Scope) -> bool {

@@ -348,32 +348,68 @@
     }
 
     #[test]
-    fn utf8_slice_regression_publish_warning_truncates_non_ascii_session_ids() {
-        // Session IDs arrive from the frontend. The old warning formatter
-        // treated an eight-byte slice as eight characters and panicked.
-        let mut fixture = setup_fixture();
-        let project_dir = fixture
-            .projects_dir
-            .join(sanitize_project_dir(&fixture.cwd));
-        let resolved = "実際会話セッション識別子";
-        fs::rename(
-            project_dir.join(format!("{}.jsonl", fixture.session_id)),
-            project_dir.join(format!("{resolved}.jsonl")),
-        )
-        .unwrap();
-        fixture.session_id = resolved.to_string();
+    fn utf8_slice_regression_publish_rejects_missing_non_ascii_session_id() {
+        let fixture = setup_fixture();
         let requested = "要求記録セッション識別子";
-        let now = Utc.with_ymd_and_hms(2026, 7, 11, 3, 0, 0).single().unwrap();
+        let error = publish_savepoint_impl(
+            &fixture.config_path, &fixture.home, &fixture.projects_dir,
+            SavepointAgentKind::Claude, &fixture.cwd, Some(requested), None, None,
+            PublishMode::Current, Utc::now(), &mut |_| {},
+        ).unwrap_err();
 
-        let result = publish_fixture(&fixture, Some(requested), None, now);
-        let requested_prefix: String = requested.chars().take(8).collect();
-        let resolved_prefix: String = resolved.chars().take(8).collect();
-        assert_eq!(
-            result.warnings[0],
-            format!(
-                "タブ記録のセッション {requested_prefix} に会話ログが無いため、この作業ディレクトリの最新会話 {resolved_prefix} を保存しました"
-            )
+        assert!(error.contains(&format!("Session transcript {requested}.jsonl not found")));
+        assert_eq!(fs::read_dir(&fixture.online_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_claude_command_with_an_assistant_reply_can_be_saved() {
+        let fixture = setup_fixture();
+        let path = fixture.projects_dir.join(sanitize_project_dir(&fixture.cwd))
+            .join(format!("{}.jsonl", fixture.session_id));
+        let record = concat!(
+            r#"{"type":"user","message":{"content":"<command-name>/goal</command-name>"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Goal accepted"}]}}"#,
         );
+        fs::write(&path, record).unwrap();
+
+        let saved = publish_fixture(&fixture, Some(&fixture.session_id), None, Utc::now());
+        assert_eq!(saved.session_id, fixture.session_id);
+        let handoff = fs::read_to_string(Path::new(&saved.bundle_dir).join("handoff.md")).unwrap();
+        assert!(handoff.contains("Goal accepted"));
+    }
+
+    #[test]
+    fn an_unstarted_claude_tab_cannot_replace_or_finalize_another_savepoint() {
+        let fixture = setup_fixture();
+        let saved = publish_fixture(&fixture, Some(&fixture.session_id), Some("Original"), Utc::now());
+        let head = Path::new(&saved.bundle_dir);
+        let snapshot = || [
+            fs::read(head.join("manifest.json")).unwrap(),
+            fs::read(head.join("handoff.md")).unwrap(),
+            fs::read(head.join(format!("transcript/{}.jsonl", fixture.session_id))).unwrap(),
+        ];
+        let original = snapshot();
+        let requested = "99999999-8888-4777-8666-555555555555";
+        let path = fixture.projects_dir.join(sanitize_project_dir(&fixture.cwd))
+            .join(format!("{requested}.jsonl"));
+        let metadata = r#"{"type":"user","isMeta":true,"message":{"content":"startup"}}"#;
+
+        for content in [None, Some(""), Some(metadata)] {
+            if let Some(content) = content {
+                fs::write(&path, content).unwrap();
+            }
+            for mode in [PublishMode::Current, PublishMode::Final(SavepointCloseReason::Manual)] {
+                let error = publish_savepoint_impl(
+                    &fixture.config_path, &fixture.home, &fixture.projects_dir,
+                    SavepointAgentKind::Claude, &fixture.cwd, Some(requested), Some("New"), None,
+                    mode, Utc::now(), &mut |_| {},
+                ).unwrap_err();
+
+                assert!(error.contains("Session transcript") && error.contains("not found"));
+                assert_eq!(snapshot(), original);
+                assert_eq!(fs::read_dir(&fixture.online_dir).unwrap().count(), 1);
+            }
+        }
     }
 
     #[test]

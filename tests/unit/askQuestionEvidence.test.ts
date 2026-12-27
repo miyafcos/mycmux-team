@@ -13,7 +13,8 @@ import {
   releaseAskQuestionEvidence,
   resetAskQuestionEvidenceForTests,
 } from "../../src/lib/askQuestionEvidence";
-import type { AskScreen } from "../../src/lib/askQuestionScan";
+import { scanAskQuestion, type AskScreen } from "../../src/lib/askQuestionScan";
+import { rowsOf } from "./fixtures/askDialog";
 
 const sessionId = "ask-session";
 const single: AskScreen = {
@@ -33,16 +34,19 @@ beforeEach(() => {
 });
 
 describe("AskUserQuestion screen evidence", () => {
-  it("publishes the prompt as canonical input attention", async () => {
+  it("publishes input attention without the prompt or options", async () => {
     await publishAskQuestionEvidence(sessionId, single, 10);
 
     expect(eventMocks.emit).toHaveBeenCalledWith("mycmux:session-state-evidence", expect.objectContaining({
       session_id: sessionId,
       attention: "input",
       attention_id: askQuestionAttentionId(sessionId, single),
-      detail: "Pick one",
+      detail: null,
       observed_at: 10,
     }));
+    expect(askQuestionAttentionId(sessionId, single)).toMatch(/^ask:ask-session:[0-9]+$/);
+    const sent = JSON.stringify(eventMocks.emit.mock.calls);
+    for (const text of ["Pick one", "First", "Second"]) expect(sent).not.toContain(text);
   });
 
   it("keeps cursor changes and a tabbed flow stable but changes id for a replacement", async () => {
@@ -83,6 +87,18 @@ describe("AskUserQuestion screen evidence", () => {
       ],
     };
     expect(askQuestionAttentionId(sessionId, secondTab)).toBe(tabbedId);
+  });
+
+  it("keeps the id while an answer is typed or ticked, and takes the next question for another", async () => {
+    for (const [scene, last] of [["written", 2], ["severalWritten", 7]] as const) {
+      resetAskQuestionEvidenceForTests();
+      await publishAskQuestionEvidence(sessionId, scanAskQuestion(rowsOf(scene))!, 10);
+      const id = askQuestionAttentionId(sessionId, scanAskQuestion(rowsOf(scene))!);
+      for (let step = 1; step <= last; step += 1) {
+        expect(askQuestionAttentionId(sessionId, scanAskQuestion(rowsOf(scene, step))!), `${scene} ${step}`).toBe(id);
+      }
+      expect(askQuestionAttentionId(sessionId, scanAskQuestion(rowsOf("lines"))!)).not.toBe(id);
+    }
   });
 
   it("re-publishes when the canonical attention was overwritten", async () => {

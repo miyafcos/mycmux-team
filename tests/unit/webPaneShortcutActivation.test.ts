@@ -3,13 +3,15 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isEditableTarget } from "../../src/lib/keybindings";
+import { isScreenDocked } from "../../src/lib/settingsDock";
+import { frontDialog } from "../../src/lib/overlayIsolation";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { closePaneOperation, resetPaneCloseOperationsForTests } from "../../src/lib/paneCloseOperation";
-import { popClosedPane } from "../../src/stores/closedPaneStore";
+import { noteCloseByKey, popClosedPane } from "../../src/stores/closedPaneStore";
 import { deriveWebPaneForwardedShortcuts, dispatchWebPaneKeydown } from "../../src/components/workspace/webPaneShortcuts";
 import type { Pane, PaneTab, Workspace } from "../../src/types";
 
@@ -25,7 +27,7 @@ const plainKeys = shell.slice(shell.indexOf("const TERMINAL_PLAIN_INPUT_KEYS =")
 const helpers = shell.slice(shell.indexOf("function paneMatchesSession("), shell.indexOf("// Compact fallback"));
 const keydown = shell.slice(shell.indexOf("const onKeyDown = (e: KeyboardEvent) =>"), shell.indexOf('window.addEventListener("keydown", onKeyDown)'));
 const makeHandler = new Function("stateRef", "useWorkspaceListStore", "useUiStore", "getActionsForEvent", "isEditableTarget",
-  "closePaneOperation", "focusController", "setActivePaneTab", "findPaneInDirection",
+  "closePaneOperation", "focusController", "setActivePaneTab", "findPaneInDirection", "noteCloseByKey", "isScreenDocked", "frontDialog",
   ts.transpile(`${plainKeys}\n${helpers}\n${keydown}\nreturn onKeyDown;`));
 const close = vi.fn(closePaneOperation);
 const focus = { request: vi.fn(), focusPaneSoon: vi.fn() };
@@ -50,7 +52,7 @@ function setup(panes: Pane[]): void {
     activePaneId: "terminal-session-0", lastActivePaneId: "terminal-session-0",
     isKeybindingsOpen: false, isCrsmPaletteOpen: false, dashboardOpen: false,
   } }, useWorkspaceListStore, useUiStore, useKeybindingStore.getState().getActionsForEvent, isEditableTarget,
-  close, focus, useWorkspaceLayoutStore.getState().setActivePaneTab, () => "terminal-session-0");
+  close, focus, useWorkspaceLayoutStore.getState().setActivePaneTab, () => "terminal-session-0", noteCloseByKey, isScreenDocked, frontDialog);
   window.addEventListener("keydown", handler);
 }
 

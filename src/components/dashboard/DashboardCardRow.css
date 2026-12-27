@@ -53,7 +53,7 @@
 .cmux-dash-row-title:focus-visible { outline: 2px solid var(--cmux-accent); }
 .cmux-dash-row-title strong { overflow: hidden; flex: 1; color: var(--cmux-text); font-size: var(--cmux-font-size-md); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .cmux-dash-row-workspace { min-width: 0; flex: 0 1 auto; max-width: 42%; overflow: hidden; border-radius: 4px; padding: 0 5px; background: var(--cmux-popover); color: var(--cmux-text-secondary); font-size: var(--cmux-font-size-xs); text-overflow: ellipsis; white-space: nowrap; }
-.cmux-dash-row-preview { display: block; margin-top: 2px; overflow: hidden; color: var(--cmux-text-tertiary); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.cmux-dash-row-preview { display: block; margin-top: 2px; overflow: hidden; color: var(--cmux-text-tertiary); font-size: var(--cmux-text-11-5); text-overflow: ellipsis; white-space: nowrap; }
 .cmux-dash-row-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 3px; min-width: 0; }
 .cmux-dash-row-activity,
 .cmux-dash-row-elapsed { overflow: hidden; color: var(--cmux-text-tertiary); font-size: var(--cmux-font-size-xs); text-overflow: ellipsis; white-space: nowrap; }

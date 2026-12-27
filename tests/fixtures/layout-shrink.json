@@ -1,0 +1,551 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "font_size": 14,
+    "theme_id": "default"
+  },
+  "workspaces": [
+    {
+      "id": "workspace-1",
+      "name": "Workspace 1",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          0
+        ],
+        [
+          3
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-1-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-1",
+              "session_id": "pty-1",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-1",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-1-2",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-2",
+              "session_id": "pty-2",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-2",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-1-3",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-3",
+              "session_id": "pty-3",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-3",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-1-4",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-4",
+              "session_id": "pty-4",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-4",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-1-5",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-5",
+              "session_id": "pty-5",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-5",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-1-6",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-6",
+              "session_id": "pty-6",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-6",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-2",
+      "name": "Workspace 2",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          1
+        ],
+        [
+          0
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-2-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-7",
+              "session_id": "pty-7",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-7",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-2-2",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-8",
+              "session_id": "pty-8",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-8",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-3",
+      "name": "Workspace 3",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          3
+        ],
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-3-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-9",
+              "session_id": "pty-9",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-9",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-3-2",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-10",
+              "session_id": "pty-10",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-10",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-3-3",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-11",
+              "session_id": "pty-11",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-11",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-3-4",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-12",
+              "session_id": "pty-12",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-12",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-4",
+      "name": "Workspace 4",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-4-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-13",
+              "session_id": "pty-13",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-13",
+              "cwd": "/sample/workspace"
+            },
+            {
+              "tab_id": "tab-14",
+              "session_id": "pty-14",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-14",
+              "cwd": "/sample/workspace"
+            },
+            {
+              "tab_id": "tab-15",
+              "session_id": "pty-15",
+              "agent_id": "codex",
+              "type": "terminal",
+              "agent_kind": "codex",
+              "agent_session_id": "conversation-15",
+              "cwd": "/sample/workspace"
+            },
+            {
+              "tab_id": "tab-16",
+              "session_id": "pty-16",
+              "agent_id": "codex",
+              "type": "terminal",
+              "agent_kind": "codex",
+              "agent_session_id": "conversation-16",
+              "cwd": "/sample/workspace"
+            },
+            {
+              "tab_id": "tab-17",
+              "session_id": "pty-17",
+              "agent_id": "codex",
+              "type": "terminal",
+              "agent_kind": "codex",
+              "agent_session_id": "conversation-17",
+              "cwd": "/sample/workspace"
+            },
+            {
+              "tab_id": "tab-18",
+              "session_id": "pty-18",
+              "agent_id": "codex",
+              "type": "terminal",
+              "agent_kind": "codex",
+              "agent_session_id": "conversation-18",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-4-2",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-19",
+              "session_id": "pty-19",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-20",
+              "session_id": "pty-20",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-20",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-5",
+      "name": "Workspace 5",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          0
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-5-1",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-21",
+              "session_id": "pty-21",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-22",
+              "session_id": "pty-22",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-22",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-6",
+      "name": "Workspace 6",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-6-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-23",
+              "session_id": "pty-23",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-23",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-6-2",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-24",
+              "session_id": "pty-24",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-25",
+              "session_id": "pty-25",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-25",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-7",
+      "name": "Workspace 7",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          1
+        ],
+        [
+          0
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-7-1",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-26",
+              "session_id": "pty-26",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-27",
+              "session_id": "pty-27",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-27",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-7-2",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-28",
+              "session_id": "pty-28",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-29",
+              "session_id": "pty-29",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-29",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-8",
+      "name": "Workspace 8",
+      "grid_template_id": "1x1",
+      "created_at": 0,
+      "split_columns": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ],
+      "panes": [
+        {
+          "pane_id": "pane-8-1",
+          "agent_id": "claude-code",
+          "tabs": [
+            {
+              "tab_id": "tab-30",
+              "session_id": "pty-30",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-30",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        },
+        {
+          "pane_id": "pane-8-2",
+          "agent_id": "shell-starter",
+          "tabs": [
+            {
+              "tab_id": "tab-31",
+              "session_id": "pty-31",
+              "agent_id": "shell-starter",
+              "type": "launcher"
+            },
+            {
+              "tab_id": "tab-32",
+              "session_id": "pty-32",
+              "agent_id": "claude-code",
+              "type": "terminal",
+              "agent_kind": "claude",
+              "agent_session_id": "conversation-32",
+              "cwd": "/sample/workspace"
+            }
+          ]
+        }
+      ],
+      "window_group": {
+        "label": "mycmux-w1"
+      }
+    }
+  ]
+}

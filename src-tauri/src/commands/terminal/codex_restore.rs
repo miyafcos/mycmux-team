@@ -407,7 +407,7 @@ fn powershell_literal(value: &str) -> String {
 }
 
 pub(super) fn codex_restore_report_unavailable_shell(args: &mut Vec<String>) -> String {
-    const EXPLANATION: &str = "Codex restore outcome could not be recorded; returning to the shell.";
+    const EXPLANATION: &str = "Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。";
     #[cfg(target_os = "windows")]
     {
         *args = vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into(), "-Command".into(), format!("Remove-Item Env:\\MYCMUX_CODEX_RESTORE_GENERATION, Env:\\MYCMUX_CODEX_RESTORE_REASON -ErrorAction SilentlyContinue; Write-Host {}", powershell_literal(EXPLANATION))];
@@ -475,7 +475,7 @@ mod codex_restore_tests {
             assert_eq!(diagnostic, format!("[restore] codex pty=pty-detached tab={tab} requested=<none> outcome=guidance reason=missing-id"));
             let wrapped = wrap_codex_restore("codex", &mut args, "codex", &["--no-alt-screen".into()]);
             assert!(matches!(wrapped.as_str(), "/bin/bash" | "powershell.exe"));
-            assert!(args.last().unwrap().contains("Previous conversation could not be restored; starting a new session."));
+            assert!(args.last().unwrap().contains("前の会話を開けませんでした。新しい会話を始めます。"));
         }
     }
     #[test]
@@ -608,7 +608,7 @@ __mycmux_restore_codex
         let mut args = vec!["resume".into(), "11111111-2222-4333-8444-555555555555".into()];
         let command = wrap_codex_restore("codex", &mut args, "codex", &["--no-alt-screen".into()]);
         let script = args.last().unwrap();
-        assert!(script.contains("Previous conversation could not be restored; starting a new session."));
+        assert!(script.contains("前の会話を開けませんでした。新しい会話を始めます。"));
         assert!(!script.contains("--last"));
         #[cfg(windows)] { assert_eq!(command, "powershell.exe"); assert!(args.iter().any(|arg| arg == "-NoExit")); }
         #[cfg(not(windows))] { assert_eq!(command, "/bin/bash"); assert!(script.contains("__mycmux_restore_codex")); }

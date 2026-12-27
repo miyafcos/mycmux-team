@@ -73,7 +73,7 @@ bridge の入口も Python 実体のフルパスを使う:
 ```bash
 # 状態と画面の確認 → 本文投入 → 自分の input revision + 1 を確認 → 安定後 Enter 1回
 python ~/.claude/skills/session-dispatch/scripts/dispatch_send.py --slug 260813-yabat-ch2 --text "<指示>"
-# 今観測した attention を対象にする (既定の一般送信は attention=none)
+# 今の質問への回答に限って --expect-attention を付ける。通常の指示は none と返答終了後の done に送れる。
 python ~/.claude/skills/session-dispatch/scripts/dispatch_send.py --slug 260813-yabat-ch2 --text "<回答>" --expect-attention
 # 期待値のみ / 状態・期待値4点・送る本文を確認 (どちらも送信しない)
 python ~/.claude/skills/session-dispatch/scripts/dispatch_send.py --slug 260813-yabat-ch2 --show
@@ -81,6 +81,9 @@ python ~/.claude/skills/session-dispatch/scripts/dispatch_send.py --slug 260813-
 ```
 
 - 台帳の status がクローズ集合なら送らない。同じ slug に active が2本あれば `--spawn-ts` で特定する
+- `--expect-conversation <会話の番号>` を指定すると、端末の番号と別に会話も照合する。本文、Enter、監視への引き継ぎと復旧の操作は同じ番号を使う。省略時は補わない。`--show` と `--dry-run` で指定を確認できる。実際の照合は書き込み時にアプリが行う。会話の番号を指定して `write_reason: "target_changed"` が返ったときは、そこで止めて相手を確認する。
+- 本文を書いた後に Enter が時間切れ (`still_pasting`) になった場合と、会話の番号を省略して Enter が `target_changed` で断られた場合は `write_failed` を返す。`guard_pending: true` なら監視が次の確認で自分の本文、端末の世代、入力の番号を照合し、Enter だけを送る。会話の番号を指定していれば、同じ番号を付ける。監視に渡せなかった場合は相手と入力欄を確認し、本文を送り直さない。
+- ファイルから送る場合は `--text` の代わりに `--text-file "追加の指示.txt"` を指定する。`--dry-run` で送信前の本文を確認できる。UTF-8 のファイルを 100,000 字まで読み、BOM と末尾の改行を除き、改行を LF にそろえる。`--text` でも `--text-file` でも、送れる本文は 20,000 字まで。上限を超えると本文も Enter も送らず、`text_too_long` と上限の `maxChars` を返す。文を短くするか、相手が開けるファイルの場所を伝える。
 - 本文送信は bridge の構造化送信を再利用する。`--enter` も受け付けるが、本文があれば既定で Enter まで行う
 - 空本文の `--enter` は、現在の状態・画面・input revision が安定したときに semantic Enter を1回だけ送る既存の明示操作。別コマンドで投入した本文の追跡は引き継げないため、本文投入後の後追いには使わない
 - `SEND-REFUSED` (exit 3) は対象・状態を検証できず停止。引数不足は exit 2、`draft_not_observed` など Enter 要求前の送信処理失敗は exit 1。結果 JSON の `enter_sent` は false
@@ -158,7 +161,7 @@ spawn 直後に親が `python ~/.claude/skills/session-dispatch/scripts/dispatch
   `DONE-VERIFIED-CLOSE-FAILED` (exit 1)。`closed` にはしない
 - 要求の時間切れ (結果が分からない) → `DONE-VERIFIED-CLOSE-UNKNOWN` (exit 1)。台帳に `close_unknown_tab` が残り、
   そのタブへの次の閉じる要求と別の便への引き継ぎは、タブが一覧から消えるか手で解くまで断られる。
-  要求の最中に別の書き手が台帳を `closed` にし、要求も閉じたと確かめられなかった (時間切れ・応答の誤り) ときも同じ `DONE-VERIFIED-CLOSE-UNKNOWN` (exit 1) で、要求の前に書いた保留の印が残る。親はタブがまだ一覧にあるかを確かめる
+  要求の最中に別の処理が台帳を `closed` にし、タブの閉鎖を確認できなかった場合も `DONE-VERIFIED-CLOSE-UNKNOWN` (exit 1) になる。時間切れなら印が残る。エラーの応答があれば印を解除するため、同じ表示でも印がないことがある。親はタブの一覧と台帳の両方を確かめる
 - 応答の `closed` が真と確かめられない (`DONE-VERIFIED-CLOSE-UNCONFIRMED`・exit 1) → 閉じたとは言えず台帳にも書かない。親は台帳と一覧を見て、手で `close` する
 - 検収の間に親が状態を変えた便 (`DONE-VERIFIED-STATE-CHANGED`・exit 1) → 要求も追記もしない。親は便の今の状態を確かめ、要れば監視を張り直す
 - DONE を扱う前に台帳が `closed` 系・`lost` になっていた便 (`DONE-SETTLED-ELSEWHERE`) → 何も書かず要求も出さない。`closed` 系は exit 0、`lost` は exit 2 (`TAB-GONE` と同じ)
@@ -187,7 +190,7 @@ DONE.md の「検証手順」を母艦が実行して初めて done。子の「�
 - Windows PowerShell で `python3` が使えないときは、この節のコマンド例の `python3` を `py -3` に読み替える (`"$HOME/..."` の引用と `-X utf8` はそのまま使える)。検収後は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" close --slug <slug> --tab-session-id <tab_session_id>` でタブを閉じ、台帳に `closed` を記録する。ID の全文は当該便の台帳行から取る。表示の `tab_session` 列は末尾24文字。タブが一覧に無い場合は3秒あけた2回の一覧で不在を確かめる。`close` は持ち主の最後の確かめから `close-tab` の要求と closed の追記までを台帳の鍵を持ったまま続けて行う (要求には8秒の時間の上限がある)。mycmux の中で呼び出し元の席を決められない (`MYCMUX_PANE_SESSION_ID` が無く、`MYCMUX_TAB_ID` に当たるタブも一覧に無い) ときは、タブを閉じる要求を出さない。
 - `tab_closed` は今回の `close-tab` がタブの閉鎖を確認したときに真。台帳に追記したかは `wrote` で見る。`already-closed` の応答でも、今回の確認の結果は `tab_closed` に出る。
 - 別の台帳で監視した場合 (`DISPATCH_LEDGER`)、`close`・`reconcile`・`update` と `dispatch_status.py` の台帳も同じ環境変数で決まる (`--ledger` → `DISPATCH_LEDGER` → 既定の場所の順)。環境に置かないときは、サブコマンドの前 (`dispatch_status.py` は引数) に `--ledger <使用中の台帳>` を付ける。空の `--ledger` や空の `DISPATCH_LEDGER` は既定の台帳に化けず、操作の前に誤りで止まる。
-- `close` の `close-tab` が時間切れ (8 秒) になると、タブが閉じたかどうかは分からない。台帳の便に `close_unknown_tab` が記録され、`close_result` が `unknown` で返る。そのタブへの次の `close` と、同じタブを使う別の便の `append`・`bind` は、タブが一覧から消える (その後 `close` で台帳に記録する) か、確かめた親が `update --slug <slug> --tab-session-id <id> --set close_unknown_tab=` で解くまで断られる。`MYCMUX_RUNTIME_DIR` を置くときは絶対パスにする (`~` を含む値や相対の値は CLI が作業フォルダの下を見るため、`close` と `--apply` は止まる)。
+- `close` の `close-tab` が時間切れ (8 秒) になると、タブが閉じたかどうかは分からない。台帳の便に `close_unknown_tab` が記録され、`close_result` が `unknown` で返る。そのタブへの次の `close` と、同じタブを別の便に割り当てる `append`・`update`・`bind` は、タブが一覧から消える (その後 `close` で台帳に記録する) か、確かめた親が `update --slug <slug> --tab-session-id <id> --set close_unknown_tab=` で解くまで断られる。`MYCMUX_RUNTIME_DIR` を置くときは絶対パスにする (`~` を含む値や相対の値は CLI が作業フォルダの下を見るため、`close` と `--apply` は止まる)。
 - 画面で閉じた席や、再起動の復元後も一覧に戻らない席は `python3 -X utf8 "$HOME/.claude/skills/session-dispatch/scripts/dispatch_ledger.py" reconcile` で下見する。`registry_problem` に理由が出た一覧は適用に使えないので、mycmux の復元やプロファイルを確認して下見をやり直す。使える一覧なら `candidate_count`・`needs_review_count`・`candidates_fingerprint` を見る。
 - `superseded_count` は、タブが一覧になく、同じ slug に新しい未閉鎖便があるため候補から外した旧便の数。`sibling_alive_count` は、同じ slug の古い便のタブが一覧にあるため候補から外した新しい便の数。後者を明示的な `close` で片付けると `warning` が出る。slug 単位の読み手で古い便の表示への影響を確認する。
 - `close` が `newer open run` で止まったら、エラーに出た新しい便を先に片付ける。タブ番号があれば上の `close`、番号が無ければ下の `update --spawn-ts` を使う。同じ slug で立て直す前に旧便を片付けておく。
@@ -234,11 +237,15 @@ DONE.md の「検証手順」を母艦が実行して初めて done。子の「�
 - 引継ぎ書コピペ起動 49 本 = 手動分散の既存実績。本 skill はその自動化
 - 分析レポート: `<調べの作業先>`
 
-## 監視 (dispatch_guard.py) — 2026-09-16 から停止中
+## 監視 (dispatch_guard.py)
 
-- 常駐の監視は `~/.claude/dispatch/guard/DISABLED` がある間は動かない (`dispatch_guard.py` の ensure / run / once は何もせず exit 0。doctor と stop は動く)。席の一覧は `/seats` で見る。
+- `~/.claude/dispatch/guard/DISABLED` がない PC では、子を立てなくても、mycmux で Claude Code・claude-codex・Codex・Grok を開くたびにランチャーが `ensure` を呼び、止まっている監視を起動する。
+- `MYCMUX_DISPATCH_GUARD=off` で防げるのはランチャーからの起動だけ。子の起動前の確認 (`dispatch_preflight.py`)、本文や Enter の送信後 (`dispatch_send.py`)、子の作業が止まったとき (`dispatch_watch.py`) にも監視が始まることがある。
+- `stop` だけでは次に AI を開いたときなどに監視が再起動する。停止を続けるには、先に `DISABLED` を置き、`doctor` で `alive` が true なら `stop` で止める。`DISPATCH_GUARD_DIR` を指定した場合は、そのフォルダに `DISABLED` を置く。
+- ファイルがある PC では `dispatch_guard.py` の `ensure`・`run`・`once` は監視を始めず、`disabled: true` を返して終了する (exit 0)。ファイルの有無を確かめるのは起動時だけ。
+- 依頼元と依頼先は別のタブに登録する。両方の依頼が同じタブで進行中なら、監視は質問に自動回答せず、人に確認を求める。依頼元の記録が残るタブは、その依頼が終わった後も子の依頼からは閉じられないことがある。閉じてよいタブか確かめてから手で閉じる。
 - spawn 前に `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_preflight.py run --cwd <cwd> --spec <spec.md> --json` を実行する。exit 3 は必要な認証経路の不通で spawn を止める。settings.json は変更しない。
 - 人が書いた本文は送らない。
-- dispatch_send の追加フィールド `delivered_confirmed` は、空の入力欄と状態遷移または子ログ増分の観測結果。`guard_pending: true` は監視への引き渡しの印で、停止中は誰も拾わない。配送不明時に本文を再送せず、現状を読み直す。
+- dispatch_send の追加フィールド `delivered_confirmed` は、空の入力欄と状態遷移または子ログ増分の観測結果。`guard_pending: true` は監視への引き渡しの印。監視が動いていない間は、親が入力欄と会話を確認する。配送が不明なまま本文を送り直さない。
 - lost は非 active だが CLOSED_STATUSES には含めない。blocked は人待ちとして active に残す。
 - 実機試験は mycmux の委譲元ペイン内で `python -X utf8 ~/.claude/skills/session-dispatch/scripts/dispatch_canary.py --scenario startup,askuser,draft` を実行する。結果は JSON と一時 cwd の result.json。--keep 以外は子ペインを閉じる。試験は最初の失敗で停止する。

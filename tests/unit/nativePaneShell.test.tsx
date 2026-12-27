@@ -28,19 +28,21 @@ const mocks = vi.hoisted(() => ({
   prepare: vi.fn(async () => ({ operation: "sample-operation" }) as unknown),
   closePrepared: vi.fn(async (_plan: unknown) => true),
   cancel: vi.fn(async (_plan: unknown) => {}),
+  reopen: vi.fn(async () => {}),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging: mocks.startDragging,
   minimize: mocks.minimize, toggleMaximize: mocks.toggle, isMaximized: async () => mocks.maximized,
-  listen: async () => () => {},
+  setTitle: async () => {}, listen: async () => () => {},
   onResized: async (callback: () => void) => { mocks.resize = callback; return () => {}; }, onMoved: async () => () => {},
 }) }));
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: mocks.confirm }));
 vi.mock("../../src/lib/ipc", () => ({ getWindowFragments: mocks.fragments, openMainDashboard: mocks.openMainDashboard }));
 vi.mock("../../src/lib/windowContext", () => ({ windowLabel: () => "mycmux-native" }));
-vi.mock("../../src/stores/paneMetadataStore", () => ({
-  usePaneMetadataStore: { getState: () => ({ metadata: {}, volatileMetadata: {} }) },
-}));
+vi.mock("../../src/stores/paneMetadataStore", () => {
+  const state = { metadata: {}, volatileMetadata: {} };
+  return { usePaneMetadataStore: Object.assign((select: (s: typeof state) => unknown) => select(state), { getState: () => state }) };
+});
 vi.mock("../../src/stores/workspaceListStore", () => ({
   useWorkspaceListStore: Object.assign((select: (state: unknown) => unknown) => select({ workspaces: [{ panes: mocks.panes }] }), {
     getState: () => ({ workspaces: [{ id: "sample-workspace", panes: mocks.panes }], activeWorkspaceId: "sample-workspace" }),
@@ -73,6 +75,7 @@ vi.mock("../../src/lib/agentWireProduct", async original => {
   };
 });
 vi.mock("../../src/lib/tearout/runtime", () => ({ useTearoutStore: vi.fn(), regrabTearoutWindow: mocks.regrab }));
+vi.mock("../../src/lib/closedTabRestore", async original => ({ ...await original<object>(), reopenLatestClosedTab: mocks.reopen }));
 
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useComposerStore } from "../../src/stores/composerStore";
@@ -146,7 +149,7 @@ describe("C3 R0 a torn-out window says it is closing, in its confirmation's word
 
   it.each([
     // The pane in the fixture holds a tab behind the shown one.
-    [["サンプル会話"], [{ window_label: "main" }], "このタブと裏のタブ 1 個を閉じます", CLOSING_NOTICE_TAB],
+    [["サンプル会話"], [{ window_label: "main" }], "この場所のタブ 2 個を閉じます", CLOSING_NOTICE_TAB],
     [["サンプル会話", "サンプル会話 2"], [{ window_label: "main" }], "このウィンドウを閉じます", CLOSING_NOTICE_WINDOW],
     [["サンプル会話", "サンプル会話 2"], [{ window_label: "mycmux-native" }], "mycmux を終了します", CLOSING_NOTICE_QUIT],
   ] as const)("stops %j with the other windows %j: asks %s", async (labels, peers, title, words) => {
@@ -523,6 +526,16 @@ describe("overlapping band presses (E1/E2/E4)", () => {
     expect(container.querySelector("[role=alert]")).not.toBeNull();
     warning.mockRestore();
   });
+});
+
+it.each(["menu", "key"])("reopens a closed tab in a torn-out window via its %s with the trial view off", async trigger => {
+  await act(async () => {
+    if (trigger === "menu") window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT));
+    else document.body.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "T", code: "KeyT", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  expect(mocks.reopen).toHaveBeenCalledExactlyOnceWith(undefined, { sameWorkspaces: true });
 });
 
 it.each(["menu", "key"])("C2CR-024 reopens the closed trial tab in the owning native window via its %s", async trigger => {

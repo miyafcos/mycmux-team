@@ -43,7 +43,7 @@ def test_shutdown_callback_only_waits_with_a_fixed_budget_and_offloads_io() -> N
     assert ".recv_timeout(" in shutdown and "saturating_duration_since" in shutdown
     assert ".join(" not in shutdown
     storage = function_body(text("src-tauri/src/db/storage.rs"), "update_for_shutdown")
-    assert "Duration::from_millis(100)" in storage
+    assert "Duration::from_millis(500)" in storage
     assert "acquire_with_timeout(" in storage
     assert "update_for_shutdown(" in function_body(text("src-tauri/src/commands/quit.rs"), "fill_in_unsaved_workspaces")
 
@@ -72,7 +72,7 @@ def test_reserved_tearout_view_registers_existing_watchdog_without_other_changes
     warm = function_body(source, "tearout_warm")
     registration = "crate::watchdog::register_process_failed(window.as_ref());"
     assert warm.count(registration) == 1
-    assert warm.index(".build()") < warm.index(registration)
+    assert warm.index("build_hidden_window(") < warm.index(registration)
 
 
 def test_webview_creation_timing_covers_main_child_and_panes_without_logging_on_ui_thread() -> None:
@@ -80,7 +80,7 @@ def test_webview_creation_timing_covers_main_child_and_panes_without_logging_on_
     assert source.index("watchdog::begin_main_webview_creation();") < source.index("application.run(")
     assert source.index("watchdog::start(app_handle.clone());") < source.index("watchdog::main_webview_created();")
     for path, name, creation in [
-        ("src-tauri/src/commands/window.rs", "spawn_child_window", "builder.build()"),
+        ("src-tauri/src/commands/window.rs", "spawn_child_window", "build_hidden_window("),
         ("src-tauri/src/commands/webpane.rs", "webpane_create", ".add_child("),
     ]:
         body = function_body(text(path), name)

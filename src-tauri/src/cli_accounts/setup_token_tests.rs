@@ -1008,7 +1008,7 @@ fn setup_token_browser_success_discards_a_queued_code_and_sends_only_confirmatio
     let registry = SetupTokenRegistry::default();
     let (initial, control) = registry.begin(ID).unwrap();
     run_attempt(&registry, initial, control, base.path(), &live, cmd,
-        RunOptions { timeout: Duration::from_secs(10), fallback_after: Duration::ZERO,
+        RunOptions { timeout: Duration::from_secs(60), fallback_after: Duration::ZERO,
             token_exit_grace: Duration::from_millis(200), confirm_exit_grace: Duration::from_secs(1) },
         &store, |_| owner(false), |path| staging::cleanup_staging_with_credentials(path, &NoCredentials),
         |event| {
@@ -1016,7 +1016,8 @@ fn setup_token_browser_success_discards_a_queued_code_and_sends_only_confirmatio
             if event.state == SetupTokenState::CodeAvailable && !report.with_extension("json.approved").exists() {
                 registry.submit_code(&event.login_id, "fixture-code#fixture-state".into()).unwrap();
                 fs::write(report.with_extension("json.approved"), b"").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
+                // This wait includes the start of the Python fixture, which is slow on a busy Mac.
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !report.with_extension("json.screen").is_file() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }

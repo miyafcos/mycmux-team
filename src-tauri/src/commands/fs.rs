@@ -3,8 +3,13 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::commands::artifact::{artifact_path_from_uri, has_local_prefix};
+use crate::commands::artifact::{
+    artifact_path_from_uri, decode_link_candidate, decode_local_file_target, has_local_prefix,
+};
 use crate::pty::path_norm::posix_drive_to_windows;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -37,6 +42,59 @@ pub async fn open_with_default(
     }).await
 }
 
+#[cfg(any(windows, test))]
+fn local_disk_device(name: &str) -> bool {
+    // A mapped share can append a server and share to a volume name.
+    if let Some(volume) = name.strip_prefix(r"\Device\Volume{") {
+        return volume
+            .split_once('}')
+            .is_some_and(|(id, rest)| !id.is_empty() && !id.contains('\\') && rest.is_empty());
+    }
+    [r"\Device\Harddisk", r"\Device\CdRom", r"\Device\Floppy", r"\Device\Ramdisk"]
+        .iter()
+        .any(|prefix| name.starts_with(*prefix))
+}
+
+#[cfg(windows)]
+fn local_link_drive(letter: u8) -> bool {
+    // Read the DOS device name locally. Even a stat of the drive root can
+    // reconnect a disconnected share and stall link detection.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryDosDeviceW(name: *const u16, target: *mut u16, capacity: u32) -> u32;
+    }
+    let name = [u16::from(letter), b':' as u16, 0];
+    let mut target = [0u16; 512];
+    // SAFETY: name is NUL-terminated and capacity is the writable length in WCHARs.
+    let count = unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    let current = target[..count as usize]
+        .split(|&ch| ch == 0)
+        .next()
+        .unwrap_or_default();
+    local_disk_device(&String::from_utf16_lossy(current))
+}
+
+#[cfg(not(windows))]
+fn local_link_drive(_: u8) -> bool {
+    false
+}
+
+#[tauri::command(async)]
+pub async fn local_link_drives(_trusted: crate::ipc_caller::TrustedAppCaller) -> String {
+    (b'A'..=b'Z')
+        .filter(|&letter| local_link_drive(letter))
+        .map(char::from)
+        .collect()
+}
+
+#[tauri::command(async)]
+pub async fn is_local_document_path(
+    _trusted: crate::ipc_caller::TrustedAppCaller,
+    path: String,
+) -> bool {
+    check_asset_path_is_local(path).await
+}
+
 #[tauri::command(async)]
 pub async fn resolve_local_path_links(
     candidates: Vec<String>,
@@ -53,6 +111,102 @@ pub async fn resolve_local_path_links(
 }
 
 fn resolve_local_path_link(candidate: &str) -> Option<ResolvedLocalPathLink> {
+    // Recheck at the point of use: a drive can be remapped since the UI asked.
+    resolve_link_if_local(candidate, local_link_drive, probe_local_path_link)
+}
+
+fn resolve_link_if_local(
+    candidate: &str,
+    local_drive: impl FnOnce(u8) -> bool,
+    probe: impl FnOnce(&str) -> Option<ResolvedLocalPathLink>,
+) -> Option<ResolvedLocalPathLink> {
+    // The candidate can still include a time or URL after the path.
+    let decoded = decode_link_candidate(candidate.trim());
+    if !link_path_is_local(&decoded, local_drive) {
+        return None;
+    }
+    probe(candidate)
+}
+
+pub(super) async fn check_asset_path_is_local(path: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || asset_path_is_local(&path))
+        .await
+        .unwrap_or(false)
+}
+
+pub(super) fn asset_path_is_local(decoded: &str) -> bool {
+    // A native /x/... asset on Unix is not an MSYS drive.
+    let local = |path: &str| {
+        path_is_local(path, |letter| !cfg!(windows) || local_link_drive(letter), volume_is_local)
+    };
+    local(decoded) && link_target_is_local(Path::new(decoded), local)
+}
+
+/// A folder on this disk can be a link to a share. A file that opens but has no
+/// resolved name counts as shared. A missing file has nothing to run, and it is
+/// checked again when it is served.
+fn link_target_is_local(path: &Path, local: impl Fn(&str) -> bool) -> bool {
+    match std::fs::canonicalize(path) {
+        Ok(target) => local(&target.to_string_lossy()),
+        Err(_) => !path.exists(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn volume_is_local(path: &str) -> bool {
+    let Ok(path) = std::ffi::CString::new(path) else { return false };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and statfs fills the buffer on success.
+    unsafe {
+        libc::statfs(path.as_ptr(), stats.as_mut_ptr()) == 0
+            && stats.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn volume_is_local(_: &str) -> bool {
+    false
+}
+
+fn link_path_is_local(decoded: &str, local_drive: impl FnOnce(u8) -> bool) -> bool {
+    // A terminal link must not touch a potentially disconnected mount before a click.
+    path_is_local(decoded, local_drive, |_| false)
+}
+
+fn path_is_local(
+    decoded: &str,
+    local_drive: impl FnOnce(u8) -> bool,
+    local_volume: impl FnOnce(&str) -> bool,
+) -> bool {
+    let first_word = decoded.split(is_local_path_boundary_char).next().unwrap_or_default();
+    if !has_local_prefix(decoded) || first_word.contains("://") {
+        return false;
+    }
+    let path = decoded.strip_prefix(r"\\?\").unwrap_or(decoded);
+    match path.as_bytes() {
+        [drive, b':', ..] | [b'/', drive, b':' | b'/', ..] if drive.is_ascii_alphabetic() => {
+            if !local_drive(drive.to_ascii_uppercase()) {
+                return false;
+            }
+        }
+        [b'/' | b'\\', b'/' | b'\\', ..] => return false,
+        _ => {}
+    }
+    if path.starts_with('/') {
+        let mut depth = 0usize;
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => depth = depth.saturating_sub(1),
+                _ if depth == 0 && part.eq_ignore_ascii_case("Volumes") => return local_volume(path),
+                _ => depth += 1,
+            }
+        }
+    }
+    true
+}
+
+fn probe_local_path_link(candidate: &str) -> Option<ResolvedLocalPathLink> {
     // FE-N2 fast path: most candidates fished out of terminal output are not
     // real paths at all (paths from another machine/container, typos, plain
     // prose that happens to contain a drive-letter-shaped substring, ...).
@@ -69,11 +223,13 @@ fn resolve_local_path_link(candidate: &str) -> Option<ResolvedLocalPathLink> {
         if is_bare_local_path_prefix(existing_prefix) {
             continue;
         }
-        let Some(metadata) = artifact_path_from_uri(existing_prefix)
-            .ok()
-            .and_then(|path| fs::metadata(path).ok())
-            .or_else(|| local_path_candidate_to_path(existing_prefix).and_then(|path| fs::metadata(path).ok()))
-        else {
+        // A rejected component must not reach the raw spelling fallback.
+        let Ok(path) = artifact_path_from_uri(existing_prefix) else {
+            continue;
+        };
+        let Some(metadata) = fs::metadata(path).ok().or_else(|| {
+            local_path_candidate_to_path(existing_prefix).and_then(|path| fs::metadata(path).ok())
+        }) else {
             continue;
         };
         if metadata.is_dir() || metadata.is_file() {
@@ -127,7 +283,13 @@ fn candidate_root_component_exists(candidate: &str) -> bool {
         return false;
     };
     let root: PathBuf = path.components().take(3).collect();
-    if root.as_os_str().is_empty() {
+    // A short path can include trailing prose even in this first component.
+    // In that case defer to the individually validated cuts.
+    if root.as_os_str().is_empty()
+        || root == path
+        || root.to_string_lossy().contains(is_local_path_boundary_char)
+        || decode_local_file_target(&root.to_string_lossy()).is_none()
+    {
         return true;
     }
     root.exists()
@@ -187,6 +349,128 @@ fn local_path_candidate_to_path(value: &str) -> Option<PathBuf> {
     has_local_prefix(path).then(|| PathBuf::from(posix_drive_to_windows(path)))
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileTime {
+    pub path: String,
+    /// The newer of the creation and the modification time, in Unix milliseconds.
+    pub changed_at: u64,
+    pub created_at: Option<u64>,
+    pub modified_at: Option<u64>,
+}
+
+impl LocalFileTime {
+    fn from_times(path: String, created: Option<SystemTime>, modified: Option<SystemTime>) -> Option<Self> {
+        let millis = |time: SystemTime| time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
+        let created_at = created.and_then(millis);
+        let modified_at = modified.and_then(millis);
+        Some(Self {
+            path,
+            changed_at: created_at.max(modified_at)?,
+            created_at,
+            modified_at,
+        })
+    }
+}
+
+const FILE_TIME_MAX_PATHS: usize = 64;
+const FILE_TIME_WAIT: Duration = Duration::from_secs(3);
+// A stat on a dead drive cannot be cancelled, so bound the threads it can hold.
+const FILE_TIME_MAX_PROBES: usize = 16;
+static FILE_TIME_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+/// Times of the paths that are existing regular files. Anything else, including
+/// a file that does not answer in time, is left out.
+#[tauri::command]
+pub async fn local_file_times(
+    _trusted: crate::ipc_caller::TrustedAppCaller, paths: Vec<String>) -> Result<Vec<LocalFileTime>, String> {
+    crate::util::task::run_blocking("local_file_times", move || {
+        Ok(local_file_times_within(paths, FILE_TIME_WAIT, local_file_time))
+    })
+    .await
+}
+
+/// The path rules of the file actions, minus shares: this runs without a click,
+/// and merely looking at a share sends the user's credentials to its server.
+fn file_time_path(raw: &str) -> Option<PathBuf> {
+    // Space repair can select a different file from the one named in the reply.
+    let decoded = decode_local_file_target(raw)?;
+    let path = decoded.strip_prefix(r"\\?\").unwrap_or(&decoded);
+    if matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return None;
+    }
+    #[cfg(windows)]
+    let decoded = posix_drive_to_windows(&decoded);
+    let path = PathBuf::from(decoded);
+    path.is_absolute().then_some(path)
+}
+
+fn local_file_time(raw: String, path: &Path) -> Option<LocalFileTime> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    LocalFileTime::from_times(raw, metadata.created().ok(), metadata.modified().ok())
+}
+
+/// Paths on one drive or volume share a thread, so a slow one cannot hide the others.
+fn file_time_root(raw: &str) -> String {
+    let path = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let path = path.trim_start_matches("file:///");
+    match path.as_bytes() {
+        [drive, b':', ..] => char::from(*drive).to_string(),
+        [b'/', drive, b'/', ..] => char::from(*drive).to_string(),
+        _ => path
+            .trim_start_matches('/')
+            .strip_prefix("volumes/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+fn local_file_times_within(
+    mut paths: Vec<String>,
+    wait: Duration,
+    probe: impl Fn(String, &Path) -> Option<LocalFileTime> + Send + Sync + 'static,
+) -> Vec<LocalFileTime> {
+    paths.truncate(FILE_TIME_MAX_PATHS);
+    let mut times = vec![None; paths.len()];
+    let mut roots = std::collections::HashMap::<String, Vec<(usize, String, PathBuf)>>::new();
+    for (index, raw) in paths.into_iter().enumerate() {
+        if let Some(path) = file_time_path(&raw) {
+            roots.entry(file_time_root(&raw)).or_default().push((index, raw, path));
+        }
+    }
+    let deadline = Instant::now() + wait;
+    let probe = Arc::new(probe);
+    let (sender, receiver) = mpsc::channel();
+    for group in roots.into_values() {
+        if FILE_TIME_PROBES.fetch_add(1, Ordering::SeqCst) >= FILE_TIME_MAX_PROBES {
+            FILE_TIME_PROBES.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (sender, probe) = (sender.clone(), Arc::clone(&probe));
+        let spawned = std::thread::Builder::new().name("file-times".into()).spawn(move || {
+            for (index, raw, path) in group {
+                // The caller has stopped waiting once the channel is closed.
+                if sender.send((index, probe(raw, &path))).is_err() {
+                    break;
+                }
+            }
+            FILE_TIME_PROBES.fetch_sub(1, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            FILE_TIME_PROBES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    drop(sender);
+    while let Ok((index, time)) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        times[index] = time;
+    }
+    times.into_iter().flatten().collect()
+}
+
 #[tauri::command(async)]
 pub async fn reveal_path_in_explorer(
     _trusted: crate::ipc_caller::TrustedAppCaller, uri: String) -> Result<(), String> {
@@ -232,8 +516,17 @@ fn launch_file_action(
     result.map(|_| ()).map_err(|error| format!("failed to launch file manager or default app: {error}"))
 }
 
-/// Single implementation behind both reveal commands. Files are "revealed"
-/// (parent opened with the file selected); directories are opened directly.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_reveal_in_parent(path: &Path, is_dir: bool) -> bool {
+    // Opening a bundle as a directory can launch it instead of showing its location.
+    !is_dir || path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ["app", "workflow", "scptd", "pkg", "mpkg"]
+            .iter()
+            .any(|bundle| ext.eq_ignore_ascii_case(bundle))
+    })
+}
+
+/// Both reveal commands select files and app bundles, and open ordinary directories.
 pub(super) fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> {
     reveal_path_in_os_file_manager_with_original(path, path)
 }
@@ -242,7 +535,7 @@ pub(super) fn reveal_path_in_os_file_manager(path: &Path) -> Result<(), String> 
 pub(super) fn reveal_path_in_os_file_manager_with_original(path: &Path, original: &Path) -> Result<(), String> {
     if !path.exists() {
         crate::diag::warn("reveal", &file_action_diagnostic(original, false, "none", "missing"));
-        return Err("path does not exist".into());
+        return Err("ファイルまたはフォルダが見つかりません。場所を確認してください。".into());
     }
     let normalized = path.canonicalize();
     let canonical = normalized.as_deref().unwrap_or(path);
@@ -259,10 +552,11 @@ pub(super) fn reveal_path_in_os_file_manager_with_original(path: &Path, original
     #[cfg(target_os = "macos")]
     {
         let mut command = std::process::Command::new("open");
-        if !is_dir { command.arg("-R"); }
+        let select = macos_reveal_in_parent(canonical, is_dir);
+        if select { command.arg("-R"); }
         command.arg(canonical);
         return launch_file_action("reveal", original, normalized.is_ok(),
-            if is_dir { "open" } else { "open-reveal" }, command);
+            if select { "open-reveal" } else { "open" }, command);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -278,7 +572,7 @@ pub(super) fn reveal_path_in_os_file_manager_with_original(path: &Path, original
 fn open_path_with_default_app_impl(path: &Path) -> Result<(), String> {
     if !path.exists() {
         crate::diag::warn("open", &file_action_diagnostic(path, false, "none", "missing"));
-        return Err("path does not exist".into());
+        return Err("ファイルまたはフォルダが見つかりません。場所を確認してください。".into());
     }
     let normalized = path.canonicalize();
     #[cfg(target_os = "windows")]
@@ -402,6 +696,162 @@ mod windows_explorer_path_tests {
     use super::*;
 
     #[test]
+    fn decoded_document_paths_use_the_current_drive_mapping() {
+        for path in ["X:/team/report.html", r"x:\team\report.htm"] {
+            assert!(!link_path_is_local(path, |drive| drive == b'C'));
+            assert!(link_path_is_local(path, |drive| drive == b'X'));
+        }
+        #[cfg(windows)]
+        assert!(link_path_is_local(r"\\?\x:\team\report.htm", |drive| drive == b'X'));
+        for path in ["//server/team/report.html", "/Volumes/Team/report.html"] {
+            assert!(!link_path_is_local(path, |_| true));
+        }
+        assert!(link_path_is_local("/Users/demo/Volumes/report.html", |_| false));
+    }
+
+    #[test]
+    fn a_link_on_this_disk_is_judged_by_the_folder_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("doc.html"), "x").unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&share, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &share])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let on_this_disk = |path: &str| !Path::new(path).components().any(|part| part.as_os_str() == "share");
+        assert!(on_this_disk(link.join("doc.html").to_str().unwrap()));
+        assert!(!link_target_is_local(&link.join("doc.html"), on_this_disk));
+        assert!(link_target_is_local(&link.join("doc.html"), |_| true));
+        assert!(link_target_is_local(&link.join("missing.html"), on_this_disk));
+        assert!(asset_path_is_local(link.join("doc.html").to_str().unwrap()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_mac_volumes_are_allowed_for_assets_but_not_link_probes() {
+        // The mount directory itself is local even without a USB disk attached.
+        assert!(asset_path_is_local("/Volumes"));
+        let path = "/Volumes/External Disk/chart.html";
+        assert!(path_is_local(path, |_| false, |target| target == path));
+        assert!(!path_is_local(path, |_| true, |_| false));
+        assert!(!link_path_is_local(path, |_| true));
+    }
+
+    #[test]
+    fn network_and_disconnected_drives_never_reach_the_filesystem_probe() {
+        let mut probes = Vec::new();
+        for candidate in [
+            r"X:\team\report.html",
+            r"\\?\x:\team\report.pdf",
+            "/x/team/report.xlsx",
+            "file:///X:/team/report.docx",
+            "file:///X%3A/team/report.docx",
+            "FILE:///x%3a/team/report.md: 3 rows",
+            "X%3A/team/report.md at 12:30",
+            "file://host/team/report.md and https://example.com",
+            "file:%2F%2Fhost/team/report.md",
+            "https://example.com/report.md",
+            "%5C%5Cserver%5Cteam%5Creport.md: 3 rows",
+            "file:///%2Fserver/team/report.md at 12:30",
+            "/Users/My Docs/../../%56olumes/team/report.md and https://example.com",
+            r"\\server\team\report.md",
+            "//server/team/report.md",
+            "/Volumes/team/report.md",
+            "file:///Volumes/team/report.md",
+            "/Volumes/team/../other/report.md",
+            "/Users/example/../../Volumes/share/report.md",
+        ] {
+            let result = resolve_link_if_local(candidate, |drive| drive == b'C', |value| {
+                probes.push(value.to_owned());
+                None
+            });
+            assert!(result.is_none());
+        }
+        assert!(probes.is_empty(), "{probes:?}");
+        for local in ["C:/work/doc.md", "/c/team/file.html", "/Users/example/Volumes/doc.md"] {
+            let _ = resolve_link_if_local(local, |drive| drive == b'C', |value| {
+                probes.push(value.to_owned());
+                None
+            });
+        }
+        assert_eq!(probes.len(), 3);
+    }
+
+    #[test]
+    fn resolve_local_path_link_keeps_files_and_directories_before_prose() {
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let file = docs.join("report.csv");
+        fs::write(&file, b"a,b\n").unwrap();
+
+        for (target, suffix, is_dir) in [
+            (&file, ": 3 rows", false),
+            (&file, " を 12:30 に更新しました", false),
+            (&file, " と https://example.com を見る", false),
+            (&docs, ": 資料の置き場", true),
+        ] {
+            let existing_prefix = target.to_string_lossy().into_owned();
+            let candidate = format!("{existing_prefix}{suffix}");
+            assert_eq!(
+                resolve_local_path_link(&candidate),
+                Some(ResolvedLocalPathLink { existing_prefix, is_dir }),
+                "{candidate}",
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_trailing_url_must_not_become_part_of_the_root_probe() {
+        // A URL adds extra path components even if the file is directly under /tmp.
+        assert!(candidate_root_component_exists("/tmp/report.md と https://example.com"));
+    }
+
+    #[test]
+    fn rejected_uri_does_not_fall_back_to_a_literal_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("doc%3A%2F%2Fref.csv");
+        fs::write(&file, b"literal").unwrap();
+
+        assert_eq!(probe_local_path_link(&file.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn macos_reveals_application_bundles_without_launching_them() {
+        for bundle in ["Tool.app", "Tool.APP/", "Task.workflow", "Script.scptd", "Installer.pkg"] {
+            assert!(macos_reveal_in_parent(Path::new(bundle), true), "{bundle}");
+        }
+        assert!(macos_reveal_in_parent(Path::new("run.command"), false));
+        assert!(!macos_reveal_in_parent(Path::new("/Volumes/team/docs"), true));
+    }
+
+    #[test]
+    fn only_known_local_dos_devices_are_probed() {
+        assert!(local_disk_device(r"\Device\HarddiskVolume3"));
+        assert!(local_disk_device(r"\Device\Volume{12345678-1234-1234-1234-123456789abc}"));
+        for remote in [
+            r"\Device\Volume{12345678-1234-1234-1234-123456789abc}\server\share",
+            r"\Device\Volume{12345678-1234-1234-1234-123456789abc}\server\share{other}",
+            r"\Device\Mup\server\share",
+            r"\Device\LanmanRedirector\;X:1234\server\share",
+            r"\Device\WebDavRedirector\server\share",
+            r"\??\UNC\server\share",
+            "",
+        ] {
+            assert!(!local_disk_device(remote), "{remote}");
+        }
+    }
+
+    #[test]
     fn l6_keeps_the_original_verbatim_mapped_drive() {
         assert_eq!(
             shell_path(Some(r"\\?\X:\project\fixture.txt"), r"\\?\UNC\server\share\project\fixture.txt"),
@@ -505,10 +955,145 @@ mod windows_explorer_path_tests {
     }
 }
 
+// Not inside `tests` below: these also run on macOS.
+#[cfg(test)]
+mod local_file_time_tests {
+    use super::*;
+
+    fn display_path(path: &Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    #[tokio::test]
+    async fn local_file_times_leaves_out_missing_files_folders_shares_and_relative_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("made.docx");
+        std::fs::write(&file, b"made").unwrap();
+        let file_text = display_path(&file);
+
+        let times = local_file_times(
+            crate::ipc_caller::TrustedAppCaller,
+            vec![
+                display_path(&temp.path().join("missing.docx")),
+                display_path(temp.path()),
+                r"\\fileserver.example.test\share\made.docx".to_string(),
+                "made.docx".to_string(),
+                file_text.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(times.iter().map(|time| time.path.as_str()).collect::<Vec<_>>(), vec![file_text.as_str()]);
+    }
+
+    #[test]
+    fn local_file_times_does_not_repair_spaces_in_missing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("final report.pdf");
+        std::fs::write(&file, b"made").unwrap();
+        let encoded = display_path(&file).replace('\\', "/").replace(' ', "%20");
+        let uri = if cfg!(windows) { format!("file:///{encoded}") } else { format!("file://{encoded}") };
+        let paths = vec![
+            display_path(&temp.path().join("finalreport.pdf")),
+            display_path(&temp.path().join("final  report.pdf")),
+            uri.clone(),
+        ];
+
+        let times = local_file_times_within(paths, FILE_TIME_WAIT, local_file_time);
+
+        assert_eq!(times.iter().map(|time| &time.path).collect::<Vec<_>>(), vec![&uri]);
+    }
+
+    #[test]
+    fn local_file_times_reports_the_newer_of_the_two_times() {
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        let newer_unix_ms = |created, modified| {
+            LocalFileTime::from_times(String::new(), created, modified).map(|time| time.changed_at)
+        };
+        // A copy keeps the old modification time and gets a new creation time.
+        assert_eq!(newer_unix_ms(Some(at(20)), Some(at(10))), Some(20_000));
+        assert_eq!(newer_unix_ms(Some(at(10)), Some(at(20))), Some(20_000));
+        assert_eq!(newer_unix_ms(None, Some(at(10))), Some(10_000));
+        assert_eq!(newer_unix_ms(None, None), None);
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("rewritten.xlsx");
+        std::fs::write(&file, b"made").unwrap();
+        // Ahead of the clock: moving it back can also move the creation time on macOS.
+        let later = UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        let times = local_file_times_within(vec![display_path(&file)], FILE_TIME_WAIT, local_file_time);
+        assert_eq!(times.len(), 1);
+        assert_eq!(times[0].changed_at, 4_000_000_000_000);
+    }
+
+    #[test]
+    fn local_file_times_preserves_creation_and_modification_for_turn_matching() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("later.pdf");
+        std::fs::write(&file, b"made").unwrap();
+        let later = UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        let created = fs::metadata(&file).unwrap().created().ok().map(|time| {
+            time.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+        });
+
+        let times = local_file_times_within(vec![display_path(&file)], FILE_TIME_WAIT, local_file_time);
+        let data = serde_json::to_value(&times[0]).unwrap();
+
+        assert_eq!(data.get("createdAt"), Some(&serde_json::json!(created)));
+        assert_eq!(data["modifiedAt"], 4_000_000_000_000u64);
+    }
+
+    #[test]
+    fn local_file_times_takes_at_most_sixty_four_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("made.pdf");
+        std::fs::write(&file, b"made").unwrap();
+
+        let times = local_file_times_within(vec![display_path(&file); 70], FILE_TIME_WAIT, local_file_time);
+
+        assert_eq!(times.len(), 64);
+    }
+
+    #[test]
+    fn local_file_times_gives_up_on_a_drive_that_does_not_answer() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let paths = vec!["X:/slow/a.pdf".to_string(), "C:/quick/b.pdf".to_string()];
+        // Roots are spelled differently per host.
+        let paths = if cfg!(windows) { paths } else { vec!["/Volumes/slow/a.pdf".to_string(), "/quick/b.pdf".to_string()] };
+        let quick = paths[1].clone();
+
+        let times = local_file_times_within(paths, Duration::from_millis(500), move |raw, _| {
+            if raw.contains("slow") {
+                let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            Some(LocalFileTime { path: raw, changed_at: 1, created_at: None, modified_at: Some(1) })
+        });
+        drop(release);
+
+        assert_eq!(times, vec![LocalFileTime { path: quick, changed_at: 1, created_at: None, modified_at: Some(1) }]);
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn missing_local_path_explains_both_file_actions_in_japanese() {
+        let dir = TestTempDir::new();
+        let missing = dir.path.join("absent.txt");
+        for result in [
+            reveal_path_in_os_file_manager(&missing),
+            open_path_with_default_app_impl(&missing),
+        ] {
+            assert_eq!(result.unwrap_err(), "ファイルまたはフォルダが見つかりません。場所を確認してください。");
+        }
+    }
 
     struct TestTempDir {
         path: PathBuf,

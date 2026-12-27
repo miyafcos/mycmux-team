@@ -39,7 +39,7 @@ def test_agent_kind_round_trip_contract_remains_wired() -> None:
         "const tabKind = declared",
         "const tabAgentId = declared",
         "const tabClaudeId = declared",
-        "agent_kind: tabKind",
+        'agent_kind: pendingGrok ? "grok" : tabKind ?? commandKind',
         "agent_session_id: tabAgentId",
         "suppressed_agent_sessions: declared",
         "terminal_snapshot: declared",

@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { useWorkspaceListStore, useUiStore } from "../../stores/workspaceStore";
 import { useCliAccountStore } from "../../stores/cliAccountStore";
-import { formatShortcutLabel, IS_MAC } from "../../lib/keybindings";
+import { formatShortcutLabel, IS_MAC, withKey } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import SettingsDialog, { type SettingsTabId } from "../settings/SettingsDialog";
 import { AgentDesignButton } from "../agentDesign/AgentDesignButton";
@@ -21,6 +21,7 @@ import { useAccountsPolling } from "../../hooks/useAccountsPolling";
 import { useCliLoginEvents } from "../../hooks/useCliLoginEvents";
 import type { AccountManagementSection } from "../../lib/tabAccounts";
 import { registerAccountManagementSettings } from "../../lib/mainDashboardRequests";
+import { shownName } from "../../lib/autoNameOwnership";
 
 interface TitleBarProps {
   onNewWorkspace?: () => void;
@@ -156,7 +157,7 @@ export default function TitleBar({
             borderRadius: 4,
             background: "var(--cmux-red)",
             color: "white",
-            fontSize: 11,
+            fontSize: "var(--cmux-text-11)",
             fontWeight: 800,
             letterSpacing: 0.3,
           }}
@@ -178,7 +179,7 @@ export default function TitleBar({
       >
         <button
           onClick={toggleSidebar}
-          title={`Toggle Sidebar (${sidebarShortcut})`}
+          title={withKey("サイドバーを開閉", sidebarShortcut)}
           className="cmux-title-btn"
           style={{
             background: "none",
@@ -217,8 +218,9 @@ export default function TitleBar({
             the dialog for the times a layout, folder or model actually matters.
             No context menu — a native WebView2 menu froze the app once. */}
         <button
+          onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
           onClick={onNewWorkspace}
-          title={`New Workspace (${newWorkspaceShortcut})`}
+          title={withKey("新しいワークスペース", newWorkspaceShortcut)}
           className="cmux-title-btn"
           style={{
             background: "none",
@@ -235,6 +237,7 @@ export default function TitleBar({
 
         {onOpenWorkspaceSetup && (
           <button
+            onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
             onClick={onOpenWorkspaceSetup}
             title={titleBarStrings.newWorkspaceAdvancedAt(advancedWorkspaceShortcut)}
             aria-label={titleBarStrings.newWorkspaceAdvanced}
@@ -291,13 +294,13 @@ export default function TitleBar({
                 // in front of it, saying nothing a person needed: the window is
                 // already a terminal, and which workspace it is showing is the
                 // only thing here that changes.
-                fontSize: 13,
+                fontSize: "var(--cmux-text-13)",
                 fontWeight: 500,
                 color: "var(--cmux-text)",
                 fontFamily: "var(--cmux-font-ui)",
               }}
             >
-              {activeWorkspace.name}
+              {shownName(activeWorkspace.name)}
             </span>
           </>
         )}
@@ -320,6 +323,7 @@ export default function TitleBar({
         {/* The inbox entry stays hidden until a sender is wired up; inbox.post toasts still open reports. */}
         <div style={{ position: "relative" }}>
           <button
+            onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
             onClick={() => {
               setAccountSection(undefined);
               setSettingsTab("appearance");

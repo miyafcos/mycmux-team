@@ -24,7 +24,7 @@ vi.mock("../../src/components/terminal/terminalCache", () => ({
   registerTerminalCacheEvictionCleanup: () => () => {},
 }));
 vi.mock("../../src/lib/focusController", () => ({
-  focusController: { focusSessionSoon: vi.fn() },
+  focusController: { focusSessionSoon: vi.fn(), request: vi.fn() },
 }));
 
 const TAB = "tab-id";

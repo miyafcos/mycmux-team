@@ -262,6 +262,18 @@ async fn close_window(r: &Room, tab: Uuid, mut side: Side) {
 }
 
 #[tokio::test]
+async fn trial_save_claude_accepts_once_when_clearing_the_draft_fails() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let r = room(Some(r#"{"claude":true}"#));
+        let (reference, target, mut side) = open(&r).await;
+        r.owner.lock().store.as_mut().unwrap().fail_next_draft_clear = true;
+        turn(&r, &reference, &target, &mut side).await;
+        super::tests::assert_accepted_draft_cleared(&r.owner, r.placement, reference.tab_id);
+        close_window(&r, reference.tab_id, side).await;
+    }).await.expect("the accepted message must not be sent a second time");
+}
+
+#[tokio::test]
 async fn one_owned_turn_reaches_the_screen_and_the_close_plan_stops_the_only_child() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let r = room(Some(r#"{"claude":true}"#));
@@ -1303,7 +1315,7 @@ mod recovery {
         plan.advance(|_| panic!("no terminal"), placements, store).unwrap();
         assert!(plan.may_finalize());
         plan.remove_record(store, false).unwrap();
-        assert_eq!(store.view().unwrap().closed_head("main").unwrap().tab, tab);
+        assert_eq!(store.view().unwrap().closed_head().unwrap().tab, tab);
         assert!(!store.view().unwrap().children.contains_key(&child::slot(tab)));
     }
 
@@ -1377,11 +1389,44 @@ mod recovery {
             .as_mut()
             .unwrap()
             .edit(|data| {
-                let order = data.closed_head("main").unwrap().order;
+                let order = data.closed_head().unwrap().order;
                 data.restore_closed("main", tab, order, request().place)
             })
             .unwrap();
         (old, history)
+    }
+
+    #[tokio::test]
+    async fn a_broken_claude_copy_is_reported_without_losing_the_draft_or_launching() {
+        for agent in [AgentKind::Claude, AgentKind::ClaudeCodex] {
+            let r = room(Some(r#"{"claude":true,"claude-codex":true}"#));
+            let (old, _, side) = open_as(&r, agent, PID).await;
+            let tab = old.tab_id;
+            r.owner.save_draft("main", r.placement, tab, "unsent".into()).unwrap();
+            archive(&r, tab, side).await;
+            let folder = {
+                let mut state = r.owner.lock();
+                let store = state.store.as_mut().unwrap();
+                store.edit(|data| {
+                    let order = data.closed_head().unwrap().order;
+                    data.restore_closed("main", tab, order, request().place)
+                }).unwrap();
+                store.transcript_dir()
+            };
+            transcript::mark_sent(&folder, tab).unwrap();
+            let path = folder.join(transcript::file_name(tab, 0));
+            std::fs::write(&path, b"broken\n").unwrap();
+            let before = status(&r, tab);
+            assert_eq!(before["activity"], "stopped");
+            assert_eq!(before["reason"], "trial_claude_transcript_unreadable");
+            assert_eq!(before["draft"], "unsent");
+            let mut req = request_for(agent);
+            req.existing_tab = Some(tab);
+            let result = r.owner.open_claude("main", r.placement, req, |_| panic!("started with a broken copy")).await;
+            assert_eq!(result.unwrap_err(), "trial_claude_transcript_unreadable");
+            assert_eq!(status(&r, tab), before);
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken\n");
+        }
     }
 
     #[tokio::test]
@@ -1740,7 +1785,7 @@ mod recovery {
                     let store = state.store.as_mut().unwrap();
                     store
                         .edit(|data| {
-                            let order = data.closed_head("main").unwrap().order;
+                            let order = data.closed_head().unwrap().order;
                             data.restore_closed("main", tab, order, request().place)?;
                             data.conversations.get_mut(&tab).unwrap().preferences.model = Some("sonnet".to_string());
                             Ok(())

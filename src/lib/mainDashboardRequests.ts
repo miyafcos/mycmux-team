@@ -113,6 +113,11 @@ export function registerAccountManagementSettings(): () => void {
   };
 }
 
+/** This window is closing, or handing its workspaces over before it closes. */
+export function isAppShellClosing(): boolean {
+  return closingWindow !== undefined;
+}
+
 export function setAppShellClosing(closing: boolean) {
   closingWindow = closing ? windowLabel() : undefined;
   syncManagementReadiness();

@@ -1,0 +1,78 @@
+/* The files a turn produced, listed under its final reply. */
+.cmux-made-files {
+  container: cmux-made-files / inline-size;
+  box-sizing: border-box;
+  align-self: stretch;
+  width: 100%;
+  margin-top: 10px;
+  overflow: hidden;
+  border: 1px solid var(--conversation-line);
+  border-radius: var(--cmux-radius-lg);
+  font-family: var(--cmux-font-read);
+  font-size: var(--cmux-chat-text-size, var(--cmux-font-size-md));
+  white-space: normal;
+}
+.cmux-made-files-title {
+  padding: 6px 12px;
+  background: var(--conversation-tint);
+  color: var(--cmux-text);
+  font-size: .92em;
+}
+.cmux-made-files ul { margin: 0; padding: 0; list-style: none; }
+.cmux-made-files li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--conversation-line);
+}
+.cmux-made-files li a {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--conversation-link);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: .3em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cmux-made-files li > button,
+.cmux-made-files button.cmux-made-files-more {
+  border: 1px solid var(--conversation-line);
+  border-radius: var(--cmux-radius-md);
+  background: transparent;
+  color: var(--cmux-text);
+  font-family: inherit;
+  font-size: .96em;
+  cursor: pointer;
+}
+.cmux-made-files button:hover { background: var(--cmux-hover); }
+.cmux-made-files :is(a, button):focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: 1px; }
+.cmux-made-files li > button.cmux-made-files-reveal {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 1px 10px;
+  white-space: nowrap;
+}
+.cmux-made-files-reveal svg { display: none; }
+.cmux-made-files button.cmux-made-files-more {
+  display: block;
+  width: 100%;
+  padding: 6px 12px;
+  border-width: 1px 0 0;
+  border-radius: 0;
+  color: var(--cmux-text-secondary);
+  text-align: left;
+}
+.cmux-made-files button.cmux-made-files-more:focus-visible { outline-offset: -2px; }
+.cmux-made-files-feedback { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--conversation-line); }
+.cmux-made-files-feedback:empty { display: none; }
+
+@container cmux-made-files (max-width: 359px) {
+  .cmux-made-files li > button.cmux-made-files-reveal { padding: 3px 6px; }
+  .cmux-made-files-reveal span { display: none; }
+  .cmux-made-files-reveal svg { display: block; }
+}

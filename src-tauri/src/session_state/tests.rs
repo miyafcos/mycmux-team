@@ -379,6 +379,79 @@ fn screen_clear_removes_only_its_source() {
 }
 
 #[test]
+fn a_screen_question_opens_only_without_hooks_or_a_status_file() {
+    use seat::{SeatAskKind, SeatBasis, SeatKind};
+    use seat_event::{SeatCli, SeatEvent, SeatHook};
+    use seat_facts::{derive_seat, SeatFacts};
+
+    let scan = |kind: &str| {
+        serde_json::from_value::<ScreenScanEvent>(serde_json::json!({
+            "session_id": "tab", "attention": kind, "observed_at": 100,
+        })).unwrap().seat_event().unwrap()
+    };
+    let mut facts = SeatFacts::new(SeatCli::Claude);
+    facts.apply(1, SeatEvent::Conversation("talk".into()));
+    for other in [
+        SeatEvent::Hook(SeatHook { event: "SessionStart".into(), ..SeatHook::default() }),
+        SeatEvent::StatusFile { status: "busy".into(), waiting_for: None, process: None },
+    ] {
+        let mut known = facts.clone();
+        known.apply(2, other);
+        for prompt in ["input", "approval"] {
+            known.apply(100, scan(prompt));
+            assert_ne!(derive_seat(&known, 2_000).kind, SeatKind::NeedsAnswer);
+        }
+    }
+    let mut recorded = facts.clone();
+    recorded.apply(100, scan("input"));
+    recorded.apply(150, SeatEvent::Record(serde_json::json!({
+        "type": "assistant", "message": {"id": "m", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "q", "name": "AskUserQuestion"}]}
+    })));
+    recorded.apply(200, scan("none"));
+    assert_eq!(derive_seat(&recorded, 2_000).kind, SeatKind::NeedsAnswer);
+
+    for (prompt, kind) in [("input", SeatAskKind::Input), ("approval", SeatAskKind::Approval)] {
+        let mut only_screen = facts.clone();
+        only_screen.apply(100, scan(prompt));
+        let seat = derive_seat(&only_screen, 101);
+        assert_eq!((seat.kind, seat.basis), (SeatKind::NeedsAnswer, SeatBasis::Screen));
+        assert_eq!(seat.ask.unwrap().kind, kind);
+        let id = only_screen.attention_id(101).unwrap();
+        only_screen.apply(150, scan(prompt));
+        assert_eq!(only_screen.attention_id(151), Some(id));
+        only_screen.apply(200, scan("none"));
+        assert_ne!(derive_seat(&only_screen, 201).kind, SeatKind::NeedsAnswer);
+    }
+}
+
+#[test]
+fn prompt_text_is_absent_from_current_state_and_recent_evidence() {
+    let store = SessionStateStore::with_clock(std::sync::Arc::new(|| 1_000));
+    for (at, kind, id) in [
+        (10, AttentionKind::Input, r#"ask:tab:{"question":"private option"}"#),
+        (11, AttentionKind::Approval, "screen:tab:3:11"),
+        (12, AttentionKind::RateLimited, "rate-limit:tab:private limit"),
+    ] {
+        store.ingest("tab", screen(at, EPOCH, kind, Some(id), Some("private line"), true, false));
+        let snapshot = store.snapshot(Some("tab"));
+        assert_eq!(snapshot.sessions[0].view.attention.kind, kind);
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("private"));
+    }
+    let mut rollout = hook(13, EPOCH, AttentionKind::Input, "codex:talk:call", "private prompt");
+    rollout.source = EvidenceSource::CodexRollout;
+    store.ingest("tab", rollout);
+    store.set_seat("tab", DecidedSeat {
+        seat: seat::Seat::new(seat::SeatKind::NeedsAnswer, 13),
+        attention_id: Some("talk:call".into()),
+    });
+    let snapshot = store.snapshot(Some("tab"));
+    assert_eq!(snapshot.sessions[0].view.attention.attention_id.as_deref(), Some("talk:call"));
+    assert_eq!(snapshot.sessions[0].recent_evidence.len(), 4);
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains("private"));
+}
+
+#[test]
 fn evidence_ledger_is_bounded_and_sorted_by_session() {
     let store = SessionStateStore::with_clock(std::sync::Arc::new(|| 1_000));
     for observed_at in 1..=40 {

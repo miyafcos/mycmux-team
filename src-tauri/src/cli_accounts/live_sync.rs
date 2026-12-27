@@ -193,6 +193,9 @@ pub enum SyncOutcome {
     FiledToOwner(String),
     ForeignUnregistered,
     Unverified,
+    /// The saved copy is a login renewed in the app that no switch has applied
+    /// yet. The live login is the one it replaces, so it is not filed.
+    RenewalWaiting,
     /// Capture or save failed; the stamp is left untouched so the next tick retries.
     Failed(String),
 }
@@ -290,7 +293,7 @@ pub fn sync_provider(
     sync_provider_with_grok(base, provider, claude_paths, codex_paths, None, stamps, lookup)
 }
 
-fn sync_provider_with_grok(
+pub(super) fn sync_provider_with_grok(
     base: &Path,
     provider: CliProvider,
     claude_paths: &claude::ClaudePaths,
@@ -313,11 +316,9 @@ fn sync_provider_with_grok(
     // identity read below and the capture further down used to spawn it once
     // each, for the same bytes.
     let mut claude_credentials = claude::CredentialsOnce::new(claude_paths);
-    let live = match provider {
-        CliProvider::Claude => claude::read_live_identity_reusing(claude_paths, &mut claude_credentials),
-        CliProvider::Codex => codex::read_live_identity(codex_paths),
-        CliProvider::Grok => grok::read_live_identity(grok_paths.expect("grok path required")),
-    };
+    // The one read of Codex's or Grok's file decides the profile and fills its copy.
+    let (live, single_file_copy) = super::read_single_file_login(provider, codex_paths, grok_paths)
+        .unwrap_or_else(|| (claude::read_live_identity_reusing(claude_paths, &mut claude_credentials), None));
     if !live.present {
         return SyncOutcome::NoLiveLogin;
     }
@@ -357,9 +358,13 @@ fn sync_provider_with_grok(
         match super::classify_claude_live(identity, &stored.credentials_text, &file.profiles, lookup) {
             ClaudeLiveFiling::Claimed => Some(stored),
             ClaudeLiveFiling::ToOwner { profile_id, owner } => {
-                if super::replace_claude_credentials(base, &profile_id, &owner.account_uuid, &stored.credentials_text).is_err() {
-                    stamps.forget(&watched);
-                    return SyncOutcome::Failed(super::ERR_REGISTRY_SAVE_FAILED.to_string());
+                match super::replace_claude_credentials(base, &profile_id, &owner.account_uuid, &stored.credentials_text) {
+                    Ok(super::OwnerFiling::Replaced) => {}
+                    Ok(super::OwnerFiling::KeptNewer) => return SyncOutcome::RenewalWaiting,
+                    Err(_) => {
+                        stamps.forget(&watched);
+                        return SyncOutcome::Failed(super::ERR_REGISTRY_SAVE_FAILED.to_string());
+                    }
                 }
                 let cleared = file.profiles.iter_mut().find(|profile| profile.id == profile_id)
                     .is_some_and(super::clear_saved_token_flags);
@@ -387,7 +392,12 @@ fn sync_provider_with_grok(
         // A live login with no matching profile: register it in place. Must go
         // through `capture_account` (not `capture_resolved`) — the caller of
         // this tick already holds the non-reentrant mutation guard.
-        return match super::capture_account_with_grok(base, claude_paths, codex_paths, grok_paths, provider, None, lookup, UnverifiedPolicy::Refuse) {
+        // Codex and Grok register the bytes already read, not a later login.
+        let registered = match single_file_copy {
+            Some(copy) => super::save_captured_account(base, copy, live, None, lookup, UnverifiedPolicy::Refuse),
+            None => super::capture_account_with_grok(base, claude_paths, codex_paths, grok_paths, provider, None, lookup, UnverifiedPolicy::Refuse),
+        };
+        return match registered {
             Ok(profile) => SyncOutcome::Registered(profile.id),
             Err(error) => {
                 stamps.forget(&watched);
@@ -396,21 +406,16 @@ fn sync_provider_with_grok(
         };
     };
 
-    let stored = match provider {
-        CliProvider::Claude => Ok(snapshot::StoredSnapshot::Claude(captured_claude.expect("Claude captured above"))),
-        CliProvider::Codex => {
-            codex::capture(codex_paths).map(|(stored, _)| snapshot::StoredSnapshot::Codex(stored))
-        }
-        CliProvider::Grok => grok::capture(grok_paths.expect("grok path required"))
-            .map(|(stored, _)| snapshot::StoredSnapshot::Grok(stored)),
+    let stored = match captured_claude {
+        Some(stored) => snapshot::StoredSnapshot::Claude(stored),
+        None => single_file_copy.expect("a present login comes with its copy"),
     };
-    let stored = match stored {
-        Ok(stored) => stored,
-        Err(error) => {
-            stamps.forget(&watched);
-            return SyncOutcome::Failed(error);
-        }
-    };
+    // The first tick after a start sees every file as changed, a renewed login's
+    // predecessor included. Claude's name file changes all the time.
+    if file.profiles.iter().find(|profile| profile.id == profile_id)
+        .is_some_and(|profile| snapshot::saved_login_is_newer(base, profile, &stored, &watched)) {
+        return SyncOutcome::RenewalWaiting;
+    }
     match snapshot::save(base, &profile_id, &stored) {
         Ok(_) => {
             let cleared = file
@@ -532,6 +537,7 @@ pub fn start_live_sync(base: PathBuf, registered: impl Fn(String) + Send + 'stat
                     | SyncOutcome::Unchanged
                     | SyncOutcome::NoLiveLogin
                     | SyncOutcome::NoIdentity
+                    | SyncOutcome::RenewalWaiting
                     | SyncOutcome::Unverified => {}
                 }
             }

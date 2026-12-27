@@ -162,6 +162,11 @@ pub fn ensure_initialized(path: &Path) -> Result<(), StoreError> {
         .map_err(|error| StoreError::Database(format!("open {path:?}: {error}")))?;
     configure_connection(&conn)?;
     super::schema::init(&conn)?;
+    // Attention cards no longer have a switch, so a saved "off" must not linger.
+    conn.execute(
+        "DELETE FROM autonomy_settings WHERE key='attention_cards'",
+        [],
+    )?;
     paths.insert(normalized);
     Ok(())
 }
@@ -523,6 +528,7 @@ pub fn seal_plan(
         |row| row.get(0),
     )?;
     if sealed_at.is_some() {
+        record_user_start(&transaction, id, plan_version, now_ms)?;
         transaction.commit()?;
         return Ok(SealOutcome::AlreadySealed { outbox_created: 0 });
     }
@@ -649,6 +655,7 @@ pub fn seal_plan(
         "seal",
         serde_json::json!({"outbox_created": outbox_created}),
     )?;
+    record_user_start(&transaction, id, plan_version, now_ms)?;
     transaction.commit()?;
     Ok(SealOutcome::Sealed { outbox_created })
 }
@@ -1007,6 +1014,85 @@ fn source_ids(
         }
     }
     Ok(sources)
+}
+
+/// Auto-advance has no switch any more. A plan that an older build left stopped
+/// stays stopped until the user starts that plan, which this records.
+pub(super) fn record_user_start(
+    conn: &Connection,
+    id: &WorkOrderId,
+    plan_version: u32,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    record_audit(
+        conn,
+        id,
+        plan_version,
+        now_ms,
+        "user",
+        "start",
+        serde_json::json!({}),
+    )
+}
+
+pub(super) fn started_by_user(
+    conn: &Connection,
+    id: &WorkOrderId,
+    plan_version: u32,
+) -> Result<bool, StoreError> {
+    // Audit order survives clock changes and ties. Older settings without a
+    // matching audit entry have only the time of the last change.
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workorder_audit s \
+         JOIN autonomy_settings a ON a.key='auto_advance' AND a.value='off' \
+         WHERE s.work_order_id=?1 AND s.plan_version=?2 AND s.actor='user' AND s.action='start' \
+           AND COALESCE(s.id > (SELECT MAX(id) FROM workorder_audit \
+             WHERE work_order_id=?3 AND action='autonomy_toggle' AND at=a.updated_at \
+               AND json_extract(detail_json,'$.key')='auto_advance' \
+               AND json_extract(detail_json,'$.value')='off'), s.at > a.updated_at))",
+        params![id.as_str(), plan_version, AUTONOMY_SETTINGS_AUDIT_WORK_ORDER_ID],
+        |row| row.get(0),
+    )?)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PausedPlan {
+    pub work_order_id: WorkOrderId,
+    pub plan_version: u32,
+    pub goal: String,
+    pub sealed_at: i64,
+}
+
+pub(crate) fn paused_plans(conn: &Connection) -> Result<Vec<PausedPlan>, StoreError> {
+    if autonomy_settings(conn)?.auto_advance {
+        return Ok(Vec::new());
+    }
+    // Only pending dependent items can be held by the auto-advance switch.
+    let mut statement = conn.prepare(
+        "SELECT w.id, w.plan_version, v.goal, v.sealed_at FROM work_orders w \
+         JOIN work_order_versions v ON v.work_order_id=w.id AND v.plan_version=w.plan_version \
+         WHERE v.sealed_at IS NOT NULL AND w.state NOT IN ('cancelled','done','failed') \
+           AND EXISTS (SELECT 1 FROM work_items i \
+             WHERE i.work_order_id=w.id AND i.plan_version=w.plan_version AND i.state='pending') \
+         ORDER BY v.sealed_at DESC, w.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(PausedPlan {
+            work_order_id: WorkOrderId(row.get(0)?),
+            plan_version: row.get(1)?,
+            goal: row.get(2)?,
+            sealed_at: row.get(3)?,
+        })
+    })?;
+    let mut paused = Vec::new();
+    for row in rows {
+        let plan = row?;
+        if !started_by_user(conn, &plan.work_order_id, plan.plan_version)? {
+            paused.push(plan);
+        }
+    }
+    Ok(paused)
 }
 
 pub(super) fn record_audit(

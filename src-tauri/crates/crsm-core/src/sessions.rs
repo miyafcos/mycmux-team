@@ -5,7 +5,8 @@ use crate::cache::{
 use crate::models::{AgentKind, SessionEntry};
 use crate::path_norm::{claude_project_key, home_dir};
 use crate::preview::{
-    extract_claude_visible_text, extract_codex_visible_text, extract_text_from_value, trim_preview,
+    claude_preview_body, extract_claude_visible_text, extract_codex_visible_text,
+    extract_text_from_value, trim_preview,
 };
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
@@ -32,7 +33,7 @@ impl Default for ListOptions {
 
 const MIN_USER_CHARS: usize = 10;
 
-fn is_auto_injection(text: &str) -> bool {
+pub fn is_auto_injection(text: &str) -> bool {
     let trimmed = text.trim_start();
     // Scheduled-job prompts injected by local hooks/cron carry this marker in
     // their first line; the user never typed them.
@@ -49,6 +50,7 @@ fn is_auto_injection(text: &str) -> bool {
         || trimmed.starts_with("<command-message>")
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<command-args>")
+        || trimmed.starts_with("<local-command-caveat>")
         || trimmed.starts_with("<local-command-stdout>")
         || trimmed.starts_with("<local-command-stderr>")
         || trimmed.starts_with("<bash-input>")
@@ -71,6 +73,12 @@ fn is_auto_injection(text: &str) -> bool {
         || trimmed.starts_with("[mycmux-ailog-summarizer]")
         // mycmux handoff / spec-injection bootstrap; the user did not type this.
         || trimmed.starts_with("Handoff from previous session.")
+}
+
+/// What Claude Code records for a command it runs itself (`/model`, `! ls`).
+/// A skill starts with `<command-message>` instead and stays in the preview.
+fn is_local_command(text: &str) -> bool {
+    ["<local-command-", "<command-name>", "<bash-"].iter().any(|tag| text.starts_with(tag))
 }
 
 /// Count "pure" user-authored chars in a Claude JSONL record.
@@ -154,6 +162,44 @@ fn modified_time(path: &Path) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+// Copies can still contain the original sessionId, including on a schema 7 cache hit.
+fn use_claude_file_id(entry: &mut SessionEntry) {
+    if !matches!(entry.kind, AgentKind::Claude | AgentKind::ClaudeCodex) {
+        return;
+    }
+    let path = entry.transcript_path.as_deref().unwrap_or(&entry.source_path);
+    let Some(id) = path.file_stem().and_then(|name| name.to_str()) else { return };
+    if entry.id == id || !matches!(id.len(), 32 | 36) {
+        return;
+    }
+    if id.bytes().enumerate().all(|(i, byte)| {
+        if id.len() == 36 && matches!(i, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    }) {
+        entry.id = id.to_owned();
+    }
+}
+
+// Old previews have lost their line breaks and may be clipped before the closing ID.
+// Only the original message can distinguish a wrapper from a typed example.
+fn cached_claude_wrapper(entry: &SessionEntry) -> bool {
+    if !matches!(entry.kind, AgentKind::Claude | AgentKind::ClaudeCodex) {
+        return false;
+    }
+    let wrapped = |text: &str| text.contains("<pasted_content")
+        && (text.ends_with("...") || text.contains("</pasted_content id=\""));
+    if entry.source == "claude-index" {
+        wrapped(&entry.label) || entry.preview.lines().next().is_some_and(wrapped)
+    } else {
+        std::iter::once(entry.label.as_str()).chain(entry.preview.lines())
+            .any(|line| !line.starts_with("assistant: ")
+                && (wrapped(line) || line.starts_with("user: <local-command-caveat>")))
+    }
+}
+
 struct SessionScan<'a> {
     home: &'a Path,
     old_cache: Option<&'a CacheLookup>,
@@ -167,8 +213,12 @@ impl SessionScan<'_> {
         // Stamp what was available before reading: an append during the read
         // must not certify this result for the next scan.
         let stamp = file_stamp(path);
-        let entry = self.old_cache.and_then(|cache| cache.entry(&key, stamp.as_ref()))
-            .or_else(|| read(path))?;
+        let mut entry = match self.old_cache.and_then(|cache| cache.entry(&key, stamp.as_ref())) {
+            Some(old) if cached_claude_wrapper(&old) => read(path).unwrap_or(old),
+            Some(old) => old,
+            None => read(path)?,
+        };
+        use_claude_file_id(&mut entry);
         if let Some(stamp) = stamp {
             self.file_stamps.insert(key, stamp);
         }
@@ -193,35 +243,54 @@ fn list_claude_index(scan: &mut SessionScan<'_>) -> Vec<SessionEntry> {
         .join("index.jsonl");
     let key = stamp_key(&index_path);
     let stamp = file_stamp(&index_path);
-    let entries = scan.old_cache.and_then(|cache| cache.index_entries(&key, stamp.as_ref()))
-        .or_else(|| read_claude_index(scan.home, &index_path));
+    let cached = scan.old_cache.and_then(|cache| cache.index_entries(&key, stamp.as_ref()));
+    let entries = read_claude_index(scan.home, &index_path, cached);
     if let (Some(stamp), Some(_)) = (stamp, &entries) {
         scan.file_stamps.insert(key, stamp);
     }
     entries.unwrap_or_default()
 }
 
-fn read_claude_index(home: &Path, index_path: &Path) -> Option<Vec<SessionEntry>> {
-    if !index_path.is_file() {
-        return None;
+fn read_claude_index(
+    home: &Path,
+    index_path: &Path,
+    cached: Option<Vec<SessionEntry>>,
+) -> Option<Vec<SessionEntry>> {
+    // A single index file covers many sessions. Rebuild only the affected IDs
+    // when the file itself is unchanged.
+    let mut stale = HashSet::new();
+    if let Some(entries) = &cached {
+        stale.extend(entries.iter()
+            .filter(|entry| cached_claude_wrapper(entry))
+            .map(|entry| entry.id.clone()));
+        if stale.is_empty() {
+            return cached;
+        }
     }
-    let file = crate::transcript::open(index_path).ok()?;
-    let mut out = Vec::new();
+    if !index_path.is_file() {
+        return cached;
+    }
+    let Ok(file) = crate::transcript::open(index_path) else { return cached };
+    let mut out = cached.unwrap_or_default();
+    out.retain(|entry| !stale.contains(&entry.id));
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(item) = serde_json::from_str::<ClaudeIndexEntry>(&line) else {
             continue;
         };
+        if !stale.is_empty() && !stale.contains(&item.session_id) {
+            continue;
+        }
         let cwd = item
             .cwd
             .unwrap_or_else(|| home.to_string_lossy().to_string());
-        let first = item.first_message.unwrap_or_default();
+        let first = claude_preview_body(item.first_message.unwrap_or_default());
         // Default to false: index.jsonl's first_message is often the assistant's
         // initial bullet (e.g. "● ..."), not a real user prompt. We trust the
         // live transcript scan below to override when it's available; archived
         // sessions without a live transcript stay hidden under the toggle.
         let conclusion = item.assistant_conclusion.unwrap_or_default();
         let label = trim_preview(
-            if first.is_empty() {
+            if first.trim().is_empty() {
                 item.session_id.as_str()
             } else {
                 first.as_str()
@@ -314,7 +383,7 @@ fn scan_claude_live_file(home: &Path, path: &Path) -> Option<SessionEntry> {
         }
         pure_user_chars = pure_user_chars.saturating_add(count_pure_user_chars_claude(&value));
         if let Some((role, text)) = extract_claude_visible_text(&value) {
-            if preview_parts.len() < 6 {
+            if preview_parts.len() < 6 && !(role == "user" && is_local_command(&text)) {
                 preview_parts.push(format!("{role}: {}", trim_preview(&text, 500)));
             }
         }
@@ -441,7 +510,7 @@ fn scan_claude_codex_file(home: &Path, path: &Path) -> Option<SessionEntry> {
         }
         pure_user_chars = pure_user_chars.saturating_add(count_pure_user_chars_claude(&value));
         if let Some((role, text)) = extract_claude_visible_text(&value) {
-            if preview_parts.len() < 6 {
+            if preview_parts.len() < 6 && !(role == "user" && is_local_command(&text)) {
                 preview_parts.push(format!("{role}: {}", trim_preview(&text, 500)));
             }
         }
@@ -671,30 +740,37 @@ fn spawn_background_refresh(_home: &Path) {}
 /// to put cache misses and explicit/background refreshes behind one coordinator.
 /// Keep the timestamp from the same file as the entries (not its filesystem mtime).
 pub fn load_cached_sessions(home: &Path) -> Option<CacheFile> {
-    load_cache(home).filter(|cache| cache_has_current_sources(home, cache))
+    let mut cache = load_cache(home).filter(|cache| cache_has_current_sources(home, cache))?;
+    cache.entries.iter_mut().chain(&mut cache.claude_hidden_live_entries).for_each(use_claude_file_id);
+    Some(cache)
 }
 
 pub fn list_all_sessions(options: &ListOptions) -> Result<Vec<SessionEntry>, SessionError> {
     let home = home_dir().ok_or(SessionError::NoHome)?;
-    let old_cache_file = options.use_cache.then(|| load_cache(&home)).flatten();
+    Ok(list_all_sessions_in(&home, options))
+}
+
+pub fn list_all_sessions_in(home: &Path, options: &ListOptions) -> Vec<SessionEntry> {
+    let old_cache_file = options.use_cache.then(|| load_cache(home)).flatten();
     if options.use_cache && !options.refresh {
         if let Some(cache) = old_cache_file
             .as_ref()
-            .filter(|cache| cache_has_current_sources(&home, cache))
+            .filter(|cache| cache_has_current_sources(home, cache))
         {
             if Utc::now().signed_duration_since(cache.generated_at)
                 >= chrono::Duration::seconds(CACHE_FRESH_TTL_SECS)
             {
-                spawn_background_refresh(&home);
+                spawn_background_refresh(home);
             }
             let mut entries = cache.entries.clone();
+            entries.iter_mut().for_each(use_claude_file_id);
             entries.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
-            return Ok(entries);
+            return entries;
         }
     }
     let old_cache = old_cache_file.as_ref().map(CacheFile::lookup);
     let mut scan = SessionScan {
-        home: &home,
+        home,
         old_cache: old_cache.as_ref(),
         file_stamps: HashMap::new(),
         claude_live: HashMap::new(),
@@ -746,11 +822,11 @@ pub fn list_all_sessions(options: &ListOptions) -> Result<Vec<SessionEntry>, Ses
             claude_hidden_live_entries: hidden_live_entries,
             claude_index_previews: Some(index_previews),
         };
-        let _ = save_cache(&home, &cache);
-        let _ = fs::remove_file(refresh_lock_path(&home));
+        let _ = save_cache(home, &cache);
+        let _ = fs::remove_file(refresh_lock_path(home));
     }
 
-    Ok(entries)
+    entries
 }
 
 pub fn find_session(
@@ -820,6 +896,163 @@ mod tests {
                 "content": [{ "type": "input_text", "text": text }]
             }
         })
+    }
+
+    #[test]
+    fn empty_claude_paste_uses_the_next_message_or_session_id() {
+        let empty = user_text_record("<pasted_content id=\"p\">\n\n</pasted_content id=\"p\">");
+        let home = std::env::temp_dir();
+        let only = write_temp_jsonl("empty-paste", &[empty.clone()]);
+        let next = write_temp_jsonl("paste-next", &[empty, user_text_record("next request")]);
+        for read in [scan_claude_live_file, scan_claude_codex_file] {
+            let entry = read(&home, &only).unwrap();
+            assert_eq!(entry.label, entry.id);
+            assert!(entry.preview.is_empty());
+            assert_eq!(read(&home, &next).unwrap().label, "user: next request");
+        }
+    }
+
+    #[test]
+    fn a_title_leaves_out_commands_run_before_the_first_request() {
+        let mut lines = [
+            "<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>",
+            "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>",
+            "<local-command-stdout>Set model to Opus</local-command-stdout>",
+        ].map(|text| json!({"type":"user","message":{"role":"user","content":text}})).to_vec();
+        let home = std::env::temp_dir();
+        let only = write_temp_jsonl("command-only", &lines);
+        lines.push(user_text_record("ひかりスタの台割を直してほしい"));
+        let next = write_temp_jsonl("command-next", &lines);
+        for read in [scan_claude_live_file, scan_claude_codex_file] {
+            let entry = read(&home, &only).unwrap();
+            assert_eq!(entry.label, entry.id);
+            assert!(entry.preview.is_empty() && !entry.has_user_messages);
+            let mut entry = read(&home, &next).unwrap();
+            assert_eq!(entry.label, "user: ひかりスタの台割を直してほしい");
+            assert_eq!(entry.preview, entry.label);
+            assert!(entry.has_user_messages && !cached_claude_wrapper(&entry));
+            entry.label = "user: <local-command-caveat>The command below was run directly in...".into();
+            assert!(cached_claude_wrapper(&entry));
+        }
+    }
+
+    #[test]
+    fn cached_claude_pastes_refresh_only_the_affected_transcripts_and_index() {
+        let home = std::env::temp_dir().join(format!("crsm-pastes-{}", std::process::id()));
+        let paste = "start\n\n<pasted_content id=\"p\">\nbody\n</pasted_content id=\"p\">";
+        let empty = "<pasted_content id=\"p\">\n\n</pasted_content id=\"p\">";
+        let index = home.join(".claude/session-archive/index.jsonl");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, format!("{}\n{}\n{}\n",
+            json!({"session_id":"indexed","first_message":paste,"assistant_conclusion":"done"}),
+            json!({"session_id":"empty","first_message":empty}),
+            json!({"session_id":"literal","first_message":"explain <pasted_content"}))).unwrap();
+        for (folder, id) in [(".claude/projects", "live"), (".claude-codex/config/projects", "hybrid"),
+            (".claude/projects", "unchanged")] {
+            let project = home.join(folder).join("sample");
+            fs::create_dir_all(&project).unwrap();
+            let text = if id == "unchanged" { "ordinary request" } else { paste };
+            fs::write(project.join(format!("{id}.jsonl")), user_text_record(text).to_string()).unwrap();
+        }
+        let refresh = ListOptions { refresh: true, use_cache: true };
+        list_all_sessions_in(&home, &refresh);
+        let mut cache = load_cache(&home).unwrap();
+        let stale = trim_preview(paste, 100);
+        for entry in &mut cache.entries {
+            match entry.id.as_str() {
+                "live" => entry.label = trim_preview(paste, 36),
+                "hybrid" => entry.preview.clone_from(&stale),
+                "unchanged" | "literal" => entry.label = "cached title".into(),
+                _ => {}
+            }
+        }
+        cache.claude_index_previews.as_mut().unwrap().insert("indexed".into(), stale);
+        save_cache(&home, &cache).unwrap();
+        let entries = list_all_sessions_in(&home, &refresh);
+        let find = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
+        for id in ["live", "hybrid"] {
+            assert_eq!(find(id).label, "user: startbody");
+            assert_eq!(find(id).preview, "user: startbody");
+        }
+        assert_eq!(find("unchanged").label, "cached title");
+        assert_eq!(find("literal").label, "cached title");
+        assert_eq!(find("literal").preview, "explain <pasted_content");
+        assert_eq!(find("indexed").label, "startbody");
+        assert_eq!(find("indexed").preview, "startbody\ndone");
+        assert_eq!(find("empty").label, "empty");
+        assert!(find("empty").preview.is_empty());
+        assert_eq!(load_cache(&home).unwrap().claude_index_previews.unwrap()["indexed"], "startbody\ndone");
+    }
+
+    #[test]
+    fn copied_claude_files_keep_their_own_ids_on_scan_and_cache_hits() {
+        let original = "11111111-2222-4333-8444-555555555555";
+        let copy = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let mut message = user_text_record("Please check this sample.");
+        message["sessionId"] = json!(original);
+        let source = write_temp_jsonl(original, &[message.clone()]);
+        let duplicate = write_temp_jsonl(copy, &[message]);
+        let home = source.parent().unwrap();
+        for read in [scan_claude_live_file, scan_claude_codex_file] {
+            let mut scan = SessionScan {
+                home,
+                old_cache: None,
+                file_stamps: HashMap::new(),
+                claude_live: HashMap::new(),
+            };
+            let first = scan.read_entry(&source, |p| read(home, p)).unwrap();
+            let mut second = scan.read_entry(&duplicate, |p| read(home, p)).unwrap();
+            assert_eq!(first.id, original);
+            assert_eq!(second.id, copy);
+            assert_eq!(dedupe_sessions(vec![first.clone(), second.clone()]).len(), 2);
+
+            let mut cache = CacheFile::empty();
+            cache.file_stamps = scan.file_stamps;
+            second.id = original.to_owned();
+            if second.kind == AgentKind::Claude {
+                cache.entries.push(first);
+                cache.claude_hidden_live_entries.push(second);
+            } else {
+                cache.entries.push(second);
+            }
+            let lookup = cache.lookup();
+            let mut refresh = SessionScan {
+                home,
+                old_cache: Some(&lookup),
+                file_stamps: HashMap::new(),
+                claude_live: HashMap::new(),
+            };
+            let cached = refresh.read_entry(&duplicate, |_| panic!("unchanged transcript reread")).unwrap();
+            assert_eq!(cached.id, copy);
+        }
+    }
+
+    #[test]
+    fn legacy_claude_names_use_the_record_id_and_codex_ids_are_untouched() {
+        let mut message = user_text_record("Please check this sample.");
+        message["sessionId"] = json!("stored-id");
+        let home = std::env::temp_dir();
+        let mut scan = SessionScan {
+            home: &home,
+            old_cache: None,
+            file_stamps: HashMap::new(),
+            claude_live: HashMap::new(),
+        };
+        for name in ["legacy-name", "11111111-2222-4333-8444-55555555555Z"] {
+            let path = write_temp_jsonl(name, &[message.clone()]);
+            for read in [scan_claude_live_file, scan_claude_codex_file] {
+                let entry = scan.read_entry(&path, |p| read(&home, p)).unwrap();
+                assert_eq!(entry.id, "stored-id");
+            }
+        }
+        let path = write_temp_jsonl("11111111222243338444555555555555", &[message]);
+        let compact = scan.read_entry(&path, |p| scan_claude_codex_file(&home, p)).unwrap();
+        assert_eq!(compact.id, "11111111222243338444555555555555");
+        let path = write_temp_jsonl("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", &[
+            json!({"type": "session_meta", "payload": {"id": "codex-id", "cwd": "/sample"}}),
+        ]);
+        let codex = scan.read_entry(&path, scan_codex_session).unwrap();
+        assert_eq!(codex.id, "codex-id");
     }
 
     #[test]

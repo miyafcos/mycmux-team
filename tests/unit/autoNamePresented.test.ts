@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const fake = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async importOriginal => ({ ...await importOriginal<typeof import("@tauri-apps/api/core")>(), invoke: fake.invoke }));
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { createAutoNamePolicy, deriveAutoName, fitPresentedName, presentedAutoName, resolveNameSiblings, stripWorkspacePrefix,
   UNKNOWN_AUTO_NAME, type AutoNameMeaning } from "../../src/lib/autoNamePolicy";
 import { buildAutoNameEvidence, namingBinding, type AutoNameEvidence, type AutoNameScan } from "../../src/lib/autoNameMaterial";
@@ -160,6 +161,8 @@ describe("createAutoNamePolicy with presented names", () => {
 });
 
 describe("aggregateWorkspaceName with presented names", () => {
+  beforeEach(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
+  afterEach(() => { useAiSettingsStore.setState({ aiEnabled: true }); });
   const tab = (id: string): PaneTab => ({ id, sessionId: "s-" + id, agentId: "shell-starter" });
   const workspace = (tabs: PaneTab[]): Workspace => ({ id: "w", name: "前の名前", nameSource: "auto", createdAt: 0, status: "running", gridTemplateId: "1x1",
     panes: [{ id: "p", sessionId: tabs[0].sessionId, agentId: "shell-starter", activeTabId: tabs[0].id, tabs }] });
@@ -174,7 +177,8 @@ describe("aggregateWorkspaceName with presented names", () => {
     const [a, b] = [tab("a"), tab("b")];
     const label = presentedAutoName({ label: "cdb-plan-2d", labelSource: "launch" }, undefined,
       { binding: namingBinding(b), contentKey: "l", evidenceRefs: [] })!;
-    expect(aggregateWorkspaceName(workspace([b]), new Map([["b", label]])).name).toBe(UNKNOWN_AUTO_NAME);
+    // Nothing to name it by, so the workspace keeps the name it has.
+    expect(aggregateWorkspaceName(workspace([b]), new Map([["b", label]])).name).toBeNull();
     const mixed = aggregateWorkspaceName(workspace([a, b]), new Map([["a", titledFor(a, "山田さんへのメール返信")], ["b", label]]));
     expect(mixed.unknown).toBe(1);
     expect(mixed.description).toContain("起動時の名前 1件");

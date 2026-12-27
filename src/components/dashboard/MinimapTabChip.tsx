@@ -10,6 +10,8 @@ import { usePaneDragSource } from "../../hooks/usePaneDragSource";
 import { usePaneDragStore } from "../../stores/paneDragStore";
 import { dormantAgentDescription } from "../../lib/agentDormancy";
 import { useThemeStore } from "../../stores/themeStore";
+import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
+import { seatHint, seatText, seatWords } from "../../lib/seatPresentation";
 
 const DECLARED_META_LABEL = "未起動";
 
@@ -69,7 +71,12 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
   const { beginPointerDrag, shouldSuppressClick } = usePaneDragSource();
   const dragItem = usePaneDragStore((state) => state.item);
   const labels = stateLabels(displayState, !!chip.mark);
-  const dormantDescription = chip.declared ? undefined : dormantAgentDescription(chip.mark);
+  const seat = useSessionAttentionStore((state) => state.seatBySession[chip.sessionId]);
+  const words = seatWords(seat, now);
+  // No words while the first seat of a conversation may still be on the way.
+  const waiting = displayState === "unknown" && !words;
+  const seatLabel = seat && words ? seatText(words) : null;
+  const dormantDescription = chip.declared || waiting ? undefined : dormantAgentDescription(chip.mark);
   const agentColor = chip.mark?.color.fg;
   const label = chip.label;
   // Glyph metrics follow these settings without resizing the label box, so ResizeObserver alone can miss them.
@@ -205,7 +212,7 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     const fonts = document.fonts;
     void fonts?.ready.then(() => { if (active) measure(); });
     return () => { active = false; observer?.disconnect(); };
-  }, [agentSegment, age, collapsed, displayState, chip.contextPct, dormantDescription, fontFamily, fontScale, density]);
+  }, [agentSegment, age, collapsed, displayState, waiting, chip.contextPct, dormantDescription, fontFamily, fontScale, density]);
   useLayoutEffect(() => {
     const tile = chipRef.current;
     if (!tile) return;
@@ -260,14 +267,17 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     const fonts = document.fonts;
     void fonts?.ready.then(() => { if (active) measure(); });
     return () => { active = false; statusMeasureRef.current = () => {}; };
-  }, [collapsed, displayState, dormantDescription, chip.declared, age, ageFits, contextFits, fontFamily, fontScale, density]);
+  }, [collapsed, displayState, waiting, dormantDescription, chip.declared, age, ageFits, contextFits, fontFamily, fontScale, density]);
   const jumpHint = "ダブルクリックでこのタブへ移動";
   const groupHint = "Alt+クリックで起動元が共通のタブを選択。親子関係がないタブは同じ作業フォルダでまとめて選択";
   const beginChipDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
     beginPointerDrag(event, minimapTabDragItem(workspaceId, paneId, chip.tabId, label, selectedTabIds));
   };
   const declarationOnly = chip.declared && labels.attention === null;
-  const statusMark = <DashboardStatusMark state={declarationOnly ? "notStarted" : displayState} label={declarationOnly ? DECLARED_META_LABEL : labels.attention === "needsReview" ? dashboardStrings.stateNeedsReview : labels.primary} hasElapsed={Boolean(age) && ageFits} />;
+  const statusMark = waiting ? null : <DashboardStatusMark state={declarationOnly ? "notStarted" : displayState} label={declarationOnly ? DECLARED_META_LABEL : seatLabel ?? (labels.attention === "needsReview" ? dashboardStrings.stateNeedsReview : labels.primary)} hasElapsed={Boolean(age) && ageFits} />;
+  // The hover and the spoken name say what the mark says, with why a conversation stopped.
+  const hint = seat ? seatHint(seat) : null;
+  const stateWords = waiting ? [] : declarationOnly || !seatLabel ? [labels.tooltip] : [seatLabel, hint].filter(Boolean);
   return <button
     ref={chipRef}
     type="button"
@@ -278,8 +288,8 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
     data-dashboard-open={open || undefined}
     data-dashboard-active={selected || undefined}
     data-declared={chip.declared || undefined}
-    title={[label, agentSegment, labels.tooltip, dormantDescription, chip.contextPct == null ? null : `CTX ${Math.round(chip.contextPct)}%`, ageSentence].filter(Boolean).join("\n")}
-    aria-label={`${label} — ${agentSegment ? `${agentSegment}・` : ""}${labels.tooltip}${dormantDescription ? `・${dormantDescription}` : ""}${chip.contextPct == null ? "" : `・CTX ${Math.round(chip.contextPct)}%`}${ageSentence ? `・${ageSentence}` : ""}。${jumpHint}。${groupHint}`}
+    title={[label, agentSegment, ...stateWords, dormantDescription, chip.contextPct == null ? null : `CTX ${Math.round(chip.contextPct)}%`, ageSentence].filter(Boolean).join("\n")}
+    aria-label={`${label} — ${[agentSegment, ...stateWords, dormantDescription, chip.contextPct == null ? null : `CTX ${Math.round(chip.contextPct)}%`, ageSentence].filter(Boolean).join("・")}。${jumpHint}。${groupHint}`}
     aria-pressed={isBundleSelected}
     onPointerDown={beginChipDrag}
     onClick={(event) => {
@@ -299,7 +309,7 @@ export function MinimapTabChip({ chip, workspaceId, paneId, selected, open, colu
       {chip.contextPct == null ? null : <span ref={contextRef} className={`cmux-minimap-ctx${contextFits ? "" : " is-ctx-hidden"}`} data-minimap-ctx={chip.tabId}>{Math.round(chip.contextPct)}%</span>}
       {age ? <span ref={ageRef} className={`cmux-minimap-age${displayState === "noUpdate" ? " is-stalled" : ""}${ageFits ? "" : " is-age-hidden"}`}>{age}</span> : null}
     </span>}
-    {collapsed ? null : <span className="cmux-minimap-status-line" title={labels.tooltip}>
+    {collapsed ? null : <span className="cmux-minimap-status-line" title={stateWords.join("\n") || undefined}>
       {dormantDescription ? <DashboardStatusMark state="dormant" label={dormantDescription} /> : null}
       {statusMark}
       {chip.declared && !declarationOnly ? <DashboardStatusMark state="notStarted" label={DECLARED_META_LABEL} /> : null}

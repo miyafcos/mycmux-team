@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -50,14 +51,14 @@ def test_pane_and_workspace_ui_surfaces_remain_wired() -> None:
             "const reorder = useWorkspaceListStore((s) => s.reorderWorkspaces);",
             "notificationCount={totalWsNotifications || undefined}",
             "onClick={setActive}",
-            "onClick={() => { if (!draggingRef.current) onClick(ws.id); }}",
+            "if (suppressRowClick.current || draggingRef.current || paneDragActive) return;\n          onClick(ws.id);",
             "onClose={onCloseWorkspace}",
             "onClose={() => onClose(ws.id)}",
             # The shortcut is rendered from the live binding rather than written
             # out, so it follows a rebind and prints the macOS glyphs. The
             # tooltip still has to be there, which is what this pins. Its words
             # come from sidebarStrings, so pin the wiring, not the wording.
-            "title={`${sidebarStrings.newWorkspace} (${newWorkspaceShortcut})`}",
+            "title={withKey(sidebarStrings.newWorkspace, newWorkspaceShortcut)}",
         ],
     )
     assert_snippets(
@@ -125,8 +126,8 @@ def test_terminal_search_notifications_and_settings_surfaces_remain_wired() -> N
             'import { SearchAddon } from "@xterm/addon-search";',
             "const searchAddon = new SearchAddon();",
             "term.loadAddon(searchAddon);",
-            "searchAddonRef.current?.findPrevious(searchQuery);",
-            "searchAddonRef.current?.findNext(searchQuery);",
+            "const addon = searchAddonRef.current;",
+            "previous ? addon?.findPrevious(searchQuery) : addon?.findNext(searchQuery)",
             "useSettingsStore.getState().notificationsEnabled",
         ],
     )
@@ -140,7 +141,7 @@ def test_terminal_search_notifications_and_settings_surfaces_remain_wired() -> N
         [
             "const [entry, setEntry] = useState<PocketEntry | null>(null);",
             "await getPocketEntry()",
-            "dangerouslySetInnerHTML={{ __html: entry.qr_svg }}",
+            "svg={entry.qr_svg}",
             "settingsStrings.pocketMissingHeading",
             "settingsStrings.pocketEntryError",
         ],
@@ -150,9 +151,17 @@ def test_terminal_search_notifications_and_settings_surfaces_remain_wired() -> N
         [
             "const notificationsEnabled = useSettingsStore((s) => s.notificationsEnabled);",
             "const setNotificationSoundEnabled = useSettingsStore((s) => s.setNotificationSoundEnabled);",
-            "setNotificationSoundEnabled(e.target.checked)",
+            "onChange={setNotificationSoundEnabled}",
         ],
     )
+
+
+def test_settings_navigation_keeps_its_width_and_narrows_beside_the_look_preview() -> None:
+    dialog = read_repo_text("src/components/settings/SettingsDialog.tsx")
+    # The list keeps its own width beside the preview, and moves above when the window is narrow.
+    assert "const navWidth = Math.round(196 * Math.max(1, uiFontScale));" in dialog
+    assert "const navAbove = settingsNavAbove(dock, viewportWidth, navWidth);" in dialog
+    assert 'width: navAbove ? "100%" : dock ? navWidth : `clamp(${navWidth}px, 16vw, 280px)`,' in dialog
 
 
 def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() -> None:
@@ -167,7 +176,6 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
             "onOpenOnlinePanel: () => void;",
             'activeTab === "savepoints"',
             "onOpenOnlinePanel();",
-            'width: "clamp(168px, 16vw, 280px)"',
         ],
     )
     assert_snippets(
@@ -192,14 +200,11 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
     assert_snippets(
         "src/components/online/onlineStrings.ts",
         [
-            'settingsStorageHeading: "このPCの保存先"',
-            'settingsStorageCurrentLabel: "ローカル保存先"',
-            'settingsStorageReadyOnFirstSave: "最初の保存時に作成します"',
-            'settingsLegacyStorageLabel: "以前の保存先"',
-            "作業フォルダ全体のバックアップではありません",
-            "人へ渡すのは選んだ1件だけです",
-            "以前の共有先と記録はそのまま残ります",
-            "自動では取り込みません",
+            'settingsStorageCurrentLabel: "保存先"',
+            'settingsStorageReadyOnFirstSave: "最初に残したときにフォルダを作る"',
+            'settingsLegacyStorageLabel: "前の保存先"',
+            "この PC の中だけに残る (人へ渡すのは、選んで渡した物だけ)",
+            "前の記録はそのまま残る",
         ],
     )
     assert_snippets(
@@ -256,7 +261,7 @@ def test_savepoints_and_the_phone_entry_have_separate_settings_destinations() ->
         "src/components/settings/tabs/PocketTab.tsx",
         [
             "{settingsStrings.pocketTabLabel}",
-            "{settingsStrings.pocketDescription}",
+            "settingsStrings.pocketDescription",
         ],
     )
 

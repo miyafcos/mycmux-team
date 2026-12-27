@@ -1,0 +1,7 @@
+{"t":0,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":5000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:05.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call_001","name":"exec"}}}
+{"t":5100,"src":"hook","made":true,"event":"PermissionRequest"}
+{"t":40000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:40.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_001"}}}
+{"t":60000,"src":"hook","made":true,"event":"PermissionRequest"}
+{"t":80000,"src":"screen","made":true,"prompt":"none"}
+{"t":100000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:01:40.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"x"}}}

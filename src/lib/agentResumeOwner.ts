@@ -1,9 +1,10 @@
 import { findAgentSessionOwner } from "./agentResumeConflict";
 import { focusWindow, getWindowFragments, type WindowFragment } from "./ipc";
 import { windowLabel } from "./windowContext";
-import { getTabDisplayLabel } from "./tabDisplayLabel";
+import { getTabConfigLabel, getTabDisplayLabel } from "./tabDisplayLabel";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
+import { shownName } from "./autoNameOwnership";
 
 const OPEN_OWNER_EVENT = "mycmux://agent-resume-open-owner";
 
@@ -20,10 +21,9 @@ export function ownerLocationInFragments(fragments: readonly WindowFragment[], s
     for (const workspace of fragment.workspaces) for (const pane of workspace.panes) {
       const tab = pane.tabs?.find(tab => tab.session_id === sessionId);
       if (!tab) continue;
-      const paneName = getTabDisplayLabel({ label: tab.label ?? pane.label ?? undefined,
-        labelSource: tab.label_source ?? undefined, displayName: tab.display_name ?? undefined,
-        agentId: tab.agent_id ?? pane.agent_id, sessionId, cwd: tab.cwd ?? pane.cwd ?? undefined });
-      return { windowLabel: fragment.window_label, workspaceName: workspace.name,
+      const paneName = getTabConfigLabel({ ...tab, label: tab.label ?? pane.label,
+        agent_id: tab.agent_id ?? pane.agent_id, session_id: sessionId, cwd: tab.cwd ?? pane.cwd });
+      return { windowLabel: fragment.window_label, workspaceName: shownName(workspace.name),
         paneName, otherWindow: fragment.window_label !== windowLabel() };
     }
   }
@@ -34,7 +34,7 @@ export async function agentResumeOwnerLocation(sessionId: string): Promise<Agent
   const owner = findAgentSessionOwner(useWorkspaceListStore.getState().workspaces, sessionId);
   if (owner) {
     const metadata = usePaneMetadataStore.getState();
-    return { windowLabel: windowLabel(), workspaceName: owner.workspace.name,
+    return { windowLabel: windowLabel(), workspaceName: shownName(owner.workspace.name),
       paneName: getTabDisplayLabel(owner.tab, true, metadata.metadata, metadata.volatileMetadata), otherWindow: false };
   }
   return ownerLocationInFragments(await getWindowFragments(), sessionId);
@@ -63,17 +63,24 @@ export async function openAgentResumeOwner(sessionId: string): Promise<void> {
 }
 
 /** The dashboard already has the owner, including pending adoption windows. */
-export async function openSessionInWindow(label: string, sessionId: string): Promise<void> {
+export async function openSessionInWindow(label: string, sessionId: string, inTerminal = false): Promise<void> {
   const { emitTo } = await import("@tauri-apps/api/event");
-  await emitTo(label, OPEN_OWNER_EVENT, { sessionId });
+  await emitTo(label, OPEN_OWNER_EVENT, { sessionId, ...(inTerminal ? { inTerminal } : {}) });
   await focusWindow(label);
 }
 
 export function connectAgentResumeOwnerNavigation(): () => void {
   let alive = true;
   let unlisten: (() => void) | null = null;
-  void import("@tauri-apps/api/event").then(events => events.listen<{ sessionId: string }>(OPEN_OWNER_EVENT, ({ payload }) => {
-    if (!alive || typeof payload?.sessionId !== "string" || !findAgentSessionOwner(useWorkspaceListStore.getState().workspaces, payload.sessionId)) return;
+  void import("@tauri-apps/api/event").then(events => events.listen<{ sessionId: string; inTerminal?: boolean }>(OPEN_OWNER_EVENT, ({ payload }) => {
+    const owner = alive && typeof payload?.sessionId === "string"
+      && findAgentSessionOwner(useWorkspaceListStore.getState().workspaces, payload.sessionId);
+    if (!owner) return;
+    if (payload.inTerminal === true) {
+      void import("../components/terminal/useTerminalVisit").then(({ beginTerminalVisit }) => {
+        if (alive) beginTerminalVisit(owner.tab.id, payload.sessionId);
+      }).catch(error => console.warn("[resume] Opening the owner's terminal failed:", error));
+    }
     void import("../stores/dispatchWatchdogStore").then(({ openWatchdogSession }) => {
       if (alive) openWatchdogSession(payload.sessionId);
     }).catch(error => console.warn("[resume] Owner navigation failed:", error));

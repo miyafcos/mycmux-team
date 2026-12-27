@@ -87,10 +87,10 @@ pub fn load_entries(path: &Path) -> io::Result<BTreeMap<String, Map<String, Valu
     Ok(entries)
 }
 
-pub fn session_activity(projects: &Path, cwd: Option<&str>, now: SystemTime) -> (Option<String>, f64) {
-    let Some(cwd) = cwd.filter(|value| !value.is_empty()) else { return (None, -1.0); };
+pub fn session_activity(projects: &Path, cwd: Option<&str>, now: SystemTime) -> (Option<String>, f64, Option<u64>) {
+    let Some(cwd) = cwd.filter(|value| !value.is_empty()) else { return (None, -1.0, None); };
     let project_dir = projects.join(slugify_cwd(cwd));
-    let Ok(read_dir) = fs::read_dir(project_dir) else { return (None, -1.0); };
+    let Ok(read_dir) = fs::read_dir(project_dir) else { return (None, -1.0, None); };
     let mut newest: Option<(String, SystemTime)> = None;
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -102,9 +102,11 @@ pub fn session_activity(projects: &Path, cwd: Option<&str>, now: SystemTime) -> 
             newest = Some((entry.file_name().to_string_lossy().into_owned(), modified));
         }
     }
-    let Some((name, modified)) = newest else { return (None, -1.0); };
+    let Some((name, modified)) = newest else { return (None, -1.0, None); };
     let age = now.duration_since(modified).unwrap_or_default().as_secs_f64() / 60.0;
-    (Some(name), age)
+    // Age clamps to zero if the clock moves back. Keep the file identity across that jump.
+    let mtime = modified.duration_since(UNIX_EPOCH).ok().map(|value| value.as_millis() as u64);
+    (Some(name), age, mtime)
 }
 
 fn live_state(status: Option<&str>, has_done: bool, has_ask: bool, rate_limited: bool, log_unknown: bool, log_age: f64) -> String {
@@ -138,9 +140,9 @@ fn entry_from_record(record: Map<String, Value>, roots: &ProjectRoots, rate_limi
     let target = optional_string(&record, "target");
     let projects = roots.for_target(target.as_deref());
     let session_log_unknown = projects.is_none();
-    let (session_log_name, session_log_age_minutes) = match projects {
+    let (session_log_name, session_log_age_minutes, session_log_mtime_ms) = match projects {
         Some(projects) => session_activity(projects, cwd.as_deref(), now),
-        None => (None, -1.0),
+        None => (None, -1.0, None),
     };
     let tab_session_id = optional_string(&record, "tab_session_id");
     let rate_limited = tab_session_id.as_ref().is_some_and(|session_id| rate_limited_sessions.contains(session_id));
@@ -152,7 +154,7 @@ fn entry_from_record(record: Map<String, Value>, roots: &ProjectRoots, rate_limi
         workstream: optional_string(&record, "workstream"), stage: optional_string(&record, "stage"), ts: optional_string(&record, "ts"),
         has_done, has_ask, has_verdict, done_mtime_ms, ask_mtime_ms, verdict_mtime_ms,
         dir_mtime_ms: dir.as_deref().and_then(|value| mtime_ms(Path::new(value))),
-        session_log_name, session_log_age_minutes, session_log_unknown,
+        session_log_name, session_log_age_minutes, session_log_mtime_ms, session_log_unknown,
         live_state: live_state(status.as_deref(), has_done, has_ask, rate_limited, session_log_unknown, session_log_age_minutes),
     }
 }
@@ -237,6 +239,24 @@ mod tests {
         write(&ledger, format!("{{\"slug\":\"one\",\"status\":\"open\",\"dir\":{}}}", serde_json::to_string(&dispatch.to_string_lossy()).unwrap()).as_bytes());
         let entry = scan(&ledger, &roots).unwrap().pop().unwrap();
         assert!(entry.has_done && entry.has_ask && !entry.has_verdict && entry.done_mtime_ms.is_some());
+    }
+
+    #[test]
+    fn session_log_timestamp_survives_a_clock_rollback() {
+        let temp = tempdir().unwrap();
+        let project = temp.path().join(slugify_cwd("/work"));
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("example.jsonl");
+        write(&path, b"{}");
+        let roots = ProjectRoots { claude: Some(temp.path().to_path_buf()), claude_codex: None };
+        let record = serde_json::json!({"slug": "child", "cwd": "/work"});
+        let scan = |now| entry_from_record(record.as_object().unwrap().clone(), &roots, &HashSet::new(), now);
+        let before = scan(SystemTime::now());
+        let rolled_back = scan(UNIX_EPOCH);
+        assert_eq!(rolled_back.session_log_age_minutes, 0.0);
+        assert_eq!(before.session_log_mtime_ms, mtime_ms(&path));
+        assert!(before.session_log_mtime_ms.is_some());
+        assert_eq!(serde_json::to_value(&rolled_back).unwrap()["sessionLogMtimeMs"].as_u64(), before.session_log_mtime_ms);
     }
 
     #[test]

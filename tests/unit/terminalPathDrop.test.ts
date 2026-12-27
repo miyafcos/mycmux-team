@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ isDirectory: vi.fn(), write: vi.fn() }));
+const mocks = vi.hoisted(() => ({ isDirectory: vi.fn(), write: vi.fn(), invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", async original => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke,
+}));
 vi.mock("../../src/lib/ipc", () => ({ isDirectory: mocks.isDirectory, writeToSession: mocks.write }));
+import { holdDockedScreen } from "../../src/lib/settingsDock";
+import * as humanSent from "../../src/lib/humanSent";
 import { handleTerminalPathDrop } from "../../src/components/terminal/terminalPathDrop";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
@@ -9,7 +14,9 @@ import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 
 let pane: HTMLDivElement, target: HTMLSpanElement;
 beforeEach(() => {
+  vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {}).mockClear();
   mocks.isDirectory.mockReset(); mocks.isDirectory.mockResolvedValue(false);
+  mocks.invoke.mockReset().mockResolvedValue(false);
   mocks.write.mockReset(); mocks.write.mockResolvedValue(undefined);
   useComposerStore.setState({ draftBySession: {} });
   pane = document.createElement("div"); pane.dataset.sessionId = "drop-session";
@@ -23,11 +30,18 @@ function conversation() {
   pane.append(panel); panel.append(target);
 }
 describe("C1a-B08 native file drops", () => {
+  it("marks a drop before a failing terminal write", async () => {
+    mocks.write.mockRejectedValueOnce(new Error("offline"));
+    await expect(handleTerminalPathDrop(["D:/memo.txt"], target)).rejects.toThrow("offline");
+    expect(humanSent.noteHumanSent).toHaveBeenCalledBefore(mocks.write);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledWith("drop-session", undefined);
+  });
   it.each(["", "draft", "draft ", "draft\n"])("appends quoted paths to the visible conversation draft after %j", async draft => {
     conversation();
     useComposerStore.getState().setDraft("drop-session", draft);
     const paths = ["C:\\folder name\\資料.txt", "D:\\second.txt"];
     await handleTerminalPathDrop(paths, target);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith("drop-session", undefined);
     const separator = draft && !/\s$/.test(draft) ? " " : "";
     expect.soft(useComposerStore.getState().draftBySession["drop-session"])
       .toBe(draft + separator + '"C:/folder name/資料.txt" "D:/second.txt" ');
@@ -52,6 +66,7 @@ describe("C1a-B08 native file drops", () => {
     useComposerStore.setState({ closingSessions: new Set(["drop-session"]) });
     try {
       await handleTerminalPathDrop(["D:/file.txt"], target);
+      expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
       expect(useComposerStore.getState().draftBySession).toEqual({});
       expect(mocks.write).not.toHaveBeenCalled();
     } finally {
@@ -173,11 +188,99 @@ describe("a folder dropped on a terminal that runs an agent", () => {
   });
 });
 
+describe("a path dropped on a cmd tab", () => {
+  const initialWorkspaces = useWorkspaceListStore.getState().workspaces;
+  afterEach(() => useWorkspaceListStore.setState({ workspaces: initialWorkspaces }));
+  const declare = (tab: Record<string, unknown>) => useWorkspaceListStore.setState({
+    workspaces: [{ id: "w", panes: [{ id: "p", tabs: [{ id: "t", sessionId: "drop-session", agentId: "shell", ...tab }] }] }] as never,
+  });
+
+  it("protects command substitutions after a cmd tab switches to bash", async () => {
+    declare({ commandArgv: ["cmd.exe"] });
+    mocks.isDirectory.mockResolvedValue(true);
+    await handleTerminalPathDrop(["D:/$(echo ran) \x60echo ran\x60"], target);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith("drop-session", "cd 'D:/$(echo ran) \x60echo ran\x60'\r");
+    expect(mocks.invoke).toHaveBeenCalledWith("is_session_cmd", { sessionId: "drop-session" });
+  });
+
+  it("does not paste into the terminal when the draft goes away during the shell check", async () => {
+    conversation();
+    let resolve!: (cmd: boolean) => void;
+    mocks.invoke.mockReturnValueOnce(new Promise<boolean>(done => { resolve = done; }));
+    const pending = handleTerminalPathDrop(["D:/c$x"], target);
+    pane.replaceChildren(target);
+    resolve(true);
+    await pending;
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(useComposerStore.getState().draftBySession).toEqual({});
+  });
+
+  it("changes into a folder with a $ in double quotes", async () => {
+    mocks.invoke.mockResolvedValue(true);
+    declare({ commandArgv: ["C:\\Windows\\System32\\cmd.exe"] });
+    mocks.isDirectory.mockResolvedValue(true);
+    await handleTerminalPathDrop(["D:\\work\\c$x"], target);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith("drop-session", 'cd "D:/work/c$x"\r');
+  });
+
+  it("writes a file the same way into the conversation draft", async () => {
+    mocks.invoke.mockResolvedValue(true);
+    declare({ commandArgv: ["cmd"] });
+    conversation();
+    await handleTerminalPathDrop(["D:\\~$資料.docx"], target);
+    expect(useComposerStore.getState().draftBySession["drop-session"]).toBe('"D:/~$資料.docx" ');
+  });
+
+  it("keeps single quotes for the same folder on another shell", async () => {
+    declare({ commandArgv: ["bash"] });
+    mocks.isDirectory.mockResolvedValue(true);
+    await handleTerminalPathDrop(["D:\\work\\c$x"], target);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith("drop-session", "cd 'D:/work/c$x'\r");
+  });
+});
+
 describe("RB-01 rechecks native drops after the directory probe", () => {
   function deferredDirectory() {
     let resolve!: (directory: boolean) => void;
     mocks.isDirectory.mockReturnValue(new Promise<boolean>(done => { resolve = done; }));
     return (directory: boolean) => resolve(directory);
+  }
+
+  it("ignores native drops over the terminal and its conversation while appearance is open", async () => {
+    useComposerStore.getState().setDraft("drop-session", "keep");
+    const release = holdDockedScreen(document.createElement("div"));
+    try {
+      await handleTerminalPathDrop(["D:/folder"], target);
+      conversation();
+      await handleTerminalPathDrop(["D:/memo.txt", "D:/image.png"], target);
+      expect(mocks.isDirectory).not.toHaveBeenCalled();
+      expect(mocks.write).not.toHaveBeenCalled();
+      expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+      expect(useComposerStore.getState().draftBySession).toEqual({ "drop-session": "keep" });
+    } finally {
+      release();
+    }
+  });
+
+  for (const destination of ["terminal", "conversation", "already closed settings"]) {
+    it.each([true, false])("discards a pending drop after docking over " + destination + " (directory=%s)", async directory => {
+      const resolve = deferredDirectory();
+      useComposerStore.getState().setDraft("drop-session", "keep");
+      const pending = handleTerminalPathDrop(["D:/folder"], target);
+      expect(mocks.isDirectory).toHaveBeenCalledExactlyOnceWith("D:/folder");
+      const release = holdDockedScreen(document.createElement("div"));
+      if (destination === "already closed settings") release();
+      try {
+        if (destination === "conversation") conversation();
+        resolve(directory);
+        await pending;
+        expect(mocks.write).not.toHaveBeenCalled();
+        expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+        expect(useComposerStore.getState().draftBySession).toEqual({ "drop-session": "keep" });
+      } finally {
+        if (destination !== "already closed settings") release();
+      }
+    });
   }
 
   it.each([true, false])("routes a pending drop to the conversation draft when the probe returns %s", async directory => {
@@ -346,6 +449,20 @@ describe("P1-0912-003 cancels drops after their retained pane becomes hidden", (
     pane.remove();
     resolve(directory);
     await pending;
+    expectNoChange();
+  });
+
+  it.each(["directory", "shell"])("cancels a special path hidden during the %s lookup", async lookup => {
+    retainedPair();
+    const probe = lookup === "directory" ? mocks.isDirectory : mocks.invoke;
+    probe.mockImplementationOnce(async () => {
+      pane.setAttribute("aria-hidden", "true");
+      return true;
+    });
+    await handleTerminalPathDrop(["C:/work/c$x"], target);
+    if (lookup === "directory") expect(mocks.invoke).not.toHaveBeenCalled();
+    else expect(mocks.invoke).toHaveBeenCalledWith("is_session_cmd", { sessionId: "drop-session" });
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
     expectNoChange();
   });
 

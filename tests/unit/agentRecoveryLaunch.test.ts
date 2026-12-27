@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { createAgentResumeRecovery, type ResumeRecoveryDependencies } from '../../src/lib/agentResumeRecovery';
-import { buildAgentRecoveryLaunch, recoveredSessionMarker } from '../../src/components/terminal/terminalLaunchParams';
+import { buildAgentRecoveryLaunch, matchesCodexListSource, recoveredSessionMarker } from '../../src/components/terminal/terminalLaunchParams';
 
 const oldId = '11111111-1111-4111-8111-111111111111';
 const newId = '22222222-2222-4222-8222-222222222222';
@@ -159,6 +159,58 @@ it('F4 puts Grok identity before the terminator and preserves flag-like prompt t
 it('F4 preserves Codex flag-like prompt text after replacing the resume target', () => {
   const result = buildAgentRecoveryLaunch({command: 'codex', args: ['resume', oldId, '--', '--resume']}, 'codex', newId, false);
   expect(result.args).toEqual(['resume', newId, '--', '--resume']);
+});
+
+it.each(['claude', 'claude-codex', 'codex', 'grok'])('retries a %s list resume through the shell without a conflicting launcher target', kind => {
+  const args = ['-File', 'launcher.ps1'];
+  const launchEnv = { MYCMUX_LAUNCH_KIND: 'list-resume', MYCMUX_LAUNCH_TARGET: kind };
+  const result = buildAgentRecoveryLaunch({ command: 'pwsh.exe', args, launchEnv }, kind, oldId, false);
+  expect(result.args).toEqual(args);
+  expect(result.launchEnv).toMatchObject({
+    MYCMUX_LAUNCH_KIND: 'list-resume', MYCMUX_RESUME: kind, MYCMUX_AGENT_KIND: kind, MYCMUX_SESSION_ID: oldId,
+  });
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_LAUNCH_TARGET');
+  expect(launchEnv.MYCMUX_LAUNCH_TARGET).toBe(kind);
+});
+
+const savedSources = [
+  '/custom/sessions/rollout-time-' + oldId + '.jsonl',
+  'D:\\custom\\sessions\\rollout-time-' + oldId + '.jsonl.zst',
+];
+it.each(savedSources)('recovers a saved Codex list resume from its own record %s', source => {
+  const launchEnv = { MYCMUX_CODEX_LIST_SOURCE: source };
+  const result = buildAgentRecoveryLaunch({ command: 'pwsh.exe', args: [], launchEnv }, 'codex', oldId, false);
+  expect(result.launchEnv).toMatchObject({
+    MYCMUX_LAUNCH_KIND: 'list-resume', MYCMUX_CODEX_LIST_SOURCE: source, MYCMUX_SESSION_ID: oldId,
+  });
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_LAUNCH_TARGET');
+});
+
+it.each([
+  ['codex', newId, savedSources[0]],
+  ['claude', oldId, savedSources[1]],
+  ['codex', oldId, savedSources[1] + '.bak'],
+])('does not reuse an unrelated Codex record when recovering %s %s', (kind, id, source) => {
+  const launchEnv = { MYCMUX_CODEX_LIST_SOURCE: source };
+  const result = buildAgentRecoveryLaunch({ command: 'pwsh.exe', args: [], launchEnv }, kind, id, false);
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_CODEX_LIST_SOURCE');
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_LAUNCH_KIND');
+  expect(result.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe(kind);
+});
+
+it('does not match a record without a complete Codex ID', () => {
+  expect(matchesCodexListSource(undefined, undefined)).toBe(false);
+  expect(matchesCodexListSource(savedSources[0], undefined)).toBe(false);
+  expect(matchesCodexListSource(savedSources[0], oldId.slice(1))).toBe(false);
+});
+
+it.each(['pwsh.exe', 'codex.cmd'])('starts fresh from %s without list flags or the old Codex record', command => {
+  const launchEnv = { MYCMUX_LAUNCH_KIND: 'list-resume', MYCMUX_CODEX_LIST_SOURCE: savedSources[1] };
+  const result = buildAgentRecoveryLaunch({ command, args: [], launchEnv }, 'codex', newId, true);
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_LAUNCH_KIND');
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_CODEX_LIST_SOURCE');
+  expect(result.launchEnv).not.toHaveProperty('MYCMUX_SESSION_ID');
+  expect(result.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe(command === 'pwsh.exe' ? 'codex' : undefined);
 });
 
 const identityKeys = ['MYCMUX_RESUME', 'MYCMUX_SESSION_ID', 'MYCMUX_AGENT_KIND'];

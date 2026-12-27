@@ -1,0 +1,2 @@
+{"t":3390,"src":"record","row":{"type":"turn_started","turn_number":0,"ts":"2026-01-05T00:00:03.390Z"}}
+{"t":6615,"src":"record","row":{"type":"turn_ended","outcome":"error","ts":"2026-01-05T00:00:06.615Z"}}

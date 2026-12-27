@@ -47,6 +47,23 @@ fn c2bf_close_account_switch_preserves_generation_on_pre_apply_refusal() {
 }
 
 #[test]
+fn a_switch_can_retry_when_the_previous_ledger_is_readable_again() {
+    let (_runtime, coordinator) = boot();
+    let ledger = coordinator.lock().store.as_ref().unwrap().directory().join("ledger.json");
+    let held = ledger.with_extension("held");
+    let switch = || Lifecycle::acquire_for(&coordinator, Some(AgentKind::Gemini));
+    let mut lease = switch().unwrap();
+    std::fs::rename(&ledger, &held).unwrap();
+    let error = store::fail_saves_for_test(|| lease.record_switch_intent()).unwrap_err();
+    drop(lease);
+    assert_eq!(error, "trial_store_unconfirmed");
+    assert_eq!(super::lifecycle::blocked_message(error), "会話の表示の記録を保存できたか確認できません。少し待ってから、もう一度お試しください。直らないときは、書きかけの文をほかの場所に写してから、mycmux を終了して起動し直してください。");
+    assert_eq!(switch().err().as_deref(), Some(error));
+    std::fs::rename(&held, &ledger).unwrap();
+    switch().unwrap().record_switch_intent().unwrap();
+}
+
+#[test]
 fn c2b_acceptance_recorded_child_blocks_without_changing_its_ledger() {
     for (phase, targets) in [
         (store::Phase::Spawning, Vec::new()),

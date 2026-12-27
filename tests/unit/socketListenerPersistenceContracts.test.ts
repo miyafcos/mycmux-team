@@ -15,6 +15,17 @@ describe("SocketListener persistence production contracts", () => {
     expect(source.match(/serializePersistentWorkspaceSet\(\{/g)).toHaveLength(2);
   });
 
+  it("routes the only startup resume list through the main window's layout decision", () => {
+    const start = source.indexOf("const disconnectRecovery = connectLayoutRecovery({");
+    const end = source.indexOf("const publishShapeChange", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const startup = source.slice(start, end);
+    expect(startup).toContain("prepare: prepareResumeSessions");
+    expect(startup).toMatch(/persistLoaded\.then[\s\S]*?await publishNow\(\)[\s\S]*?!isMainWindow\(\)[\s\S]*?await openResumeAfterLayout\(checkOffer, current\)/);
+    expect(source.match(/\bopenResumeSessions\(/g)).toHaveLength(1);
+  });
+
   it("does not cancel a pending complete autosave for an immediate request", () => {
     const start = source.indexOf("registerPersistenceLeader({");
     const end = source.indexOf("const promptAfterFinalSaveFailure", start);

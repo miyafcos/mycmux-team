@@ -78,6 +78,52 @@ function injectedShortcutHandler(shortcuts: string[], nonceByte = 0x0c, proofKey
   return { handle, invoke, window, context };
 }
 
+describe("web pane blocked links", () => {
+  it("reports left and middle clicks even when no native navigation starts", () => {
+    const script = /const BLOCKED_LINK_SCRIPT: &str = r#"([\s\S]*?)"#;/.exec(rust)![1];
+    expect(rust).toContain(".initialization_script_for_all_frames(BLOCKED_LINK_SCRIPT)");
+    const assign = vi.fn();
+    function frame(top?: object) {
+      const handlers = new Map<string, (event: object) => void>();
+      const window = {
+        location: { assign }, top: top as object | undefined,
+        addEventListener: (name: string, callback: (event: object) => void) => handlers.set(name, callback),
+        postMessage: (data: string) => handlers.get("message")!({ data }),
+      };
+      window.top ??= window;
+      vm.runInNewContext(script, { window });
+      const click = (protocol: string, button: number, isTrusted = true) => {
+        const type = button === 0 ? "click" : "auxclick";
+        const preventDefault = vi.fn();
+        const link = { protocol, matches: () => true };
+        handlers.get(type)!({ type, button, isTrusted, preventDefault, composedPath: () => [{}, link] });
+        return preventDefault;
+      };
+      return { window, click };
+    }
+    const page = frame();
+    const child = frame(page.window);
+    for (const target of [page, child]) {
+      for (const button of [0, 1]) {
+        assign.mockClear();
+        expect(target.click("file:", button)).toHaveBeenCalledOnce();
+        expect(assign).toHaveBeenCalledExactlyOnceWith("https://mycmux-blocked-link.invalid/file");
+        for (const scheme of ["https:", "http:", "mailto:", "blob:", "data:", "about:"]) {
+          expect(target.click(scheme, button)).not.toHaveBeenCalled();
+        }
+        expect(target.click("file:", 2)).not.toHaveBeenCalled();
+        expect(target.click("file:", button, false)).not.toHaveBeenCalled();
+        expect(assign).toHaveBeenCalledOnce();
+      }
+    }
+    for (const button of [0, 1]) {
+      assign.mockClear();
+      expect(child.click("unlisted:", button)).toHaveBeenCalledOnce();
+      expect(assign).toHaveBeenCalledExactlyOnceWith("https://mycmux-blocked-link.invalid/other");
+    }
+  });
+});
+
 describe("C59-01 generated app policy", () => {
   it("includes every generated per-command allow in the local set without extras", () => {
     const app = manifests["__app-acl__"];

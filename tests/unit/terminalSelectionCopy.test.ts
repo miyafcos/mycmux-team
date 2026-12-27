@@ -104,6 +104,7 @@ function createSelectionHarness() {
   const term = {
     element: termElement,
     getSelection: vi.fn(() => selection),
+    hasSelection: () => selection !== "",
     onSelectionChange: (listener: () => void) => {
       selectionChange = listener;
       return { dispose: vi.fn() };

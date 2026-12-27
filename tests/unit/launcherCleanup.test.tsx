@@ -41,7 +41,9 @@ beforeEach(() => {
   window.__MYCMUX_AGENT_WIRE_BOOT__ = { runningEnabled: true, generation: "boot" };
   window.__MYCMUX_AGENT_WIRE_DOCUMENT__ = "fixture-proof";
   let revision = 0;
-  native.invoke.mockReset().mockImplementation(async (cmd: string) => {
+  native.invoke.mockReset().mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "get_window_tab_index") return [];
+    if (cmd === "session_open_check") return { ...args, status: "ready", account_id: null };
     if (cmd === "agent_wire_status") return { generation: "boot", revision: String(++revision), tabs: [] };
     if (cmd === "agent_wire_close") throw new Error("trial_close_targets_changed");
     if (cmd === "detect_agent_services") return { status: "success", installed };
@@ -89,7 +91,7 @@ describe.each(["normal", "dashboard", "other window"])("launcher cleanup in %s",
         pinnedChatColumnTabIds: [launcher.id], activeChatColumn: 0, selectedTabId: launcher.id });
       const [card] = buildDashboardCards([workspace], {
         metadataBySession: {}, volatileMetadataBySession: {}, lastLogBySession: {}, lastLogAtBySession: {},
-        attentionBySession: {}, seenAttentionByTab: new Map(), doneMarkByTab: new Map(), stallsBySession: {},
+        attentionBySession: {}, seenAttentionByTab: new Map(), stallsBySession: {},
         now: 1, hasTerminalBuffer: () => false,
       });
       await act(async () => root.render(dashboard

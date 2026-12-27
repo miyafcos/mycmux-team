@@ -8,7 +8,7 @@ spec = importlib.util.spec_from_file_location("nbsp_test_bridge", SCRIPT)
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
 
-@pytest.mark.parametrize("prompt,kind", [("\u276f", "Claude Code"), (">", "Claude Code"), ("\u203a", "Codex")])
+@pytest.mark.parametrize("prompt,kind", [("\u276f", "Claude Code"), (">", "Claude Code"), ("\u203a", "Codex"), ("\u00bb", "Codex")])
 @pytest.mark.parametrize("separator", [" ", "\xa0", "\t"])
 def test_input_prompt_whitespace(prompt, kind, separator):
     lines = ["history", "\u2500" * 20, prompt + separator + "sample body",
@@ -18,7 +18,7 @@ def test_input_prompt_whitespace(prompt, kind, separator):
     assert found[2].startswith("sample body")
     assert bridge.draft_visible(lines, "sample body")
 
-@pytest.mark.parametrize("prompt", ["\u276f", "\u203a"])
+@pytest.mark.parametrize("prompt", ["\u276f", "\u203a", "\u00bb"])
 @pytest.mark.parametrize("separator", [" ", "\xa0"])
 def test_history_and_try_placeholder_are_not_a_staged_draft(prompt, separator):
     lines = ["history: sample body", "\u2500" * 20, prompt + separator + 'Try "an example"',

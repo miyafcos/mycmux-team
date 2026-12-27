@@ -47,6 +47,19 @@ describe("toChatMessages", () => {
   });
 
 
+  it("leaves failed tools and test results out of a conversation, but not other errors", () => {
+    const end = envelope({ type: "toolEnd", call_id: "c", tool: "Bash", target: null, ok: false, summary: "exit 1" });
+    const sameRecord = { sourceByteStart: end.sourceByteStart, sourceByteEnd: end.sourceByteEnd };
+    const failed = { ...envelope({ type: "error", text: "Bash: exit 1" }), ...sameRecord };
+    const tests = { ...envelope({ type: "testResult", pass: 3, fail: 2 }), ...sameRecord };
+    const other = { ...envelope({ type: "error", text: "読めない" }), sourceByteStart: end.sourceByteEnd + 1 };
+    const events = [end, tests, failed, other];
+    const texts = (includeTools: boolean) => toChatTranscriptRows(events, "claude", includeTools)
+      .map(row => row.kind === "message" ? row.message.text : "tools");
+    expect(texts(false)).toEqual(["読めない"]);
+    expect(texts(true)).toEqual(["テスト結果: 2件失敗、3件成功", "Bash: exit 1", "読めない"]);
+  });
+
   it("joins Grok streaming chunks verbatim while keeping tool boundaries", () => {
     const first = envelope({ type: "agentMessage", text: "hel" });
     const second = envelope({ type: "agentMessage", text: "lo world" });

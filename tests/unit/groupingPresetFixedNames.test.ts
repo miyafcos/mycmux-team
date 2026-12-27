@@ -159,6 +159,12 @@ describe.each<GroupingPresetStrategy>(["active_watch", "main_sessions"])("L13-02
     expect.soft(await observations()).not.toContain(id);
     expect.soft(workspace(id).name).toBe(titleFor(strategy));
     expect.soft(workspace(id).nameSource).toBeUndefined();
+    // A plan that moves nothing is refused, so one tab goes back before the second one.
+    const back = workspace(id).panes.find(value => value.tabs[0].id === "m3")!;
+    useWorkspaceListStore.setState(state => ({ workspaces: state.workspaces.map(value => normalizeWorkspaceLayout(
+      value.id === id ? { ...value, panes: value.panes.filter(item => item !== back),
+        splitColumns: value.splitColumns!.map(column => column.filter(item => item !== back.id)).filter(column => column.length) }
+      : value.id === "source" ? { ...value, panes: [...value.panes, back], splitColumns: [...value.splitColumns!, [back.id]] } : value)) }));
     const nextScan = await scan(); const next = buildPresetGroupingPlan(nextScan, strategy);
     expect.soft(next.groups[0].destination).toMatchObject({ kind: "existing_workspace", workspaceId: id });
     const second = apply(next, nextScan, "repeat");
@@ -171,15 +177,17 @@ describe.each<GroupingPresetStrategy>(["active_watch", "main_sessions"])("L13-02
     const { plan, currentScan, original } = await fixture(strategy, kind);
     const result = apply(plan, currentScan);
     expect.soft(result.transaction.expected.newWorkspaceIds).toEqual([]);
-    expect.soft(workspace("destination").nameSource).toBeUndefined();
-    expect.soft(persistentLayoutProjection(workspaces()).workspaces.find(value => value.id === "destination")?.nameSource).toBeUndefined();
+    const owner = kind === "manual" ? undefined : "auto";
+    expect.soft(workspace("destination").nameSource).toBe(owner);
+    expect.soft(persistentLayoutProjection(workspaces()).workspaces.find(value => value.id === "destination")?.nameSource).toBe(owner);
     for (const resident of original[1].panes) expect(workspace("destination").panes.find(value => value.id === resident.id)).toEqual(resident);
     expect(workspace("destination").splitColumns?.every(column => column.length <= 4)).toBe(true);
     if (kind === "limited") {
       expect(workspace("source").panes.flatMap(value => value.tabs.map(tab => tab.id))).toEqual(["focus", "m2", "m3"]);
       expect(workspace("destination").splitColumns?.map(column => column.length)).toEqual([4, 4, 4, 4]);
     }
-    expect.soft(await observations()).not.toContain("destination");
+    // An automatic name stays with automatic naming; a person's name is left alone.
+    if (kind === "manual") expect.soft(await observations()).not.toContain("destination");
     expect.soft(workspace("destination").name).toBe(titleFor(strategy));
     expect(groupingBoundary.undo()).toMatchObject({ ok: true });
     expect(workspaces()).toEqual(original);
@@ -189,25 +197,24 @@ describe.each<GroupingPresetStrategy>(["active_watch", "main_sessions"])("L13-02
   it.each([undefined, "auto"] as const)("preserves local ownership through clone/reassign/edit/stash/reset/parse and reuse (%s)", async existing => {
     const { plan, currentScan } = await fixture(strategy, existing);
     const id = plan.groups[0].groupId;
-    expect.soft(plan.groups[0].destination).toHaveProperty("nameEdited", true);
+    // A new workspace gets the preset's fixed name. An automatically named one stays automatic.
+    const fixed = existing ? undefined : true;
+    expect.soft((plan.groups[0].destination as { nameEdited?: true }).nameEdited).toBe(fixed);
     const cloned = clonePlanForEdit(plan); let edit = beginGroupingEdit(cloned);
     edit = applyEditCommand(edit, { kind: "reassign_tabs", tabIds: ["focus"], target: { kind: "pane", groupId: id, columnIndex: 0, paneIndex: 0 } });
     expect.soft(edit.plan.groups[0].destination).toEqual(plan.groups[0].destination);
     edit = applyEditCommand(edit, { kind: "set_group_destination", groupId: id, destination: { kind: "current_locations" } });
     edit = applyEditCommand(edit, { kind: "set_group_destination", groupId: id,
       destination: existing ? { kind: "existing_workspace", workspaceId: "destination" } : { kind: "new_workspace", proposedName: titleFor(strategy) } });
-    expect.soft(edit.plan.groups[0].destination).toHaveProperty("nameEdited", true);
-    if (existing) expect.soft(edit.plan.groups[0].destination).toHaveProperty("proposedName", titleFor(strategy));
+    expect.soft((edit.plan.groups[0].destination as { nameEdited?: true }).nameEdited).toBe(fixed);
     edit = resetGroupingEditToAi(edit);
     const parsed = roundTrip(edit.plan, currentScan);
     expect.soft(parsed.groups[0].destination).toEqual(plan.groups[0].destination);
-    expect.soft(parsed.groups[0].destination).toHaveProperty("nameEdited", true);
     expect(parsed.groups[0].layout).toEqual(plan.groups[0].layout);
     const restored = resetGroupingEditToAi(applyEditCommand(beginGroupingEdit(parsed), { kind: "rename_group", groupId: id, title: "別の見出し" }));
     expect.soft(normalizeEditedPlan(restored.plan).groups[0].destination).toEqual(plan.groups[0].destination);
-    expect.soft(plan.groups[0].destination).toHaveProperty("nameEdited", true);
     apply(restored.plan, currentScan);
-    expect.soft(workspaces().find(value => value.name === titleFor(strategy))?.nameSource).toBeUndefined();
+    expect.soft(workspaces().find(value => value.name === titleFor(strategy))?.nameSource).toBe(existing);
   });
 
   it("keeps L20's manual same-name ownership edit and edit Undo/reset", async () => {
@@ -236,32 +243,35 @@ describe.each<GroupingPresetStrategy>(["active_watch", "main_sessions"])("L13-02
     expect(workspace("destination").panes.some(value => value.id === "p-r0-0")).toBe(false);
     const receipts = await observations();
     expect(receipts).toContain("unrelated");
-    expect.soft(receipts).not.toContain("destination");
     const latestName = workspace("unrelated").name;
+    const destinationName = workspace("destination").name;
     expect(latestName).toBe("解説スライド制作");
+    expect(workspace("destination").nameSource).toBe("auto");
     expect(groupingBoundary.undo()).toMatchObject({ ok: true });
-    expect(workspace("destination")).toEqual(original[1]);
+    // Undo gives the panes back and keeps the latest automatic names.
+    expect(workspace("destination")).toEqual({ ...original[1], name: destinationName });
     expect(workspace("unrelated")).toEqual({ ...original[2], name: latestName });
     expect(identity(workspaces())).toEqual(identity(original));
     expect(useUiStore.getState().activePaneId).toBe("session-focus");
   });
 
-  it("protects an existing match in Apply even if naming ran while the local plan was cached", async () => {
+  it("leaves an automatic name automatic when naming ran while the local plan was cached", async () => {
     const { plan, currentScan } = await fixture(strategy, "auto");
     expect(await observations()).toContain("destination");
-    expect(workspace("destination").name).not.toBe(titleFor(strategy));
+    const latest = workspace("destination").name;
+    expect(latest).not.toBe(titleFor(strategy));
     apply(plan, currentScan);
-    expect.soft(workspace("destination").name).toBe(titleFor(strategy));
-    expect.soft(workspace("destination").nameSource).toBeUndefined();
+    expect.soft(workspace("destination").name).toBe(latest);
+    expect.soft(workspace("destination").nameSource).toBe("auto");
     expect(workspaces()).toHaveLength(2);
   });
 
-  it("keeps an existing preset's fixed destination name when only its group heading is edited", async () => {
+  it("leaves an existing destination's automatic name automatic when only its group heading is edited", async () => {
     const { plan, currentScan } = await fixture(strategy, "auto");
     const edited = applyEditCommand(beginGroupingEdit(plan), { kind: "rename_group", groupId: plan.groups[0].groupId, title: "別の見出し" });
     apply(edited.plan, currentScan);
     expect.soft(workspace("destination").name).toBe(titleFor(strategy));
-    expect.soft(workspace("destination").nameSource).toBeUndefined();
+    expect.soft(workspace("destination").nameSource).toBe("auto");
   });
 
   it("does not transfer trusted ownership to a different parsed destination", async () => {

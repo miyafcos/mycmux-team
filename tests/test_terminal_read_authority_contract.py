@@ -60,13 +60,13 @@ def test_readiness_is_tied_to_a_terminal_and_actual_parse_not_the_write_timeout(
     assert 'const completeParse = beginTerminalBufferWrite(sessionId, writeTerm, sourceGeneration);' in write
     callback = write.split('writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {', 1)[1].split('});', 1)[0]
     assert 'if (completeParse(true)) markTerminalBufferReady(writeTerm, sourceGeneration);' in callback
-    assert callback.index('markTerminalBufferReady(writeTerm, sourceGeneration)') < callback.index('finish()')
+    assert callback.index('markTerminalBufferReady(writeTerm, sourceGeneration)') < callback.index('finish("parsed")')
     timeout = write.split('const watchdog =', 1)[1].split('const finish =', 1)[0]
     assert 'markTerminalBufferReady' not in timeout
     assert 'completeParse' not in timeout
     catch = write.split('} catch {', 1)[1]
     assert 'markTerminalBufferReady' not in catch
-    assert catch.index('completeParse(false)') < catch.index('finish()')
+    assert catch.index('completeParse(false)') < catch.index('finish("failed")')
 
     # Empty backend replay preserves an already parsed blank screen; it must
     # not mint current-generation parse proof for an unparsed/old Terminal.

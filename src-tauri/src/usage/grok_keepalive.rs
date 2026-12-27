@@ -51,6 +51,19 @@ pub(super) fn send_clock(_lock_deadline: tokio::time::Instant) -> tokio::time::I
     tokio::time::Instant::now()
 }
 
+fn auth_lock(paths: &GrokPaths) -> io::Result<fs::File> {
+    // On Unix a process that another test starts at this moment shares the lock
+    // just dropped here, until it runs its program. The app runs this on Windows only.
+    #[cfg(all(test, unix))]
+    for _ in 0..40 {
+        if let Ok(lock) = grok::try_auth_lock(paths) {
+            return Ok(lock);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    grok::try_auth_lock(paths)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Idle,
@@ -206,7 +219,7 @@ impl Keepalive {
         }
 
         let started = Instant::now();
-        let Ok(lock) = grok::try_auth_lock(&self.paths) else { return Outcome::Busy };
+        let Ok(lock) = auth_lock(&self.paths) else { return Outcome::Busy };
         let outcome = self.tick_locked(now, &clock, started, after_gap).await;
         drop(lock);
         if let Some(result) = outcome.log_result() {

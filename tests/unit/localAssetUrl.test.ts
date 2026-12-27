@@ -22,13 +22,24 @@ describe("folderAwareAssetUrl", () => {
     expect(decode(new URL("MacBefore/S2.png", winConvert(path)).href)).toBe("MacBefore/S2.png");
   });
 
-  it("keeps the selected UNC HTML without using its share as a base for images", () => {
-    const selected = "\\\\fileserver.example.test\\share\\doc.html";
+  it("resolves images and videos beside the selected UNC HTML and below it", () => {
+    const selected = "\\\\fileserver.example.test\\team docs\\図 #1\\doc%20final.html";
     for (const path of [selected, selected.replace(/\\/g, "/")]) {
       const url = folderAwareAssetUrl(path, winConvert);
-      expect(decode(url)).toBe(path);
-      expect(decode(new URL("images/chart.png", url).href)).toBe("images/chart.png");
+      const folder = "//fileserver.example.test/team docs/図 #1/";
+      expect(new URL(url).host).toBe("asset.localhost");
+      expect(decode(url)).toBe(folder + "doc%20final.html");
+      expect(decode(new URL("chart.png", url).href)).toBe(folder + "chart.png");
+      expect(decode(new URL("映像/a%20b.mp4", url).href)).toBe(folder + "映像/a b.mp4");
     }
+    const base = folderAwareAssetUrl("//server/share/", winConvert);
+    expect(decode(new URL("img.png", base).href)).toBe("//server/share/img.png");
+  });
+
+  it.each(["X:/team docs/", "/Volumes/team docs/"])("keeps shared media under %s", (folder) => {
+    const url = folderAwareAssetUrl(folder + "index.html", folder.startsWith("/") ? macConvert : winConvert);
+    expect(decode(new URL("chart.png", url).href)).toBe(folder + "chart.png");
+    expect(decode(new URL("media/demo.mp4", url).href)).toBe(folder + "media/demo.mp4");
   });
 
   it("keeps the folder on macOS", () => {
@@ -65,7 +76,7 @@ describe("folderAwareAssetUrl", () => {
   });
 
   it("falls back to convert(path) for other shapes and for mocks", () => {
-    for (const path of ["\\\\server\\share\\a.html", "//server/share/a.html", "\\\\?\\UNC\\server\\share\\a.html", "relative\\a.html", "\\Users\\x\\a.html", ""]) {
+    for (const path of ["\\\\.\\pipe\\a.html", "//?/UNC/server/share/a.html", "//server", "\\\\?\\UNC\\server\\share\\a.html", "relative\\a.html", "\\Users\\x\\a.html", ""]) {
       expect(folderAwareAssetUrl(path, winConvert)).toBe(winConvert(path));
     }
     const identity = (p: string) => p;

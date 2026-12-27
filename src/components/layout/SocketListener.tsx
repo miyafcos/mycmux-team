@@ -2,20 +2,24 @@ import {
   confirmArtifactDiscard, dashboardDraftOwner, discardArtifactDrafts, hasDirtyArtifactDrafts,
   pendingArtifactDiscard, type ArtifactDiscardConsent,
 } from "../../stores/artifactDraftStore";
+import { openResumeSessions, prepareResumeSessions } from "../../lib/resumeQueue";
 import { persistenceStrings } from "../../lib/persistenceStrings";
-import { preferredTabName } from "../../lib/autoNameOwnership";
+import { getTabConfigLabel } from "../../lib/tabDisplayLabel";
+import { releaseOlderNames, shownName, TAB_NAME_VERSION } from "../../lib/autoNameOwnership";
 import {
-  agentWireTrialBoot, cancelPreparedTrialClose, cancelTrialClose, confirmFreshTrialClose, prepareTrialClose,
+  agentWireTrialBoot, cancelPreparedTrialClose, cancelTrialClose, confirmFreshTrialClose, prepareTrialClose, quitLastTrialWindow,
   captureTrialCloseOwners, requireCompleteTrialClose, stoppedTrialCloseOwners, trialClosePresentation, wireTabs,
   type TrialCloseResult,
 } from "../../lib/agentWireProduct";
 import { trialWindowCloseError } from "../../stores/trialConversationStore";
 import { refusePendingAccountManagementRequests, retryAccountManagementRegistration, setAppShellClosing } from "../../lib/mainDashboardRequests";
 import { delegationId, delegationTimestamp } from "../../lib/delegationMetadata";
+import { unnamedConversationKind } from "../../lib/terminalPaneLaunch";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
-import { beforePaneClose } from "../../lib/paneCloseLifecycle";
+import { beforeWindowClose } from "../../lib/paneCloseLifecycle";
+import { closedPanesSaved } from "../../stores/closedPaneStore";
 import { evictTerminalCache, registerTerminalCacheEvictionCleanup } from "../terminal/terminalCache";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cancelAppConfirmations, confirm } from "../../lib/appConfirmation";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listenForDetachedDock, awaitDetachedDockDraftReceiver, takeDetachedPlacements, DETACHED_DOCK_REQUEST_EVENT } from "../../stores/detachedDockStore";
@@ -36,6 +40,8 @@ import {
   loadPersistentData,
   claimLeader,
   savePersistentData,
+  noteLayoutClose,
+  onLayoutLaunchCompleted,
   readAgentSessionMappings,
   setAppFrontendVisible,
   getPtyMetadataSnapshot,
@@ -76,7 +82,7 @@ import {
   unsupportedPersistentSchemaVersion,
 } from "../../lib/ipc";
 import { loadPetCatalog } from "../../lib/petCatalog";
-import type { AgentSessionKind, SuppressedAgentSession, TurnMarkPersistSnapshot, Workspace } from "../../types";
+import type { AgentSessionKind, PaneTab, SuppressedAgentSession, TurnMarkPersistSnapshot, Workspace } from "../../types";
 import { useThemeStore } from "../../stores/themeStore";
 import { themeTweaksForLoad } from "../../lib/themeBackgrounds";
 import { useKeybindingStore } from "../../stores/keybindingStore";
@@ -90,8 +96,14 @@ import {
   readLegacyAiFeatureSettings,
   useSettingsStore,
 } from "../../stores/settingsStore";
+import {
+  blockAiWithoutSettings,
+  migrateAiSettings,
+  sharedSettingsLoaded,
+  watchSharedSettings,
+} from "../../lib/sharedSettings";
 import { normalizeAiProvider } from "../../lib/aiModels";
-import { observeSavedConversation, paneProcessIsShell } from "../../lib/liveAgentMetadata";
+import { applyPtyMetadata, clearRestoredAgyMark } from "../../lib/liveAgentMetadata";
 import { makeSessionId } from "../../lib/constants";
 import { normalizeReadableSplitColumns, reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import {
@@ -101,20 +113,24 @@ import {
 } from "../../lib/layoutMetrics";
 import { focusController } from "../../lib/focusController";
 import { recordPerf } from "../../lib/perfTimeline";
-import { getTerminalBufferLines, getTerminalWriteCounter, hasTerminalBuffer } from "../terminal/XTermWrapper";
+import { getTerminalBufferLines, getTerminalWriteCounter, hasTerminalBuffer, observeGeminiTab } from "../terminal/XTermWrapper";
+import { watchUndrawnGeminiTabs } from "../../lib/geminiScreenState";
+import { answerScreenReads } from "../../lib/screenPrompts";
+import { TERMINAL_IPC_TIMEOUT_MS } from "../../lib/terminalDeadline";
 import { useToastStore } from "../../stores/toastStore";
+import { offerAutoSummary } from "../ailog/autoSummaryNotice";
 import {
   __resetTrialCloseForTests, beginTrialClose, clearClosingNotice, endTrialClose, isClosingNoticeShown, isTrialCloseRunning,
   showClosingNotice, turnAwayTrialClose,
 } from "../../stores/closingNoticeStore";
 import { dashboardStrings } from "../dashboard/dashboardStrings";
 import {
-  agentSessionIdentityKey,
   paneContainsSession,
   workspaceContainsSession,
 } from "../../stores/workspaceListStore";
 import {
   agentIdForSessionKind,
+  conversationRecordProblems,
   declaredAgentKind,
   declaredAgentSessionId,
   type AgentSessionConfigFields,
@@ -123,21 +139,28 @@ import {
   filterConflictingAgentMappings,
   resolvePersistedSelection,
 } from "../../lib/sessionRestoreSafety";
-import { handleSocketCommand, isSocketLayoutMutation, listenForPeerSocketCommands, listenForPeerSpawns, startLocalTabSession } from "./socketCommands";
+import { handleSocketCommand, isSocketLayoutMutation, listenForPeerSocketCommands, listenForPeerSpawns, readPaneTail, startLocalTabSession } from "./socketCommands";
 import { listenForPeerTabStarts } from "../../lib/socketTabWindows";
+import { listenForSeatTabSync } from "../../lib/seatTabs";
 import { beginLayoutOperation, isPreparingLayoutQuit, pauseLayoutForReload, resetLayoutQuitForTests, resumeLayoutAfterQuitCancel, stopNewLayoutOperations } from "../../lib/layoutQuit";
 import { IS_MAC } from "../../lib/keybindings";
+import { connectLayoutRecovery, offerLayoutRecovery, savedLayoutCheck } from "../../lib/layoutRecovery";
 import { handleWorkOrderSpawnRequest, type SpawnRequest } from "../../lib/workOrderBridge";
 import { isMainWindow, windowLabel, hasWindowRole, setWindowRole, subscribeWindowRole } from "../../lib/windowContext";
 import { coalesceSavedWorkspaceRows, detachedMetadata, detachedWorkspaceForWindow, isTransferableTab, partitionSavedWindows, type SavedWindow, type SavedWindowWorkspace } from "../../lib/detachedPane";
 import { mergeWindowFragmentWorkspaces } from "../../lib/windowFragments";
+import { onLauncherDraftsChanged } from "../../lib/launcherDrafts";
 import { flushReloadDrafts, reloadDraftGeneration } from "../../lib/reloadDrafts";
+import { terminalHealthMonitor } from "../../lib/terminalStreamHealth";
 import { adjacentWorkspace } from "../../lib/workspaceRemoval";
-import { workspaceLayoutShape } from "../../lib/layoutShape";
+import { paneSelectionChanged, workspaceLayoutShape } from "../../lib/layoutShape";
 import {
   filterAlreadyRestoredConfigs,
   restoreWorkspaceConfigs,
+  transposeSplitRowsToCols,
 } from "../../lib/workspaceRestore";
+import { isGrokContinueCommand } from "../../lib/grokFork";
+import { isRecordlessAgentKind } from "../../lib/agentDisplayKind";
 import { isDeclaredTab, isRestorableTab, tabHasPty } from "../../lib/tabLifecycle";
 import { isPersistentTab } from "../../lib/paneKindCapabilities";
 import {
@@ -175,7 +198,7 @@ import {
 // for the frontend bridge contract: case "workspace.list":, case "pane.list":,
 // and the Unknown socket command fallback.
 
-const SAVE_FAILURE_TOAST_DEBOUNCE_MS = 10000;
+const SAVE_FAILURE_NOTICE_DELAY_MS = 60_000;
 const MAX_SUPPRESSED_AGENT_SESSIONS = 5;
 /**
  * Same 500ms the leader uses for its autosave debounce. It bounds how stale a
@@ -183,9 +206,9 @@ const MAX_SUPPRESSED_AGENT_SESSIONS = 5;
  * publishes synchronously before releasing, so a merge-back is never stale.
  */
 const WINDOW_FRAGMENT_PUBLISH_DEBOUNCE_MS = 500;
+const SELECTION_PUBLISH_INTERVAL_MS = 200;
 // A change of which workspaces, panes and tabs exist (and in what order) is not
 // delayed by it: a renderer rebuild in that gap would put back the old layout.
-let lastSaveFailureToastAt = 0;
 
 /**
  * Backoff ladder for autosave retries. A failed save only sets `dirty` back to
@@ -403,9 +426,11 @@ export function persistedPaneMetadataChanged(
 }
 
 export function subscribePersistedPaneMetadata(request: () => void): () => void {
-  return usePaneMetadataStore.subscribe((state, previousState) => {
+  const stopLaunch = onLayoutLaunchCompleted(request);
+  const stopMetadata = usePaneMetadataStore.subscribe((state, previousState) => {
     if (persistedPaneMetadataChanged(state.metadata, previousState.metadata)) request();
   });
+  return () => { stopLaunch(); stopMetadata(); };
 }
 
 function persistTurnMarksForTab(
@@ -559,6 +584,51 @@ function applyMappingToTabConfig(
   };
 }
 
+function grokResumeIntent(
+  env: PaneTabConfig["launch_env"],
+  argv?: readonly string[],
+): "picker" | "latest" | null {
+  if (env?.MYCMUX_SESSION_ID || env?.MYCMUX_HANDOFF || env?.MYCMUX_LAUNCH_TARGET === "shell") return null;
+  if (env?.MYCMUX_RESUME === "grok") return "picker";
+  if (env?.MYCMUX_LAUNCH_TARGET === "grok-resume") return "latest";
+  return isGrokContinueCommand(argv) ? "latest" : null;
+}
+
+// A CLI can replace a picker before it has a conversation id. A process
+// observation can identify that CLI, but must never supply a session id.
+function grokReplacement(sessionId: string, tabKind: AgentSessionKind | undefined): { kind: AgentSessionKind | null } | undefined {
+  const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
+  const live = volatileMetadata[sessionId];
+  const kind = live?.ptyAlive && live.liveAgentObservationKnown !== false ? live.liveAgentKind : null;
+  if (isRecordlessAgentKind(kind)) return { kind: null };
+  if (kind === "codex" || kind === "claude-codex" || kind === "claude") {
+    return { kind: kind === "claude" && tabKind === "claude-codex" ? tabKind : kind };
+  }
+  if (tabKind && tabKind !== "grok") return { kind: tabKind };
+  const known = metadata[sessionId]?.agentKind;
+  return known && known !== "grok" && kind !== "grok" ? { kind: known } : undefined;
+}
+
+// Native saves mirror the active tab. Keep real pane defaults for siblings
+// without turning an absent launch environment into a saved override.
+function isolateGrokResume(pane: PaneConfig): PaneConfig {
+  const tabs = pane.tabs;
+  if (!tabs?.some(tab => grokResumeIntent(tab.launch_env))) {
+    return grokResumeIntent(pane.launch_env) ? { ...pane, launch_env: stripEphemeralLaunchEnv(pane.launch_env) } : pane;
+  }
+  const env = stripEphemeralLaunchEnv(pane.launch_env);
+  const active = tabs.find(tab => tab.tab_id === pane.active_tab_id) ?? tabs[0];
+  return {
+    ...pane,
+    ...(grokResumeIntent(active.launch_env) && !active.agent_session_id
+      ? { agent_kind: "grok" as const, agent_session_id: null, claude_session_id: null } : {}),
+    launch_env: env,
+    // A mirrored shell target belongs only to the active tab. Restore shares its other defaults.
+    tabs: env && env.MYCMUX_LAUNCH_TARGET !== "shell"
+      ? tabs.map(tab => tab.launch_env || !isRestorableTabConfig(tab) ? tab : { ...tab, launch_env: env }) : tabs,
+  };
+}
+
 export function applyMappingsToConfig(
   cfg: WorkspaceConfig,
   agentMappings: Record<string, AgentSessionMapping>,
@@ -570,14 +640,17 @@ export function applyMappingsToConfig(
         if (!isRestorableTabConfig(tabConfig)) return tabConfig;
         const tabId = tabConfig.tab_id;
         if (!tabId) return tabConfig;
-        return applyMappingToTabConfig(
-          tabConfig,
-          agentMappings[tabId],
-          paneConfig.agent_id,
-        );
+        // A previous mapping for this tab is not the conversation picked in this PTY.
+        const intent = grokResumeIntent(tabConfig.launch_env);
+        const current = tabConfig.session_id ? agentMappings[tabConfig.session_id] : undefined;
+        const mapping = intent ? (current?.agent_kind === "grok" ? current : undefined) : agentMappings[tabId];
+        const mapped = applyMappingToTabConfig(tabConfig, mapping, paneConfig.agent_id);
+        return intent && mapped.agent_session_id
+          ? { ...mapped, launch_env: stripEphemeralLaunchEnv(mapped.launch_env) }
+          : mapped;
       });
 
-      return tabs ? { ...paneConfig, tabs } : paneConfig;
+      return tabs ? isolateGrokResume({ ...paneConfig, tabs }) : paneConfig;
     }),
   };
 }
@@ -670,6 +743,7 @@ export interface WorkspacePersistenceAutosaveController {
 export function installWorkspacePersistenceAutosaveController(options: {
   schedule: () => void;
   markDirty: () => void;
+  onWorkspaceRemoved?: () => void;
 }): WorkspacePersistenceAutosaveController {
   const gate = createTransitionAwareAutosaveGate(options.schedule);
   const request = () => {
@@ -677,7 +751,10 @@ export function installWorkspacePersistenceAutosaveController(options: {
     gate.request();
   };
   const unsubscribers = [
-    useWorkspaceListStore.subscribe(request),
+    useWorkspaceListStore.subscribe((state, previous) => {
+      if (state.workspaces.length < previous.workspaces.length) options.onWorkspaceRemoved?.();
+      request();
+    }),
     useWorkspaceLayoutStore.subscribe(request),
   ];
   return {
@@ -690,14 +767,87 @@ export function installWorkspacePersistenceAutosaveController(options: {
 }
 
 /** Restored tabs that were running agy, whose conversation is not resumed. */
-export function listAgyTabsToContinue(configs: WorkspaceConfig[]): string[] {
+function restoredAgyTabs(configs: WorkspaceConfig[]) {
   return configs.flatMap((config) => config.panes.flatMap((pane) => pane.tabs ?? [])
     .filter((tab) => tab.last_process === "agy" && !tab.agent_session_id && !tab.claude_session_id)
-    .map((tab) => {
-      const name = preferredTabName({ label: tab.label ?? undefined, labelSource: tab.label_source ?? undefined,
-        displayName: tab.display_name ?? undefined });
-      return `${config.name} / ${name ?? (tab.cwd?.replace(/\\/g, "/").split("/").pop() || "端末")}`;
-    }));
+    .map((tab) => ({
+      id: tab.tab_id, session: tab.session_id, name: `${shownName(config.name)} / ${getTabConfigLabel(tab)}`,
+    })));
+}
+
+export function listAgyTabsToContinue(configs: WorkspaceConfig[]): string[] {
+  return restoredAgyTabs(configs).map((tab) => tab.name);
+}
+
+type AgyNoticeTabs = ReturnType<typeof restoredAgyTabs>;
+
+function watchRestoredAgyTabs(tabs: AgyNoticeTabs, hydrated: () => boolean) {
+  const pending = [...tabs];
+  const toast = useToastStore.getState();
+  const notice = tabs.length ? toast.pushToast(persistenceStrings.agyNotResumed(tabs.map((tab) => tab.name)), "warning", {
+    label: "もう出さない",
+    run: () => {
+      for (const workspace of useWorkspaceListStore.getState().workspaces) {
+        for (const pane of workspace.panes) pane.tabs.forEach(tab => acknowledge(tab, true));
+      }
+      dismiss();
+    },
+  }, undefined, 30_000) : undefined;
+
+  function dismiss() {
+    if (notice && useToastStore.getState().toasts.some((item) => item.id === notice)) toast.dismissToast(notice);
+  }
+
+  // Reloads and handoffs keep the mark but must not repeat the startup toast.
+  function acknowledge(tab: PaneTab | undefined, listedOnly = false) {
+    if (!tab || (!listedOnly && (!hydrated() || tab.lastProcess !== "agy"))) return;
+    const index = pending.findIndex((item) => item.id ? item.id === tab.id : item.session === tab.sessionId);
+    if (index >= 0) {
+      pending.splice(index, 1);
+      if (!pending.length) dismiss();
+    } else if (listedOnly) return;
+    clearRestoredAgyMark(tab);
+  }
+
+  // Restoring the selection itself (even twice in a row) is not a visit.
+  const stopFocus = useUiStore.subscribe((state, before) => {
+    if (!state.activePaneId || state.activePaneId === before.activePaneId || document.visibilityState === "hidden") return;
+    const workspace = useWorkspaceListStore.getState().getActiveWorkspace();
+    const pane = workspace?.panes.find((p) => p.sessionId === state.activePaneId);
+    acknowledge(pane?.tabs.find((tab) => tab.id === pane.activeTabId));
+  });
+  const stopTabs = useWorkspaceListStore.subscribe((state, before) => {
+    if (state.workspaces === before.workspaces || state.activeWorkspaceId !== before.activeWorkspaceId
+      || document.visibilityState === "hidden") return;
+    const workspace = state.getActiveWorkspace();
+    const previous = before.workspaces.find((ws) => ws.id === workspace?.id);
+    for (const pane of workspace?.panes ?? []) {
+      const old = previous?.panes.find((p) => p.id === pane.id);
+      if (old && old.activeTabId !== pane.activeTabId && old.tabs.some((tab) => tab.id === pane.activeTabId)) {
+        acknowledge(pane.tabs.find((tab) => tab.id === pane.activeTabId));
+      }
+    }
+  });
+  // A click or key in the already-selected tab need not change focus.
+  const used = (event: Event) => {
+    if (!(event.target instanceof Element)) return;
+    if (event instanceof KeyboardEvent && (event.ctrlKey || event.altKey || event.metaKey)) return;
+    const session = event.target.closest<HTMLElement>("[data-session-id]")?.dataset.sessionId;
+    if (!session) return;
+    const pane = useWorkspaceListStore.getState().getActiveWorkspace()?.panes.find((p) => p.sessionId === session);
+    const targetTab = event.target.closest<HTMLElement>("[data-tab-id]")?.dataset.tabId;
+    if (!targetTab || targetTab === pane?.activeTabId) acknowledge(pane?.tabs.find((tab) => tab.id === pane.activeTabId));
+  };
+  document.addEventListener("click", used, true);
+  document.addEventListener("keydown", used, true);
+  function stop() {
+    stopFocus();
+    stopTabs();
+    document.removeEventListener("click", used, true);
+    document.removeEventListener("keydown", used, true);
+    dismiss();
+  }
+  return stop;
 }
 
 export function collectWorkspaceConfigSessionIds(configs: WorkspaceConfig[]): string[] {
@@ -706,7 +856,7 @@ export function collectWorkspaceConfigSessionIds(configs: WorkspaceConfig[]): st
     for (const pane of config.panes) {
       for (const tab of pane.tabs ?? []) {
         if (isRestorableTabConfig(tab) && tab.tab_id) {
-          tabIds.add(tab.tab_id);
+          tabIds.add(tab.session_id && grokResumeIntent(tab.launch_env) ? tab.session_id : tab.tab_id);
         }
       }
     }
@@ -732,26 +882,34 @@ function collectTerminalSessionIds(workspaces: readonly WorkspaceSerializationSo
   return Array.from(sessionIds);
 }
 
-/**
- * Tab ids for the mapping lookup at save time.
- *
- * `applyMappingsToConfig` reads the map by tab id, and the mapping files are
- * named after the tab, so asking for PTY session ids — which is what the save
- * path did — produced a map keyed by something the lookup never asks for. The
- * gap-filling it was written for (an agent launched after startup, whose id
- * launcher.sh wrote into pane-sessions) therefore only ever happened at
- * startup, contradicting the comment above the call.
- */
-function collectTerminalTabIds(workspaces: readonly WorkspaceSerializationSource[]): string[] {
-  const tabIds = new Set<string>();
+function collectTerminalMappingIds(
+  workspaces: readonly WorkspaceSerializationSource[],
+  fragments: WindowFragment[],
+) {
+  const ids = new Set<string>();
+  const pendingGrok = new Set<string>();
   for (const workspace of workspaces) {
     for (const pane of workspace.panes) {
       for (const tab of pane.tabs) {
-        if (tab.type === "terminal" && isRestorableTab(tab)) tabIds.add(tab.id);
+        if ((tab.type !== undefined && tab.type !== "terminal") || !isRestorableTab(tab)) continue;
+        if (!tab.agentSessionId && grokResumeIntent(tab.launchEnv, tab.commandArgv)
+          && !grokReplacement(tab.sessionId, tab.agentKind)) pendingGrok.add(tab.sessionId);
+        else ids.add(tab.id);
       }
     }
   }
-  return Array.from(tabIds);
+  for (const fragment of fragments) {
+    for (const workspace of fragment.workspaces) {
+      for (const pane of workspace.panes) {
+        for (const tab of pane.tabs ?? []) {
+          if (tab.session_id && isRestorableTabConfig(tab) && grokResumeIntent(tab.launch_env)) {
+            pendingGrok.add(tab.session_id);
+          }
+        }
+      }
+    }
+  }
+  return { ids: [...ids, ...pendingGrok].sort(), pendingGrok };
 }
 
 export function collectLiveTerminalSessionIds(): string[] {
@@ -803,7 +961,8 @@ function getConfigAgentSessionKey(
 
 function getTabAgentSessionKey(tab: PaneTabConfig): string | null {
   if (!isRestorableTabConfig(tab)) return null;
-  return getConfigAgentSessionKey(declaredAgentKind(tab), declaredAgentSessionId(tab));
+  const key = getConfigAgentSessionKey(declaredAgentKind(tab), declaredAgentSessionId(tab));
+  return key && tab.agent_account_id ? JSON.stringify([key, tab.agent_account_id]) : key;
 }
 
 function getPaneAgentSessionKey(pane: PaneConfig): string | null {
@@ -813,8 +972,9 @@ function getPaneAgentSessionKey(pane: PaneConfig): string | null {
 function clearDuplicateTabAgentSession(tab: PaneTabConfig): PaneTabConfig {
   const kind = declaredAgentKind(tab);
   const sessionId = declaredAgentSessionId(tab);
+  const { pending_layout_check: _check, ...rest } = tab;
   return {
-    ...tab,
+    ...rest,
     suppressed_agent_sessions: kind && sessionId
       ? appendSuppressedAgentSession(tab.suppressed_agent_sessions, {
           agent_kind: kind,
@@ -1132,7 +1292,8 @@ function dropEmptyTabPanesFromConfig(cfg: WorkspaceConfig): WorkspaceConfig {
     return cfg;
   }
 
-  const split_columns = cfg.split_columns
+  const columns = cfg.split_columns ?? (cfg.split_rows ? transposeSplitRowsToCols(cfg.split_rows) : null);
+  const split_columns = columns
     ?.map((col) => col.map((index) => indexMap.get(index)).filter((index): index is number => index !== undefined))
     .filter((col) => col.length > 0) ?? null;
 
@@ -1234,54 +1395,35 @@ function stripEphemeralLaunchEnv(
   return Object.keys(filtered).length > 0 ? filtered : null;
 }
 
-function mirrorPtyMetadataForPersistence(meta: PtyMetadata): void {
-  const processIsShell = paneProcessIsShell(meta);
-  const agentActive = meta.agent_active === true;
-  const paneMetadataStore = usePaneMetadataStore.getState();
-  const workspaceListStore = useWorkspaceListStore.getState();
-  // Shares the consecutive-observation guard with the live listener in
-  // App.tsx — a single flappy shell reading (agent running a tool
-  // subprocess) must not wipe the persisted session markers on save.
-  if (observeSavedConversation(meta, processIsShell, agentActive)) {
-    paneMetadataStore.clearAgentSessionId(meta.session_id);
-    paneMetadataStore.clearClaudeSessionId(meta.session_id);
-    workspaceListStore.setPaneAgentSessionFromMetadata(meta.session_id, null);
-  }
-  const resumeActive = meta.agent_session_trusted !== false && agentActive;
-  const sessionPayload = resumeActive && (meta.claude_session_id || meta.agent_session_id)
-    ? {
-        claudeSessionId: meta.claude_session_id ?? undefined,
-        agentKind: meta.agent_kind ?? undefined,
-        agentSessionId: meta.agent_session_id ?? undefined,
-      }
-    : null;
-  const sessionClaim = sessionPayload
-    ? workspaceListStore.setPaneAgentSessionFromMetadata(meta.session_id, sessionPayload)
-    : null;
-  const sessionClaimAccepted = sessionClaim?.accepted ?? true;
-  if (sessionClaim?.conflict) {
-    const currentMeta = paneMetadataStore.metadata[meta.session_id];
-    const currentMetaKey = agentSessionIdentityKey(
-      currentMeta?.agentKind,
-      currentMeta?.agentSessionId,
-      currentMeta?.claudeSessionId,
-    );
-    if (currentMetaKey === sessionClaim.conflict.key) {
-      paneMetadataStore.clearAgentSessionId(meta.session_id);
-      paneMetadataStore.clearClaudeSessionId(meta.session_id);
+// The text launcher can open a picker without a launch target from the UI.
+function rememberGrokPicker(sessionId: string, fromProcess = false): void {
+  const store = useWorkspaceListStore.getState();
+  for (const workspace of store.workspaces) {
+    for (const pane of workspace.panes) {
+      const tab = pane.tabs.find(t => t.sessionId === sessionId);
+      if (!tab) continue;
+      if (fromProcess && (tab.agentId !== "shell-starter" || tab.commandArgv?.length)) return;
+      if ((tab.type !== undefined && tab.type !== "terminal") || !isRestorableTab(tab)
+        || tab.agentSessionId || tab.claudeSessionId || tab.launchEnv?.MYCMUX_SESSION_ID
+        || tab.launchEnv?.MYCMUX_LAUNCH_TARGET || tab.launchEnv?.MYCMUX_RESUME || tab.launchEnv?.MYCMUX_HANDOFF
+        || (tab.agentKind && tab.agentKind !== "grok")) return;
+      const picker = { ...tab, agentKind: "grok" as const, launchEnv: { ...tab.launchEnv, MYCMUX_RESUME: "grok" } };
+      store._updateWorkspacePanes(workspace.id, workspace.panes.map(p => p !== pane ? p : {
+        ...p, tabs: p.tabs.map(t => t === tab ? picker : t),
+      }));
+      return;
     }
   }
-  paneMetadataStore.setMetadata(meta.session_id, {
-    cwd: meta.cwd,
-    gitBranch: meta.git_branch,
-    processIsShell,
-    claudeSessionId: sessionClaimAccepted && resumeActive ? meta.claude_session_id ?? undefined : undefined,
-    agentKind: sessionClaimAccepted && resumeActive ? meta.agent_kind ?? undefined : undefined,
-    agentSessionId: sessionClaimAccepted && resumeActive ? meta.agent_session_id ?? undefined : undefined,
-  });
-  paneMetadataStore.setVolatileMetadata(meta.session_id, {
-    processTitle: meta.process_name ?? undefined,
-  });
+}
+
+function mirrorPtyMetadataForPersistence(meta: PtyMetadata): void {
+  // A close snapshot can be the first report of a replacement CLI or the
+  // observation that confirms a shell. Use the same guard as the live path.
+  applyPtyMetadata(meta);
+  if (meta.agent_active && meta.live_agent_kind === "grok"
+    && (meta.agent_session_trusted === false || !meta.agent_session_id)) {
+    rememberGrokPicker(meta.session_id, true);
+  }
 }
 
 /** For the quit question; absent when this window has nothing to name. */
@@ -1415,7 +1557,7 @@ export function toConfig(
           ?? paneMeta?.agentSessionId
           ?? activeTabMeta?.agentSessionId
           ?? null;
-      return {
+      return isolateGrokResume({
         pane_id: p.id,
         agent_id: activeTab?.agentId ?? p.agentId,
         label: p.label ?? null,
@@ -1438,28 +1580,48 @@ export function toConfig(
           : null,
         tabs: persistedTabs.map((tab) => {
           const terminal = tab.type === undefined || tab.type === "terminal";
+          const pendingCheck = savedLayoutCheck(tab);
           const tabMeta = terminal ? metaState[tab.sessionId] : undefined;
           const declared = isDeclaredTab(tab);
           const isActivePersistedTab = tab.id === activeTab.id;
+          const grokIntent = !declared && terminal ? grokResumeIntent(tab.launchEnv, tab.commandArgv) : null;
+          const replacement = !declared && terminal && !tab.agentSessionId && !tab.claudeSessionId
+            && (grokIntent || (!tab.agentKind && tab.agentId === "shell-starter" && !tabMeta?.agentSessionId))
+            ? grokReplacement(tab.sessionId, tab.agentKind) : undefined;
           const tabKind = declared || !terminal
             ? null
+            : replacement ? replacement.kind
             : tab.agentKind ?? tabMeta?.agentKind ?? (isActivePersistedTab ? liveKind : null);
-          const tabAgentId = declared || !terminal
+          const tabAgentId = declared || !terminal || replacement?.kind === null
             ? null
             : tab.agentSessionId
-              ?? tabMeta?.agentSessionId
-              ?? (isActivePersistedTab ? liveAgentId ?? liveClaudeId : null);
-          const tabClaudeId = declared || !terminal
+              ?? (!grokIntent || tabMeta?.agentKind === (replacement?.kind ?? "grok") ? tabMeta?.agentSessionId : null)
+              ?? (isActivePersistedTab && !grokIntent && !replacement ? liveAgentId ?? liveClaudeId : null);
+          const tabClaudeId = declared || !terminal || grokIntent
             ? null
             : tab.claudeSessionId
               ?? tabMeta?.claudeSessionId
               ?? (isActivePersistedTab && tabKind === "claude" ? tabAgentId ?? liveClaudeId : null);
+          // A command tab is saved without its command. Unless the kind is kept, the restored
+          // tab cannot tell that it held a conversation whose number never arrived.
+          const commandKind = !declared && terminal && !replacement && tab.commandArgv?.length && !tabAgentId && !tabClaudeId
+            ? unnamedConversationKind(p, tab) : null;
+          const launchEnv = terminal ? stripEphemeralLaunchEnv(tab.launchEnv) : null;
+          const pendingGrok = !replacement && !tabAgentId && !tabClaudeId && grokIntent;
+          const resumeEnv: Record<string, string> | null = pendingGrok ? { ...launchEnv } : launchEnv;
+          if (resumeEnv && pendingGrok === "picker") resumeEnv.MYCMUX_RESUME = "grok";
+          if (resumeEnv && pendingGrok === "latest") resumeEnv.MYCMUX_LAUNCH_TARGET = "grok-resume";
+          // The command itself is not saved and must not run again, so its tab returns as a shell in the same folder.
+          const plainCommand = !declared && terminal && Boolean(tab.commandArgv?.length) && !pendingGrok
+            && !tabKind && !commandKind && !tabAgentId && !tabClaudeId;
           return {
             tab_id: tab.id,
             session_id: tab.sessionId,
+            ...(pendingCheck ? { pending_layout_check: pendingCheck } : {}),
             agent_id: tab.agentId,
             label: tab.label ?? null,
             label_source: tab.labelSource ?? null,
+            ...(tab.launchLabel ? { launch_label: tab.launchLabel } : {}),
             display_name: tab.displayName ?? null,
             display_name_source: tab.displayNameSource ?? null,
             // A launcher tab owns no PTY. Reporting it as a terminal made a
@@ -1480,13 +1642,13 @@ export function toConfig(
             // Only ever "agy": a display mark, never something to start again.
             last_process: declared || !terminal ? null : tab.lastProcess ?? null,
             claude_session_id: tabClaudeId,
-            agent_kind: tabKind,
+            agent_kind: pendingGrok ? "grok" : tabKind ?? commandKind,
             agent_session_id: tabAgentId,
             agent_account_id: tab.agentAccountId ?? null,
             suppressed_agent_sessions: declared || !terminal
               ? null
               : toSuppressedAgentSessionConfigs(tab.suppressedAgentSessions),
-            launch_env: terminal ? stripEphemeralLaunchEnv(tab.launchEnv) : null,
+            launch_env: plainCommand ? { ...resumeEnv, MYCMUX_LAUNCH_TARGET: "shell" } : resumeEnv,
             terminal_snapshot: declared || !terminal
               ? null
               : getTerminalSnapshot(tab.sessionId) ?? tab.terminalSnapshot ?? null,
@@ -1502,7 +1664,7 @@ export function toConfig(
             declared_target: tab.declaredTarget ?? null,
           };
         }),
-      };
+      });
     }),
     created_at: ws.createdAt,
     split_columns,
@@ -1715,7 +1877,7 @@ function pendingWorkspaceLayouts(configs: PendingWorkspaceConfig[]): WorkspaceCo
   });
 }
 
-function adoptWorkspaceConfigs(configs: WorkspaceConfig[]): string[] {
+export function adoptWorkspaceConfigs(configs: WorkspaceConfig[], keepSelection = false): string[] {
   const restorable = filterAlreadyRestoredConfigs(configs)
     .map(dropEmptyTabPanesFromConfig)
     .filter((cfg) => cfg.panes.length > 0);
@@ -1739,7 +1901,7 @@ function adoptWorkspaceConfigs(configs: WorkspaceConfig[]): string[] {
   // must not yank the user off whatever they were looking at.
   const firstAdoptedId = restoredWorkspaceIds.find((id) => id === group?.active_workspace_id)
     ?? restoredWorkspaceIds[0];
-  if (!hadWorkspaces && firstAdoptedId) {
+  if (!keepSelection && !hadWorkspaces && firstAdoptedId) {
     const listStore = useWorkspaceListStore.getState();
     listStore.setActiveWorkspace(firstAdoptedId);
     focusController.request("programmatic", {
@@ -1870,6 +2032,12 @@ export function hydrateAiSettingsFromDataJson(settings: Pick<
   | "ai_provider"
   | "ai_model"
   | "ai_enabled"
+  | "ai_link_enabled"
+  | "ai_model_family"
+  | "ai_effort"
+  | "ai_feature_sets"
+  | "ailog_auto_summary_enabled"
+  | "tab_naming_ai_enabled"
   | "auto_pane_naming_enabled"
   | "auto_workspace_naming_enabled"
   | "reply_draft_suggestions_enabled"
@@ -1883,6 +2051,12 @@ export function hydrateAiSettingsFromDataJson(settings: Pick<
     aiProvider: normalizeAiProvider(settings.ai_provider),
     aiModel: settings.ai_model,
     aiEnabled: settings.ai_enabled,
+    aiLinkEnabled: settings.ai_link_enabled,
+    aiModelFamily: settings.ai_model_family,
+    aiEffort: settings.ai_effort,
+    aiFeatureSets: settings.ai_feature_sets,
+    ailogAutoSummaryEnabled: settings.ailog_auto_summary_enabled,
+    tabNamingAiEnabled: settings.tab_naming_ai_enabled,
     persistedAutoPaneNamingEnabled: resolved.persistedAutoPaneNamingEnabled,
     persistedAutoWorkspaceNamingEnabled: resolved.persistedAutoWorkspaceNamingEnabled,
     persistedReplyDraftSuggestionsEnabled: resolved.persistedReplyDraftSuggestionsEnabled,
@@ -1898,6 +2072,7 @@ export function hydrateAiSettingsFromDataJson(settings: Pick<
       ? { aiFeatureSettingsDataJsonMigrationComplete: true }
       : {}),
   });
+  sharedSettingsLoaded();
 }
 
 export function completeAiFeatureSettingsMigrationAfterSave(): void {
@@ -1950,7 +2125,7 @@ async function restorePublishedWindow(): Promise<boolean> {
   return true;
 }
 
-async function hydrateChildWindow(): Promise<void> {
+async function hydrateChildWindow(notifyRestoredAgy: (configs: WorkspaceConfig[]) => void): Promise<void> {
   const settings = await getAppSettings();
   await publishPersistentSchemaAfterHydration(settings.schema_version, async () => {
   useThemeStore.getState().hydrateSettings({
@@ -1962,6 +2137,7 @@ async function hydrateChildWindow(): Promise<void> {
     uiDensity: settings.ui_density,
     uiFontScale: settings.ui_font_scale,
     uiFontSource: settings.ui_font_source,
+    chatFontSize: settings.chat_font_size,
   });
   useUiStore.getState().setSidebarWidth(settings.sidebar_width ?? Number.NaN);
   useKeybindingStore.getState().hydrateOverrides(settings.keybindings ?? {});
@@ -1977,7 +2153,11 @@ async function hydrateChildWindow(): Promise<void> {
 
   await restorePublishedWindow();
   const adopted = await takePendingAdoption(windowLabel());
-  if (adopted.length > 0) await adoptPendingWindowWorkspaces(adopted);
+  if (adopted.length > 0) {
+    await adoptPendingWindowWorkspaces(adopted);
+    // Only the window that owns the restored tabs can clear their marks.
+    notifyRestoredAgy(adopted.filter((ws: SavedWindowWorkspace) => ws.window_group || ws.window_frame));
+  }
   });
 }
 
@@ -2015,6 +2195,13 @@ export function buildWindowFragment(purpose: "save" | "transfer" = "save"): Wind
   };
 }
 
+export async function openResumeAfterLayout(checkOffer: boolean, current: () => boolean) {
+  const offer = checkOffer ? await offerLayoutRecovery() : undefined;
+  if (offer) await offer.answered;
+  // A restore may have added workspaces, or the user may have closed tabs while deciding.
+  if (current()) await openResumeSessions(buildWindowFragment());
+}
+
 export function useWorkspacePersist() {
   useEffect(() => installTearoutRuntime({
     hydrated: persistLoaded,
@@ -2027,6 +2214,9 @@ export function useWorkspacePersist() {
   );
   const loaded = useRef(false);
   const layoutHydrated = useRef(false);
+  const checkLayoutOffer = useRef(false);
+  const [agyNotices, setAgyNotices] = useState<AgyNoticeTabs>([]);
+  useEffect(() => watchRestoredAgyTabs(agyNotices, () => layoutHydrated.current), [agyNotices]);
   const quitting = useRef(false);
   const quitFragmentPublished = useRef(false);
   const republishAfterCancel = useRef<(() => void) | undefined>(undefined);
@@ -2080,16 +2270,28 @@ export function useWorkspacePersist() {
     };
   }, []);
 
+  useEffect(() => watchUndrawnGeminiTabs({
+    readTail: (sessionId) => readPaneTail(sessionId, 16),
+    observe: (sessionId, lines) => observeGeminiTab(sessionId, lines),
+  }), []);
+
+  useEffect(() => answerScreenReads((sessionId, lines) =>
+    readPaneTail(sessionId, lines, false, { headlessFetchTimeoutMs: TERMINAL_IPC_TIMEOUT_MS, purpose: "observation" })), []);
+
   // Load on mount — only leader bootstraps
   useEffect(() => {
     if (loaded.current) return;
     loaded.current = true;
     windowClosing = false;
+    const notifyRestoredAgy = (configs: WorkspaceConfig[]) => {
+      const tabs = restoredAgyTabs(configs);
+      if (tabs.length) setAgyNotices(tabs);
+    };
 
     // Initial restore belongs to the startup window; peers hydrate their own adoption.
     if (!isMainWindow()) {
       isLeader.current = false;
-      hydrateChildWindow()
+      hydrateChildWindow(notifyRestoredAgy)
         .then(() => { layoutHydrated.current = true; })
         .catch((err) => {
           const unsupportedSchema = unsupportedPersistentSchemaVersion(err);
@@ -2098,6 +2300,7 @@ export function useWorkspacePersist() {
             return;
           }
           console.warn("[persist] Failed to hydrate child window:", err);
+          blockAiWithoutSettings();
         })
         .finally(() => {
           _resolveLoaded();
@@ -2111,7 +2314,7 @@ export function useWorkspacePersist() {
         setWindowRole(gotLeadership);
         if (!gotLeadership) {
           // A rebuilt main window can be a peer when another window holds the role.
-          await hydrateChildWindow();
+          await hydrateChildWindow(notifyRestoredAgy);
           layoutHydrated.current = true;
           _resolveLoaded();
           return;
@@ -2119,6 +2322,7 @@ export function useWorkspacePersist() {
         // Leader: load persisted data
         return loadPersistentData().then(async (envelope) => {
           if (!envelope.supported || !envelope.data) {
+            blockAiWithoutSettings();
             reportUnsupportedPersistentSchema(envelope.schemaVersion);
             _resolveLoaded();
             return;
@@ -2142,6 +2346,7 @@ export function useWorkspacePersist() {
             uiDensity: data.settings.ui_density,
             uiFontScale: data.settings.ui_font_scale,
             uiFontSource: data.settings.ui_font_source,
+            chatFontSize: data.settings.chat_font_size,
           });
           useUiStore.getState().setSidebarWidth(data.settings.sidebar_width ?? Number.NaN);
           useKeybindingStore.getState().hydrateOverrides(data.settings.keybindings ?? {});
@@ -2153,6 +2358,7 @@ export function useWorkspacePersist() {
             petRandomBag: data.settings.pet_random_bag ?? undefined,
           });
           hydrateAiSettingsFromDataJson(data.settings);
+          migrateAiSettings();
           void loadPetCatalog();
 
           if (await restorePublishedWindow()) {
@@ -2160,9 +2366,10 @@ export function useWorkspacePersist() {
             return;
           }
 
+          checkLayoutOffer.current = true;
           if (data.workspaces.length > 0) {
             let restoredActivePaneSessionId: string | null = null;
-            const persistedConfigs = coalesceSavedWorkspaceRows(data.workspaces
+            const persistedConfigs = coalesceSavedWorkspaceRows(releaseOlderNames(data.workspaces, data.settings.tab_name_version)
               .map(dropEmptyTabPanesFromConfig)
               .filter(cfg => cfg.panes.some(pane => pane.tabs == null || pane.tabs.some(tab =>
                 tab.lifecycle == null || tab.lifecycle === "declared"))));
@@ -2185,14 +2392,10 @@ export function useWorkspacePersist() {
             // them in this list would restore them as ordinary workspaces in
             // the sidebar — which is what used to happen, and why a torn-out
             // pane never came back as a window (2026-09-17).
+            await prepareResumeSessions(restoredDedupe.configs).catch(() => {});
             const savedWindows = partitionSavedWindows(restoredDedupe.configs);
             const restoredConfigs = savedWindows.main;
             reportAgentSessionDedupeConflicts(restoredDedupe.conflicts);
-            const agyTabs = listAgyTabsToContinue(restoredDedupe.configs);
-            if (agyTabs.length > 0) {
-              useToastStore.getState().pushToast(persistenceStrings.agyNotResumed(agyTabs), "warning",
-                undefined, undefined, 30_000);
-            }
             const startupRestoreTargetWorkspaceCount = restoredConfigs.filter(workspaceConfigHasRestorableAgentSession).length;
             const startupRestoreTargetPaneCount = restoredConfigs.reduce(
               (count, cfg) => count + workspaceConfigRestorableAgentSessionCount(cfg),
@@ -2251,9 +2454,13 @@ export function useWorkspacePersist() {
             if (savedWindows.windows.length > 0) {
               await reopenSavedWindows(savedWindows.windows);
             }
+            const adoptedHere = savedWindows.windows.flatMap((saved) => saved.configs)
+              .filter((ws) => useWorkspaceListStore.getState().getWorkspace(ws.id));
+            notifyRestoredAgy([...restoredConfigs, ...adoptedHere]);
           }
           });
           layoutHydrated.current = true;
+          offerAutoSummary();
           _resolveLoaded();
         });
       })
@@ -2272,6 +2479,7 @@ export function useWorkspacePersist() {
           }
         }
         console.warn("[persist] Failed to load:", err);
+        blockAiWithoutSettings();
         _resolveLoaded();
       });
   }, []);
@@ -2287,6 +2495,8 @@ export function useWorkspacePersist() {
     let closePromptOpen = false;
     let quitAttempt = 0;
     let saveFailureStreak = 0;
+    let saveFailureTimer: ReturnType<typeof setTimeout> | null = null;
+    let saveFailureNotice: string | null = null;
     let cachedAgentMappings: Record<string, AgentSessionMapping> = {};
     let cachedMappingSessionIds = "";
     let agentMappingsDirty = true;
@@ -2333,11 +2543,8 @@ export function useWorkspacePersist() {
       const petSettings = usePetSettingsStore.getState();
       const aiSettings = useAiSettingsStore.getState();
 
-      // Mappings written by launcher.sh during this session (pane-sessions/*.txt)
-      // are applied at save time too — App.tsx only refreshes them at startup /
-      // restore-complete / a one-shot 15s fallback, so agents launched later
-      // would otherwise miss the persisted snapshot. applyMappingToTabConfig
-      // never overwrites live values; it only fills gaps.
+      // A launch may finish before the renderer sees its first metadata event.
+      // Fill gaps from the backend without replacing an established identity.
       // Multi-window (Phase 3b): main is still the sole data.json writer, but
       // after a tear-out it no longer holds every workspace. Appending the
       // other windows' published fragments keeps data.json complete, which is
@@ -2382,6 +2589,14 @@ export function useWorkspacePersist() {
           ai_provider: aiSettings.aiProvider,
           ai_model: aiSettings.aiModel,
           ai_enabled: aiSettings.aiEnabled,
+          ai_link_enabled: aiSettings.aiLinkEnabled,
+          ai_model_family: aiSettings.aiModelFamily,
+          ai_effort: aiSettings.aiEffort,
+          ai_feature_sets: aiSettings.aiFeatureSets,
+          chat_font_size: themeState.chatFontSize,
+          ailog_auto_summary_enabled: aiSettings.ailogAutoSummaryEnabled,
+          tab_naming_ai_enabled: aiSettings.tabNamingAiEnabled,
+          tab_name_version: TAB_NAME_VERSION,
           auto_pane_naming_enabled: aiSettings.persistedAutoPaneNamingEnabled,
           auto_workspace_naming_enabled: aiSettings.persistedAutoWorkspaceNamingEnabled,
           reply_draft_suggestions_enabled: aiSettings.persistedReplyDraftSuggestionsEnabled,
@@ -2414,7 +2629,7 @@ export function useWorkspacePersist() {
           if (disposed || windowClosing) return request ? null : false;
           if (!isLeader.current) return request ? null : !trialSave;
           // Rust adds current window ownership after the frontend snapshot.
-          if (force === "dock") lastWrittenSnapshot = null;
+          if (force === "dock" || (force === "quit" && applyingUpdate)) lastWrittenSnapshot = null;
           if (useGroupingRuntimeStore.getState().transitionDepth > 0) {
             dirty = true;
             autosaveController.request();
@@ -2428,20 +2643,6 @@ export function useWorkspacePersist() {
             scheduleSync(startupHoldRemainingMs + 100);
             return request ? null : true;
           }
-          const mappingSource = request?.snapshot.workspaces ?? useWorkspaceListStore.getState().workspaces;
-          const mappingSessionIds = collectTerminalTabIds(mappingSource).sort();
-          const mappingSessionKey = mappingSessionIds.join("\0");
-          if (agentMappingsDirty || cachedMappingSessionIds !== mappingSessionKey) {
-            try {
-              cachedAgentMappings = await readAgentSessionMappings(mappingSessionIds);
-              if (disposed) return false;
-              cachedMappingSessionIds = mappingSessionKey;
-              agentMappingsDirty = false;
-            } catch (err) {
-              agentMappingsDirty = true;
-              console.warn("[persist] Failed to read agent session mappings:", err);
-            }
-          }
           let windowFragments: WindowFragment[] = [];
           try {
             try {
@@ -2454,6 +2655,21 @@ export function useWorkspacePersist() {
           } catch (err) {
             console.warn("[persist] Failed to read other windows' workspaces:", err);
             if (force === "quit" || trialSave || (closing && force === true)) return false;
+          }
+          const mappingSource = request?.snapshot.workspaces ?? useWorkspaceListStore.getState().workspaces;
+          const { ids: mappingSessionIds, pendingGrok } = collectTerminalMappingIds(mappingSource, windowFragments);
+          const mappingSessionKey = mappingSessionIds.join("\0");
+          if (pendingGrok.size || agentMappingsDirty || cachedMappingSessionIds !== mappingSessionKey) {
+            try {
+              cachedAgentMappings = await readAgentSessionMappings(mappingSessionIds);
+              if (disposed) return false;
+              cachedMappingSessionIds = mappingSessionKey;
+              agentMappingsDirty = false;
+            } catch (err) {
+              for (const id of pendingGrok) delete cachedAgentMappings[id];
+              agentMappingsDirty = true;
+              console.warn("[persist] Failed to read agent session mappings:", err);
+            }
           }
           const trialFragment = trialSave && windowFragments.find(fragment => !fragment.pending
             && fragment.window_label === trialSave.label && closeSaveSignature(fragment.workspaces) === trialSave.signature);
@@ -2503,14 +2719,25 @@ export function useWorkspacePersist() {
             return request ? null : false;
           }
           assertSideEffectAllowed("autosave");
-          const pendingSave = selectionChanged
-            ? savePersistentData(snapshot, true)
-            : savePersistentData(snapshot);
-          const run = pendingSave.then(() => {
-              completeAiFeatureSettingsMigrationAfterSave();
+          const finalSave = force === "quit" || (closing && force === true) || !!trialSave;
+          const pendingSave = finalSave
+            ? savePersistentData(snapshot, selectionChanged ? true : undefined, true)
+            : selectionChanged ? savePersistentData(snapshot, true) : savePersistentData(snapshot);
+          const run = pendingSave.then((saved) => {
+              const savedSeparately = !!saved && saved.savedSeparately;
+              if (!savedSeparately) completeAiFeatureSettingsMigrationAfterSave();
               if (disposed || windowClosing) return request ? null : false;
               if (!isLeader.current) return request ? null : !trialSave;
-              lastWrittenSnapshot = serializedSnapshot;
+              if (savedSeparately) {
+                // A quit copy is durable, but the leader may stay open after cancellation or a peer close.
+                lastWrittenSnapshot = null;
+                dirty = true;
+                if (!retryQueue.active()) scheduleSaveRetry(++saveFailureGeneration, null);
+                scheduleSaveFailureNotice();
+              } else {
+                lastWrittenSnapshot = serializedSnapshot;
+                resolveSuccessfulRetry(request, retryGeneration);
+              }
               if (request && hashCanonical(persistentLayoutProjection(
                 useWorkspaceListStore.getState().workspaces,
               )) !== request.snapshotDigest) {
@@ -2521,7 +2748,6 @@ export function useWorkspacePersist() {
                 clearTimeout(debounceTimer);
                 debounceTimer = null;
               }
-              resolveSuccessfulRetry(request, retryGeneration);
               if (!request) return true;
               const ack: PersistAck = {
                 requestId: request.requestId,
@@ -2554,18 +2780,13 @@ export function useWorkspacePersist() {
               dirty = true; // allow next trigger to retry
               lastSaveError = persistentStorageErrorMessage(err);
               console.warn("[persist] Failed to save:", err);
-              const now = Date.now();
-              const firstOfStreak = saveFailureStreak === 0;
-              if (firstOfStreak && now - lastSaveFailureToastAt >= SAVE_FAILURE_TOAST_DEBOUNCE_MS) {
-                lastSaveFailureToastAt = now;
-                useToastStore.getState().pushToast("Workspace save failed — check before restarting", "error");
-              }
               const generation = retryGeneration ?? ++saveFailureGeneration;
               lastSaveFailureGeneration = generation;
               if (retryGeneration === undefined) {
                 scheduleSaveRetry(generation, request ?? null);
               }
               saveFailureStreak += 1;
+              scheduleSaveFailureNotice();
               return request ? null : false;
             });
           return await run;
@@ -2615,10 +2836,30 @@ export function useWorkspacePersist() {
       retryQueue.clear();
     }
 
+    function scheduleSaveFailureNotice(): void {
+      // New edits may supersede the retry without ending the failure.
+      if (!retryQueue.active() || saveFailureTimer !== null || saveFailureNotice !== null) return;
+      saveFailureTimer = setTimeout(() => {
+        saveFailureTimer = null;
+        if (!retryQueue.active() || !isLeader.current) return;
+        saveFailureNotice = useToastStore.getState().pushToast(
+          "配置を保存できていません。自動でやり直しています", "error", undefined, undefined, Infinity,
+        );
+      }, SAVE_FAILURE_NOTICE_DELAY_MS);
+    }
+
+    function clearSaveFailureNotice(): void {
+      if (saveFailureTimer !== null) clearTimeout(saveFailureTimer);
+      saveFailureTimer = null;
+      if (saveFailureNotice !== null) useToastStore.getState().dismissToast(saveFailureNotice);
+      saveFailureNotice = null;
+    }
+
     function resolveSuccessfulRetry(
       request: PersistRequest | undefined,
       retryGeneration: number | undefined,
     ): void {
+      clearSaveFailureNotice();
       const activeRetry = retryQueue.active();
       const completed = !request && retryGeneration === undefined
         ? activeRetry
@@ -2658,6 +2899,8 @@ export function useWorkspacePersist() {
     autosaveController = installWorkspacePersistenceAutosaveController({
       schedule: () => scheduleSync(500),
       markDirty: () => { dirty = true; },
+      // A workspace created and closed between saves still needs its close recorded.
+      onWorkspaceRemoved: () => { lastWrittenSnapshot = null; },
     });
     const unsubscribeSchema = subscribePersistentSchemaState((state) => {
       if (state.status !== "quarantined") return;
@@ -2672,6 +2915,7 @@ export function useWorkspacePersist() {
         debounceTimer = null;
       }
       clearSaveRetry();
+      clearSaveFailureNotice();
     });
 
     const registryDirty = listen(WINDOW_REGISTRY_CHANGED_EVENT, () => {
@@ -2698,6 +2942,7 @@ export function useWorkspacePersist() {
     let restoreQuitInput: (() => void) | undefined;
     let quitSealing = false;
     let updateSnapshot: { attempt: number; edits: ArtifactDiscardConsent } | undefined;
+    let applyingUpdate: { approved: ArtifactDiscardConsent | undefined } | undefined;
     const activeQuit = (attempt: number) => !disposed && quitting.current && quitAttempt === attempt;
     const unlistenPrepareQuit = listen<QuitEvent>(QUIT_PREPARE_EVENT, ({ payload }) => {
       const { attempt, phase } = payload;
@@ -2707,6 +2952,7 @@ export function useWorkspacePersist() {
         quitAttempt = attempt;
         if (!quitting.current) return;
         quitting.current = false;
+        applyingUpdate = undefined;
         quitFragmentPublished.current = false;
         resumeLayoutAfterQuitCancel();
         restoreQuitInput?.();
@@ -2733,6 +2979,7 @@ export function useWorkspacePersist() {
         if (attempt <= quitAttempt) return;
         quitAttempt = attempt;
         quitSealing = false;
+        applyingUpdate = undefined;
         quitFragmentPublished.current = false;
         quitting.current = true;
       }
@@ -2741,6 +2988,7 @@ export function useWorkspacePersist() {
       if (phase === "apply-update") {
         restoreQuitInput ??= blockQuitInput();
         const approved = updateSnapshot?.attempt === payload.approvedAttempt ? updateSnapshot?.edits : undefined;
+        applyingUpdate = { approved };
         // A newly opened window has no snapshot. Every dirty editor there
         // needs its own review, including the dashboard's tabless preview.
         void settled.then(() => {
@@ -2789,9 +3037,10 @@ export function useWorkspacePersist() {
         } finally {
           clearTimeout(timer);
           if (activeQuit(attempt) && restoreQuitInput) {
-            if (!sealing) quitFragmentPublished.current = fragmentPublished;
+            // For an update the seal is the first publication. Keep sending late changes too.
+            if (!sealing || applyingUpdate) quitFragmentPublished.current = fragmentPublished;
             await quitPrepared(attempt, fragmentPublished, sealing, expired || performance.now() >= deadline,
-              hasDirtyArtifactDrafts(), ...quitImpact());
+              hasDirtyArtifactDrafts(undefined, applyingUpdate?.approved), ...quitImpact());
           }
         }
       })().catch((error) => console.warn("[quit] Failed to acknowledge preparation:", error));
@@ -2806,6 +3055,7 @@ export function useWorkspacePersist() {
     });
     const unsubscribeRole = subscribeWindowRole(() => {
       if (hasWindowRole()) markDirty();
+      else clearSaveFailureNotice();
     });
     const unregisterPersistenceLeader = registerPersistenceLeader({
       windowId: windowLabel(),
@@ -2842,7 +3092,7 @@ export function useWorkspacePersist() {
       {
         title: "mycmux 保存停止",
         kind: "warning",
-        okLabel: "保存せずに終了",
+        okLabel: "このまま終了",
         cancelLabel: "戻る",
       },
     );
@@ -2879,14 +3129,16 @@ export function useWorkspacePersist() {
         );
     };
     const unsubTheme = useThemeStore.subscribe((state, previous) => {
-      // A local background trial must not schedule a save. Even concurrent
-      // workspace saves only ever serialize the committed themeTweaks.
-      if (state.backgroundPreview !== previous.backgroundPreview && state.themeTweaks === previous.themeTweaks) return;
+      // A local background trial or a slider being dragged must not schedule a save.
+      // Even concurrent workspace saves only ever serialize the committed values.
+      if ((state.backgroundPreview !== previous.backgroundPreview || state.dragPreview !== previous.dragPreview)
+        && state.themeTweaks === previous.themeTweaks) return;
       markDirty();
       flushFontRepair();
     });
     flushFontRepair();
 
+    const unwatchShared = watchSharedSettings();
     const unsubKeys = useKeybindingStore.subscribe(markDirty);
     const unsubPets = usePetSettingsStore.subscribe((state, previousState) => {
       if (state.petDisplayMode !== previousState.petDisplayMode && state.petDisplayMode !== "none") {
@@ -2905,6 +3157,12 @@ export function useWorkspacePersist() {
         state.aiProvider !== previousState.aiProvider
         || state.aiModel !== previousState.aiModel
         || state.aiEnabled !== previousState.aiEnabled
+        || state.aiLinkEnabled !== previousState.aiLinkEnabled
+        || state.aiModelFamily !== previousState.aiModelFamily
+        || state.aiEffort !== previousState.aiEffort
+        || state.aiFeatureSets !== previousState.aiFeatureSets
+        || state.ailogAutoSummaryEnabled !== previousState.ailogAutoSummaryEnabled
+        || state.tabNamingAiEnabled !== previousState.tabNamingAiEnabled
         || state.persistedAutoPaneNamingEnabled !== previousState.persistedAutoPaneNamingEnabled
         || state.persistedAutoWorkspaceNamingEnabled !== previousState.persistedAutoWorkspaceNamingEnabled
         || state.persistedReplyDraftSuggestionsEnabled
@@ -2979,6 +3237,7 @@ export function useWorkspacePersist() {
       // request, through this X or a band ×, must not prepare, ask or cancel this close.
       const trialMark = agentWireTrialBoot() ? beginTrialClose() : undefined;
       let shouldQuitAfterSave = false;
+      let allowUnsavedTabs = false;
       const approvedDrafts: ArtifactDiscardConsent = new Set();
       let trialPlan: TrialCloseResult | undefined;
       // Set once the trial close destroyed the window; until then a shown closing notice is taken
@@ -3001,13 +3260,22 @@ export function useWorkspacePersist() {
         const panes = useWorkspaceListStore.getState().workspaces.flatMap((workspace) => workspace.panes);
         closePromptOpen = true;
         try {
-          try {
-            const fragments = await waitForWindowClose(getWindowFragments(), "peer windows");
-            peerWindowCount = new Set(fragments
-              .map((fragment) => fragment.window_label)
-              .filter((label) => label && label !== windowLabel())).size;
-          } catch (error) {
-            if (error instanceof WindowCloseTimeoutError || !agentWireTrialBoot()) throw error;
+          const fragments = await waitForWindowClose(getWindowFragments(), "peer windows").catch(error => {
+            if (error instanceof WindowCloseTimeoutError) throw error;
+            useToastStore.getState().pushToast(
+              "開いているウィンドウを確認できませんでした。もう一度 × を押してください。", "warning",
+            );
+            return null;
+          });
+          if (!fragments) return;
+          peerWindowCount = new Set(fragments
+            .map((fragment) => fragment.window_label)
+            .filter((label) => label && label !== windowLabel())).size;
+          if (!IS_MAC && !peerWindowCount && agentWireTrialBoot()) {
+            const attempt = quitAttempt;
+            const handedOff = await waitForWindowClose(quitLastTrialWindow(), "quit last trial window").catch(() => false);
+            // A native quit can start or even be cancelled while its reply is missing.
+            if (handedOff || quitAttempt !== attempt || isPreparingLayoutQuit()) return;
           }
           if (agentWireTrialBoot()) trialPlan = await prepareTrialWindowClose();
           const options = hasDirtyArtifactDrafts() ? { peerWindowCount, approvedDrafts } : { peerWindowCount };
@@ -3063,6 +3331,7 @@ export function useWorkspacePersist() {
         const schema = getPersistentSchemaState();
         if (schema.status === "supported") {
           shouldQuitAfterSave = await promptAfterFinalSaveFailure();
+          allowUnsavedTabs = shouldQuitAfterSave;
         } else if (schema.status === "pending" || schema.requiresUnsavedConfirmation) {
           shouldQuitAfterSave = await confirmUnsavedQuarantineQuit(schema);
         } else {
@@ -3087,6 +3356,7 @@ export function useWorkspacePersist() {
           if (shouldQuitAfterSave) {
             shouldQuitAfterSave = !isPreparingLayoutQuit() && await confirmFeedbackWindowClose() && !isPreparingLayoutQuit();
             if (shouldQuitAfterSave) {
+              quittingWithLayout = peerWindowCount === 0 ? { allowUnsavedTabs } : undefined;
               shouldQuitAfterSave = approvedDrafts.size
                 ? await closeWindowWorkspacesAndDestroy(approvedDrafts)
                 : await closeWindowWorkspacesAndDestroy();
@@ -3095,6 +3365,7 @@ export function useWorkspacePersist() {
         } catch (error) {
           console.warn("[window-close] Failed to close this window:", error);
         } finally {
+          quittingWithLayout = undefined;
           if (trialPlan) await cancelPreparedTrialClose(trialPlan);
           if (closing && (!shouldQuitAfterSave || agentWireTrialBoot())) setAppShellClosing(false);
           const resumeSave = closing && !shouldQuitAfterSave && !agentWireTrialBoot();
@@ -3114,6 +3385,7 @@ export function useWorkspacePersist() {
       unsubKeys();
       unsubPets();
       unsubAi();
+      unwatchShared();
       unsubUi();
       unsubscribeSchema();
       unregisterPersistenceLeader();
@@ -3129,6 +3401,7 @@ export function useWorkspacePersist() {
       void unlistenSaveQuit.then((stop) => stop()).catch(() => {});
       if (debounceTimer) clearTimeout(debounceTimer);
       clearSaveRetry();
+      clearSaveFailureNotice();
       window.removeEventListener("beforeunload", handleBeforeUnload);
       unlistenCloseRequested.then((f) => f()).catch(() => {});
     };
@@ -3137,6 +3410,9 @@ export function useWorkspacePersist() {
   // All windows publish fragments for persistence and crash rescue.
   useEffect(() => {
     let publishTimer: ReturnType<typeof setTimeout> | null = null;
+    let selectionWaiting = false;
+    let nextSelectionAt = 0;
+    let queuedSnapshots = 0;
     let disposed = false;
 
     const clearPublishTimer = () => {
@@ -3148,12 +3424,16 @@ export function useWorkspacePersist() {
 
     const publishNow = (duringQuit = false): Promise<boolean> => {
       clearPublishTimer();
+      queuedSnapshots += 1;
       const publishing = windowPublishInFlight.then(async () => {
         await persistLoaded;
+        queuedSnapshots -= 1;
+        selectionWaiting = false;
         if (disposed || windowClosing || !layoutHydrated.current || (quitting.current && !duringQuit)) return false;
         try {
           const fragment = buildWindowFragment();
           if (!duringQuit) retryAccountManagementRegistration();
+          nextSelectionAt = performance.now() + SELECTION_PUBLISH_INTERVAL_MS;
           await publishWindowFragment(fragment);
           return true;
         } catch (err) {
@@ -3173,15 +3453,25 @@ export function useWorkspacePersist() {
     let acknowledged: { layout: number; drafts: number } | undefined;
     const revokeChangedReceipt = () => {
       if (!activeReply || !acknowledged) return;
-      if (acknowledged.layout === windowFragmentGeneration.current && acknowledged.drafts === reloadDraftGeneration()) return;
-      void emit(activeReply, { layout: false, drafts: false }).catch(() => {});
+      const layoutChanged = acknowledged.layout !== windowFragmentGeneration.current;
+      const draftsChanged = acknowledged.drafts !== reloadDraftGeneration();
+      if (!layoutChanged && !draftsChanged) return;
+      void emit(activeReply, {
+        layout: false, drafts: false,
+        ...(layoutChanged && { layoutReason: "layout_changed" }),
+        ...(draftsChanged && { draftsReason: "drafts_changed" }),
+      }).catch(() => {});
       releasePreparation?.();
     };
     const stopDraftChanges = useComposerStore.subscribe(revokeChangedReceipt);
+    const stopMenuChanges = onLauncherDraftsChanged(() => queueMicrotask(revokeChangedReceipt));
     const prepare = listen<{ replyEvent: string; allowDraftLoss: boolean }>("mycmux://prepare-reload", ({ payload }) => {
       const reply = payload.replyEvent;
-      if (disposed || activeReply || windowClosing || quitting.current || !layoutHydrated.current) {
-        void emit(reply, { layout: false, drafts: false }).catch(() => {});
+      const blocked = () => disposed || windowClosing || quitting.current ? "quitting"
+        : !layoutHydrated.current ? "restoring" : undefined;
+      const reason = blocked() ?? (activeReply ? "preparing" : undefined);
+      if (reason) {
+        void emit(reply, { layout: false, drafts: false, layoutReason: reason, draftsReason: reason }).catch(() => {});
         return;
       }
       activeReply = reply;
@@ -3207,24 +3497,33 @@ export function useWorkspacePersist() {
           const drafts = composerDrafts && !hasDirtyArtifactDrafts();
           if (activeReply !== reply) return;
           if (layoutRevision !== windowFragmentGeneration.current || draftRevision !== reloadDraftGeneration()) continue;
-          const currentLayout = layout && !quitting.current && !windowClosing && isPersistenceWriteAllowed();
+          const layoutReason = blocked() ?? (!isPersistenceWriteAllowed() ? "persistence_blocked"
+            : !layout ? "publish_failed" : undefined);
+          const currentLayout = layout && !layoutReason;
           if (currentLayout && (drafts || payload.allowDraftLoss)) {
             acknowledged = { layout: layoutRevision, drafts: draftRevision };
           }
-          await emit(reply, { layout: currentLayout, drafts });
+          await emit(reply, {
+            layout: currentLayout, drafts,
+            ...(layoutReason && { layoutReason }),
+            ...(!drafts && { draftsReason: "failed" }),
+          });
           if (!acknowledged) release();
           return;
         }
       })().catch(() => {
-        void emit(reply, { layout: false, drafts: false }).catch(() => {});
+        void emit(reply, { layout: false, drafts: false, layoutReason: "failed", draftsReason: "failed" }).catch(() => {});
         release();
       });
     }, { target: { kind: "Webview", label: windowLabel() } });
     const cancel = listen<string>("mycmux://cancel-reload", ({ payload }) => {
       if (payload === activeReply) releasePreparation?.();
     }, { target: { kind: "Webview", label: windowLabel() } });
-    const held = listen<{ label: string; message: string }>("mycmux://reload-held", ({ payload }) => {
-      useToastStore.getState().pushToast(`${payload.label}：${payload.message}`, "warning");
+    const held = listen<{ label: string; message: string; documentId?: string; requestId?: string }>("mycmux://reload-held", ({ payload }) => {
+      if (payload.label === windowLabel() && typeof payload.documentId === "string" && typeof payload.requestId === "string") {
+        terminalHealthMonitor.reloadHeld(payload.documentId, payload.requestId);
+      }
+      if (payload.message) useToastStore.getState().pushToast(`${payload.label}：${payload.message}`, "warning");
     });
 
     const markDirty = () => {
@@ -3237,6 +3536,8 @@ export function useWorkspacePersist() {
         if (quitFragmentPublished.current) void publishNow(true);
         return;
       }
+      // A pending selection already has a timer or a place in the publish queue.
+      if (selectionWaiting) return;
       clearPublishTimer();
       publishTimer = setTimeout(() => {
         publishTimer = null;
@@ -3247,21 +3548,50 @@ export function useWorkspacePersist() {
     // Publish once as soon as adoption is done, without waiting for the first
     // debounce tick: a window closed immediately after a tear-out must still
     // have something the registry can hand back to main.
-    void persistLoaded.then(() => {
-      if (!disposed) void publishNow();
+    const disconnectRecovery = connectLayoutRecovery({
+      ready: () => !disposed && !windowClosing && !quitting.current && layoutHydrated.current
+        && isPersistenceWriteAllowed() && !isTrialCloseRunning(),
+      // A temporary login tab must not block comparison or restoration of the saved tabs.
+      current: () => buildWindowFragment().workspaces,
+      prepare: prepareResumeSessions,
+      add: rows => adoptWorkspaceConfigs(rows, true),
+      publish: publishNow,
+    });
+    void persistLoaded.then(async () => {
+      if (disposed) return;
+      const published = await publishNow();
+      const current = () => !disposed && !windowClosing && !quitting.current && layoutHydrated.current;
+      if (!isMainWindow() || !current()) return;
+      const checkOffer = published && checkLayoutOffer.current;
+      checkLayoutOffer.current = false;
+      await openResumeAfterLayout(checkOffer, current);
+    }).catch(() => {
+      useToastStore.getState().pushToast("途中の会話を確認できませんでした。タブを開いて確かめてください", "warning");
     });
 
     // A change of the tab layout is published on the next microtask rather than
     // after the debounce, and several changes in one task share one publication.
     let publishedShape = workspaceLayoutShape(useWorkspaceListStore.getState().workspaces);
     let shapePublishQueued = false;
-    const publishShapeChange = (workspaces: readonly Workspace[]) => {
-      const shape = workspaceLayoutShape(workspaces);
-      if (shape === publishedShape) return;
-      publishedShape = shape;
-      // While the saved layout is still being restored the usual delay applies:
-      // one publication covers the whole restore.
-      if (!layoutHydrated.current || shapePublishQueued) return;
+    const publishShapeChange = (change: "shape" | "selection") => {
+      // One publication covers the whole restore.
+      if (!layoutHydrated.current || shapePublishQueued || disposed || windowClosing || quitting.current) return;
+      if (change === "selection") {
+        if (selectionWaiting) return;
+        const remaining = nextSelectionAt - performance.now();
+        if (queuedSnapshots > 0 || remaining > 0) {
+          clearPublishTimer();
+          selectionWaiting = true;
+          // A queued snapshot reads the latest selection when its turn comes.
+          if (queuedSnapshots > 0) return;
+          publishTimer = setTimeout(() => {
+            publishTimer = null;
+            selectionWaiting = false;
+            publishShapeChange("selection");
+          }, Math.ceil(remaining));
+          return;
+        }
+      }
       shapePublishQueued = true;
       queueMicrotask(() => {
         shapePublishQueued = false;
@@ -3276,7 +3606,16 @@ export function useWorkspacePersist() {
     window.addEventListener("pagehide", publishPendingOnPageHide);
 
     const unsubList = useWorkspaceListStore.subscribe((state, previous) => {
-      if (state.workspaces !== previous.workspaces) publishShapeChange(state.workspaces);
+      if (state.workspaces !== previous.workspaces) {
+        const shape = workspaceLayoutShape(state.workspaces);
+        if (shape !== publishedShape) {
+          publishedShape = shape;
+          publishShapeChange("shape");
+        } else if (paneSelectionChanged(state.workspaces, previous.workspaces)) {
+          publishShapeChange("selection");
+        }
+      }
+      if (state.activeWorkspaceId !== previous.activeWorkspaceId) publishShapeChange("selection");
       if (layoutHydrated.current && previous.activeWorkspaceId && state.activeWorkspaceId
         && state.activeWorkspaceId !== previous.activeWorkspaceId) selectionChangedAfterRestore.current = true;
       markDirty();
@@ -3285,6 +3624,7 @@ export function useWorkspacePersist() {
     const unsubLayout = useWorkspaceLayoutStore.subscribe(markDirty);
     const unsubMeta = subscribePersistedPaneMetadata(markDirty);
     const unsubUi = useUiStore.subscribe((state, previousState) => {
+      if (state.activePaneId !== previousState.activePaneId) publishShapeChange("selection");
       if (layoutHydrated.current && previousState.activePaneId && state.activePaneId
         && state.activePaneId !== previousState.activePaneId) selectionChangedAfterRestore.current = true;
       if (
@@ -3295,10 +3635,12 @@ export function useWorkspacePersist() {
 
     return () => {
       disposed = true;
+      disconnectRecovery();
       republishAfterCancel.current = undefined;
       clearPublishTimer();
       releasePreparation?.();
       stopDraftChanges();
+      stopMenuChanges();
       void prepare.then(stop => stop()).catch(() => {});
       void cancel.then(stop => stop()).catch(() => {});
       void held.then(stop => stop()).catch(() => {});
@@ -3381,6 +3723,10 @@ export function useWorkspacePersist() {
       if (!isPreparingLayoutQuit() || readOnly) await persistLoaded;
       if (windowClosing) throw new Error("socket command owner window is closing");
     };
+    const unlistenPicker = listen<{ session_id: string }>("grok-picker-opened", ({ payload }) => {
+      rememberGrokPicker(payload.session_id);
+    });
+    const unlistenSeats = listenForSeatTabSync(() => readyForPeerCommand(true));
     const unlistenPeerStart = listenForPeerTabStarts(startLocalTabSession, () => readyForPeerCommand());
     const unlistenPeerSpawn = listenForPeerSpawns(() => readyForPeerCommand());
     const unlistenPeerCommand = listenForPeerSocketCommands((request) =>
@@ -3403,6 +3749,8 @@ export function useWorkspacePersist() {
 
     return () => {
       unlisten.then((f) => f()).catch(() => {});
+      unlistenPicker.then((f) => f()).catch(() => {});
+      unlistenSeats.then((f) => f()).catch(() => {});
       unlistenPeerStart.then((f) => f()).catch(() => {});
       unlistenPeerSpawn.then((f) => f()).catch(() => {});
       unlistenPeerCommand.then((f) => f()).catch(() => {});
@@ -3421,13 +3769,19 @@ export function useWorkspacePersist() {
       session_id: string;
       kind: string;
       reason: string;
+      empty_grok?: boolean;
     }>(
       "agent-restore-downgraded",
       (event) => {
-        console.warn("[mycmux] agent restore started fresh:", event.payload);
+        if (event.payload.kind === "grok" && event.payload.empty_grok !== true) {
+          useToastStore.getState().pushToast(conversationRecordProblems.not_found, "warning");
+          return;
+        }
         const staleIdCleared = useWorkspaceLayoutStore
           .getState()
           .clearTabAgentSessionBySessionId(event.payload.session_id);
+        if (event.payload.kind === "grok") return;
+        console.warn("[mycmux] agent restore started fresh:", event.payload);
         useToastStore
           .getState()
           .pushToast(
@@ -3470,8 +3824,8 @@ function destroyLegacyDockSource(beforeConfirm?: () => void): Promise<void> {
           const approvedDrafts: ArtifactDiscardConsent = new Set();
           if (selected.targetLabels.length || hasDirtyArtifactDrafts()) {
             // Counted, not assumed: the window that took this window's workspaces may have been closed
-            // since, which makes this the last window. Only an unreadable list counts as one other
-            // window, since that one normally stays open (C3 R0 check N2).
+            // since, which makes this the last window. The receiving window is the fallback only
+            // for this dialog. The native commit still checks whether mycmux will quit.
             const peers = await waitForWindowClose(getWindowFragments(), "peer windows")
               .then(fragments => new Set(fragments.map(fragment => fragment.window_label)
                 .filter(label => label && label !== windowLabel())).size)
@@ -3488,6 +3842,8 @@ function destroyLegacyDockSource(beforeConfirm?: () => void): Promise<void> {
             // §2.2 no. 2). A window with nothing to stop asks nothing and shows nothing.
             showClosingNotice(peers);
           }
+          // The close takes its own input lock and may need to ask about unsaved tabs.
+          if (!asked) beforeConfirm?.();
           if (!await closePreparedTrialWindow(plan, approvedDrafts)) await keepLegacyDockWindow();
         } finally {
           await cancelPreparedTrialClose(plan);
@@ -3609,26 +3965,80 @@ function keepWindowForNewEdits(approved: ArtifactDiscardConsent): boolean {
   return true;
 }
 
-async function finishTrialWindowClose(active: { plan: TrialCloseResult }, approved: ArtifactDiscardConsent): Promise<boolean> {
+function recordWindowClose(
+  workspaces: readonly Workspace[], snapshot: WorkspaceConfig[], trialTabIds?: string[],
+): Promise<void> {
+  const tabs = workspaces.flatMap(ws => ws.panes.flatMap(pane => pane.tabs.map(tab => tab.id)));
+  const ids = workspaces.map(ws => ws.id);
+  const pending = noteLayoutClose(ids, { window: tabs }, trialTabIds, snapshot);
+  return continueWindowCloseAfterTimeout(pending, "layout close", undefined);
+}
+
+// Keep consent local to this close, across the writes before and after stopping the tabs.
+function guardWindowClose(allowUnsavedTabs = false) {
+  let restoreInput = blockQuitInput();
+  async function checkTabHistory(phase: "beforeStop" | "afterStop", layoutRecord?: Promise<void>): Promise<boolean> {
+    const [saved] = await Promise.all([
+      waitForWindowClose(closedPanesSaved(), "closed tabs").then(() => true, () => false),
+      layoutRecord,
+    ]);
+    if (saved || allowUnsavedTabs) return true;
+
+    // The confirmation handles input isolation while it is on screen.
+    restoreInput();
+    try {
+      allowUnsavedTabs = await confirm(
+        "閉じたタブの控えを保存できていません。このままウィンドウを閉じますか？",
+        {
+          title: phase === "afterStop" ? "タブは終了しました" : "ウィンドウを閉じる",
+          kind: "warning",
+          okLabel: "保存せずに閉じる",
+          cancelLabel: phase === "afterStop" ? "ウィンドウを残す" : "戻る",
+          restoreWindow: true,
+        },
+      );
+      return allowUnsavedTabs;
+    } finally {
+      restoreInput = blockQuitInput();
+    }
+  }
+  return { checkTabHistory, restoreInput: () => restoreInput() };
+}
+
+async function finishTrialWindowClose(
+  active: { plan: TrialCloseResult; removed: string[] }, approved: ArtifactDiscardConsent,
+  guard: ReturnType<typeof guardWindowClose>,
+): Promise<boolean> {
+  if (!await guard.checkTabHistory("beforeStop")) return false;
   const scope = { kind: "window" } as const;
   let owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
+  const record = prepareWindowRecords(useWorkspaceListStore.getState().workspaces);
   const windowTabs = () => wireTabs(useWorkspaceListStore.getState().workspaces, scope);
   const receipt = await confirmFreshTrialClose(active.plan, windowTabs, () => prepareTrialClose(scope, windowTabs(), false), fresh => {
     active.plan = fresh;
     // A tab renamed before the fresh plan is a new object; the stop is checked against these.
     owners = captureTrialCloseOwners(useWorkspaceListStore.getState().workspaces);
   });
+  if (receipt.phase === "complete" && !await guard.checkTabHistory("afterStop")) return false;
+  const closing = !receipt.quits && receipt.phase === "complete" ? useWorkspaceListStore.getState().workspaces : undefined;
+  if (closing) await recordWindowClose(closing, closing.map(ws => toConfig(ws)), receipt.trialTabs);
+  const withdraw = () => {
+    if (closing) void noteLayoutClose(closing.map(ws => ws.id), { window: [] });
+  };
   const current = useWorkspaceListStore.getState().workspaces;
   const stopped = stoppedTrialCloseOwners(receipt, current, owners);
   const complete = receipt.phase === "complete" && stopped.length === receipt.targets.length
     && wireTabs(current, scope).length === stopped.length;
   const keptEdits = keepWindowForNewEdits(approved);
   if (!complete || keptEdits) {
+    withdraw();
     if (receipt.phase === "partial" || receipt.phase === "complete") {
       for (const { workspace, pane, tab, epoch } of stopped) {
         // A detached dashboard needs its hosting tab even for a tabless draft.
         if (keptEdits && (epoch === null || hasDirtyArtifactDrafts([tab.id, dashboardDraftOwner], approved))) continue;
         useWorkspaceLayoutStore.getState().removeTabFromPane(workspace.id, pane.id, tab.id);
+        const remaining = useWorkspaceListStore.getState().workspaces;
+        if (!remaining.some(ws => ws.panes.some(p => p.tabs.some(item => item.id === tab.id)))) active.removed.push(tab.id);
         if (epoch !== null) evictTerminalCache(tab.sessionId);
         focusController.clearSession(tab.sessionId);
         usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
@@ -3638,8 +4048,23 @@ async function finishTrialWindowClose(active: { plan: TrialCloseResult }, approv
     requireCompleteTrialClose(receipt);
     throw new Error("trial_close_targets_changed");
   }
-  await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window").catch(error => {
-    throw error instanceof WindowCloseTimeoutError ? new WindowDestroyTimeoutError(error.message) : error;
+  // The native commit rechecks the last-window decision and holds the entries until Destroyed.
+  const entries = record.entries.map(entry => ({ ...entry, order: receipt.normalCloseOrder ?? undefined }));
+  record.checkLeftovers();
+  const destroy = setWindowCloseIntent(true, true, entries);
+  await waitForWindowClose(destroy, "destroy window").catch(async error => {
+    if (error instanceof WindowCloseTimeoutError) {
+      void destroy.catch(async () => {
+        withdraw();
+        await cancelTrialClose(active.plan.operation).catch(() => {});
+        if (legacyDockReturned) await keepLegacyDockWindow();
+        else await clearWindowCloseIntent();
+      });
+      throw new WindowDestroyTimeoutError(error.message);
+    }
+    withdraw();
+    await clearWindowCloseIntent();
+    throw error;
   });
   return true;
 }
@@ -3676,9 +4101,9 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
   // that asks the saving window keeps every guard up (C3 R0 third review E).
   if (hasWindowRole()) windowClosing = false;
   setAppShellClosing(true);
-  const restoreInput = blockQuitInput();
+  const guard = guardWindowClose();
   let destroyed = false;
-  const active = { plan };
+  const active = { plan, removed: [] as string[] };
   try {
     const signature = trialWindowPublications.get(plan);
     if (!signature) throw new Error("trial_close_save_unconfirmed");
@@ -3689,11 +4114,11 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
     await saveTrialPublication(before, signature);
     if (keepWindowForNewEdits(approvedDrafts)) return false;
     windowClosing = true;
-    destroyed = await finishTrialWindowClose(active, approvedDrafts);
+    destroyed = await finishTrialWindowClose(active, approvedDrafts, guard);
     return destroyed;
   } finally {
-    restoreInput();
-    if (!destroyed) await waitForWindowClose(cancelTrialClose(active.plan.operation), "cancel trial close").catch(() => {});
+    guard.restoreInput();
+    if (!destroyed) await waitForWindowClose(cancelTrialClose(active.plan.operation, active.removed), "cancel trial close").catch(() => {});
     trialWindowSaveInProgress = false;
     setAppShellClosing(returned);
     windowClosing = returned;
@@ -3704,6 +4129,13 @@ export async function closePreparedTrialWindow(plan: TrialCloseResult, approvedD
 async function clearWindowCloseIntent(): Promise<void> {
   await waitForWindowClose(setWindowCloseIntent(false), "clear close intent").catch(() => {});
   setAppShellClosing(false);
+}
+
+/** Set while the last window closes: the saved layout brings its tabs back, so they are not closed tabs. */
+let quittingWithLayout: { allowUnsavedTabs: boolean } | undefined;
+
+function prepareWindowRecords(workspaces: readonly Workspace[]) {
+  return beforeWindowClose(workspaces, useWorkspaceListStore.getState().activeWorkspaceId, useUiStore.getState().activePaneId);
 }
 
 /** The caller confirms the window. Recheck any draft edited since then. */
@@ -3720,20 +4152,25 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
   if (!finish) return false;
   windowClosing = true;
   setAppShellClosing(true);
-  const restoreInput = blockQuitInput();
+  const guard = guardWindowClose(quittingWithLayout?.allowUnsavedTabs);
   try {
     await continueWindowCloseAfterTimeout(windowSaveInFlight, "pending save", undefined);
     await continueWindowCloseAfterTimeout(windowPublishInFlight, "pending publish", undefined);
+    if (!await guard.checkTabHistory("beforeStop")) {
+      setAppShellClosing(false);
+      return false;
+    }
     await continueWindowCloseAfterTimeout(setWindowCloseIntent(true), "close intent", undefined);
     // Handoffs committed before close intent belong to this window too. A late
     // read after the deadline must not repopulate a window already destroyed.
     const pending = await continueWindowCloseAfterTimeout(takePendingAdoption(windowLabel()), "pending adoption", []);
     if (pending.length > 0) adoptWorkspaceConfigs(pendingWorkspaceLayouts(pending));
     const workspaces = [...useWorkspaceListStore.getState().workspaces];
+    const record = quittingWithLayout ? undefined : prepareWindowRecords(workspaces);
+    const snapshot = quittingWithLayout ? [] : workspaces.map(ws => toConfig(ws));
     const sessions = new Set<string>();
     for (const workspace of workspaces) {
       for (const pane of workspace.panes) {
-        beforePaneClose(pane);
         if (pane.tabs.length === 0) sessions.add(pane.sessionId);
         for (const tab of pane.tabs) if (tabHasPty(tab)) sessions.add(tab.sessionId);
       }
@@ -3752,6 +4189,8 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
       await clearWindowCloseIntent();
       return false;
     }
+    // Past here the tabs leave this window even if destroying it fails.
+    record?.();
     for (const sessionId of sessions) {
       evictTerminalCache(sessionId);
       focusController.clearSession(sessionId);
@@ -3762,6 +4201,11 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
       discardArtifactDrafts(workspace.panes.flatMap(pane => pane.tabs.map(tab => tab.id)));
     }
     discardArtifactDrafts([dashboardDraftOwner]);
+    const layoutRecord = quittingWithLayout ? undefined : recordWindowClose(workspaces, snapshot);
+    if (!await guard.checkTabHistory("afterStop", layoutRecord)) {
+      await clearWindowCloseIntent();
+      return false;
+    }
     await waitForWindowClose(setWindowCloseIntent(true, true), "destroy window");
     return true;
   } catch (error) {
@@ -3770,7 +4214,7 @@ export async function closeWindowWorkspacesAndDestroy(approvedDrafts?: ArtifactD
     if (!(error instanceof WindowCloseTimeoutError)) await clearWindowCloseIntent();
     throw error;
   } finally {
-    restoreInput();
+    guard.restoreInput();
     windowClosing = false;
     finish();
   }

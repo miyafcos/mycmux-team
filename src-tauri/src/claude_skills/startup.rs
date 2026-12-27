@@ -60,7 +60,7 @@ fn outcome(result: Result<StartupUpdate, String>) -> StartupUpdate {
     result.unwrap_or_else(|error| {
         StartupUpdate::notice(
             UpdateState::Error,
-            format!("起動時に agent CLI の自動更新を完了できませんでした（{error}）。"),
+            format!("起動時に共通のツールの自動更新を完了できませんでした（{error}）。"),
         )
     })
 }
@@ -118,7 +118,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(StartupUpdate::notice(
                 UpdateState::NotInstalled,
-                "起動時は agent CLI が未導入だったため、自動更新を見送りました。今も一覧で「未導入」なら「導入」を押してください。",
+                "起動時は共通のツールが入っていなかったため、自動更新を見送りました。今も一覧で「入っていない」なら「入れる」を押してください。",
             ));
         }
         Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -133,7 +133,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     if !has_install_marker(home, manifest)? {
         return Ok(StartupUpdate::notice(
             UpdateState::Unmanaged,
-            "起動時はスキルの導入記録を確認できなかったため、agent CLI を更新しませんでした。",
+            "起動時はスキルの導入記録を確認できなかったため、共通のツールを更新しませんでした。",
         ));
     }
     let old = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -147,7 +147,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     if !manifest.cli.known_sha256.contains(&hash) {
         return Ok(StartupUpdate::notice(
             UpdateState::LocallyModified,
-            "起動時に agent CLI の版を特定できませんでした。手元で変更した可能性があるため、上書きしませんでした。",
+            "起動時に共通のツールの版を特定できませんでした。手元で変更した可能性があるため、上書きしませんでした。",
         ));
     }
     install::validate_pack(manifest)?;
@@ -161,7 +161,7 @@ fn attempt_at(home: &Path, manifest: &Manifest) -> Result<StartupUpdate, String>
     Ok(StartupUpdate {
         state: UpdateState::Updated,
         message: format!(
-            "起動時に agent CLI を同梱の最新版に更新しました。旧版の控えは {} という名前で残しました。",
+            "起動時に共通のツールを同梱の最新版に更新しました。旧版の控えは {} という名前で残しました。",
             backup.file_name().unwrap_or_default().to_string_lossy()
         ),
         backup: Some(backup.to_string_lossy().into_owned()),
@@ -332,7 +332,9 @@ mod tests {
     fn missing_cli_or_bin_directory_is_not_created() {
         let m = previous_manifest();
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(update(empty.path(), &m).state, UpdateState::NotInstalled);
+        let missing = update(empty.path(), &m);
+        assert_eq!(missing.state, UpdateState::NotInstalled);
+        assert!(missing.message.contains("「入っていない」"));
         assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
         let installed = tempfile::tempdir().unwrap();
         let cli = managed(installed.path(), &m, OLD);

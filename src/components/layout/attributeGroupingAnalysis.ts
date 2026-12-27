@@ -29,7 +29,8 @@ export async function analyzeAttributeWithEvidence(
       if (reason === "cancelled" || reason === "grouping_precompute_obsolete") throw error;
       const message = reason === "timeout" ? "時間切れ"
         : reason === "grouping_precompute_background_gate" ? "今日の上限または待機条件"
-          : reason === "cli_failed" ? "AI の呼び出しに失敗" : reason || "呼び出しの失敗";
+          : reason === "cli_failed" ? "AI の呼び出しに失敗"
+            : reason === "model_unavailable" ? "モデルを選び直してください" : reason || "呼び出しの失敗";
       attribute = fallbackAttributeGrouping(scan, registry, message);
       attributeRetryable = true;
     }

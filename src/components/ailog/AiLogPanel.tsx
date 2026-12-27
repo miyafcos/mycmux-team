@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useShallow } from "zustand/react/shallow";
 
 import { OverlayShell } from "../common/OverlayShell";
-import { reimportSpaceMessage, shiftDayInput, toDayInput, type UsageBucket } from "../../lib/ailog";
+import { RANGE_PRESETS, reimportSpaceMessage, shiftDayInput, toDayInput, type UsageBucket } from "../../lib/ailog";
 import { useAilogAutoIndex } from "../../hooks/useAilogAutoIndex";
 import { useAilogStore } from "../../stores/ailogStore";
 import { jobDisplayError, useAilogJobStore } from "../../stores/useAilogJobStore";
@@ -11,6 +11,7 @@ import { useAiSettingsStore } from "../../stores/aiSettingsStore";
 import { aiSettingsStrings } from "../settings/settingsStrings";
 import { ReportCacheStatus } from "./ReportCacheStatus";
 import { IndexBadge } from "./IndexBadge";
+import { RepriceStatus } from "./RepriceStatus";
 import { confirmReimport, PanelMenu } from "./PanelMenu";
 import { RangeBar } from "./RangeBar";
 import { SessionDetailView } from "./SessionDetailView";
@@ -139,13 +140,19 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
     indexError,
   ];
   const summarizeError = jobDisplayError(summarize);
+  const summarizing = summarize.status?.running;
+  const summaryProgress = summarize.progress?.phase === "running" ? summarize.progress : summarize.status;
+  const skipped = (summarizing ? summaryProgress?.sessionsSkipped : undefined) ?? summarize.status?.sessionsSkipped ?? 0;
+  const stopReason = summarize.status?.stopReason;
 
+  const range = store.overview?.range.label;
+  const rangeLabel = RANGE_PRESETS.find(entry => entry.id === range)?.label ?? range;
   const content = <>
     <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "nowrap", padding: "12px 16px", borderBottom: "1px solid var(--cmux-border)" }}>
       <div style={{ minWidth: 0 }}>
-        {!embedded && <h1 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>AI ログ分析</h1>}
+        {!embedded && <h1 style={{ margin: 0, fontSize: "var(--cmux-text-14)", fontWeight: 700 }}>AI ログ分析</h1>}
         <div role="status" aria-live="polite" style={{ ...noteStyle, marginTop: 2 }}>
-          {store.overview ? `${store.overview.range.label} · ${store.overview.totals.sessions.toLocaleString("ja-JP")} セッション${visibleBusy ? " · 直前の集計を表示したまま更新中…" : ""}` : visibleBusy ? "集計を読み込み中…" : "—"}
+          {store.overview ? `${rangeLabel} · ${store.overview.totals.sessions.toLocaleString("ja-JP")} セッション${visibleBusy ? " · 直前の集計を表示したまま更新中…" : ""}` : visibleBusy ? "集計を読み込み中…" : "—"}
           {import.meta.env.DEV && store.lastLoadMs !== null ? ` · ${store.lastLoadMs.toFixed(0)}ms` : ""}
         </div>
         <ReportCacheStatus />
@@ -156,6 +163,7 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
         {!embedded && <button type="button" aria-label="閉じる" onClick={closePanel} style={{ ...subtleButtonStyle, padding: "3px 8px" }}>×</button>}
       </div>
     </header>
+    {open && <RepriceStatus onDone={activeLoad} />}
     <div style={{ flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden" }}><div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "12px 16px 20px", minWidth: 0 }}>
       <RangeBar preset={store.preset} customFrom={store.customFrom} customTo={store.customTo} onPreset={store.setPreset} onCustomRange={store.setCustomRange} overview={store.overview} usageRhythm={store.usageRhythm} onRefresh={activeLoad} loading={visibleBusy} excludeSynthetic={store.excludeSynthetic} onExcludeSynthetic={store.setExcludeSynthetic} includeSidechain={store.includeSidechain} onIncludeSidechain={store.setIncludeSidechain} usdJpyRate={store.usdJpyRate} onUsdJpyRate={store.setUsdJpyRate} />
       {heldReimport ? (
@@ -183,7 +191,20 @@ export function AiLogPanel({ open, visible, closing = false, embedded = false, o
           {technical.length > 0 && <div aria-label="技術情報"><strong>技術情報</strong>{technical.join("\n")}</div>}
         </div>
       ) : null}
-      {summarizeError ? <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", overflowWrap: "anywhere" }}>要約を更新できませんでした。 <button type="button" onClick={startSummarize} style={subtleButtonStyle}>再試行</button> <button type="button" onClick={dismissSummarizeError} style={subtleButtonStyle}>閉じる</button><div aria-label="技術情報"><strong>技術情報</strong>{summarizeError}</div></div> : null}
+      {(summarizing || skipped > 0 || stopReason) && (
+        <div role="status" aria-label="要約の状況" style={noteStyle}>
+          {summarizing ? `会話を要約しています（${summaryProgress?.sessionsDone ?? 0} 件完了）。` : null}
+          {skipped > 0 ? `元の記録を読めないか、情報を伏せられない会話を ${skipped} 件飛ばしました。` : null}
+          {stopReason}
+        </div>
+      )}
+      {summarizeError && (
+        <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", overflowWrap: "anywhere" }}>
+          {summarizeError}
+          {aiEnabled && summarize.status?.lastError === summarizeError && " 会話を開き「このセッションを要約する」でやり直せます。"}
+          <button type="button" onClick={dismissSummarizeError} style={subtleButtonStyle}>閉じる</button>
+        </div>
+      )}
       <UsageView overview={store.overview} previousTotalsStatus={store.previousTotalsStatus} models={store.models} modelsLoading={store.modelsLoading} modelsError={store.modelsError} onRetryModels={retryModels} sessions={store.sessions} series={store.usageSeries} rhythm={store.usageRhythm} loading={store.loading} usageLoading={store.usageLoading} usageError={store.usageError} error={store.dashboardError} statusPending={statusPending} neverIndexed={neverIndexed} noData={noData} running={running} preset={store.preset} metric={store.usageMetric} bucket={store.usageBucket} seriesAxis={store.usageSeriesAxis} excludeSynthetic={store.excludeSynthetic} selection={store.selection} breakdownDimension={store.breakdownDimension} breakdown={store.breakdown} breakdownError={store.breakdownError} breakdownLoading={store.breakdownLoading} pivot={store.pivot} pivotRowBy={store.pivotRowBy} pivotColBy={store.pivotColBy} pivotLoading={store.pivotLoading} pivotError={store.pivotError} sessionSort={store.sessionSort} sessionPage={store.sessionPage} sessionQuery={store.sessionQuery} sessionAppliedQuery={store.sessionAppliedQuery} sessionAppliedSort={store.sessionAppliedSort} sessionAppliedPage={store.sessionAppliedPage} sessionLoading={store.sessionLoading} sessionError={store.sessionError} detailKey={store.detailKey} onRefresh={retryOverview} onRetryUsage={retryUsage} onStartIndex={startIndex} onMetric={store.setUsageMetric} onSeriesAxis={store.setUsageSeriesAxis} onPickDay={pickUsageDay} onSelect={store.setSelection} onBreakdownDimension={store.setBreakdownDimension} onRefreshBreakdown={refreshBreakdown} onPivotRowBy={store.setPivotRowBy} onPivotColBy={store.setPivotColBy} onRetryPivot={retryPivot} onSessionSort={store.setSessionSort} onSessionPage={store.setSessionPage} onSessionQuery={applySessionQuery} onRetrySessions={retrySessions} onOpenDetail={openDetail} />
     </div></div>
     {detailOpen ? <OverlayShell open={detailOpen} onClose={closeDetail} size="wide" layer="top" ariaLabel="セッション詳細">{store.detailError ? <EmptyState kind="error" message={store.detailError} onPrimary={() => store.detailKey ? void store.openDetail(store.detailKey.kind, store.detailKey.sessionId) : undefined} primaryLabel="再試行" /> : store.detailLoading ? <div style={{ padding: 16 }}><SkeletonBlock height={120} label="詳細を読み込み中" /></div> : store.detail ? <div style={{ padding: 16, overflowY: "auto" }}><SessionDetailView detail={store.detail} transcript={store.transcript} transcriptLoading={store.transcriptLoading} transcriptError={store.transcriptError} sessionSummarizing={store.sessionSummarizing} sessionSummarizeError={store.sessionSummarizeError} aiDisabledReason={aiDisabledReason} onSummarize={() => runExplicitLlm("summarizeSession", () => store.summarizeSession(store.detail!.session.kind, store.detail!.session.sessionId))} onLoadTranscript={() => store.detailKey ? void store.loadTranscript(store.detailKey.kind, store.detailKey.sessionId) : undefined} onClose={closeDetail} /></div> : null}</OverlayShell> : null}

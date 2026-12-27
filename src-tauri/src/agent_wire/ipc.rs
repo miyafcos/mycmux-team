@@ -56,6 +56,15 @@ pub(crate) struct Document {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LayoutMove {
+    tab: Uuid,
+    order: String,
+    source: super::placement::Place,
+    place: super::placement::Place,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(crate) enum StatusRequest {
     Publish { document: Document, publication_id: Option<String>, sequence: String, fragment: WindowFragment, layout: WindowFragment },
@@ -64,11 +73,21 @@ pub(crate) enum StatusRequest {
         document: Document, publication_id: Option<String>, tab: Uuid, after: Option<String>,
         #[serde(default)] check_rollout: bool,
     },
-    ClosedTab { document: Document, publication_id: Option<String> },
+    ClosedTab { document: Document, publication_id: Option<String>, #[serde(default)] all: bool },
+    RestoreLayoutTabs { document: Document, publication_id: Option<String>, backup: String, moves: Vec<LayoutMove> },
+    ClaimRecovery {
+        document: Document, publication_id: Option<String>, operation: Uuid, order: String, tab: Uuid,
+        source_window: Option<String>,
+    },
+    ReleaseRecovery { document: Document, publication_id: Option<String>, tab: Uuid },
     AcknowledgeRecovery {
         document: Document, publication_id: Option<String>, operation: Uuid, order: String, tab: Uuid,
+        source_window: Option<String>,
     },
-    RestoreTab { document: Document, publication_id: Option<String>, tab: Uuid, order: String, place: super::placement::Place },
+    RestoreTab {
+        document: Document, publication_id: Option<String>, tab: Uuid, order: String, place: super::placement::Place,
+        source_window: Option<String>,
+    },
     Draft { document: Document, publication_id: Option<String>, tab: Uuid, draft: String },
     AcknowledgeAccountDrafts { document: Document, publication_id: Option<String>, operation: Uuid, saved: bool },
 }
@@ -108,46 +127,86 @@ pub async fn agent_wire_status(
             let after = after.as_deref().map(decimal).transpose()?;
             wire.screen_conversation_status(label, placement, tab, after, check_rollout).await
         }
-        StatusRequest::ClosedTab { document, publication_id } => {
+        StatusRequest::ClosedTab { document, publication_id, all } => {
             let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
                 .ok_or("trial_placement_unconfirmed")?;
             let state = wire.lock();
             if !state.placements.current(label, placement) { return Err("trial_placement_unconfirmed".into()); }
             let data = state.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
-            let head = data.closed_head(label);
-            if let Some((operation, order, snapshot)) = data.recovery_head(label) {
-                if head.is_none_or(|head| order > head.order) {
-                    let mut snapshot_value = json!(snapshot);
-                    snapshot_value["insertIndex"] = json!(data.recovery_insert_index(operation, snapshot));
-                    return Ok(json!({"kind": "recovery", "operation": operation, "order": order.to_string(), "snapshot": snapshot_value}));
-                }
-            }
-            let Some(head) = head else { return Ok(Value::Null); };
-            let row = data.conversations.get(&head.tab).filter(|row| row.archived).ok_or("trial_closed_tab_changed")?;
-            Ok(head.projection(&row.place))
+            if all { Ok(Value::Array(data.closed_list())) } else { Ok(data.latest_closed()) }
         }
-        StatusRequest::AcknowledgeRecovery { document, publication_id, operation, order, tab } => {
+        StatusRequest::ClaimRecovery { document, publication_id, operation, order, tab, source_window } => {
+            let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
+                .ok_or("trial_placement_unconfirmed")?;
+            let mut inner = wire.lock();
+            if inner.close.is_some() || inner.lifecycle.is_some() { return Err(inner.busy().into()); }
+            if !inner.placements.current(label, placement) { return Err("trial_placement_unconfirmed".into()); }
+            let data = inner.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
+            let snapshot = data.recovery_entry(source_window.as_deref().unwrap_or(label), operation, decimal(&order)?, tab)?;
+            inner.placements.claim_recovery(label, tab)?;
+            Ok(snapshot)
+        }
+        StatusRequest::ReleaseRecovery { document, publication_id, tab } => {
+            let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
+                .ok_or("trial_placement_unconfirmed")?;
+            let mut inner = wire.lock();
+            if !inner.placements.current(label, placement) { return Err("trial_placement_unconfirmed".into()); }
+            inner.placements.release_recovery(label, tab);
+            Ok(Value::Null)
+        }
+        StatusRequest::AcknowledgeRecovery { document, publication_id, operation, order, tab, source_window } => {
             let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
                 .ok_or("trial_placement_unconfirmed")?;
             let mut inner = wire.lock();
             if inner.close.is_some() || inner.lifecycle.is_some() { return Err(inner.busy().into()); }
             let tab_id = tab.to_string();
-            if !inner.placements.tabs(label, placement).is_some_and(|tabs| tabs.iter().any(|row| row.id == tab_id)) {
+            if !inner.placements.owns_recovery(label, tab)
+                || !inner.placements.tabs(label, placement).is_some_and(|tabs| tabs.iter().any(|row| row.id == tab_id))
+            {
                 return Err("trial_close_targets_changed".into());
             }
             let order = decimal(&order)?;
             inner.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data|
-                data.acknowledge_recovery(label, operation, order, tab))?;
+                data.acknowledge_recovery(source_window.as_deref().unwrap_or(label), operation, order, tab))?;
+            inner.placements.release_recovery(label, tab);
+            drop(inner);
+            let _ = window.emit("mycmux://trial-closed-changed", ());
             Ok(Value::Null)
         }
-        StatusRequest::RestoreTab { document, publication_id, tab, order, place } => {
+        StatusRequest::RestoreLayoutTabs { document, publication_id, backup, moves } => {
+            let saved = crate::db::storage::trial_positions(window.app_handle(), &backup)?;
+            let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
+                .ok_or("trial_placement_unconfirmed")?;
+            let mut state = wire.lock();
+            if state.close.is_some() || state.lifecycle.is_some() { return Err(state.busy().into()); }
+            for item in &moves {
+                state.placements.pane(label, placement, &item.place).ok_or("trial_place_unconfirmed")?;
+                if !saved.iter().any(|row| row.tab_id == item.tab.to_string() && row.order == item.order
+                    && row.pane_id == item.source.pane_id && row.workspace_id == item.source.workspace_id)
+                {
+                    return Err("trial_closed_tab_changed".into());
+                }
+            }
+            state.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data| {
+                for item in moves {
+                    let order = item.order.parse().map_err(|_| "trial_closed_tab_changed")?;
+                    data.restore_layout_tab(item.tab, order, &item.source, item.place)?;
+                }
+                Ok(())
+            })?;
+            Ok(Value::Null)
+        }
+        StatusRequest::RestoreTab { document, publication_id, tab, order, place, source_window } => {
             let placement = registry.wire_document_placement(label, publication_id.as_deref(), document.proof)
                 .ok_or("trial_placement_unconfirmed")?;
             let mut state = wire.lock();
             if state.close.is_some() || state.lifecycle.is_some() { return Err(state.busy().into()); }
             state.placements.pane(label, placement, &place).ok_or("trial_place_unconfirmed")?;
             let order = decimal(&order)?;
-            state.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data| data.restore_closed(label, tab, order, place))?;
+            state.store.as_mut().ok_or("trial_store_unavailable")?.edit(|data|
+                data.restore_closed(source_window.as_deref().unwrap_or(label), tab, order, place))?;
+            drop(state);
+            let _ = window.emit("mycmux://trial-closed-changed", ());
             Ok(Value::Null)
         }
         StatusRequest::AcknowledgeAccountDrafts { document, publication_id, operation, saved } => {
@@ -247,13 +306,17 @@ pub async fn agent_wire_close(
     _trusted: TrustedAppCaller, window: Window, state: State<'_, AppState>,
     document: Document, publication_id: Option<String>, request: close::Request,
 ) -> Result<close::Receipt, String> {
+    let notify_closed = matches!(&request, close::Request::Finalize { .. } | close::Request::Cancel { .. });
     let mut request = request;
     let mut recovered = None;
     loop {
         // No registry or coordinator guard crosses the wait. A second attempt
         // starts with the original document, revision, scope and allocations.
         match close_attempt(&window, &state, document.proof, publication_id.as_deref(), request, recovered)? {
-            CloseStep::Reply(receipt) => return Ok(receipt),
+            CloseStep::Reply(receipt) => {
+                if notify_closed { let _ = window.emit("mycmux://trial-closed-changed", ()); }
+                return Ok(receipt);
+            }
             CloseStep::Recover(generation, original) => {
                 let wire = enabled(&state)?;
                 let result = wire.await_codex_recovery(window.app_handle()).await;
@@ -303,7 +366,7 @@ fn close_attempt(
         return Err("trial_lifecycle_busy".into());
     }
     let store = store.as_mut().ok_or("trial_store_unavailable")?;
-    if let close::Request::Prepare { placement: expected, ref scope, ref tabs, automatic, draft_save_failed } = request {
+    if let close::Request::Prepare { placement: expected, ref scope, ref tabs, automatic, draft_save_failed, from } = request {
         if Some(expected) != placement {
             return Err("trial_close_targets_changed".into());
         }
@@ -321,6 +384,7 @@ fn close_attempt(
             return Ok(step);
         }
         if draft_save_failed { return Err("trial_close_save_failed".into()); }
+        let window_scope = *scope == close::Scope::Window;
         let close::Request::Prepare { scope, tabs, .. } = request else { unreachable!() };
         let mut plan = close::Close::prepare_with(
             |session| super::native_close::terminal_epoch(state, session),
@@ -328,6 +392,7 @@ fn close_attempt(
             |tab| direct.uses_child_stop(tab),
             placements, store, label, placement, scope, tabs, automatic,
         )?;
+        if !window_scope { plan.from = from; }
         plan.bind_document(proof);
         let reply = plan.receipt();
         *close = Some(plan);
@@ -335,7 +400,7 @@ fn close_attempt(
     }
     let operation = match &request {
         close::Request::Confirm { operation, .. } | close::Request::Observe { operation }
-        | close::Request::Cancel { operation } | close::Request::Finalize { operation } => *operation,
+        | close::Request::Cancel { operation, .. } | close::Request::Finalize { operation } => *operation,
         close::Request::Prepare { .. } => unreachable!(),
     };
     let confirm = matches!(&request, close::Request::Confirm { .. });
@@ -372,9 +437,11 @@ fn close_attempt(
             let allowed = if cancelled { plan.may_cancel() || plan.is_complete() } else { plan.may_finalize() };
             if !allowed || worker.is_some() { return Err("trial_close_busy".into()); }
             let reply = plan.renderer_receipt(state);
-            // The window stays after all, without the tabs that were stopped: nothing keeps the conversations' place.
-            if cancelled && plan.is_complete() { plan.settle_quit(false, store)?; }
-            plan.remove_record(store, cancelled)?;
+            if let close::Request::Cancel { removed_tab_ids, .. } = request {
+                plan.remove_record_for_tabs(store, true, &removed_tab_ids)?;
+            } else {
+                plan.remove_record(store, false)?;
+            }
             *close = None;
             reply
         }
@@ -477,7 +544,7 @@ fn review7_first_window_close_can_offer_quit_after_a_failed_stop_and_a_changed_l
         assert_eq!(state.failed_codex, Some(generation));
         assert!(state.recovery_pending());
         let step = |scope, automatic, failed, recovered| {
-            let request = close::Request::Prepare { placement, scope, tabs: vec![], automatic, draft_save_failed: false };
+            let request = close::Request::Prepare { placement, scope, tabs: vec![], automatic, draft_save_failed: false, from: Default::default() };
             close_recovery_step(&state.placements, store, "main", &request, state.recovery_pending(), failed, recovered)
         };
         let window = close::Scope::Window;

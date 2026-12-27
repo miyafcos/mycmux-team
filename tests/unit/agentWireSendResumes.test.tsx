@@ -167,3 +167,98 @@ it("reads a working conversation again after a layout change, also when it is no
   expect(h.reads()).toBe(before + 1);
   stop();
 });
+
+it.each(["error", "reply"])("keeps the reboot advice when a per-tab read has no previous child (%s)", async mode => {
+  const { view, calls, send } = await stopped("codex", {}, () => {
+    if (mode === "error") throw new Error("trial_recovery_held_start");
+    return { reason: "trial_recovery_held_start" };
+  });
+  const resume = Array.from(view.element.querySelectorAll("button")).find(button => button.textContent === "会話を続ける")!;
+  await act(async () => resume.click());
+  expect(view.element.textContent).toContain("PC を再起動");
+  await act(async () => { await refreshTrialWindow(); });
+  expect(view.element.textContent?.split("PC を再起動")).toHaveLength(2);
+  expect(send().disabled).toBe(true);
+  expect(view.element.querySelector("textarea")?.value).toBe(message);
+  expect(calls("agent_wire_start")).toHaveLength(1);
+  expect(calls("agent_wire_send")).toHaveLength(0);
+});
+
+it.each(["saved", "missing"])("rechecks a blocked Codex start without sending the draft when the recording is %s", async recording => {
+  let stoppedElsewhere = false;
+  const { tab, view, calls, send } = await stopped("codex", {}, () => {
+    if (!stoppedElsewhere) return { reason: "trial_recovery_held_start" };
+    if (recording === "missing") return { reason: "trial_codex_rollout_missing", missingThreadId: "previous-thread" };
+    return undefined;
+  });
+  const button = (label: string) => Array.from(view.element.querySelectorAll("button")).find(node => node.textContent === label);
+  await act(async () => button("会話を続ける")!.click());
+  expect(button("もう一度確認する")?.disabled).toBe(false);
+  expect(view.element.textContent).toContain("止めてから会話を続けます");
+  await act(async () => button("もう一度確認する")!.click());
+  expect(view.element.textContent).toContain("PC を再起動");
+  expect(send().disabled).toBe(true);
+  stoppedElsewhere = true;
+  await act(async () => { await refreshTrialWindow(); });
+  expect(calls("agent_wire_start")).toHaveLength(2);
+  await act(async () => button("もう一度確認する")!.click());
+  expect(calls("agent_wire_start")).toMatchObject(Array(3).fill({ existingTab: tab.tabId }));
+  expect(button("もう一度確認する")).toBeUndefined();
+  expect(view.element.textContent).not.toContain("PC を再起動");
+  expect(view.element.querySelector("textarea")?.value).toBe(message);
+  expect(calls("agent_wire_send")).toEqual([]);
+  expect(send().disabled).toBe(false);
+  if (recording === "missing") {
+    expect(view.element.textContent).toContain("会話の記録がありません");
+  } else {
+    await act(async () => send().click());
+    expect(calls("agent_wire_send")).toMatchObject([{ send: { conversation: ref(tab.tabId), text: message } }]);
+  }
+});
+
+it.each([
+  ["codex", "trial_writers_full:8", "8 件まで"],
+  ["codex", "trial_store_capacity", "記録が上限"],
+  ["claude", "trial_conversation_limit_claude:2", "2 件まで"],
+  ["gemini", "trial_conversation_limit_acp:2", "2 件まで"],
+] as const)("explains why %s cannot send at %s without clearing the draft", async (agent, code, words) => {
+  const { view, calls, send } = await stopped(agent, {}, () => { throw new Error(code); });
+  await act(async () => send().click());
+  expect(view.element.textContent).toContain(words);
+  expect(view.element.textContent).toContain("ほかの会話を閉じて");
+  expect(view.element.querySelector("textarea")?.value).toBe(message);
+  expect(calls("agent_wire_send")).toHaveLength(0);
+});
+
+it.each([
+  ["claude", true], ["claude", false], ["claude-codex", true], ["claude-codex", false],
+] as const)("offers a separate %s conversation for an unreadable copy (detected on read: %s)", async (agent, onRead) => {
+  const tab = projectionOf(agent, "unreadable-" + agent);
+  const reason = "trial_claude_transcript_unreadable";
+  const view = await mountConversation(tab, id => ({
+    tabId: id, activity: "stopped", draft: message, hasHistory: true, reason: onRead ? reason : undefined,
+  }), {
+    boot: bootOf({ agents: { claude: true, "claude-codex": true, gemini: false, grok: false }, available: [agent] }),
+    extra: request => {
+      if (request.name === "agent_wire_start") {
+        if (request.existingTab) throw new Error(reason);
+        return { conversation: ref("separate") };
+      }
+    },
+  });
+  const button = (label: string) => Array.from(view.element.querySelectorAll("button")).find(item => item.textContent === label);
+  if (!onRead) await act(async () => button("会話を続ける")!.click());
+  expect(view.element.textContent).toContain("会話のコピーを読み取れません");
+  expect(view.element.textContent).not.toMatch(/起動し直|再起動/);
+  expect(button("会話を続ける")).toBeUndefined();
+  expect(view.element.querySelector("textarea")?.value).toBe(message);
+  const fresh = button("新しい会話を始める");
+  expect(fresh?.disabled).toBe(false);
+  await act(async () => fresh!.click());
+  const starts = view.calls().filter(([name]) => name === "agent_wire_start").map(([, args]) => args.request);
+  expect(starts).toHaveLength(onRead ? 1 : 2);
+  expect(starts.at(-1)?.agent).toBe(agent);
+  expect(starts.at(-1)?.existingTab).toBeUndefined();
+  expect(view.calls().some(([name]) => name === "agent_wire_send")).toBe(false);
+  expect(view.element.querySelector("textarea")?.value).toBe(message);
+});

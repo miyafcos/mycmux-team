@@ -13,7 +13,7 @@
           "attention": {
             "attention_id": "attention-Approval",
             "confidence": 1.0,
-            "detail": "protected original detail",
+            "detail": null,
             "kind": "approval",
             "observed_at": 1000100,
             "sources": [
@@ -40,7 +40,7 @@
           "attention": {
             "attention_id": "attention-Done",
             "confidence": 1.0,
-            "detail": "protected original detail",
+            "detail": null,
             "kind": "done",
             "observed_at": 1000100,
             "sources": [
@@ -67,7 +67,7 @@
           "attention": {
             "attention_id": "attention-Error",
             "confidence": 1.0,
-            "detail": "protected original detail",
+            "detail": null,
             "kind": "error",
             "observed_at": 1000100,
             "sources": [
@@ -94,7 +94,7 @@
           "attention": {
             "attention_id": "attention-Input",
             "confidence": 1.0,
-            "detail": "protected original detail",
+            "detail": null,
             "kind": "input",
             "observed_at": 1000100,
             "sources": [
@@ -196,7 +196,7 @@
           "attention": {
             "attention_id": "attention-RateLimited",
             "confidence": 1.0,
-            "detail": "protected original detail",
+            "detail": null,
             "kind": "rate_limited",
             "observed_at": 1000100,
             "sources": [
@@ -484,7 +484,7 @@
             "attention": {
               "attention_id": "attention-Approval",
               "confidence": 1.0,
-              "detail": "protected original detail",
+              "detail": null,
               "kind": "approval",
               "observed_at": 1360103,
               "sources": [
@@ -532,7 +532,7 @@
             "attention": {
               "attention_id": "attention-Approval",
               "confidence": 1.0,
-              "detail": "protected original detail",
+              "detail": null,
               "kind": "approval",
               "observed_at": 1360103,
               "sources": [

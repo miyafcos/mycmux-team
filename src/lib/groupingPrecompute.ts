@@ -22,6 +22,7 @@ import { withRequestedGroupingPlan } from "../components/layout/groupingLocalPla
 import { hashCanonical } from "./persistentLayoutProjection";
 import { paneRegistry } from "./paneEvidence";
 import { useLauncherDirsStore } from "../stores/launcherDirsStore";
+import { aiFeatureSetFrom, aiSetKey } from "./aiFeature";
 import { useAiSettingsStore } from "../stores/aiSettingsStore";
 import { type PaneVolatileMetadata } from "../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
@@ -116,6 +117,7 @@ export interface GroupingPrecomputeDependencies {
   now: () => number;
   setTimer: (callback: () => void, delayMs: number) => TimerHandle;
   clearTimer: (timer: TimerHandle) => void;
+  shouldPrecompute?: () => boolean;
   prepareIdentity?: () => Promise<unknown> | undefined;
   getAiIdentity: () => AiIdentity;
   getLayoutRevision: () => number;
@@ -268,7 +270,7 @@ async function analyzeEvidenceWithPreset(
 }
 
 /** Only this dependency invokes the CLI for the attribute preset. */
-async function runAttributeGroupingJudge(prompt: string, requestId: string, mode?: "background" | "foreground"): Promise<string> {
+export async function runAttributeGroupingJudge(prompt: string, requestId: string, mode?: "background" | "foreground"): Promise<string> {
   try {
     return await boundedGroupingWait(invoke<string>("run_tab_sweep_judge", { prompt, requestId, mode: "grouping" }),
       mode === "background" ? ATTRIBUTE_GROUPING_BACKGROUND_TIMEOUT_MS : 25_000);
@@ -289,13 +291,16 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
     now: Date.now,
     setTimer: (callback, ms) => setTimeout(callback, ms),
     clearTimer: timer => clearTimeout(timer),
+    // The kind preset has its own plan. Do not cache an unjudged recommendation for it.
+    shouldPrecompute: () => readGroupingPreset() !== "kind",
     prepareIdentity: () => !useLauncherDirsStore.getState().view
       ? useLauncherDirsStore.getState().load() : undefined,
     getAiIdentity: () => {
       const jev = useJevSettingsStore.getState();
       const ai = useAiSettingsStore.getState();
+      const set = aiFeatureSetFrom(ai, "tab_rearrange");
       if (strategy() === "attribute") return { enabled: true,
-        provider: ai.aiEnabled ? ai.aiProvider : "local", model: ai.aiModel,
+        provider: set?.provider ?? "local", model: set ? `${set.model}:${set.effort}` : "",
         promptVersion: `${ATTRIBUTE_GROUPING_VERSION}:${ai.aiEnabled}:${jev.enabled}:${jev.model}:${jev.revision}:${hashCanonical(paneRegistry())}` };
       return { enabled: true, provider: useJev() ? "jev-openrouter" : "local",
         model: useJev() ? jev.model : "", promptVersion: `${EVIDENCE_GROUPING_VERSION}:${jev.revision}:${hashCanonical(paneRegistry())}` };
@@ -308,7 +313,8 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
     }),
     subscribePty: () => () => {},
     subscribeAi: listener => {
-      const cli = useAiSettingsStore.subscribe((s, p) => { if (s.aiEnabled !== p.aiEnabled || (strategy() === "attribute" && (s.aiProvider !== p.aiProvider || s.aiModel !== p.aiModel))) listener(); });
+      const rearrange = (state: ReturnType<typeof useAiSettingsStore.getState>) => aiSetKey(aiFeatureSetFrom(state, "tab_rearrange"));
+      const cli = useAiSettingsStore.subscribe((s, p) => { if (s.aiEnabled !== p.aiEnabled || (strategy() === "attribute" && rearrange(s) !== rearrange(p))) listener(); });
       const jev = useJevSettingsStore.subscribe((s, p) => { if (s.enabled !== p.enabled || s.model !== p.model || s.revision !== p.revision) listener(); });
       const registry = useLauncherDirsStore.subscribe((s, p) => {
         if (s.view?.doc?.entries !== p.view?.doc?.entries) listener();
@@ -321,7 +327,8 @@ function productionDependencies(requestedStrategy?: GroupingPresetStrategy): Gro
       return () => document.removeEventListener("visibilitychange", listener);
     },
     scan: () => withScanTimeout(readEvidenceScan()),
-    analyze: (scan, judge, requestId) => analyzeEvidenceWithPreset({ scan: async () => scan, judge, requestId }, useJev(), strategy(), "background"),
+    analyze: (scan, judge, requestId) => analyzeEvidenceWithPreset({ scan: async () => scan, judge, requestId },
+      useJev(), strategy(), "background"),
     analyzeCurrent: (judge, requestId, onProgress) => analyzeEvidenceWithPreset({
       scan: () => withScanTimeout(readEvidenceScan()), judge, requestId, onProgress,
     }, useJev(), strategy()),
@@ -606,7 +613,7 @@ export function createGroupingPrecomputeCoordinator(
     if (mode === "background") {
       scan = await dependencies.scan();
       const afterScan = currentIdentity();
-      if (expectedGeneration !== generation
+      if (expectedGeneration !== generation || dependencies.shouldPrecompute?.() === false
         || !sameCheapIdentity(identity.ai, identity.layoutRevision, afterScan.ai, afterScan.layoutRevision)) {
         return { kind: "obsolete" };
       }
@@ -678,6 +685,7 @@ export function createGroupingPrecomputeCoordinator(
             }
             if (mode === "background") {
               if (!hasInterest()
+                || dependencies.shouldPrecompute?.() === false
                 || !latest.ai.enabled
                 || dependencies.getVisibility() !== "visible"
                 || gatedQuietDelay(dependencies.now()) > 0
@@ -704,6 +712,10 @@ export function createGroupingPrecomputeCoordinator(
           ? await dependencies.analyze(scan as GroupingScan, judge, nextRequestId)
           : await boundedGroupingWait(dependencies.analyzeCurrent(judge, nextRequestId, reportProgress),
             GROUPING_FOREGROUND_TIMEOUT_MS, record.controller.signal);
+        if (mode === "background" && dependencies.shouldPrecompute?.() === false) {
+          resolvePending({ kind: "obsolete" });
+          return;
+        }
         const resultFingerprints = fingerprints ?? groupingFingerprints(result.scan);
         resolvePending(publish(
           result,
@@ -736,7 +748,8 @@ export function createGroupingPrecomputeCoordinator(
       return;
     }
     const identity = currentIdentity();
-    if (!identity.ai.enabled || dependencies.getVisibility() !== "visible") return;
+    if (!identity.ai.enabled || dependencies.getVisibility() !== "visible"
+      || dependencies.shouldPrecompute?.() === false) return;
     const quietDelay = gatedQuietDelay(dependencies.now());
     if (quietDelay > 0) {
       schedule(quietDelay);

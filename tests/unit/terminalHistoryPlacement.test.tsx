@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -51,6 +52,17 @@ afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals();
 });
 describe("L29 history in the U3 one-row header", () => {
+  it("gives history the same single inset as its neighbours even when disabled", async () => {
+    mocks.mappings.mockResolvedValue({});
+    await render();
+    const history = await menu();
+    const neighbour = host.querySelector<HTMLElement>(".pane-actions-menu > [role=menuitem]")!;
+    expect(history.getAttribute("aria-disabled")).toBe("true");
+    expect(history.style.padding).toBe(neighbour.style.padding);
+    const css = readFileSync("src/global.css", "utf8");
+    expect(css).not.toMatch(/\.pane-history-menu-item\s*\{[^}]*\bpadding[^:]*:\s*[1-9]/);
+  });
+
   it.each([800, 500, 330, 240, 200, 160, 100])("keeps plan A's menu-only history at width %i", async value => {
     width = value; await render();
     const header = host.querySelector<HTMLButtonElement>(".pane-heading-row [data-terminal-magnifier=true]");

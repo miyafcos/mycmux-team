@@ -78,7 +78,9 @@ describe("MarkdownView", () => {
     fontStyle.textContent = readFileSync("src/global.css", "utf8").replaceAll("\r\n", "\n");
     document.head.append(fontStyle);
     useThemeStore.setState({ fontFamily: '"Fixture Body Font", monospace' });
-    await render(<DashboardFontScope><MarkdownView text={'```sh\nprintf "fixture"\n```'} /></DashboardFontScope>);
+    await render(<DashboardFontScope><div className="cmux-conversation">
+      <MarkdownView text={'```sh\nprintf "fixture"\n```'} />
+    </div></DashboardFontScope>);
     const scope = container.querySelector<HTMLElement>("[data-dashboard-font-scope]")!;
     const pre = scope.querySelector("pre")!;
     const code = pre.querySelector("code")!;
@@ -88,14 +90,16 @@ describe("MarkdownView", () => {
     expect(pre.style.fontFamily).toBe("");
     expect(pre.className).toBe("cmux-dashboard-markdown-code");
     const base = postcss.parse(readFileSync("src/components/dashboard/MarkdownView.css", "utf8"));
-    const surface = postcss.parse(readFileSync("src/components/dashboard/DashboardChatSurface.css", "utf8"));
+    const conversation = postcss.parse(readFileSync("src/components/dashboard/Conversation.css", "utf8"));
     const family = (css: postcss.Root, selector: string) => {
       let value = "";
       css.walkRules(selector, rule => { rule.walkDecls("font-family", declaration => { value = declaration.value; }); });
       return value;
     };
     expect(family(base, ".cmux-dashboard-markdown-code")).toBe("var(--cmux-dash-body-font)");
-    expect(family(surface, ".cmux-dashboard-view .cmux-dashboard-markdown-code")).toBe("var(--cmux-font-mono)");
+    const selector = ".cmux-conversation .cmux-dashboard-markdown-code";
+    expect(pre.matches(selector)).toBe(true);
+    expect(family(conversation, selector)).toBe("var(--cmux-font-mono)");
     expect(code.style.fontFamily).toBe("");
     expect(code.className).toBe("");
     // jsdom does not compute custom-property font values. Pin the real CSS cascade

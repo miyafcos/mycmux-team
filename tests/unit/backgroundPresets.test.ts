@@ -131,26 +131,29 @@ describe("single background preset segment and tweak reset contract", () => {
     expect(picker).not.toContain("<BackgroundPresetSegment");
     expect(panel).toContain("<BackgroundPresetSegment");
     expect(picker).not.toContain("solidSurfacesLabel");
-    // The background-only reset lives once in the heading and clears the edit mark.
-    // A full reset remains a separate action with the colour controls.
-    expect(tweak.match(/<ThemeBackgroundPanel\b/g)).toHaveLength(1);
-    expect(tweak).not.toContain("resetThemeBackground");
-    expect(tweak).not.toContain("setThemeBackground(DEFAULT_THEME_BACKGROUND)");
-    expect(panel.match(/state\.resetThemeBackground/g)).toHaveLength(1);
-    expect(panel).toContain("appearanceStrings.resetBackgroundTitle");
-    expect(panel.match(/背景を初期化/g)).toHaveLength(1);
-    expect(tweak).toContain("onClick={resetThemeTweaks}");
-    expect(tweak).toContain("appearanceStrings.resetAllTweaksLabel");
-    expect(panel).not.toContain("resetThemeTweaks");
-    expect(panel).not.toContain(">リセット<");
-    const checkboxes = panel.match(/<input\s+type="checkbox"[\s\S]*?\/>/g) ?? [];
-    expect(checkboxes).toHaveLength(2);
-    const fireworks = checkboxes.find(input => input.includes("checked={background.completionFireworks ?? true}"));
-    const dashboard = checkboxes.find(input => input.includes("checked={background.showOnDashboard === true}"));
-    expect(fireworks).toContain("setThemeBackground({ completionFireworks: event.target.checked })");
-    expect(dashboard).toContain("setThemeBackground({ showOnDashboard: event.target.checked })");
-    expect(checkboxes.join("")).not.toContain("solidSurfaces");
+    // The two resets live once, under the fine tuning of the screen; the panel and
+    // the colour list hold none of them.
+    const screen = read("src/components/settings/tabs/AppearanceTab.tsx");
+    expect(screen.match(/<ThemeBackgroundPanel\b/g)).toHaveLength(1);
+    expect(screen.match(/onClick=\{resetThemeBackground\}/g)).toHaveLength(1);
+    expect(screen.match(/onClick=\{resetThemeTweaks\}/g)).toHaveLength(1);
+    expect(screen).toContain("appearanceStrings.resetBackgroundTitle");
+    expect(screen).toContain("appearanceStrings.resetAllTweaksLabel");
+    expect(screen).not.toContain("setThemeBackground(DEFAULT_THEME_BACKGROUND)");
+    for (const source of [panel, tweak]) {
+      expect(source).not.toContain("resetThemeBackground");
+      expect(source).not.toContain("resetThemeTweaks");
+    }
+    // Switches, not checkboxes, and none of them hides the surfaces.
+    expect(panel).not.toContain('type="checkbox"');
+    expect(panel).toContain("setThemeBackground({ completionFireworks: checked })");
+    expect(panel).toContain("setThemeBackground({ showOnDashboard: checked })");
   });
+});
+
+it("uses the short note size for the wallpaper download percentage", () => {
+  const css = read("src/components/theme/themeBackground.css");
+  expect(css.match(/\.bg-wallpapers \.bg-badge\s*\{([^}]+)\}/)?.[1]).toContain("font-size: var(--cmux-text-12)");
 });
 
 describe("preset literals", () => {

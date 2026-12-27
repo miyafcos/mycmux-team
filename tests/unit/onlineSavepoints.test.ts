@@ -214,7 +214,7 @@ describe("collectOpenAgentSessions", () => {
         terminalSessionId: "terminal-a",
         tabId: "tab-a",
         paneId: undefined,
-        title: "project",
+        title: "Claude Code · project",
         cwd: "C:/live/project",
         agentKind: "claude",
         agentSessionId: "live-id",
@@ -227,7 +227,7 @@ describe("collectOpenAgentSessions", () => {
         terminalSessionId: "terminal-shell",
         tabId: "tab-shell",
         paneId: undefined,
-        title: "shell",
+        title: "Codex · shell",
         cwd: "C:/shell",
         agentKind: "codex",
         agentSessionId: undefined,
@@ -240,7 +240,7 @@ describe("collectOpenAgentSessions", () => {
         terminalSessionId: "terminal-b",
         tabId: "tab-b",
         paneId: undefined,
-        title: "project",
+        title: "Claude Code · project",
         cwd: "C:/second/project",
         agentKind: "claude",
         agentSessionId: "tab-id",
@@ -296,7 +296,7 @@ describe("collectOpenAgentSessions", () => {
     const [session] = collectOpenAgentSessions(workspaces, {
       "terminal-n": { agentKind: "claude", cwd: "C:/deep/project", processTitle: "node.exe" },
     });
-    expect(session.title).toBe("project");
+    expect(session.title).toBe("Claude Code · project");
   });
 
   it("lists dormant tabs with persisted claude markers when no metadata exists", () => {

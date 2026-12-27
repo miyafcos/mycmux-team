@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { beforeAll, expect, it, vi } from "vitest";
 import type { PaneTab, Workspace } from "../../src/types";
 import { deriveAutoName, UNKNOWN_AUTO_NAME, type AutoNameMeaning } from "../../src/lib/autoNamePolicy";
 import { namingBinding, type AutoNameEvidence } from "../../src/lib/autoNameMaterial";
@@ -12,6 +13,9 @@ import { resolvePaneIdentities } from "../../src/lib/paneIdentity";
 import { isRecordlessTab } from "../../src/lib/autoNameEvidence";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { holdRestoredNames, isPaneNameHeld, isWorkspaceNameHeld, clearNamingHolds, useAutoNameRuntimeStore } from "../../src/stores/autoNameRuntimeStore";
+
+// These cases score the rule-derived names across all tabs.
+beforeAll(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
 
 // vi.mock is hoisted to the top of the file, so it replaces the terminal
 // renderer with a lightweight fixed value for every test in this file.
@@ -48,7 +52,7 @@ it("collapses children only for the same target and action; independent work vot
   const rest = [tab("quote"), tab("desk")]; const tabs = [parent, ...children, ...rest];
   const instructions = tabs.map(t => t.id === "quote" ? "機材費の見積を作る" : t.id === "desk" ? "窓口のアップロード処理を修正する" : "解説スライドを作る");
   const summary = aggregateWorkspaceName(workspace(tabs), meanings(tabs, instructions));
-  expect(summary.jobs).toBe(3); expect(summary.name?.split("・")).toHaveLength(3); expect(summary.name).toContain("ほか1");
+  expect(summary.jobs).toBe(3); expect(summary.name?.split("・")).toHaveLength(2); expect(summary.name).not.toContain("ほか");
   instructions[1] = "スライドの図版を調整する";
   expect(aggregateWorkspaceName(workspace(tabs), meanings(tabs, instructions)).jobs).toBe(4);
 });
@@ -56,9 +60,27 @@ it("leaves an all-unknown workspace unchanged and exposes unknown jobs in mixed 
   const tabs = [tab("known"), tab("unknown1"), tab("unknown2")]; const map = meanings(tabs, ["解説スライドを作る"]);
   expect(aggregateWorkspaceName(workspace(tabs), new Map()).name).toBe(UNKNOWN_AUTO_NAME);
   const summary = aggregateWorkspaceName(workspace(tabs), map);
-  expect(summary.name).toBe("解説スライド制作・ほか2"); expect(summary.unknown).toBe(2); expect(summary.description).toContain("未取得 2件");
+  expect(summary.name).toBe("解説スライド制作"); expect(summary.unknown).toBe(2); expect(summary.description).toContain("名前を決められないタブ 2件");
   tabs[0].sessionId = "new-pty"; expect(aggregateWorkspaceName(workspace(tabs), map).name).toBe(UNKNOWN_AUTO_NAME);
 });
+it("keeps a shell-only workspace name after settling but still counts a conversation behind it", () => {
+  let now = 0;
+  const policy = createAutoWorkspaceNamePolicy(() => now);
+  const shell = tab("shell", { agentKind: undefined, agentSessionId: undefined, commandArgv: ["sh"], label: undefined, labelSource: undefined });
+  const ws = workspace([shell]);
+  const scan = () => aggregateWorkspaceName(ws, new Map());
+  expect(scan()).toMatchObject({ name: null, jobs: 1, unknown: 1 });
+  expect(policy.candidate(ws, scan())).toBeNull();
+  now = 150_000;
+  expect(policy.candidate(ws, scan())).toBeNull();
+
+  ws.panes[0].tabs.push(tab("conversation"));
+  expect(scan()).toMatchObject({ name: UNKNOWN_AUTO_NAME, jobs: 2, unknown: 2 });
+  expect(policy.candidate(ws, scan())).toBeNull();
+  now += 120_000;
+  expect(policy.candidate(ws, scan())).toBe(UNKNOWN_AUTO_NAME);
+});
+
 it("requires stable observations, uses the clock, and cools down workspace renames", () => {
   let now = 200_000; const policy = createAutoWorkspaceNamePolicy(() => now); const tabs = [tab("t")]; const ws = workspace(tabs);
   const summary = aggregateWorkspaceName(ws, meanings(tabs, ["解説スライドを作る"]));
@@ -167,14 +189,14 @@ it("round-trips auto and legacy workspace names and launch provenance twice", as
   }
 });
 
-it("includes the remaining-job count inside the twenty-grapheme workspace cap", () => {
+it("fits a long name into the twenty-grapheme workspace cap without counting the rest", () => {
   const tabs = [tab("known"), ...Array.from({ length: 100 }, (_, index) => tab("unknown" + index))];
   const map = meanings([tabs[0]], ["授業画面の日付表示とメニュー項目と印刷設定の表示位置を調整する"]);
   const summary = aggregateWorkspaceName(workspace(tabs), map);
-  expect(summary.name).toContain("ほか100");
+  expect(summary.name).not.toContain("ほか");
   expect([...new Intl.Segmenter("ja", { granularity: "grapheme" }).segment(summary.name!)].length).toBeLessThanOrEqual(20);
   expect(summary.name).toContain("調整");
-  expect(summary.description).toContain("未取得 100件");
+  expect(summary.description).toContain("名前を決められないタブ 100件");
 });
 
 
@@ -193,7 +215,7 @@ it("K4 workspace support: held replacements retire committed jobs while weight-o
     now = 60_000; const next = aggregateWorkspaceName(ws, map); expect(policy.candidate(ws, next)).toBeNull();
     now = 329_999; expect(policy.candidate(ws, next)).toBeNull();
     now = 330_000;
-    const expected = change === "same" ? null : change === "positive" ? "日付表示修正・解説スライド制作" : change === "removed" ? "日付表示修正" : "日付表示修正・ほか1";
+    const expected = change === "same" ? null : change === "positive" ? "日付表示修正・解説スライド制作" : change === "removed" ? "日付表示修正" : "日付表示修正";
     console.log("K4 support case", change, JSON.stringify({ next, expected }));
     expect.soft(policy.candidate(ws, next), change).toBe(expected);
     expect([...map.values()].every(m => !m.fresh)).toBe(true);
@@ -214,13 +236,13 @@ it("K4 workspace support: weight-only coverage loss preserves the last successfu
   const map = meanings(tabs, tabs.map((_, i) => i < 4 ? "動画を編集する" : "日付表示を修正する"));
   const policy = createAutoWorkspaceNamePolicy(() => now), first = aggregateWorkspaceName(ws, map);
   const commit: (id: string, summary: typeof first) => void = policy.committed;
-  expect(first.name).toBe("動画編集・ほか1"); policy.candidate(ws, first);
+  expect(first.name).toBe("動画編集"); policy.candidate(ws, first);
   now = 30_000; ws.name = policy.candidate(ws, first)!; commit(ws.id, first);
   for (const m of map.values()) m.fresh = false;
   now = 60_000; const held = aggregateWorkspaceName(ws, map);
   expect.soft(held.name).toBe("動画編集・日付表示修正"); expect(held.jobs).toBe(5);
   expect(policy.candidate(ws, held)).toBeNull(); now = 330_000;
-  expect(policy.candidate(ws, held)).toBeNull(); expect(ws.name).toBe("動画編集・ほか1");
+  expect(policy.candidate(ws, held)).toBeNull(); expect(ws.name).toBe("動画編集");
   console.log("K4 weight-only support", JSON.stringify({ first, held, retained: ws.name }));
 });
 
@@ -230,17 +252,17 @@ it.each(["add", "remove"] as const)("K4-FIX-1 policy: held known jobs recompose 
   const ws = workspace(change === "add" ? [a] : [a, u], { name: UNKNOWN_AUTO_NAME, createdAt: -200_000 });
   const map = meanings([a], ["動画を編集する"]), policy = createAutoWorkspaceNamePolicy(() => now);
   const first = aggregateWorkspaceName(ws, map);
-  expect(first.name).toBe(change === "add" ? "動画編集" : "動画編集・ほか1");
+  expect(first.name).toBe("動画編集");
   expect(policy.candidate(ws, first)).toBeNull();
   now = 120_000; ws.name = policy.candidate(ws, first)!; expect(ws.name).toBe(first.name); policy.committed(ws.id, first);
 
   map.get(a.id)!.fresh = false;
   ws.panes[0].tabs = change === "add" ? [a, u] : [a];
-  const next = aggregateWorkspaceName(ws, map), expected = change === "add" ? "動画編集・ほか1" : "動画編集";
+  const next = aggregateWorkspaceName(ws, map), expected = "動画編集";
   expect(next).toMatchObject({ name: expected, onlyHeld: true, jobs: change === "add" ? 2 : 1, unknown: change === "add" ? 1 : 0 });
   expect(next.support.find(([id]) => id === a.id)).toEqual(first.support.find(([id]) => id === a.id));
   for (now of [150_000, 179_999, 180_000, 269_999, 270_000, 419_999]) expect(policy.candidate(ws, next)).toBeNull();
-  now = 420_000; expect(policy.candidate(ws, next)).toBe(expected);
+  now = 420_000; expect(policy.candidate(ws, next)).toBeNull();
   ws.name = expected; policy.committed(ws.id, next);
   now = 900_000; expect(policy.candidate(ws, aggregateWorkspaceName(ws, map))).toBeNull();
 });
@@ -251,11 +273,11 @@ it.each(["member", "owner"] as const)("K4-FIX-1 policy: an unknown %s replacemen
   const ws = workspace([...known, u], { createdAt: -200_000 });
   const map = meanings(known, known.map((_, i) => i < 4 ? "動画を編集する" : "日付表示を修正する"));
   const policy = createAutoWorkspaceNamePolicy(() => now), first = aggregateWorkspaceName(ws, map);
-  expect(first.name).toBe("動画編集・ほか2"); policy.candidate(ws, first);
+  expect(first.name).toBe("動画編集"); policy.candidate(ws, first);
   now = 120_000; ws.name = policy.candidate(ws, first)!; policy.committed(ws.id, first);
   for (const m of map.values()) m.fresh = false;
   const held = aggregateWorkspaceName(ws, map);
-  expect(held.name).toBe("動画編集・日付表示修正・ほか1");
+  expect(held.name).toBe("動画編集・日付表示修正");
   now = 150_000; expect(policy.candidate(ws, held)).toBeNull();
   now = 450_000; expect(policy.candidate(ws, held)).toBeNull();
 
@@ -264,7 +286,7 @@ it.each(["member", "owner"] as const)("K4-FIX-1 policy: an unknown %s replacemen
   expect(next).toMatchObject({ name: held.name, onlyHeld: true, jobs: 6, unknown: 1 });
   now = 480_000; expect(policy.candidate(ws, next)).toBeNull();
   now = 599_999; expect(policy.candidate(ws, next)).toBeNull();
-  now = 600_000; expect(policy.candidate(ws, next)).toBe("動画編集・日付表示修正・ほか1");
+  now = 600_000; expect(policy.candidate(ws, next)).toBe("動画編集・日付表示修正");
 });
 
 it("K4 workspace support: reset and prune remove only the selected workspace support and cooldown", () => {
@@ -291,7 +313,7 @@ it("keeps the name when no tab of the workspace can ever be read", () => {
   expect(aggregateWorkspaceName(workspace(agy), new Map(), namingBinding, unreadable).name).toBeNull();
   const mixed = [tab("known"), tab("a1", { agentKind: "antigravity" })];
   expect(aggregateWorkspaceName(workspace(mixed), meanings(mixed, ["解説スライドを作る"]), namingBinding, unreadable).name)
-    .toBe("解説スライド制作・ほか1");
+    .toBe("解説スライド制作");
   usePaneMetadataStore.setState({ volatileMetadata: { "pty-t": { liveAgentKind: "antigravity" } } });
   expect(isRecordlessTab(tab("t"))).toBe(true);
   usePaneMetadataStore.setState({ volatileMetadata: { "pty-t": { liveAgentKind: null } } });

@@ -2,9 +2,15 @@ import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "nod
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { expect, it } from "vitest";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { beforeAll, expect, it } from "vitest";
 import { nameGraphemes, namePrefix, deriveAutoName, resolveNameSiblings, shortAutomaticName } from "../../src/lib/autoNamePolicy";
+import { getTabDisplayFullLabel, getTabDisplayLabel } from "../../src/lib/tabDisplayLabel";
 import { runQualityCase, type QualityCase } from "./helpers/autoNamingQuality";
+
+// These cases score the rule-derived names across all tabs.
+beforeAll(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
+
 const fixtures = JSON.parse(readFileSync(new URL("../fixtures/auto_naming_quality.json", import.meta.url), "utf8")).cases as QualityCase[];
 const invalid = /[\x00-\x1f\x7f\ufffd\ud800-\udfff]|…|・\s*・|(?:claude|codex)-\d+|\b\d{6,8}[-_]/u;
 const results: Awaited<ReturnType<typeof runQualityCase>>[] = [];
@@ -22,6 +28,13 @@ for (const fixture of fixtures) it(fixture.id + ": " + fixture.reason, async () 
     for (const term of expected.must ?? []) { expect(row.full, row.id + " full").toContain(term); expect(row.short, row.id + " short").toContain(term); }
     for (const term of expected.forbidden ?? []) { expect(row.full, row.id + " full").not.toContain(term); expect(row.short, row.id + " short").not.toContain(term); }
     const before = beforeTabs.find(t => t.id === row.id)!; const after = afterTabs.find(t => t.id === row.id)!;
+    if (expected.unknown) {
+      const label = getTabDisplayLabel(after);
+      expect(label).not.toContain("作業内容未取得");
+      if (after.agentKind === "codex") expect(label).toBe("Codex · src");
+      else expect(label).toMatch(/^.+ · src$/);
+      expect(getTabDisplayFullLabel(after)).toBe(label);
+    }
     if (expected.protected && !fixture.frames.some(f => f.manualRename === row.id)) expect(after).toEqual(before);
     if (expected.restored) expect(after).toEqual(before);
     if (expected.off) { expect(after.displayName).toBeUndefined(); expect(after.label).toBe(before.label); }
@@ -38,7 +51,14 @@ for (const fixture of fixtures) it(fixture.id + ": " + fixture.reason, async () 
     expect(new Set(names).size).toBe(names.length); expect(new Set(names.map(namePrefix)).size).toBe(names.length);
   }
   for (const term of fixture.expected.workspaceMust ?? []) expect(result.workspace.after).toContain(term);
+  if (fixture.expected.workspaceMust) expect(result.workspace.after).not.toMatch(/ほか\s*\d/);
   if (fixture.expected.workspaceProtected) expect(result.workspace.after).toBe(result.workspace.before);
+  const unknown = result.names.filter(row => row.expectation.unknown).length;
+  if (unknown) {
+    expect(result.workspace.summary.unknown).toBe(unknown);
+    expect(result.workspace.summary.description).toContain(`名前を決められないタブ ${unknown}件`);
+    expect(result.workspace.summary.description).not.toContain("作業内容未取得");
+  }
   if (fixture.expected.jobs !== undefined) expect(result.workspace.summary.jobs).toBe(fixture.expected.jobs);
   // Explicit corrections may keep the old valid name during the 10-second quiet period.
   // Once the current job commits, no later snapshot can return to the rejected job.

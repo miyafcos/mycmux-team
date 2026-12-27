@@ -1,0 +1,15 @@
+{"t":-1000,"src":"session","id":"session_0001","made":true}
+{"t":-1000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":0,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:00.100Z"},"made":true}
+{"t":200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":3000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{}}]},"timestamp":"2026-01-05T00:00:03.000Z"},"made":true}
+{"t":4000,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false,"content":"x"}]},"toolUseResult":{"isAsync":true,"agentId":"task_0001"},"timestamp":"2026-01-05T00:00:04.000Z"},"made":true}
+{"t":6000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:06.000Z"},"made":true}
+{"t":6300,"src":"hook","event":"Stop","background_tasks":[{"type":"subagent","status":"running"}],"made":true}
+{"t":7000,"src":"record","row":{"type":"system","subtype":"turn_duration","pendingBackgroundAgentCount":1,"timestamp":"2026-01-05T00:00:07.000Z"},"made":true}
+{"t":7200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":10000,"src":"hook","event":"PreToolUse","agent_id":"task_0001","tool_name":"Bash","tool_use_id":"toolu_s1","tool_key":"key_s1","made":true}
+{"t":10100,"src":"hook","event":"PermissionRequest","agent_id":"task_0001","tool_name":"Bash","tool_key":"key_s1","made":true}
+{"t":10300,"src":"own","status":"waiting","waitingFor":"permission prompt","pid":"p1","at":-10000000,"made":true}
+{"t":14000,"src":"hook","event":"PreToolUse","agent_id":"task_0001","tool_name":"Read","tool_use_id":"toolu_s2","tool_key":"key_s2","made":true}

@@ -10,6 +10,8 @@ import {
   type WatchdogItem,
 } from "../../src/stores/dispatchWatchdogStore";
 import type { DispatchEntry } from "../../src/lib/ipc";
+import type { SeatKind } from "../../src/lib/seat";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const NOW = Date.parse("2026-08-13T12:00:00.000Z");
 const MINUTE = 60_000;
@@ -189,12 +191,19 @@ describe("buildWatchdogQueue", () => {
     expect(WAITING_KINDS.has("stalled")).toBe(false);
   });
 
-  it("suppresses a working ledger session from stalled classification", () => {
-    const result = buildWatchdogQueue({
-      entries: [entry({ tabSessionId: "ledger-tab", sessionLogAgeMinutes: 60 })],
-      stallEntries: {}, knownSessionIds: new Set(["ledger-tab"]), previous: [], now: NOW, stallMinutes: 45,
-      attentionBySession: { "ledger-tab": { uiState: "working" } },
-    });
-    expect(result.queue).toEqual([]);
+  it("calls a working conversation stalled only once its terminal is quiet too, and a waiting one never", () => {
+    const quiet = entry({ sessionLogAgeMinutes: 60 });
+    const kinds = (kind: SeatKind, lastOutputAt?: number | null) => buildWatchdogQueue({
+      entries: [quiet], stallEntries: {}, knownSessionIds: new Set(["ledger-tab"]), previous: [], now: NOW, stallMinutes: 45,
+      seatBySession: { "ledger-tab": sampleSeat(kind) },
+      lastOutputBySession: lastOutputAt === undefined ? {} : { "ledger-tab": lastOutputAt },
+    }).queue.map((item) => item.kind);
+    expect(kinds("working", NOW - 1_000)).not.toContain("stalled");
+    for (const missing of [undefined, null, 0, -1, NaN, Infinity, -Infinity]) {
+      expect(kinds("working", missing)).not.toContain("stalled");
+    }
+    expect(kinds("working", NOW - MINUTE)).toContain("stalled");
+    for (const waiting of ["background", "needs_answer", "limit"] as const) expect(kinds(waiting, NOW - MINUTE)).not.toContain("stalled");
+    expect(kinds("idle")).toContain("stalled");
   });
 });

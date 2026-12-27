@@ -27,7 +27,7 @@ export function snapshotOutputRanges(
   return ranges;
 }
 
-interface WriteTicket { history: boolean; focusReports: number; colorReports: number }
+interface WriteTicket { history: boolean; focusReports: number; colorReports: number; liveReports: number }
 const writes = new WeakMap<Terminal, WriteTicket[]>();
 
 /** xterm parses asynchronously, in write order. Its callback (not our ACK
@@ -39,6 +39,17 @@ export function writeTerminalChunk(
   if (!writes.has(term)) {
     writes.set(term, queue);
     const historical = () => !!queue[0]?.history;
+    const query = (count = 1) => {
+      const ticket = queue[0];
+      if (ticket?.history) return true;
+      if (ticket && count) {
+        // xterm answers in this parser call. Unsupported queries must never
+        // classify a later keystroke (notably Shift+F3) as a reply.
+        ticket.liveReports = count;
+        queueMicrotask(() => { ticket.liveReports = 0; });
+      }
+      return false;
+    };
     // Consume pure requests at the parser, never by matching keystrokes
     // (e.g. Shift+F3 is indistinguishable from a cursor report on onData).
     const handlers = [
@@ -47,11 +58,12 @@ export function writeTerminalChunk(
         { final: "c" }, { prefix: ">", final: "c" }, // DA
         { intermediates: "$", final: "p" }, { prefix: "?", intermediates: "$", final: "p" }, // DECRQM
         { prefix: ">", final: "q" }, // XTVERSION
-      ].map(id => term.parser.registerCsiHandler(id, historical)),
-      term.parser.registerDcsHandler({ intermediates: "$", final: "q" }, historical), // DECRQSS
-      term.parser.registerCsiHandler({ final: "t" }, p => historical() && [14, 16, 18].includes(Number(p[0]))),
+      ].map(id => term.parser.registerCsiHandler(id, () => query())),
+      term.parser.registerDcsHandler({ intermediates: "$", final: "q" }, () => query()), // DECRQSS
+      term.parser.registerCsiHandler({ final: "t" }, p => [14, 16, 18].includes(Number(p[0])) && query()),
       ...[4, 10, 11, 12].map(id => term.parser.registerOscHandler(id, data => {
-        if (historical()) queue[0].colorReports += data.split(";").filter(p => p === "?").length;
+        const reports = data.split(";").filter(p => p === "?").length;
+        if (query(reports)) queue[0].colorReports += reports;
         return false;
       })),
       term.parser.registerCsiHandler({ prefix: "?", final: "h" }, params => {
@@ -62,7 +74,7 @@ export function writeTerminalChunk(
     ];
     term.loadAddon({ activate() {}, dispose() { for (const h of handlers) h.dispose(); } });
   }
-  const ticket = { history, focusReports: 0, colorReports: 0 };
+  const ticket = { history, focusReports: 0, colorReports: 0, liveReports: 0 };
   queue.push(ticket);
   try {
     term.write(data, () => {
@@ -74,6 +86,13 @@ export function writeTerminalChunk(
     if (index !== -1) queue.splice(index, 1);
     throw error;
   }
+}
+
+export function isLiveTerminalReply(term: Terminal, data: string): boolean {
+  const ticket = writes.get(term)?.[0];
+  if (!ticket?.liveReports || !data.startsWith("\x1b")) return false;
+  ticket.liveReports--;
+  return true;
 }
 
 /** OSC can mix sets and queries in one sequence. Leave the palette changes

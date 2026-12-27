@@ -127,9 +127,9 @@ def test_web_runtime_is_not_disposed_on_react_workspace_unmount() -> None:
     controller = read("src/components/workspace/WebPaneController.tsx")
     assert "collectWebPaneTabs(workspaces)" in controller
     assert "destroyWebPane(tabId)" in controller
-    assert "return () => {\n      cancelled = true;" in controller
-    cleanup = controller[controller.index("return () => {\n      cancelled = true;") :]
-    assert "destroyWebPane" not in cleanup
+    cleanups = re.findall(r"\n    return \(\) => \{\n(.*?)\n    \};\n", controller, re.S)
+    assert sum("cancelled = true;" in body for body in cleanups) >= 6
+    assert all("destroyWebPane" not in body for body in cleanups)
 
 
 def test_forbidden_terminal_and_pty_paths_stay_untouched_by_webpane_code() -> None:

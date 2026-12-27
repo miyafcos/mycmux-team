@@ -1,5 +1,7 @@
 // @ts-expect-error @xterm/headless@6.0.0 publishes this ESM file without colocated declarations.
 import { Terminal as PublishedTerminal } from "@xterm/headless/lib-headless/xterm-headless.mjs";
+import { reportHeadlessPromptMismatch } from "../../lib/terminalDiagnostics";
+import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { LightDarkColorAdaptController } from "../../lib/lightDarkColorAdapt";
 import { SgrLightRewriter } from "./sgrLightTheme";
@@ -14,7 +16,7 @@ import { queueTerminalOutputObservation } from "../../stores/terminalObservation
 import { currentPtyRead, ptyReadGeneration, retainPtyReads, subscribePtyReads, validatePtySnapshot, type PtyReadGeneration } from "../../lib/ptyReadGeneration";
 import {
   TERMINAL_SNAPSHOT_MAX_WRAPPED_LINES,
-  TERMINAL_SNAPSHOT_SCAN_MULTIPLIER,
+  terminalSnapshotBounds,
 } from "./terminalBufferConstants";
 
 type HeadlessTerminalConstructor = typeof import("@xterm/headless").Terminal;
@@ -88,7 +90,61 @@ function resolveSize(
 const headlessBufferCache = new Map<string, HeadlessBufferCacheEntry>();
 const headlessCheckpoints = new Map<string, HeadlessBufferCheckpoint>();
 const sessionWriteQueues = new Map<string, Promise<void>>();
+
+// Pair only completed reads of the same PTY frame. Keep no row text.
+type PromptSample = Pick<HeadlessBufferCacheEntry, "generation" | "endOffset" | "sessionEpoch" | "sizeRevision" | "cols" | "rows"> & {
+  screen: boolean;
+  present: boolean;
+};
+const pendingPrompts = new Map<string, PromptSample>();
+const countedPrompts = new Map<string, PromptSample>();
+
+function samePromptFrame(sample: PromptSample, entry: HeadlessBufferCacheEntry): boolean {
+  return sample.generation === entry.generation && sample.endOffset === entry.endOffset &&
+    sample.sessionEpoch === entry.sessionEpoch && sample.sizeRevision === entry.sizeRevision &&
+    sample.cols === entry.cols && sample.rows === entry.rows;
+}
+
+function observePrompt(entry: HeadlessBufferCacheEntry, screen: boolean): void {
+  const { sessionId, generation, endOffset, sessionEpoch, sizeRevision, cols, rows, terminal } = entry;
+  const counted = countedPrompts.get(sessionId);
+  if (counted && samePromptFrame(counted, entry)) {
+    pendingPrompts.delete(sessionId);
+    return;
+  }
+  const { workspaces, activeWorkspaceId } = useWorkspaceListStore.getState();
+  const active = workspaces.find(workspace => workspace.id === activeWorkspaceId);
+  const displayed = active?.panes.some(pane =>
+    (pane.tabs.find(tab => tab.id === pane.activeTabId) ?? pane.tabs[0])?.sessionId === sessionId);
+  const buffer = terminal.buffer.active;
+  if (displayed || (screen && (headlessScreenViewport(sessionId, buffer.baseY) ?? buffer.viewportY) !== buffer.baseY)) {
+    pendingPrompts.delete(sessionId);
+    return;
+  }
+  // Exclude history, wrapped continuations and numbered choice cursors.
+  let present = false;
+  for (let i = buffer.length - 1; i >= buffer.baseY; i--) {
+    const line = buffer.getLine(i);
+    if (line && !line.isWrapped && /^\s*[❯›](?=\s|$)(?!\s*\d+[.)]\s)/u.test(line.translateToString(true, 0, 24))) {
+      present = true;
+      break;
+    }
+  }
+  const previous = pendingPrompts.get(sessionId);
+  if (previous && previous.screen !== screen && samePromptFrame(previous, entry)) {
+    pendingPrompts.delete(sessionId);
+    if (previous.present !== present) {
+      countedPrompts.set(sessionId, previous);
+      reportHeadlessPromptMismatch();
+    }
+  } else {
+    pendingPrompts.set(sessionId, { screen, present, generation, endOffset, sessionEpoch, sizeRevision, cols, rows });
+  }
+}
+
 subscribePtyReads(sessionId => {
+  pendingPrompts.delete(sessionId);
+  countedPrompts.delete(sessionId);
   for (const [key, checkpoint] of headlessCheckpoints) {
     if (checkpoint.sessionId === sessionId) headlessCheckpoints.delete(key);
   }
@@ -120,10 +176,8 @@ function getBufferLines(terminal: HeadlessTerminal, maxLines: number): string[] 
   if (maxLines <= 0) return [];
   try {
     const buffer = terminal.buffer.active;
-    const bottom = buffer.length - 1;
-    if (bottom < 0) return [];
+    const { bottom, minLineIndex } = terminalSnapshotBounds(buffer, maxLines);
     const result: string[] = [];
-    const minLineIndex = Math.max(0, bottom - maxLines * TERMINAL_SNAPSHOT_SCAN_MULTIPLIER);
 
     let lineIndex = bottom;
     while (lineIndex >= minLineIndex && result.length < maxLines) {
@@ -344,6 +398,8 @@ async function replayHeadlessBuffer<T>(
       }
       const finishRead = (target: HeadlessBufferCacheEntry): T => {
         const result = read(target);
+        try { observePrompt(target, preserveScreenOnResize); }
+        catch { pendingPrompts.delete(sessionId); }
         if (headlessBufferCache.get(cacheKey) === target) touchEntry(cacheKey, target);
         else { saveCheckpoint(cacheKey, target); target.terminal.dispose(); }
         return result;
@@ -459,5 +515,7 @@ export function __resetHeadlessBufferCacheForTests(): void {
   for (const [cacheKey, entry] of headlessBufferCache) disposeEntry(cacheKey, entry);
   headlessBufferCache.clear();
   headlessCheckpoints.clear();
+  pendingPrompts.clear();
+  countedPrompts.clear();
   sessionWriteQueues.clear();
 }

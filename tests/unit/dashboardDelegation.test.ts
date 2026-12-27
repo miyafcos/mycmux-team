@@ -7,9 +7,10 @@ import * as ipc from "../../src/lib/ipc";
 import { handleSocketCommand as handleRoutedSocketCommand } from "../../src/components/layout/socketCommands";
 import { webPaneCommandContext } from "../../src/components/workspace/webPaneCommandQueue";
 import { toConfig } from "../../src/components/layout/SocketListener";
-import { delegationForCaller, resolveDelegationState, rememberDelegationFragments, delegationParentsFromFragments } from "../../src/components/dashboard/delegationModel";
+import { delegationForCaller, rememberDelegationFragments } from "../../src/components/dashboard/delegationModel";
 import { detachedWorkspaceConfig } from "../../src/lib/detachedPane";
 import { persistentTabProjection } from "../../src/lib/persistentLayoutProjection";
+import { resumeRows } from "../../src/lib/resumeSelection";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
@@ -64,6 +65,26 @@ describe("FIX-2 non-blocking delegation entrypoints", () => {
     expect(snapshots).not.toHaveBeenCalled();
     expect(fragments).not.toHaveBeenCalled();
   });
+  it.each(["pane.spawn", "pane.spawn_tab", "pane.declare_tab"])(
+    "%s keeps the caller conversation captured before the window observed it", async cmd => {
+      usePaneMetadataStore.setState({ volatileMetadata: {} });
+      await handleSocketCommand(cmd, {
+        anchorSessionId: "parent-session", anchorAgentSessionId: "conversation-A", origin: "agent",
+        sessionId: "parent-session", label: "Worker", commandArgv: ["echo", "work"],
+      });
+      const saved = toConfig(useWorkspaceListStore.getState().workspaces[0]);
+      const child = saved.panes.flatMap(p => p.tabs ?? []).find(t => t.tab_id !== "parent")!;
+      expect(child).toMatchObject({ delegated_by_tab_id: "parent", delegated_by_agent_session_id: "conversation-A" });
+      const base = { workspace: saved.name, state: "midway" as const, at: 1 };
+      const selected = (parent: string) => resumeRows([
+        { ...base, tabId: "parent", agentSessionId: parent, title: "Parent" },
+        { ...base, tabId: child.tab_id!, agentSessionId: "child", title: "Worker",
+          delegatedByTabId: child.delegated_by_tab_id!, delegatedByAgentSessionId: child.delegated_by_agent_session_id! },
+      ]).filter(r => r.checked).map(r => r.agentSessionId);
+      expect(selected("conversation-A")).toEqual(["conversation-A"]);
+      expect(selected("conversation-B")).toEqual(["conversation-B", "child"]);
+    },
+  );
   it.each(["shell-to-agent", "agent-to-shell"])("G4 F8 %s cannot make creation depend on a stale process cache", async direction => {
     const before = Date.now();
     usePaneMetadataStore.setState({ volatileMetadata: { "parent-session": {
@@ -74,9 +95,6 @@ describe("FIX-2 non-blocking delegation entrypoints", () => {
     const child = allTabs().find(tab => tab.id !== "parent")!;
     expect(child.delegatedByTabId).toBe("parent");
     expect(child.delegatedByAgentSessionId).toBeUndefined();
-    const parent = {tabId:"parent",label:"Parent",alive:direction === "shell-to-agent",state:direction === "shell-to-agent" ? "alive" as const : "ended" as const,
-      processStartedAt:child.delegatedAt!+1,checkedAt:Date.now()};
-    expect(resolveDelegationState(child,parent,Date.now())).toBe("ended");
     expect(snapshots).not.toHaveBeenCalled();
   });
   it("G9 declare-tab resolves a moved destination without awaiting a delegation lookup", async () => {
@@ -142,19 +160,17 @@ describe("delegating pane persistence and entrypoints", () => {
     await handleSocketCommand("pane.start_tab", { sessionId: "child-session", anchorSessionId: "parent-session" });
     expect(allTabs().find(tab => tab.id === "child")?.delegatedByTabId).toBe("parent");
   });
-  it.each(["pane.spawn", "pane.spawn_tab"])("T19 %s records caller facts but a plain shell cannot become a delegation parent", async cmd => {
+  it.each(["pane.spawn", "pane.spawn_tab"])("T19 %s records caller facts from a plain shell", async cmd => {
     usePaneMetadataStore.setState({ volatileMetadata: { "parent-session": { ptyAlive: true, liveAgentKind: null } } });
     await handleSocketCommand(cmd, { anchorSessionId: "parent-session", commandArgv: ["echo", "work"] });
     const child = allTabs().find(tab => tab.id !== "parent")!;
     expect(child.delegatedByTabId).toBe("parent");
-    expect(resolveDelegationState(child, { tabId:"parent",label:"Shell",alive:false,state:"ended" }, Date.now())).toBe("ended");
   });
-  it("T19 saved agent identity and a non-agent caller cannot claim delegation", () => {
+  it("T19 a saved agent identity is not claimed for a caller nothing was read from", () => {
     const ws = workspace(); ws.panes[0].tabs[0].agentKind = "claude";
     const facts = delegationForCaller([ws], {}, "parent-session");
     expect(facts.delegatedByTabId).toBe("parent");
     expect(facts.delegatedByAgentSessionId).toBeUndefined();
-    expect(resolveDelegationState(facts, {tabId:"parent",label:"later agent",alive:true,state:"alive",processStartedAt:facts.delegatedAt!+1}, Date.now())).toBe("ended");
     expect(delegationForCaller([ws], {}, undefined)).toEqual({});
   });
   it("T20 old data without delegation survives hydration and serialization", () => {
@@ -183,14 +199,11 @@ describe("delegating pane persistence and entrypoints", () => {
     useWorkspaceLayoutStore.getState().moveTabToPane("owner", parentPane.id, "child", "owner", destination.id);
     expect(allTabs().find(tab => tab.id === "child")?.delegatedByTabId).toBe("parent");
   });
-  it("T16 stable parent ids still resolve through a detached-window fragment and process snapshot", () => {
+  it("T16 a caller in a detached window is named by its stable tab id", () => {
     const config = toConfig(workspace(), { claude: "claude" }, "transfer");
     const detached = detachedWorkspaceConfig(config, { workspace_id: "owner", pane_id: "pane", tab_id: "parent", index: 0 })!;
     expect(detached.panes[0].tabs?.[0].tab_id).toBe("parent");
-    const fragments = [{ window_label: "mycmux-w2", workspaces: [detached] }];
-    const parents = delegationParentsFromFragments(fragments, { "parent-session": { live_agent_kind: "claude" } } as ipc.PtyMetadataSnapshot);
-    expect(parents.parent).toMatchObject({ tabId: "parent", label: "Coordinator", alive: true, state: "alive", sessionId: "parent-session" });
-    expect(delegationParentsFromFragments(fragments, {}).parent.alive).toBe(false);
-    expect(delegationParentsFromFragments([], {})).toEqual({});
+    rememberDelegationFragments([{ window_label: "mycmux-w2", workspaces: [detached] }]);
+    expect(delegationForCaller([], {}, "parent-session").delegatedByTabId).toBe("parent");
   });
 });

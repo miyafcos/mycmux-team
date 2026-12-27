@@ -110,7 +110,7 @@ describe("tab sweep auto", () => {
 
     await createAutoSweepRunner(deps).run();
 
-    expect(applySweep).toHaveBeenCalledWith({ closeDeadTabIds: ["dead"] });
+    expect(applySweep).toHaveBeenCalledWith({ closeDeadTabIds: ["dead"], listed: [tab("dead", "DEAD")] });
   });
 
   it("closes only done_waiting candidates", async () => {
@@ -138,6 +138,7 @@ describe("tab sweep auto", () => {
   it("undo restores each closed tab without renaming", async () => {
     const applySweep = vi.fn(async (plan) => ({
       closed: plan.closeDeadTabIds?.length ?? 0,
+      batch: "batch",
       renamed: 0,
       skipped: [],
       errors: [],
@@ -155,10 +156,9 @@ describe("tab sweep auto", () => {
     await createAutoSweepRunner(deps).run();
     const actions = pushToast.mock.calls[0][2];
     actions[0].run();
-    await vi.waitFor(() => expect(restoreClosedTabs).toHaveBeenCalledWith(1), { timeout: 2000 });
+    await vi.waitFor(() => expect(restoreClosedTabs).toHaveBeenCalledWith("batch"), { timeout: 2000 });
 
     expect(applySweep).toHaveBeenCalledTimes(1);
-    expect(restoreClosedTabs).toHaveBeenCalledWith(1);
     // Undo is the only safety net here, so its toast must outlive the default.
     expect(pushToast.mock.calls[0][3]).toBe(TOAST_UNDO_DISMISS_MS);
   });
@@ -171,9 +171,9 @@ describe("tab sweep auto", () => {
     try {
       const firstRestore = vi.fn();
       const secondRestore = vi.fn();
-      const sweep = (id: string, restoreClosedTabs: (count: number) => void) => createAutoSweepRunner(dependencies({
+      const sweep = (id: string, restoreClosedTabs: (batch: string) => void) => createAutoSweepRunner(dependencies({
         scanTabs: vi.fn(async () => report(tab(id, "DEAD"))),
-        applySweep: vi.fn(async () => ({ closed: 1, renamed: 0, skipped: [], errors: [] })),
+        applySweep: vi.fn(async () => ({ closed: 1, batch: id, renamed: 0, skipped: [], errors: [] })),
         pushToast: (message, kind, actions, durationMs, category) =>
           useToastStore.getState().pushToast(message, kind, undefined, actions, durationMs, category),
         restoreClosedTabs,
@@ -191,14 +191,14 @@ describe("tab sweep auto", () => {
       vi.advanceTimersByTime(18999);
       expect(useToastStore.getState().toasts.map(toast => toast.id)).toEqual([first.id, second.id]);
       first.actions![0].run();
-      expect(firstRestore).toHaveBeenCalledExactlyOnceWith(1);
+      expect(firstRestore).toHaveBeenCalledExactlyOnceWith("first");
       expect(secondRestore).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
       expect(useToastStore.getState().toasts.some(toast => toast.id === first.id)).toBe(false);
       expect(useToastStore.getState().toasts.some(toast => toast.id === second.id)).toBe(true);
       useToastStore.getState().toasts.find(toast => toast.id === second.id)!.actions![0].run();
-      expect(firstRestore).toHaveBeenCalledExactlyOnceWith(1);
-      expect(secondRestore).toHaveBeenCalledExactlyOnceWith(1);
+      expect(firstRestore).toHaveBeenCalledExactlyOnceWith("first");
+      expect(secondRestore).toHaveBeenCalledExactlyOnceWith("second");
       vi.advanceTimersByTime(1000);
       expect(useToastStore.getState().toasts.some(toast => toast.id === second.id)).toBe(false);
     } finally {
@@ -222,8 +222,33 @@ describe("tab sweep auto", () => {
       "info",
       expect.any(Array),
       undefined,
-      "ai-activity",
+      "user-action",
     );
+  });
+
+  it.each([false, true])("treats an ended-only sweep as a normal action with AI enabled=%s", async (aiEnabled) => {
+    const previous = useSettingsStore.getState().notificationsEnabled;
+    __resetToastStoreForTests();
+    useSettingsStore.setState({ notificationsEnabled: false });
+    try {
+      const pushToast = vi.fn<AutoSweepDependencies["pushToast"]>((message, kind, actions, duration, category) =>
+        useToastStore.getState().pushToast(message, kind, undefined, actions, duration, category));
+      const deps = dependencies({
+        settings: () => ({ aiEnabled, aiProvider: "codex" }),
+        scanTabs: vi.fn(async () => report(tab("dead", "DEAD"))),
+        applySweep: vi.fn(async () => ({ closed: 1, batch: "ended", renamed: 0, skipped: [], errors: [] })),
+        pushToast,
+      });
+      expect(await createAutoSweepRunner(deps).run()).toMatchObject({ closed: 1, fallback: false });
+      expect(deps.invokeJudge).not.toHaveBeenCalled();
+      expect(pushToast).toHaveBeenCalledExactlyOnceWith(
+        "タブの自動掃除: 1件のタブを閉じました", "info", expect.any(Array), TOAST_UNDO_DISMISS_MS, "user-action",
+      );
+      expect(useToastStore.getState().toasts).toEqual([]);
+    } finally {
+      __resetToastStoreForTests();
+      useSettingsStore.setState({ notificationsEnabled: previous });
+    }
   });
 
   it("marks the AI fallback notice as an always-visible failure", async () => {
@@ -231,6 +256,7 @@ describe("tab sweep auto", () => {
 
     await createAutoSweepRunner(dependencies({
       settings: () => ({ aiEnabled: false, aiProvider: "codex" }),
+      scanTabs: vi.fn(async () => report(tab("candidate", "CANDIDATE"))),
       pushToast,
     })).run();
 

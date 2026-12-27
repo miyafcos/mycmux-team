@@ -66,7 +66,7 @@ describe("normalizeUiFontScale", () => {
   );
 
   it("clamps and rounds to 0.05 increments", () => {
-    expect(normalizeUiFontScale(0.1)).toBe(0.9);
+    expect(normalizeUiFontScale(0.1)).toBe(0.7);
     expect(normalizeUiFontScale(0.926)).toBe(0.95);
     expect(normalizeUiFontScale(1.49)).toBe(1.5);
     expect(normalizeUiFontScale(2)).toBe(1.5);
@@ -137,6 +137,6 @@ describe("ui_density persistence wiring", () => {
     expect(shell).toMatch(/uiFontScale/);
     expect(source).toMatch(/--cmux-line-height-ui/);
     expect(source).toMatch(/UI_DENSITY_TOKENS/);
-    expect(source).toMatch(/Math\.max\(11,/);
+    expect(source).toMatch(/scaleUiText\(/);
   });
 });

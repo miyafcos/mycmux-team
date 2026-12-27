@@ -190,7 +190,8 @@ impl Lookup {
             .map_err(|_| "recordMissing")?;
         self.failed = false;
         #[cfg(windows)]
-        if !self.hits.is_empty() {
+        // NTFS subtree notifications do not cover a junction's target drive.
+        if !self.hits.is_empty() || self.dirs.keys().any(|dir| super::linked(dir)) {
             self.changes = None;
         }
         if self.hits.len() > 1 {
@@ -217,6 +218,14 @@ impl Lookup {
         let mut gone = Vec::new();
         for (dir, stamp) in &self.dirs {
             match dir.symlink_metadata() {
+                // A resumed file changes the target's stamp, not the junction's.
+                Ok(meta) if super::is_link(&meta) => {
+                    if !allowed(dir) {
+                        gone.push(dir.clone());
+                    } else if dir.metadata()?.modified()? != *stamp {
+                        pending.push(dir.clone());
+                    }
+                }
                 Ok(meta) if meta.modified()? != *stamp => pending.push(dir.clone()),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(dir.clone()),
@@ -244,8 +253,11 @@ impl Lookup {
             for entry in self.list(&dir)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
-                if kind.is_dir() {
+                if kind.is_dir() || kind.is_symlink() {
                     let path = entry.path();
+                    if kind.is_symlink() && !(allowed(&path) && path.is_dir()) {
+                        continue;
+                    }
                     if !self.dirs.contains_key(&path) {
                         pending.push(path);
                     }

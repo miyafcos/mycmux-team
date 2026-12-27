@@ -74,7 +74,7 @@ mycmux は起動時に `127.0.0.1` のランダムポートで TCP を待ち受�
 | `web.screenshot` | T + path?、clip? | PNGを保存して path / width / height / dpr を返す（Windows先行） |
 | `web.downloads` | T | URL・path・success・finishedAt を取得 |
 | `web.dialogs` | T + clear? | browser の自動応答ダイアログ記録を取得・消去 |
-| `pane.send_text` | `sessionId`, `text`, `enter?` | 既存タブの端末へ入力を送る |
+| `pane.send_text` | `sessionId`, `text`, `enter?`, `key?`, `expectedAgentSessionId?` | 既存タブの端末へ入力を送る |
 | `pane.read` | `sessionId`, `lines?` (既定80、最大400) | 既存タブの画面末尾を読む |
 | `pane.screen` | `sessionId`, `scrollback?` (既定0、0〜500) | 端末の表示範囲をセルと属性で読む (読み取り専用) |
 | `pane.capture` | `sessionId`, `scale?` (`native`・1・2、既定`native`) | 同じ表示範囲をPCの設定のxtermでPNGに描く (読み取り専用) |
@@ -229,7 +229,25 @@ python scripts/mycmux_agent_cli.py spawn --target codex --split --prompt "..."  
 python scripts/mycmux_agent_cli.py spawn --target claude --handoff-from-session <ID>
 python scripts/mycmux_agent_cli.py read --session <sessionId> --lines 120
 python scripts/mycmux_agent_cli.py send --session <sessionId> --text "続けて" --enter
+python scripts/mycmux_agent_cli.py send --session <sessionId> --text-file "追加の指示.txt" --enter
+python scripts/mycmux_agent_cli.py send --session <sessionId> --expect-conversation <agentSessionId> --text "続けて" --enter
 ```
+
+`send --expect-conversation <会話の番号>` を付けると、アプリは書き込む前に相手の会話を照合します。`--session` には端末の番号を、`--expect-conversation` には送信先として確認した会話の番号 (`agentSessionId`) を指定してください。`mycmux_bridge.py send` と `dispatch_send.py` でも同じ指定を使えます。省略すると、一覧や台帳から番号を補わず、従来どおり送ります。
+
+`pane.send_text` では `expectedAgentSessionId` または `expected_agent_session_id` を指定します。会話が違うか、番号が分からない場合は、書き込まず `target_changed` を返します。別の会話で質問や承認を待っている場合も、`target_changed` を返します。両方に違う番号を指定すると引数のエラーになります。agy では「この AI では会話を確かめられません」と表示します。本文と Enter を分けて送るときは両方に同じ番号を付けてください。両スキルはこの指定を引き継ぎ、途中で会話が替わった場合は Enter を送らず `write_reason: "target_changed"` を返します。
+
+アプリとコマンドは 0.91.5 以降を組み合わせてください。`/clear` 直後はアプリの番号が更新されるまで前の番号で照合されるため、別の会話への送信を防げません。更新にかかる秒数は未測定です。新しい会話の番号を確認してから送ってください。Enter やほかのキーだけを送る場合も、端末の世代、質問の番号、状態と入力の版の 4 つを省略しても、会話を照合します。単独のキーは、4 つの版を付けた場合も、照合から書き込みまでの間に会話が替わると誤送信を防げません。
+
+本文を書いてから Enter を送るまで、端末の世代と入力の版が変わらない限り、別の本文は最初の書き込みから 70 秒間 `send_in_progress` で断ります。Enter を断られたり画面を読み直したりしても、この期限は変わりません。人が端末に入力した後や、今の質問に回答するときは、前の本文の控えを使わずに、指定された版と会話を照合します。人が入力した後に版を付けずに Enter だけを送ると、`stale_staged_draft` で断り、何も書き込みません。
+
+`still_pasting` は、本文を残して Enter を送る期限が切れたことを示します。`session-dispatch` では、この時間切れと、会話番号を省略したときの `target_changed` は監視に引き継げます。`guard_pending: true` なら、監視が本文・端末の世代・入力の版を確かめてから Enter だけを再度試みます。監視の 1 回の送信は本文と Enter を合わせて 10 秒までです。貼り付けや書き込みを待つ間に期限を過ぎると、Enter を送りません。手動で Enter を押さないでください。会話番号を指定した送信で `target_changed` が返った場合、監視を打ち切ります。送信先を確認してください。外部コマンドや `mycmux-bridge` 単独で時間切れになったときは、送信先が正しく、入力欄に自分の本文だけが残っていることを確かめてから、Enter だけを送ってください。
+
+`send --text-file` は手元の UTF-8 ファイルを読み、本文を `pane.send_text` の `text` に渡します。先頭の BOM と末尾の改行を除き、CRLF と CR は LF にそろえます。引用符やタブ、行末の空白はそのまま渡します。`--text` との併用はできません。ファイルがない、UTF-8 で読めない、本文が空、読み取り上限を超えているといった場合は、理由を表示して本文もキーも送らずに終了します。
+
+読み取りの上限は、改行をそろえて末尾の改行をすべて除いた本文で 100,000 字です。実際に送れる長さは `--text` と同じです。`send --enter` は本文と Enter を一度に要求します。`text_too_long` で断られた場合は、応答の `maxChars` が示す字数まで文を短くするか、相手が開けるファイルの場所を伝えてください。字数はアプリがタブなどを変換する前の本文で数えます。上限を返さない旧版では目安を表示します。自動で分割したり送り直したりしません。
+
+同梱の `mycmux_bridge.py send` と `dispatch_send.py` でも `--text-file` を使えます。この 2 つのスキルで送れるのは、`--text` と `--text-file` のどちらも 20,000 字までです。上限を超えると本文も Enter も送らずに `text_too_long` と上限の `maxChars` を返します。上限以内なら、本文が入力欄に出たことを確かめてから Enter を送ります。
 
 `--prompt` の本文は `~/.mycmux/agent-prompts/<UTC時刻>-<乱数>.md` に保存してから `promptFile` として送ります。
 

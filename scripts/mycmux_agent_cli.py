@@ -19,6 +19,7 @@ from typing import Any, Sequence
 
 
 TIMEOUT_SECONDS = 35.0
+MAX_SEND_FILE_CHARS = 100_000
 WEB_PUSH_NO_MATCH_ERROR = "web.push found no matching web tab in the target workspace"
 WEB_PUSH_OPEN_WAIT_SECONDS = 15.0
 WEB_PUSH_OPEN_RETRY_SECONDS = 0.2
@@ -69,6 +70,7 @@ AGENT_TARGETS = (
     "claude", "codex", "claude-codex", "grok", "agy", "hermes", "omp", "cursor", "shell", "web",
 )
 AGENT_KINDS = ("claude", "codex", "claude-codex", "grok")
+COLLAB_TOOLS = ("codex", "agy", "grok")
 CLAUDE_LAUNCH_ARGS = {
     "collab": "collab",
     "subagent_model": "subagentModel",
@@ -118,20 +120,44 @@ def read_token(path: Path | None = None) -> str | None:
 
 def send_request(cmd: str, args: dict[str, Any]) -> Any:
     """Send one newline-delimited request and return its result."""
+    return send_request_until(cmd, args, None)
+
+
+def send_request_until(cmd: str, args: dict[str, Any], deadline: float | None) -> Any:
+    """Share a monotonic deadline across the socket operations of a timed request."""
+    if deadline is not None:
+        deadline = min(deadline, time.monotonic() + TIMEOUT_SECONDS)
+
+    def remaining() -> float:
+        if deadline is None:
+            return TIMEOUT_SECONDS
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("request deadline expired")
+        return seconds
+
     payload: dict[str, Any] = {"cmd": cmd, "args": args}
     token = read_token()
     if token is not None:
         payload["token"] = token
-    request = json.dumps(payload, ensure_ascii=False) + "\n"
     port = read_port()
     try:
-        with socket.create_connection(
-            ("127.0.0.1", port), timeout=TIMEOUT_SECONDS
-        ) as connection:
-            connection.settimeout(TIMEOUT_SECONDS)
+        with socket.create_connection(("127.0.0.1", port), timeout=remaining()) as connection:
+            # A combined send may wait for a delayed receipt. Charge connection time to timed calls.
+            if cmd == "pane.send_text" and args.get("text") and (args.get("enter") is True or args.get("key") == "enter"):
+                payload["args"] = {**args, "replyTimeoutMs": max(1, int(remaining() * 1000))}
+            request = json.dumps(payload, ensure_ascii=False) + "\n"
+            connection.settimeout(remaining())
             connection.sendall(request.encode("utf-8"))
-            with connection.makefile("rb") as reader:
-                response_line = reader.readline()
+            # readline can restart the socket timeout for every chunk.
+            response_line = bytearray()
+            while True:
+                connection.settimeout(remaining())
+                chunk = connection.recv(65536)
+                head, newline, _ = chunk.partition(b"\n")
+                response_line.extend(head)
+                if newline or not chunk:
+                    break
     except OSError as exc:
         raise RuntimeError(f"mycmux socket request failed: {exc}") from exc
 
@@ -243,7 +269,10 @@ def add_interactive_launch_arguments(
     for field in CLAUDE_LAUNCH_ARGS:
         help_text = None
         if field == "collab":
-            help_text = "Comma-separated collaboration tools (codex, agy, grok), or none"
+            help_text = (
+                f"Comma-separated collaboration tools ({', '.join(COLLAB_TOOLS)}), or none. "
+                "New Claude conversations inherit MYCMUX_COLLAB by default"
+            )
         elif field.endswith("_model"):
             help_text = "Comma-separated model candidates"
         parser.add_argument("--" + field.replace("_", "-"), help=help_text)
@@ -252,7 +281,7 @@ def add_interactive_launch_arguments(
 def add_spawn_arguments(parser: argparse.ArgumentParser) -> None:
     add_interactive_launch_arguments(parser, target_required=True)
     parser.add_argument("--cwd")
-    parser.add_argument("--label")
+    parser.add_argument("--label", "--title")
     parser.add_argument(
         "--split",
         action="store_true",
@@ -859,7 +888,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     spawn_tab.add_argument("--cwd", default=os.getcwd())
-    spawn_tab.add_argument("--label")
+    spawn_tab.add_argument("--label", "--title")
     spawn_tab_activation = spawn_tab.add_mutually_exclusive_group()
     spawn_tab_activation.add_argument(
         "--activate",
@@ -928,7 +957,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     send = subparsers.add_parser("send", help="Type text into a live terminal")
     send.add_argument("--session", required=True)
-    send.add_argument("--text", default="")
+    body = send.add_mutually_exclusive_group()
+    body.add_argument("--text")
+    body.add_argument("--text-file", type=Path, help="Read the message from a UTF-8 file (up to 100,000 characters)")
     send_mode = send.add_mutually_exclusive_group()
     send_mode.add_argument("--enter", action="store_true")
     send_mode.add_argument(
@@ -939,6 +970,7 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--expect-attention-id", help="Attention ID, or null/none for no attention")
     send.add_argument("--expect-revision", type=int)
     send.add_argument("--expect-input-revision", type=int)
+    send.add_argument("--expect-conversation", help="Write only to this agent conversation ID")
 
     read = subparsers.add_parser("read", help="Read terminal buffer lines")
     read.add_argument("--session", required=True)
@@ -1053,6 +1085,30 @@ def optional_arg(args: dict[str, Any], name: str, value: Any) -> None:
         args[name] = value
 
 
+def read_send_text_file(path: Path) -> str:
+    try:
+        path = path.expanduser()
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise OSError("not a regular file")
+        with path.open(encoding="utf-8-sig") as source:
+            text = source.read(MAX_SEND_FILE_CHARS)
+            # A file may end with any number of line breaks, even beyond the limit.
+            too_long = any(chunk.rstrip("\n") for chunk in iter(lambda: source.read(8192), ""))
+    except FileNotFoundError as exc:
+        raise RuntimeError("--text-file のファイルが見つかりません。場所を確認してください。") from exc
+    except UnicodeError as exc:
+        raise RuntimeError("--text-file のファイルを UTF-8 で保存してください。") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError("--text-file のファイルを読めません。場所と読み取り権限を確認してください。") from exc
+    if too_long:
+        raise RuntimeError(f"--text-file で読めるのは {MAX_SEND_FILE_CHARS:,} 字までです。"
+                           "文を短くするか、ファイルの場所を伝えてください。")
+    text = text.rstrip("\n")
+    if not text:
+        raise RuntimeError("--text-file のファイルが空です。本文を入れてください。")
+    return text
+
+
 def read_utf8_text(path: Path) -> str:
     """Read composer input without inheriting the Windows console encoding."""
     resolved = path.expanduser().resolve()
@@ -1063,8 +1119,16 @@ def read_utf8_text(path: Path) -> str:
 
 
 def claude_launch_values(namespace: argparse.Namespace) -> dict[str, str]:
-    return {wire: value for field, wire in CLAUDE_LAUNCH_ARGS.items()
-            if (value := getattr(namespace, field, None)) is not None}
+    profile = {wire: value for field, wire in CLAUDE_LAUNCH_ARGS.items()
+               if (value := getattr(namespace, field, None)) is not None}
+    if namespace.target == "claude" and namespace.resume_session is None and "collab" not in profile:
+        inherited = os.environ.get("MYCMUX_COLLAB", "").strip()
+        if inherited and inherited != "none":
+            tools = inherited.split(",")
+            if len(set(tools)) != len(tools) or any(tool not in COLLAB_TOOLS for tool in tools):
+                raise RuntimeError("Invalid MYCMUX_COLLAB. Choose tools with --collab or use --collab none")
+            profile["collab"] = inherited
+    return profile
 
 
 def add_launch_mode_request_args(
@@ -1309,9 +1373,11 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             args["force"] = True
         return "pane.close_tab", args
     if namespace.subcommand == "rename":
+        # An agent's rename is not a person's: automatic naming may replace it.
         return "pane.rename_tab", {
             "sessionId": namespace.session,
             "label": namespace.label,
+            "source": "ai",
         }
     if namespace.subcommand == "move":
         return "pane.move", {
@@ -1320,11 +1386,12 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             "toRow": namespace.row,
         }
     if namespace.subcommand == "send":
-        if not namespace.text and not namespace.enter and namespace.key is None:
-            raise RuntimeError("send requires --text, --enter, or --key")
+        text = read_send_text_file(namespace.text_file) if namespace.text_file is not None else namespace.text or ""
+        if not text and not namespace.enter and namespace.key is None:
+            raise RuntimeError("send requires --text, --text-file, --enter, or --key")
         args = {
             "sessionId": namespace.session,
-            "text": namespace.text,
+            "text": text,
             "enter": namespace.enter,
         }
         optional_arg(args, "key", namespace.key)
@@ -1334,6 +1401,7 @@ def request_for(namespace: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             args["expectedAttentionId"] = None if value.lower() in {"null", "none"} else value
         optional_arg(args, "expectedSessionRevision", namespace.expect_revision)
         optional_arg(args, "expectedInputRevision", namespace.expect_input_revision)
+        optional_arg(args, "expectedAgentSessionId", namespace.expect_conversation)
         return "pane.send_text", args
     if namespace.subcommand == "read":
         args = {"sessionId": namespace.session}
@@ -1657,6 +1725,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         failed = isinstance(result, dict) and (
             result.get("ok") is False or result.get("sent") is False
         )
+        if failed and result.get("reason") == "text_too_long":
+            limit = result.get("maxChars")
+            if type(limit) is int and limit > 0:
+                guidance = f"この送り方で送れるのは {limit:,} 字までです。"
+            else:
+                # Older peers omit both the route and the exact limit.
+                guidance = ("上限の目安は同じウィンドウで 7,499 字、別のウィンドウで 5,833 字です。"
+                            "絵文字などを含むと短くなることがあります。")
+            result["message"] = guidance + "文は書き込んでいません。ファイルに保存して場所を伝えてください。"
         verification_requested = namespace.enter or namespace.key is not None
         if verification_requested and not (
             isinstance(result, dict)
@@ -1690,11 +1767,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             and isinstance(result, dict)
             and result.get("enterWritten") is True
             and result.get("confirmed") is not True
+            and result.get("queued") is not True
         ):
             print("Enter written, acceptance not observed; do not resend", file=sys.stderr)
     if namespace.subcommand in ("spawn", "spawn-tab") and isinstance(result, dict):
         # Record where the agent landed so ledgers can audit placement.
         result = {**result, "placement": "pane" if cmd == "pane.spawn" else "tab"}
+        if namespace.collab is None and "collab" in args and result.get("ok") is not False:
+            result.update(collabInherited=True, collab=args["collab"])
         record_spawn_parent(result)
     if namespace.subcommand == "usage" and namespace.brief:
         lines = result.get("lines") if isinstance(result, dict) else None

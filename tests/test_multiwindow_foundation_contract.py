@@ -96,6 +96,7 @@ def test_mac_child_chrome_matches_main_without_changing_windows() -> None:
     assert '.decorations(cfg!(target_os = "macos"))' in child
     assert re.search(
         r'#\[cfg\(target_os = "macos"\)\]\s*\{\s*builder = builder\s*'
+        r'\.focused\(false\)\s*'
         r'\.title_bar_style\(tauri::TitleBarStyle::Overlay\)\s*'
         r'\.hidden_title\(true\);\s*\}', child,
     )
@@ -199,7 +200,7 @@ def test_startup_restore_stays_main_and_persistence_role_is_transferable() -> No
     identity_guard = text.index("if (!isMainWindow()) {", boot)
     claim = text.index("claimLeader()", identity_guard)
     peer_branch = text[identity_guard:claim]
-    assert "hydrateChildWindow()" in peer_branch
+    assert "hydrateChildWindow(notifyRestoredAgy)" in peer_branch
     assert "_resolveLoaded();" in peer_branch
     assert "return;" in peer_branch
     owner_set = text.index("isLeader.current = gotLeadership;", claim)
@@ -215,7 +216,7 @@ def test_startup_restore_stays_main_and_persistence_role_is_transferable() -> No
     reclaim = text.index("await claimLeader();", hydrated)
     assert retry < hydrated < reclaim
     assert "listen(WINDOW_REGISTRY_CHANGED_EVENT, claim)" in text
-    hydration = text[text.index("async function hydrateChildWindow()"):text.index("function buildWindowFragment(")]
+    hydration = text[text.index("async function hydrateChildWindow("):text.index("function buildWindowFragment(")]
     assert "publishPersistentSchemaAfterHydration(settings.schema_version" in hydration
     assert "loadPersistentData" not in hydration
 
@@ -226,20 +227,32 @@ def test_app_level_singletons_follow_role_without_changing_startup_identity() ->
     for snippet in [
         "const isMain = isMainWindow();",
         # Dormancy sweeps kill idle agent sessions — must not double-fire.
-        "useAgentDormancy(ready && hasRole);",
+        "useAgentDormancy(ready, hasRole);",
         "connectDispatchWatchdog();",
         # Children start empty; bootstrap would spawn a stray PTY per tear-out.
         "if (isMain && listStore.workspaces.length === 0 && launchCwd) {",
         # Children reveal themselves; only main runs the startup session gate.
         "if (!isMain) {",
-        "await childWindow.show();",
+        "await markTearoutChildReady();",
         # Main starts the gate before reveal but does not block on it.
         "const gateCompletion = waitForStartupSessionGate(startupTimeoutMs);",
         "await revealMainWindow();",
     ]:
         assert_contains(app, snippet, APP)
 
-    child_branch_index = app.index("if (!isMain) {")
+    # A peer answers the leader, but cannot start its own sweep timer.
+    dormancy = read_repo_text("src/hooks/useAgentDormancy.ts")
+    ready = dormancy.index("if (!ready || thresholdMs === 0) return;")
+    peer = dormancy.index("if (!leader) {", ready)
+    owner = dormancy.index("listenForDormancyChecks(", peer)
+    leave = dormancy.index("return () => {", owner)
+    sweep = dormancy.index("void sweep();")
+    assert ready < peer < owner < leave < sweep < dormancy.index("window.setInterval(")
+
+    child_branch_index = app.index("if (!isMain) {", app.index("const reveal = async"))
+    child_reveal = app[child_branch_index:app.index("const gateCompletion =", child_branch_index)]
+    assert "await markTearoutChildReady();" in child_reveal
+    assert ".show()" not in child_reveal and ".setFocus()" not in child_reveal
     assert child_branch_index < app.index("await revealMainWindow();"), (
         "the child reveal branch must short-circuit before revealMainWindow()"
     )
@@ -286,9 +299,10 @@ def test_updater_ui_is_main_window_only() -> None:
     button = source.index("{canCheckForUpdates && (")
     assert subscribe < gate < button
     handler = source.index("const handleCheckUpdate")
-    guard = source.index("if (!hasWindowRole() || testProfile !== null) return;", handler)
-    run = source.index("await runUpdateCheck", handler)
+    guard = source.index("if (!hasWindowRole() || testProfile !== null", handler)
+    run = source.index('await requestUpdateCheck("manual")', handler)
     assert handler < guard < run
+    assert "return;" in source[guard:run]
     context = read_repo_text(WINDOW_CONTEXT)
     assert "useSyncExternalStore(subscribeWindowRole, hasWindowRole" in context
 
@@ -339,7 +353,8 @@ def test_all_windows_publish_fragments_and_only_role_owner_writes_data_json() ->
     build = publishing_effect.index("const fragment = buildWindowFragment();")
     assert publishing_effect.index("await persistLoaded;") < build
     assert "await publishWindowFragment(fragment);" in publishing_effect[build:]
-    assert "persistLoaded.then(() => {\n      if (!disposed) void publishNow();" in publishing_effect
+    assert ("persistLoaded.then(async () => {\n      if (disposed) return;\n"
+            "      const published = await publishNow();") in publishing_effect
     assert "useWorkspaceLayoutStore.subscribe(markDirty)" in publishing_effect
 
 
@@ -375,14 +390,14 @@ def test_adoption_reuses_the_startup_restore_code() -> None:
         "startup restore and adoption must share restoreWorkspaceConfigs()"
     )
     for snippet in [
-        "function adoptWorkspaceConfigs(configs: WorkspaceConfig[]): string[] {",
+        "function adoptWorkspaceConfigs(configs: WorkspaceConfig[], keepSelection = false): string[] {",
         "const adopted = await takePendingAdoption(windowLabel());",
         "listen<WindowAdoptPayload>(WINDOW_ADOPT_EVENT",
     ]:
         assert_contains(socket_listener, snippet, SOCKET_LISTENER)
 
     # The child boots from settings, never from data.json.
-    hydrate_index = socket_listener.index("async function hydrateChildWindow(): Promise<void> {")
+    hydrate_index = socket_listener.index("async function hydrateChildWindow(")
     hydrate_body = socket_listener[hydrate_index : socket_listener.index("\n}\n", hydrate_index)]
     assert "getAppSettings()" in hydrate_body
     assert "loadPersistentData" not in hydrate_body
@@ -487,5 +502,5 @@ def test_close_intent_serializes_with_incoming_drag_handoffs() -> None:
     assert body.index("self.closing.lock()") < body.index("closing.contains(to_label)") < body.index("self.release_workspaces(") < body.index("drop(closing)")
     commands = read_repo_text(WINDOW_REGISTRY_COMMANDS_RS)
     start = commands.index("pub async fn release_workspaces(")
-    assert commands.index("app.get_window(&to_label).is_none()", start) < commands.index("release_to_open_window", start)
+    assert commands.index("!super::window::window_exists(&app, &to_label)", start) < commands.index("release_to_open_window", start)
     # Frontend adoption-before-victim-enumeration is exercised by peerWindowClose.

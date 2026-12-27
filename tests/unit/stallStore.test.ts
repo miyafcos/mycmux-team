@@ -4,10 +4,12 @@ import {
   classifyStallCandidate,
   observeScreenActivity,
   selectStallCandidates,
+  stallApplies,
   type StallStageOneSession,
 } from "../../src/stores/stallStore";
 import { forgetSessionDraft, observeSessionInput } from "../../src/lib/inputLineDraft";
 import { TAB_SWEEP_IDLE_MS } from "../../src/components/layout/tabSweep";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const NOW = 1_000_000;
 
@@ -15,8 +17,6 @@ function session(overrides: Partial<StallStageOneSession> = {}): StallStageOneSe
   return {
     sessionId: "session",
     type: "terminal",
-    attentionKind: "none",
-    attentionUiState: "idle",
     lastLogAt: NOW - TAB_SWEEP_IDLE_MS,
     processStatusReason: null,
     hasLivePty: true,
@@ -36,15 +36,28 @@ describe("selectStallCandidates", () => {
     expect(candidates).toEqual([{ sessionId: "boundary", since: NOW - TAB_SWEEP_IDLE_MS, ptyDead: false, processActivity: "unknown" }]);
   });
 
-  it("excludes attention and accepts a terminal buffer without a live PTY snapshot", () => {
+  it("excludes a question and a finished reply, and accepts a terminal buffer without a live PTY snapshot", () => {
     const candidates = selectStallCandidates([
-      session({ sessionId: "attention", attentionKind: "input" }),
-      session({ sessionId: "working", attentionUiState: "working" }),
+      session({ sessionId: "attention", seat: sampleSeat("needs_answer") }),
+      session({ sessionId: "ended", seat: sampleSeat("ended") }),
       session({ sessionId: "buffer", hasLivePty: false, hasTerminalBuffer: true, processStatusReason: "snapshot_unavailable" }),
       session({ sessionId: "not-terminal", type: "browser" }),
     ], NOW);
 
     expect(candidates).toEqual([{ sessionId: "buffer", since: NOW - TAB_SWEEP_IDLE_MS, ptyDead: false, processActivity: "unknown" }]);
+  });
+
+  it("watches a reply being written for silence only, whatever is left in the box", () => {
+    const [candidate] = selectStallCandidates([session({ seat: sampleSeat("working") })], NOW);
+    expect(candidate).toMatchObject({ replying: true });
+    expect(classifyStallCandidate({ ...candidate, processActivity: "running_silent" }, ["❯ next question"], false, TAB_SWEEP_IDLE_MS))
+      .toMatchObject({ reason: "silent" });
+    expect(stallApplies("silent", sampleSeat("working"))).toBe(true);
+    expect(stallApplies("silent", sampleSeat("background"))).toBe(false);
+    expect(stallApplies("silent", undefined)).toBe(false);
+    expect(stallApplies("queued_input", sampleSeat("working"))).toBe(false);
+    expect(stallApplies("queued_input", sampleSeat("idle"))).toBe(true);
+    expect(stallApplies("pty_dead", sampleSeat("idle", { dormant: true }))).toBe(false);
   });
 
   it("adds a confirmed dead PTY without waiting for an idle interval", () => {

@@ -29,7 +29,7 @@ def function_body(source: str, name: str) -> str:
 @pytest.mark.parametrize(
     "relative,name,creation,registration",
     [
-        ("src-tauri/src/commands/window.rs", "spawn_child_window", "builder.build()",
+        ("src-tauri/src/commands/window.rs", "spawn_child_window", "build_hidden_window(",
          "crate::watchdog::register_process_failed(window.as_ref());"),
         ("src-tauri/src/commands/webpane.rs", "webpane_create", ".add_child(",
          "crate::watchdog::register_process_failed(&webview);"),
@@ -41,7 +41,7 @@ def test_new_child_windows_and_web_panes_register_process_failed(
     body = function_body((ROOT / relative).read_text(encoding="utf-8"), name)
     assert body.count(registration) == 1
     assert body.index(creation) < body.index(registration)
-    assert re.search(rf"#\[cfg\(windows\)\]\s*{re.escape(registration)}", body)
+    assert re.search(rf"#\[cfg\(windows\)\]\s*(?:\{{\s*)?{re.escape(registration)}", body)
 
 
 def test_setup_registers_main_webview_and_starts_the_watchdog() -> None:
@@ -49,6 +49,7 @@ def test_setup_registers_main_webview_and_starts_the_watchdog() -> None:
     assert "watchdog::start(app_handle.clone());" in setup
     assert re.search(
         r'if let Some\(main_window\) = app.get_webview_window\("main"\) \{\s*'
+        r'commands::window::prepare_main_window_frame\(&main_window\);\s*'
         r'#\[cfg\(windows\)\]\s*watchdog::register_process_failed\(main_window.as_ref\(\)\);',
         setup,
     )
@@ -127,3 +128,17 @@ def test_watchdog_start_failure_logs_from_the_blocking_pool() -> None:
         r'crate::diag::warn\("watchdog", &format!\("failed to start: \{error\}"\)\);\s*\}\);',
         source,
     )
+
+
+def test_windows_renderer_probe_requires_a_test_profile_and_an_app_webview() -> None:
+    assert '#[cfg(feature = "e2e")]\nmod e2e;' in LIB.read_text(encoding="utf-8")
+    source = (ROOT / "src-tauri/src/e2e.rs").read_text(encoding="utf-8")
+    dispatch = function_body(source, "dispatch")
+    assert dispatch.index("!crate::test_profile::is_active()") < dispatch.index('"e2e.renderer"')
+    windows = source[source.index("#[cfg(windows)]\nasync fn renderer_action("):]
+    action = function_body(windows, "renderer_action")
+    lookup = action.index("app.get_webview(label)")
+    assert action.index('label != "main"') < lookup
+    assert action.index("is_valid_child_window_label(label)") < lookup
+    for operation in ["webview.eval(freeze_script(args)?)", "webview.reload()", '"Page.crash"']:
+        assert lookup < action.index("webview.window().label() != label") < action.index(operation)

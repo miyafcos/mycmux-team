@@ -2,7 +2,9 @@ import type { IBuffer, IEvent, Terminal } from "@xterm/xterm";
 import { chunkedWrite, registerTerminalCacheEvictionCleanup } from "./terminalCache";
 import { shouldSuppressWheelFocusInput } from "./terminalFocusHelpers";
 import { bump as bumpPaintStat } from "../../lib/paintStats";
-import { useThemeStore } from "../../stores/themeStore";
+import { isScreenDocked } from "../../lib/settingsDock";
+import { normalizeChatFontSize, useThemeStore } from "../../stores/themeStore";
+import { conversationTextSize } from "../layout/themeVars";
 
 export type FilteredTerminalInput = {
   data: string;
@@ -203,6 +205,8 @@ const WHEEL_DELTA_LINE = 1;
 const WHEEL_DELTA_PAGE = 2;
 
 let pendingZoomAmount = 0;
+// Kept apart so a half-turned notch over one never resizes the other.
+let pendingChatZoomAmount = 0;
 let zoomFlushHandle: number | null = null;
 let zoomFlushUsesAnimationFrame = false;
 
@@ -213,17 +217,38 @@ export function wheelDeltaToZoomAmount(event: Pick<WheelEvent, "deltaY" | "delta
   return event.deltaY / 100;
 }
 
+function stepChatFontSize(delta: number): void {
+  const { chatFontSize, uiDensity, uiFontScale, setChatFontSize } = useThemeStore.getState();
+  const shown = conversationTextSize(chatFontSize, uiDensity, uiFontScale);
+  const next = normalizeChatFontSize(shown + delta) ?? shown;
+  // A turn against a limit must not record a size nobody chose.
+  if (next !== shown) setChatFontSize(next);
+}
+
 function flushFontZoom(): void {
   zoomFlushHandle = null;
   const steps = Math.trunc(pendingZoomAmount);
-  if (steps === 0) return;
-  pendingZoomAmount -= steps;
-  useThemeStore.getState().adjustFontSize(-steps);
+  if (steps !== 0) {
+    pendingZoomAmount -= steps;
+    useThemeStore.getState().adjustFontSize(-steps);
+  }
+  flushChatZoom();
 }
 
-function queueFontZoom(amount: number): void {
-  if (!Number.isFinite(amount) || amount === 0) return;
-  pendingZoomAmount += amount;
+function flushChatZoom(): void {
+  const steps = Math.trunc(pendingChatZoomAmount);
+  if (steps === 0) return;
+  pendingChatZoomAmount -= steps;
+  stepChatFontSize(-steps);
+}
+
+function queueFontZoom(amount: number, conversation = false): void {
+  if (isScreenDocked() || !Number.isFinite(amount) || amount === 0) return;
+  if (conversation) {
+    // Notches turned past a limit are spent there, not owed to the way back.
+    if (amount * pendingChatZoomAmount < 0) flushChatZoom();
+    pendingChatZoomAmount += amount;
+  } else pendingZoomAmount += amount;
   if (zoomFlushHandle !== null) return;
   if (typeof requestAnimationFrame === "function") {
     zoomFlushUsesAnimationFrame = true;
@@ -239,14 +264,17 @@ function queueFontZoom(amount: number): void {
 // This runs in the capture phase on window, so it lands before the per-pane
 // handler in attachTerminalWheelScroll and before the tab strip's own wheel
 // translation; stopPropagation keeps exactly one of them from firing.
-export function attachGlobalFontZoom(target: Window): () => void {
+export function attachGlobalFontZoom(target: Window, options: { conversationOnly?: boolean } = {}): () => void {
   const handleWheel = (event: WheelEvent): void => {
     if (event.defaultPrevented || event.metaKey) return;
     if (!event.ctrlKey || event.shiftKey || event.altKey
       || (typeof document !== "undefined" && document.documentElement.dataset.cmuxGroupingDrag === "1")) return;
+    const conversation = !!(event.target as Partial<Element> | null)?.closest?.("[data-conversation-text]");
+    // A torn-out window leaves its terminal to the pane's own wheel handler.
+    if (options.conversationOnly && !conversation) return;
     event.preventDefault();
     event.stopPropagation();
-    queueFontZoom(wheelDeltaToZoomAmount(event));
+    queueFontZoom(wheelDeltaToZoomAmount(event), conversation);
   };
   target.addEventListener("wheel", handleWheel, { capture: true, passive: false });
   return () => target.removeEventListener("wheel", handleWheel, { capture: true } as EventListenerOptions);
@@ -261,6 +289,7 @@ export function resetFontZoomQueueForTests(): void {
     }
   }
   pendingZoomAmount = 0;
+  pendingChatZoomAmount = 0;
   zoomFlushHandle = null;
   zoomFlushUsesAnimationFrame = false;
 }

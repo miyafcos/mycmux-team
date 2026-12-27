@@ -1,12 +1,17 @@
+use super::seat::{Seat, SeatKind};
+use super::seat_inputs::SeatContext;
 use super::{
     derive_ui_state_at, reduce, unix_epoch_millis, Evidence, SessionStateRecordSnapshot,
     SessionStateSnapshot, SessionView, UiSessionState, LEDGER_CAPACITY,
 };
+use dashmap::mapref::one::RefMut;
 use dashmap::DashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 mod expiry;
+#[cfg(test)]
+mod seat_tests;
 use expiry::{ObservationProvider, QuietDeadline, WorkerSignal};
 
 /// A revision and its projection captured at the same store ordering point.
@@ -15,6 +20,35 @@ use expiry::{ObservationProvider, QuietDeadline, WorkerSignal};
 pub(crate) struct ProjectedSession {
     pub view: SessionView,
     pub ui_state: UiSessionState,
+    pub seat: Option<Seat>,
+}
+
+/// The answer for a conversation that can be read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecidedSeat {
+    pub seat: Seat,
+    /// Names the open question or the finished reply, the same after a restart.
+    pub attention_id: Option<String>,
+}
+
+impl DecidedSeat {
+    // A stopped CLI has no more status changes to publish when its last reply is read.
+    fn clear_opened_reply(&mut self, session_id: &str) -> bool {
+        if self.seat.kind != SeatKind::Stopped || !self.seat.unread {
+            return false;
+        }
+        let Some(ended) = self.seat.turn_ended_at else { return false };
+        let shown = super::seat_hub::seat_hub().shown(session_id).map(|key| key.id);
+        let inputs = super::seat_inputs::seat_inputs();
+        let Some(name) = inputs.name_of(session_id, shown) else { return false };
+        if !self.attention_id.as_ref().is_some_and(|id| id.starts_with(&format!("{name}:")))
+            || inputs.opened_at(&name).is_none_or(|opened| opened < ended)
+        {
+            return false;
+        }
+        self.seat.unread = false;
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +64,8 @@ pub(super) struct SessionRecord {
     /// A hook's permission request that replaced the prompt the screen saw.
     /// Only for it may the screen also report the prompt as answered.
     screen_request: Option<String>,
+    decided: Option<DecidedSeat>,
+    context: SeatContext,
 }
 
 /// A Codex approval request and the one turn abort that may end it.
@@ -50,6 +86,8 @@ impl SessionRecord {
             codex_request: None,
             permission_request: None,
             screen_request: None,
+            decided: None,
+            context: SeatContext::default(),
         }
     }
 
@@ -106,10 +144,24 @@ impl SessionRecord {
             && evidence.observed_at > current.observed_at
     }
 
-    fn projected(&self) -> ProjectedSession {
+    /// What everyone outside is told. The evidence in `self.view` stays as it
+    /// came; with a decided seat the fields older readers use follow the seat.
+    fn projected(&self, now: u64) -> ProjectedSession {
+        let mut view = self.view.clone();
+        if let Some(DecidedSeat { seat, attention_id }) = &self.decided {
+            view.attention = super::seat_compat::attention(seat, attention_id.as_deref());
+            return ProjectedSession {
+                view,
+                ui_state: super::seat_compat::ui_state(seat),
+                seat: Some(seat.clone()),
+            };
+        }
+        let seat = (self.context.listed && !self.context.readable)
+            .then(|| super::seat_plain::plain_seat(&view, self.ui_state, &self.context, now));
         ProjectedSession {
-            view: self.view.clone(),
+            view,
             ui_state: self.ui_state,
+            seat,
         }
     }
 
@@ -122,10 +174,26 @@ impl SessionRecord {
 
     fn ingest(
         &mut self,
-        evidence: Evidence,
+        mut evidence: Evidence,
         observation: Option<(u64, Option<u64>)>,
         now: u64,
     ) -> bool {
+        // The control API includes the recent evidence, even before a seat is known.
+        match &mut evidence.signal {
+            super::EvidenceSignal::ScreenScan { attention_id, detail, .. } => {
+                *detail = None;
+                // Older windows embedded questions, choices or limit notices in the id.
+                *attention_id = attention_id.take().filter(|id| {
+                    id.split_once(':')
+                        .filter(|(tag, _)| matches!(*tag, "ask" | "screen" | "rate-limit"))
+                        .and_then(|(_, rest)| rest.strip_prefix(self.view.session_id.as_str()))
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .is_some_and(|numbers| numbers.split(':').all(|n| n.parse::<u64>().is_ok()))
+                });
+            }
+            super::EvidenceSignal::Hook { detail, .. } => *detail = None,
+            _ => {}
+        }
         let previous_revision = self.view.session_revision;
         let previous_epoch = self.view.session_epoch;
         let incoming = self.recent_evidence.back() != Some(&evidence);
@@ -175,7 +243,8 @@ impl SessionRecord {
 
     fn reproject(&mut self, now: u64) -> bool {
         let ui_state = derive_ui_state_at(&self.view, now);
-        if ui_state == self.ui_state {
+        let opened = self.decided.as_mut().is_some_and(|seat| seat.clear_opened_reply(&self.view.session_id));
+        if !opened && ui_state == self.ui_state {
             return false;
         }
         self.ui_state = ui_state;
@@ -338,7 +407,76 @@ impl SessionStateStore {
             return;
         }
         record.view.session_revision = record.view.session_revision.saturating_add(1);
-        let projected = record.projected();
+        let projected = record.projected((self.inner.clock)());
+        drop(record);
+        self.publish_locked(projected);
+    }
+
+    /// The seat of a conversation that can be read. It outlives the terminal:
+    /// tabs that sleep or were never started have one too.
+    pub(crate) fn set_seat(&self, session_id: &str, mut decided: DecidedSeat) {
+        let _operation_guard = self.operation_guard();
+        let mut record = self
+            .inner
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionRecord::new(session_id.to_string()));
+        // Losing the terminal is not an acknowledgement of the same reply.
+        if decided.seat.kind == SeatKind::Stopped && decided.attention_id.is_some() && decided.seat.turn_ended_at.is_some() {
+            decided.seat.unread |= record.decided.as_ref().is_some_and(|known| {
+                known.seat.unread && known.attention_id == decided.attention_id
+                    && known.seat.turn_ended_at == decided.seat.turn_ended_at
+            });
+            decided.clear_opened_reply(session_id);
+        }
+        let news = record.decided.as_ref().is_none_or(|known| {
+            known.attention_id != decided.attention_id || !known.seat.says_the_same(&decided.seat)
+        });
+        record.decided = Some(decided);
+        self.publish_seat_locked(record, news);
+    }
+
+    /// The tab is gone, or its conversation can no longer be read.
+    pub(crate) fn clear_seat(&self, session_id: &str) {
+        let _operation_guard = self.operation_guard();
+        let Some(mut record) = self.inner.sessions.get_mut(session_id) else {
+            return;
+        };
+        record.context = SeatContext::default();
+        let had_one = record.decided.take().is_some();
+        if record.recent_evidence.is_empty() {
+            drop(record);
+            self.inner.sessions.remove(session_id);
+        } else {
+            self.publish_seat_locked(record, had_one);
+        }
+    }
+
+    /// What the windows say about a tab whose terminal alone tells its state.
+    /// The window lists terminal tabs even before they have a terminal.
+    pub(crate) fn set_seat_context(&self, session_id: &str, context: SeatContext) -> bool {
+        let _operation_guard = self.operation_guard();
+        let mut record = if context.listed {
+            self.inner.sessions.entry(session_id.to_string()).or_insert_with(|| SessionRecord::new(session_id.to_string()))
+        } else if let Some(record) = self.inner.sessions.get_mut(session_id) {
+            record
+        } else {
+            return false;
+        };
+        // The tab may have shown a conversation until now, and its last answer would hide the terminal.
+        let had_one = record.decided.take().is_some();
+        let news = had_one || record.context != context;
+        record.context = context;
+        self.publish_seat_locked(record, news);
+        true
+    }
+
+    fn publish_seat_locked(&self, mut record: RefMut<'_, String, SessionRecord>, news: bool) {
+        if !news {
+            return;
+        }
+        record.view.session_revision = record.view.session_revision.saturating_add(1);
+        let projected = record.projected((self.inner.clock)());
         drop(record);
         self.publish_locked(projected);
     }
@@ -422,12 +560,13 @@ impl SessionStateStore {
             }
         }
         let reschedule = record.refresh_deadline();
-        let projected = record.projected();
+        let view = record.view.clone();
+        let projected = changed.then(|| record.projected(now));
         drop(record);
-        if changed {
-            self.publish_locked(projected.clone());
+        if let Some(projected) = projected {
+            self.publish_locked(projected);
         }
-        (projected.view, reschedule)
+        (view, reschedule)
     }
 
     fn reconcile_locked(&self, session_id: Option<&str>, now: u64) -> bool {
@@ -477,7 +616,7 @@ impl SessionStateStore {
                 };
                 let changed = record.reproject(now);
                 reschedule |= record.refresh_deadline();
-                changed.then(|| record.projected())
+                changed.then(|| record.projected(now))
             };
             if let Some(projected) = changed {
                 self.publish_locked(projected);
@@ -494,6 +633,16 @@ impl SessionStateStore {
     }
 
     pub fn current_view(&self, session_id: &str) -> Option<SessionView> {
+        let now = (self.inner.clock)();
+        self.inner
+            .sessions
+            .get(session_id)
+            .map(|record| record.projected(now).view)
+    }
+
+    /// What the hooks, the monitor and the screen reported, before any seat.
+    /// Only for code that itself reports; everyone else reads `current_view`.
+    pub(crate) fn evidence_view(&self, session_id: &str) -> Option<SessionView> {
         self.inner
             .sessions
             .get(session_id)
@@ -509,7 +658,7 @@ impl SessionStateStore {
         self.inner
             .sessions
             .get(session_id)
-            .map(|record| record.projected())
+            .map(|record| record.projected(now))
     }
 
     pub fn with_current_view<T>(
@@ -519,10 +668,11 @@ impl SessionStateStore {
     ) -> Option<T> {
         // Preserve the same-session guard through the existing guarded PTY
         // write, without holding the store operation gate across PTY I/O.
+        let now = (self.inner.clock)();
         self.inner
             .sessions
             .get(session_id)
-            .map(|record| operation(&record.view))
+            .map(|record| operation(&record.projected(now).view))
     }
 
     pub fn snapshot(&self, session_id: Option<&str>) -> SessionStateSnapshot {
@@ -557,12 +707,16 @@ impl SessionStateStore {
             .sessions
             .iter()
             .filter(|record| session_id.is_none_or(|id| record.key() == id))
-            .map(|record| SessionStateRecordSnapshot {
-                session_id: record.key().clone(),
-                input_revision: None,
-                view: record.view.clone(),
-                ui_state: record.ui_state,
-                recent_evidence: record.recent_evidence.iter().cloned().collect(),
+            .map(|record| {
+                let ProjectedSession { view, ui_state, seat } = record.projected(now);
+                SessionStateRecordSnapshot {
+                    session_id: record.key().clone(),
+                    input_revision: None,
+                    view,
+                    ui_state,
+                    seat,
+                    recent_evidence: record.recent_evidence.iter().cloned().collect(),
+                }
             })
             .collect();
         // External input-revision reads and the feed callback happen only

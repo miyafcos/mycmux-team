@@ -42,6 +42,13 @@ fn publish_savepoint_impl(
         agent_session_id,
     )?;
     let digest = digest_agent_transcript(agent_kind, &jsonl_path)?;
+    if agent_kind == SavepointAgentKind::Claude
+        && agent_session_id.is_some()
+        && digest.user_prompts.is_empty()
+        && digest.last_assistant_text.is_empty()
+    {
+        return Err("Session transcript with a user message not found".into());
+    }
     progress(publish_progress(
         PublishProgressStage::Digest,
         agent_kind,
@@ -51,20 +58,8 @@ fn publish_savepoint_impl(
         dropbox_root: config.dropbox_root.clone(),
     };
     let summary_line = build_summary_line(summary, &digest);
-    let (handoff_md, mut warnings) =
+    let (handoff_md, warnings) =
         build_handoff_md(&digest, &mapper, &summary_line, &author, next_step);
-    if let Some(requested) = agent_session_id {
-        if requested != session_id {
-            warnings.insert(
-                0,
-                format!(
-                    "タブ記録のセッション {} に会話ログが無いため、この作業ディレクトリの最新会話 {} を保存しました",
-                    requested.chars().take(8).collect::<String>(),
-                    session_id.chars().take(8).collect::<String>()
-                ),
-            );
-        }
-    }
     progress(publish_progress(
         PublishProgressStage::Handoff,
         agent_kind,

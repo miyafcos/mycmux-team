@@ -273,7 +273,7 @@ impl NativeStop {
     /// stopped (`Store::open`).
     pub(super) fn owned(coordinator: &Coordinator) -> Option<Self> {
         let state = coordinator.lock();
-        let intent = state.store.as_ref()?.view().ok()?.codex_child().cloned()?;
+        let intent = state.store.as_ref()?.last_known().codex_child().cloned()?;
         let Phase::Observed { pid, .. } = intent.phase else { return None; };
         state.direct.holds_child(intent.generation, pid)
             .then(|| Self { coordinator: coordinator.clone(), generation: intent.generation, child: None, stopped: false })
@@ -470,6 +470,28 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn trial_save_an_owned_idle_child_can_stop_for_quit_update_or_restart_while_the_ledger_is_held() {
+        for action in [Lifecycle::acquire_for_quit, Lifecycle::acquire, Lifecycle::acquire_for_restart] {
+            let (_runtime, coordinator) = boot();
+            let (pid, birth, _, _transport) = attach(&coordinator, Vec::new());
+            let path = coordinator.lock().store.as_ref().unwrap().directory().join("ledger.json");
+            let held = path.with_extension("held");
+            std::fs::rename(&path, &held).unwrap();
+            super::super::store::fail_saves_for_test(|| {
+                let failed = coordinator.lock().store.as_mut().unwrap().edit(|data| data.next_close_order());
+                assert!(failed.is_err());
+                let lease = action(&coordinator).expect("only a verified child of this boot may be stopped");
+                assert_ne!(connection::birth(pid), Some(birth));
+                assert!(coordinator.lock().store.as_mut().unwrap().flush_pending().is_err());
+                drop(lease);
+            });
+            std::fs::rename(held, &path).unwrap();
+            coordinator.lock().store.as_mut().unwrap().flush_pending().unwrap();
+            assert!(!recorded(&coordinator));
+        }
+    }
+
+    #[tokio::test]
     async fn c2i_native_exit_keeps_an_active_conversation_and_its_child() {
         let (_runtime, coordinator) = boot();
         let tab = Uuid::new_v4();
@@ -556,7 +578,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_pending_stop_does_not_authorize_a_changed_child_or_an_unrelated_failed_save() {
+    async fn a_pending_stop_survives_a_failed_edit_but_does_not_authorize_a_changed_child() {
         let (_runtime, coordinator) = boot();
         let (_, _, _, _transport) = attach(&coordinator, Vec::new());
         let failure = super::super::store::fail_saves_for_test(|| coordinator.stop_idle_child());
@@ -571,26 +593,25 @@ pub(super) mod tests {
                 data.close_order += 1;
                 Ok(())
             }));
-            assert_eq!(failed, Err("trial_store_unconfirmed"));
+            assert_eq!(failed, Err("trial_store_save_failed"));
+            assert_eq!(store.view().unwrap().close_order, 0);
         }
         reap_broken(&coordinator, true);
-        assert!(coordinator.lock().store.as_ref().unwrap().view().is_err());
+        assert!(!recorded(&coordinator));
     }
 
     #[tokio::test]
-    async fn a_general_save_failure_never_allows_rewriting_an_uncertain_ledger() {
+    async fn an_intact_ledger_allows_stopping_the_same_child_after_a_failed_edit() {
         let (_runtime, coordinator) = boot();
-        let (pid, birth, generation, _transport) = attach(&coordinator, Vec::new());
+        let (pid, birth, _, _transport) = attach(&coordinator, Vec::new());
         coordinator.lose_fixture_connection();
         let result = super::super::store::fail_saves_for_test(|| {
             coordinator.lock().store.as_mut().unwrap().edit(|data| { data.close_order += 1; Ok(()) })
         });
-        assert_eq!(result, Err("trial_store_unconfirmed"));
+        assert_eq!(result, Err("trial_store_save_failed"));
         reap_broken(&coordinator, true);
-        assert!(coordinator.lock().store.as_ref().unwrap().view().is_err());
-        assert_eq!(connection::birth(pid), Some(birth));
-        let mut child = coordinator.lock().direct.take_child(generation).unwrap();
-        stop_child(&mut child, pid, birth).unwrap();
+        assert!(!recorded(&coordinator));
+        assert_ne!(connection::birth(pid), Some(birth));
     }
 
     #[tokio::test]

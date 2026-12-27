@@ -120,6 +120,26 @@ describe("enqueueSessionWrite failure toast", () => {
     ]);
   });
 
+  it("keeps a query reply separate from adjacent keys through backpressure", async () => {
+    mockedWriteToSession.mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("PTY_INPUT_BACKPRESSURE: full"))
+      .mockResolvedValue(undefined);
+
+    const reply = "\x1b[1;2R";
+    enqueueSessionWrite("startup", "a");
+    enqueueSessionWrite("startup", { terminalReply: reply });
+    enqueueSessionWrite("startup", reply);
+    enqueueSessionWrite("startup", "b");
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mockedWriteToSession.mock.calls).toEqual([
+      ["startup", "a"],
+      ["startup", reply, true],
+      ["startup", reply, true],
+      ["startup", reply + "b"],
+    ]);
+  });
+
   it("retries bounded backend backpressure without duplicating input", async () => {
     mockedWriteToSession
       .mockRejectedValueOnce(new Error("PTY_INPUT_BACKPRESSURE: full"))

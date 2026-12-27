@@ -158,6 +158,8 @@ pub(super) enum Phase {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct CloseRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<ClosedDisplay>,
     pub window: String,
     pub targets: Vec<Tab>,
     pub trial_tabs: Vec<Uuid>,
@@ -186,14 +188,48 @@ impl CloseRecord {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ClosedTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<ClosedDisplay>,
     pub window: String,
     pub tab: Uuid,
     pub order: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ClosedFrom {
+    #[default]
+    Button,
+    Key,
+    Sweep,
+    Command,
+    Window,
+}
+
+/// Optional so a ledger written before the closed-tab list is still readable.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClosedDisplay {
+    closed_at: u64,
+    from: ClosedFrom,
+    workspace_name: String,
+    ordinal: Option<usize>,
+}
+
+impl ClosedDisplay {
+    pub(super) fn new(from: ClosedFrom, workspace_name: String, ordinal: Option<usize>) -> Self {
+        let closed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64;
+        Self { closed_at, from, workspace_name, ordinal }
+    }
+}
+
 impl ClosedTab {
-    pub(super) fn projection(&self, place: &Place) -> serde_json::Value {
-        serde_json::json!({"tabId": self.tab, "place": place, "order": self.order.to_string()})
+    fn projection(&self, row: &Conversation) -> serde_json::Value {
+        serde_json::json!({
+            "tabId": self.tab, "place": row.place, "order": self.order.to_string(), "sourceWindow": self.window,
+            "agent": row.agent, "hasSession": row.session.is_some(), "display": self.display,
+        })
     }
 }
 
@@ -208,6 +244,20 @@ pub(super) struct Data {
     pub closes: BTreeMap<Uuid, CloseRecord>,
     pub close_order: u64,
     pub closed_tabs: BTreeMap<Uuid, ClosedTab>,
+}
+
+impl super::Coordinator {
+    pub(crate) fn closed_layout_tabs(&self) -> BTreeMap<String, crate::db::storage::LayoutTrialTab> {
+        let state = self.lock();
+        let Some(data) = state.store.as_ref().and_then(|store| store.view().ok()) else { return BTreeMap::new(); };
+        data.closed_tabs.values().filter_map(|entry| {
+            let row = data.conversations.get(&entry.tab).filter(|row| row.archived)?;
+            Some((entry.tab.to_string(), crate::db::storage::LayoutTrialTab {
+                tab_id: entry.tab.to_string(), order: entry.order.to_string(),
+                workspace_id: row.place.workspace_id.clone(), pane_id: row.place.pane_id.clone(),
+            }))
+        }).collect()
+    }
 }
 
 impl Data {
@@ -304,16 +354,36 @@ impl Data {
         Ok(self.close_order)
     }
 
-    pub(super) fn closed_head(&self, window: &str) -> Option<&ClosedTab> {
-        self.closed_tabs.values().filter(|row| row.window == window
-            && self.conversations.get(&row.tab).is_some_and(|conversation| conversation.archived))
+    pub(super) fn closed_head(&self) -> Option<&ClosedTab> {
+        self.closed_tabs.values().filter(|row|
+            self.conversations.get(&row.tab).is_some_and(|conversation| conversation.archived))
             .max_by_key(|row| row.order)
     }
 
-    pub(super) fn restore_closed(&mut self, window: &str, tab: Uuid, order: u64, place: Place) -> Result<(), &'static str> {
-        if !self.closed_head(window).is_some_and(|head| head.tab == tab && head.order == order) {
+    /// A selected row may be older than the head. Its exact generation and source must still match.
+    pub(super) fn restore_closed(&mut self, source: &str, tab: Uuid, order: u64, place: Place) -> Result<(), &'static str> {
+        if !self.closed_tabs.get(&tab).is_some_and(|row| row.tab == tab && row.order == order && row.window == source) {
             return Err("trial_closed_tab_changed");
         }
+        self.reopen_archived(tab, place)
+    }
+
+    pub(super) fn restore_layout_tab(
+        &mut self, tab: Uuid, order: u64, source: &Place, place: Place,
+    ) -> Result<(), &'static str> {
+        if !self.closed_tabs.get(&tab).is_some_and(|entry| entry.order == order)
+            || !self.conversations.get(&tab).is_some_and(|row| &row.place == source)
+        {
+            return Err("trial_closed_tab_changed");
+        }
+        if !self.has_room() { return Err("trial_close_capacity"); }
+        if self.children.values().any(|child| child.targets.contains(&tab)) {
+            return Err("trial_process_unconfirmed");
+        }
+        self.reopen_archived(tab, place)
+    }
+
+    fn reopen_archived(&mut self, tab: Uuid, place: Place) -> Result<(), &'static str> {
         if !self.conversations.get(&tab).is_some_and(|record| record.archived) {
             return Err("trial_closed_tab_changed");
         }
@@ -327,9 +397,8 @@ impl Data {
         Ok(())
     }
 
-    pub(super) fn recovery_head(&self, window: &str) -> Option<(Uuid, u64, &RecoveryTab)> {
+    pub(super) fn recovery_head(&self) -> Option<(Uuid, u64, &RecoveryTab)> {
         self.closes.iter().filter_map(|(operation, record)| {
-            if record.window != window { return None; }
             let order = record.recovery_order?;
             let target = record.recoverable().next_back()?;
             Some((*operation, order, target))
@@ -342,14 +411,57 @@ impl Data {
         snapshot.tab_index.saturating_sub(missing_before)
     }
 
-    pub(super) fn acknowledge_recovery(
-        &mut self, window: &str, operation: Uuid, order: u64, reopened: Uuid,
-    ) -> Result<(), &'static str> {
-        if !self.recovery_head(window).is_some_and(|(id, saved_order, target)|
-            id == operation && saved_order == order && target.reopen_id == Some(reopened))
-        {
-            return Err("trial_closed_tab_changed");
+    fn recovery_projection(&self, operation: Uuid, order: u64, snapshot: &RecoveryTab) -> serde_json::Value {
+        let record = &self.closes[&operation];
+        let mut value = serde_json::json!(snapshot);
+        value["insertIndex"] = serde_json::json!(self.recovery_insert_index(operation, snapshot));
+        serde_json::json!({
+            "kind": "recovery", "operation": operation, "order": order.to_string(), "snapshot": value,
+            "sourceWindow": record.window, "display": record.display,
+        })
+    }
+
+    pub(super) fn latest_closed(&self) -> serde_json::Value {
+        let head = self.closed_head();
+        if let Some((operation, order, snapshot)) = self.recovery_head() {
+            if head.is_none_or(|entry| order > entry.order) {
+                return self.recovery_projection(operation, order, snapshot);
+            }
         }
+        head.map(|row| row.projection(&self.conversations[&row.tab])).unwrap_or(serde_json::Value::Null)
+    }
+
+    pub(super) fn closed_list(&self) -> Vec<serde_json::Value> {
+        let mut entries = Vec::new();
+        for row in self.closed_tabs.values() {
+            if let Some(conversation) = self.conversations.get(&row.tab).filter(|row| row.archived) {
+                entries.push((row.order, row.projection(conversation)));
+            }
+        }
+        for (&operation, record) in &self.closes {
+            let Some(order) = record.recovery_order else { continue; };
+            for target in record.recoverable().rev() {
+                entries.push((order, self.recovery_projection(operation, order, target)));
+            }
+        }
+        entries.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    pub(super) fn recovery_entry(
+        &self, source: &str, operation: Uuid, order: u64, reopened: Uuid,
+    ) -> Result<serde_json::Value, &'static str> {
+        let snapshot = self.closes.get(&operation)
+            .filter(|record| record.window == source && record.recovery_order == Some(order))
+            .and_then(|record| record.recoverable().find(|target| target.reopen_id == Some(reopened)))
+            .ok_or("trial_closed_tab_changed")?;
+        Ok(self.recovery_projection(operation, order, snapshot))
+    }
+
+    pub(super) fn acknowledge_recovery(
+        &mut self, source: &str, operation: Uuid, order: u64, reopened: Uuid,
+    ) -> Result<(), &'static str> {
+        self.recovery_entry(source, operation, order, reopened)?;
         let record = self.closes.get_mut(&operation).ok_or("trial_closed_tab_changed")?;
         record.recovery.retain(|target| target.reopen_id != Some(reopened));
         if record.waiting.is_none() && record.recoverable().next().is_none() {
@@ -375,7 +487,13 @@ pub(super) struct Store {
     directory: PathBuf,
     data: Data,
     uncertain: bool,
-    /// The sole write we can retry on a held ledger: clearing this boot's already stopped Codex child.
+    recheck: bool,
+    // An observed stop or accepted message cannot be rolled back by a failed write.
+    // Keep the exact prior ledger for comparison until the next successful save.
+    before_pending: Option<Data>,
+    #[cfg(test)]
+    pub(crate) fail_next_draft_clear: bool,
+    /// The stopped Codex generation whose record can still be cleared.
     retry_codex_stop: Option<Uuid>,
     /// The child recorded when this boot opened the store (a boot that ended without stopping it).
     inherited_child: Option<Uuid>,
@@ -464,7 +582,10 @@ impl Store {
             let _ = transcript::sweep(&transcripts, |conversation| data.conversations.contains_key(&conversation));
         }
         Ok(Self {
-            directory: directory_path, data, uncertain: unconfirmed, retry_codex_stop: None, inherited_child, earlier_children,
+            directory: directory_path, data, uncertain: unconfirmed, recheck: false,
+            before_pending: None, retry_codex_stop: None, inherited_child, earlier_children,
+            #[cfg(test)]
+            fail_next_draft_clear: false,
             transcripts: transcript::Writer::new(transcripts),
         })
     }
@@ -488,7 +609,7 @@ impl Store {
             for tab in lost {
                 let order = data.next_close_order()?;
                 data.conversations.get_mut(&tab).ok_or("trial_conversation_not_found")?.archived = true;
-                data.closed_tabs.insert(tab, ClosedTab { window: "main".into(), tab, order });
+                data.closed_tabs.insert(tab, ClosedTab { display: None, window: "main".into(), tab, order });
             }
             Ok(())
         })
@@ -553,6 +674,61 @@ impl Store {
             .map(|row| &row.place)
     }
 
+    /// Only for deciding which editors to hold and matching already owned child handles.
+    pub(super) fn last_known(&self) -> &Data {
+        &self.data
+    }
+
+    pub(super) fn pending_verification(&self) -> bool {
+        self.recheck || self.before_pending.is_some()
+    }
+
+    fn disk_matches(&self) -> bool {
+        ledger_matches(&self.directory, self.before_pending.as_ref().unwrap_or(&self.data))
+    }
+
+    fn record_observed(&mut self, update: impl FnOnce(&mut Data)) {
+        let mut next = self.data.clone();
+        update(&mut next);
+        next.stamp_version();
+        if self.view().is_ok() && save(&self.directory, &next).is_ok() {
+            self.recheck = false;
+            self.before_pending = None;
+        } else if self.before_pending.is_none() {
+            self.before_pending = Some(std::mem::replace(&mut self.data, next));
+            return;
+        }
+        self.data = next;
+    }
+
+    /// A receipt is final even if its draft clear has to travel with a later save.
+    pub(super) fn clear_accepted_draft(&mut self, tab: Uuid, text: &str) {
+        if !self.data.conversations.get(&tab).is_some_and(|row| row.draft == text) { return; }
+        let clear = |data: &mut Data| data.conversations.get_mut(&tab).unwrap().draft.clear();
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_draft_clear) {
+            return fail_saves_for_test(|| self.record_observed(clear));
+        }
+        self.record_observed(clear);
+    }
+
+    pub(super) fn record_stopped(&mut self, slot: ChildSlot, operation: Uuid) -> Result<(), &'static str> {
+        let Some(child) = self.data.children.get(&slot) else { return Ok(()); };
+        if child.operation != operation { return Err(super::stop_unconfirmed(slot.agent)); }
+        self.record_observed(|data| data.set_child(slot, None));
+        Ok(())
+    }
+
+    pub(super) fn flush_pending(&mut self) -> Result<(), &'static str> {
+        self.view()?;
+        if self.before_pending.is_some() {
+            save(&self.directory, &self.data).map_err(|_| "trial_store_save_failed")?;
+            self.recheck = false;
+            self.before_pending = None;
+        }
+        Ok(())
+    }
+
     /// Only the stop path can recover the stopped child's record on an uncertain ledger.
     pub(super) fn codex_stop_record(&self) -> Result<Option<&ChildIntent>, &'static str> {
         let child = self.data.codex_child();
@@ -568,8 +744,8 @@ impl Store {
         next.set_codex_child(None);
         // A replacement may have failed before the rename or while syncing the directory.
         // Retry that exact write only, without overwriting a different or unreadable ledger.
-        if self.retry_codex_stop.is_some()
-            && !ledger_matches(&self.directory, &self.data) && !ledger_matches(&self.directory, &next)
+        if (self.pending_verification() || self.retry_codex_stop.is_some())
+            && !self.disk_matches() && !ledger_matches(&self.directory, &next)
         {
             self.uncertain = true;
             return Err("trial_store_unconfirmed");
@@ -577,26 +753,62 @@ impl Store {
         if save(&self.directory, &next).is_err() {
             // The window rereads its tabs and may flush a draft before the next start.
             // Keep the prior record usable only if the failed write left it byte-for-byte intact.
-            self.uncertain = !ledger_matches(&self.directory, &self.data);
+            self.uncertain = !self.disk_matches();
             self.retry_codex_stop = Some(stopped.generation);
             return Err("trial_store_unconfirmed");
         }
         self.data = next;
+        self.before_pending = None;
         self.retry_codex_stop = None;
+        self.recheck = false;
         self.uncertain = false;
         Ok(())
     }
 
     pub(super) fn view(&self) -> Result<&Data, &'static str> {
-        if self.uncertain || (self.retry_codex_stop.is_some() && !ledger_matches(&self.directory, &self.data)) {
-            return Err("trial_store_unconfirmed");
+        if self.uncertain { return Err("trial_store_unconfirmed"); }
+        if self.pending_verification() || self.retry_codex_stop.is_some() {
+            let path = self.directory.join("ledger.json");
+            let bytes = ledger_bytes(&path).map_err(|error| {
+                // An exclusive Windows handle denies even a read. A directory or link
+                // in place of the ledger, on the other hand, is not a transient lock.
+                if matches!(error.raw_os_error(), Some(32 | 33))
+                    || error.kind() == io::ErrorKind::PermissionDenied
+                        && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !is_link(&meta))
+                {
+                    "trial_store_save_failed"
+                } else {
+                    "trial_store_unconfirmed"
+                }
+            })?;
+            let prior = self.before_pending.as_ref().unwrap_or(&self.data);
+            if !encode_record(prior).is_ok_and(|expected| bytes == expected) {
+                return Err("trial_store_unconfirmed");
+            }
         }
         Ok(&self.data)
+    }
+
+    /// `edit` for a close's own records: a save that failed and left the ledger byte for byte as
+    /// before refuses this write only. The reservation can then be cancelled and the next close go on.
+    pub(super) fn edit_close<T>(
+        &mut self,
+        update: impl FnOnce(&mut Data) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        self.edit_with_save_error(update, "trial_close_save_failed")
     }
 
     pub(super) fn edit<T>(
         &mut self,
         update: impl FnOnce(&mut Data) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        self.edit_with_save_error(update, "trial_store_save_failed")
+    }
+
+    fn edit_with_save_error<T>(
+        &mut self,
+        update: impl FnOnce(&mut Data) -> Result<T, &'static str>,
+        unchanged_save_error: &'static str,
     ) -> Result<T, &'static str> {
         let mut data = self.view()?.clone();
         let value = update(&mut data)?;
@@ -605,12 +817,15 @@ impl Store {
             return Err("trial_store_unconfirmed");
         }
         if save(&self.directory, &data).is_err() {
-            // The special retry must never clear a hold from a later, unrelated write.
-            self.retry_codex_stop = None;
-            self.uncertain = true;
-            return Err("trial_store_unconfirmed");
+            // Only a failed write with the previous bytes verified gets the caller's
+            // save error. A blocked read or a changed ledger keeps its own error.
+            self.recheck = true;
+            self.view()?;
+            return Err(unchanged_save_error);
         }
         self.data = data;
+        self.recheck = false;
+        self.before_pending = None;
         Ok(value)
     }
 }
@@ -882,6 +1097,181 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn trial_save_ledger_holder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(path) = std::env::var_os("MYCMUX_TEST_LEDGER_HOLD") else { return; };
+        let mut input = io::stdin().lock();
+        let mut mode = [0];
+        while input.read_exact(&mut mode).is_ok() {
+            let held = fs::OpenOptions::new().read(true).share_mode(u32::from(mode[0])).open(&path).unwrap();
+            println!("held");
+            io::stdout().flush().unwrap();
+            if input.read_exact(&mut mode).is_err() { break; }
+            drop(held);
+            println!("released");
+            io::stdout().flush().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trial_save_a_hundred_failed_replacements_leave_the_previous_bytes() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let path = store.directory().join("ledger.json");
+        let bytes = fs::read(&path).unwrap();
+        let mut candidate = store.view().unwrap().clone();
+        candidate.next_close_order().unwrap();
+        let mut holder = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agent_wire::store::tests::trial_save_ledger_holder", "--nocapture"])
+            .env_clear().env("MYCMUX_TEST_LEDGER_HOLD", &path)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut output = io::BufReader::new(holder.stdout.take().unwrap()).lines();
+        let mut input = holder.stdin.take().unwrap();
+        for i in 0..100 {
+            input.write_all(&[i % 2]).unwrap();
+            assert!(output.any(|line| line.unwrap().ends_with("held")));
+            assert!(save(store.directory(), &candidate).is_err());
+            input.write_all(&[0]).unwrap();
+            assert!(output.any(|line| line.unwrap().ends_with("released")));
+            assert_eq!(fs::read(&path).unwrap(), bytes, "replacement {i}");
+            assert_eq!(store.view().unwrap().close_order, 0);
+        }
+        drop(input);
+        assert!(holder.wait().unwrap().success());
+        assert_eq!(store.edit(|data| data.next_close_order()).unwrap(), 1);
+    }
+
+    #[test]
+    fn trial_save_rechecks_the_previous_bytes_and_never_replays_a_failed_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let path = store.directory().join("ledger.json");
+        let before = fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let failed = fail_saves_for_test(|| store.edit(|data| data.next_close_order()));
+            assert_eq!(failed, Err("trial_store_save_failed"));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(store.view().unwrap().close_order, 0);
+        }
+        let held = path.with_extension("held");
+        fs::rename(&path, &held).unwrap();
+        assert!(store.view().is_err());
+        assert!(store.edit::<()>(|_| panic!("cannot read the previous file")).is_err());
+        fs::rename(&held, &path).unwrap();
+        assert_eq!(store.edit(|data| data.next_close_order()), Ok(1));
+        assert_eq!(load(store.directory()).unwrap().0.close_order, 1);
+    }
+
+    #[test]
+    fn a_close_does_not_turn_an_unconfirmed_update_into_a_retryable_write() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let refused = store.edit_close::<()>(|_| Err("trial_store_unconfirmed"));
+        assert_eq!(refused, Err("trial_store_unconfirmed"));
+        assert!(!store.pending_verification());
+    }
+
+    #[test]
+    fn a_failed_close_rechecks_the_saved_bytes_and_preserves_a_pending_draft_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let tab = Uuid::new_v4();
+        store.edit(|data| {
+            let mut row = c3g_conversation(tab, data.accounts.codex.account);
+            row.archived = false;
+            row.draft = "sent".into();
+            data.conversations.insert(tab, row);
+            Ok(())
+        }).unwrap();
+        let path = store.directory().join("ledger.json");
+        let before = fs::read(&path).unwrap();
+        let failed = fail_saves_for_test(|| {
+            store.clear_accepted_draft(tab, "sent");
+            store.edit_close(|data| data.next_close_order())
+        });
+        assert_eq!(failed, Err("trial_close_save_failed"));
+        assert!(store.pending_verification());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(store.view().unwrap().conversations[&tab].draft.is_empty());
+
+        // A later change must block the next close, even after the first recheck passed.
+        let mut changed = before.clone();
+        changed.push(b' ');
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(store.edit_close(|data| data.next_close_order()), Err("trial_store_unconfirmed"));
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::write(&path, before).unwrap();
+        assert_eq!(store.edit_close(|data| data.next_close_order()), Ok(1));
+        let saved = load(store.directory()).unwrap().0;
+        assert_eq!(saved.close_order, 1);
+        assert!(saved.conversations[&tab].draft.is_empty());
+        assert!(!store.pending_verification());
+    }
+
+    #[test]
+    fn trial_save_rejects_a_different_ledger_after_a_failed_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let path = store.directory().join("ledger.json");
+        assert!(fail_saves_for_test(|| store.edit(|data| data.next_close_order())).is_err());
+        let mut changed = fs::read(&path).unwrap();
+        changed.push(b' ');
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(store.view().err(), Some("trial_store_unconfirmed"));
+        assert!(store.edit::<()>(|_| panic!("changed on disk")).is_err());
+        assert_eq!(fs::read(path).unwrap(), changed);
+    }
+
+    #[test]
+    fn trial_save_only_clears_the_accepted_text_and_quit_flushes_both_pending_clears() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let tabs = [Uuid::new_v4(), Uuid::new_v4()];
+        store.edit(|data| {
+            for tab in tabs {
+                let mut row = c3g_conversation(tab, data.accounts.codex.account);
+                row.archived = false;
+                row.draft = "sent".into();
+                data.conversations.insert(tab, row);
+            }
+            Ok(())
+        }).unwrap();
+        store.clear_accepted_draft(tabs[0], "earlier");
+        assert_eq!(store.view().unwrap().conversations[&tabs[0]].draft, "sent");
+        fail_saves_for_test(|| {
+            for tab in tabs { store.clear_accepted_draft(tab, "sent"); }
+            assert!(store.view().unwrap().conversations.values().all(|row| row.draft.is_empty()));
+            assert!(store.flush_pending().is_err());
+        });
+        assert!(load(store.directory()).unwrap().0.conversations.values().all(|row| row.draft == "sent"));
+        store.flush_pending().unwrap();
+        assert!(load(store.directory()).unwrap().0.conversations.values().all(|row| row.draft.is_empty()));
+    }
+
+    #[test]
+    fn a_proven_stop_can_be_flushed_after_returning_from_quit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let child = ChildIntent { operation: Uuid::new_v4(), generation: Uuid::new_v4(),
+            phase: Phase::Observed { pid: 42, birth: 43 }, targets: vec![], boot_session: None };
+        store.edit(|data| { data.set_codex_child(Some(child.clone())); Ok(()) }).unwrap();
+        let path = store.directory().join("ledger.json");
+        let before = fs::read(&path).unwrap();
+        fail_saves_for_test(|| {
+            store.record_stopped(ChildSlot::CODEX, child.operation).unwrap();
+            assert!(store.last_known().codex_child().is_none());
+            assert!(store.flush_pending().is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        });
+        store.flush_pending().unwrap();
+        assert!(load(store.directory()).unwrap().0.codex_child().is_none());
+    }
+
     #[test]
     fn claude_codex_rows_are_their_own_kind_and_mark_the_ledger_for_versions_without_them() {
         let root = tempfile::tempdir().unwrap();
@@ -914,6 +1304,73 @@ mod tests {
     }
 
     #[test]
+    fn layout_restore_moves_only_the_attached_closed_conversation_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let (target, newer) = (Uuid::new_v4(), Uuid::new_v4());
+        store.edit(|data| {
+            for tab in [target, newer] {
+                let order = data.next_close_order()?;
+                let mut row = c3g_conversation(tab, data.accounts.codex.account);
+                row.draft = "draft".into();
+                data.conversations.insert(tab, row);
+                data.closed_tabs.insert(tab, ClosedTab { display: None, window: "peer".into(), tab, order });
+            }
+            Ok(())
+        }).unwrap();
+        let original = store.view().unwrap().conversations[&target].place.clone();
+        let next = Place { workspace_id: "restored".into(), pane_id: "new".into() };
+        let order = store.view().unwrap().closed_tabs[&target].order;
+        assert!(store.edit(|data| data.restore_layout_tab(target, order + 1, &original, next.clone())).is_err());
+        assert!(store.edit(|data| data.restore_layout_tab(target, order, &next, next.clone())).is_err());
+        store.edit(|data| data.restore_layout_tab(target, order, &original, next.clone())).unwrap();
+        assert!(store.edit(|data| data.restore_layout_tab(target, order, &original, next.clone())).is_err());
+        drop(store);
+        let store = Store::open(root.path()).unwrap();
+        let data = store.view().unwrap();
+        assert_eq!(data.conversations[&target].place, next);
+        assert_eq!(data.conversations[&target].draft, "draft");
+        assert!(!data.conversations[&target].archived);
+        assert_eq!(data.closed_head().unwrap().tab, newer);
+        assert_eq!(data.conversations.values().filter(|row| !row.archived).count(), 1);
+    }
+
+    #[test]
+    fn quit_layout_keeps_a_trial_conversation_in_its_saved_pane() {
+        use crate::db::storage;
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        let tab = Uuid::new_v4();
+        store.edit(|data| {
+            let mut row = c3g_conversation(tab, data.accounts.codex.account);
+            row.archived = false;
+            data.conversations.insert(tab, row);
+            Ok(())
+        }).unwrap();
+        let primary = root.path().join("data.json");
+        fs::write(&primary, serde_json::to_vec(&storage::PersistentData::default()).unwrap()).unwrap();
+        // Prevent the ordinary pre-replace backup while leaving the exit copy writable.
+        fs::write(root.path().join("data-backups"), b"blocked").unwrap();
+        storage::update_reporting_layout(primary.as_path(), true, |data| {
+            data.workspaces.push(serde_json::from_value(serde_json::json!({
+                "id": "workspace", "name": "Workspace", "grid_template_id": "1x1", "created_at": 0,
+                "panes": [{"pane_id": "place", "agent_id": "shell"}]
+            })).unwrap());
+        }, |_| {}).unwrap();
+        drop(store);
+        let layout = storage::load(primary.as_path()).unwrap();
+        let mut store = Store::open(root.path()).unwrap();
+        store.close_unplaced(|place| layout.workspaces.iter().any(|workspace|
+            workspace.id == place.workspace_id && workspace.panes.iter()
+                .any(|pane| pane.pane_id.as_ref() == Some(&place.pane_id))
+        )).unwrap();
+        assert!(!store.view().unwrap().conversations[&tab].archived);
+        assert!(!store.view().unwrap().closed_tabs.contains_key(&tab));
+    }
+
+    #[test]
     fn a_conversation_whose_pane_does_not_open_again_can_be_reopened_from_the_closed_tabs() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path()).unwrap();
@@ -939,7 +1396,7 @@ mod tests {
         let archived = |tab: Uuid| (data.conversations[&tab].archived, data.closed_tabs.contains_key(&tab));
         assert_eq!([archived(kept), archived(lost), archived(written), archived(closed), archived(gemini)],
             [(false, false), (true, true), (false, false), (true, false), (false, false)]);
-        let head = data.closed_head("main").unwrap();
+        let head = data.closed_head().unwrap();
         assert_eq!(head.tab, lost);
         let (order, place) = (head.order, Place { workspace_id: "sample".into(), pane_id: "saved".into() });
         store.edit(|data| data.restore_closed("main", lost, order, place)).unwrap();
@@ -983,14 +1440,14 @@ mod tests {
             for tab in &tabs {
                 data.conversations.insert(*tab, c3g_conversation(*tab, account));
                 let order = data.next_close_order()?;
-                data.closed_tabs.insert(*tab, ClosedTab { window: "main".into(), tab: *tab, order });
+                data.closed_tabs.insert(*tab, ClosedTab { display: None, window: "main".into(), tab: *tab, order });
             }
             let mut live = c3g_conversation(open, account);
             live.archived = false;
             data.conversations.insert(open, live);
             // The oldest is still named by a close record, the second by a child: both are passed over.
             data.closes.insert(Uuid::new_v4(), CloseRecord {
-                window: "main".into(), targets: vec![], trial_tabs: vec![tabs[0]], trial_results: vec![],
+                display: None, window: "main".into(), targets: vec![], trial_tabs: vec![tabs[0]], trial_results: vec![],
                 recovery: vec![], recovery_order: None, stopped: vec![], waiting: Some("fixture".into()), refused: None,
             });
             data.children.insert(
@@ -1049,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn c2c_restores_only_the_current_window_head_and_keeps_its_draft() {
+    fn restores_a_selected_older_row_from_the_shared_list_and_keeps_its_draft() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path()).unwrap();
         let older = Uuid::new_v4();
@@ -1066,20 +1523,30 @@ mod tests {
                     preferences: Preferences::default(), agent: AgentKind::Codex, codex_home: Some(CodexHome::Terminal), session: None,
                     draft: "sample draft".into(), account: data.accounts.codex.account, archived: true,
                 });
-                data.closed_tabs.insert(tab, ClosedTab { window: window.into(), tab, order });
+                data.closed_tabs.insert(tab, ClosedTab { display: None, window: window.into(), tab, order });
             }
             Ok(())
         }).unwrap();
-        let before = store.view().unwrap().closed_head("main").unwrap().order;
+        let data = store.view().unwrap();
+        let before = data.closed_tabs[&newer].order;
         assert_eq!(before, 9_007_199_254_740_994);
+        let entries = data.closed_list();
+        assert_eq!(entries[0], data.latest_closed());
+        assert_eq!(entries[0]["tabId"], peer.to_string());
+        assert_eq!(entries[0]["sourceWindow"], "peer");
+        assert_eq!(entries[1]["tabId"], newer.to_string());
+        assert_eq!(entries[1]["order"], before.to_string());
+        assert!(!entries[1].to_string().contains("sample draft"));
         assert!(store.edit(|data| data.restore_closed("main", older, before, target.clone())).is_err());
         assert!(store.edit(|data| data.restore_closed("peer", newer, before, target.clone())).is_err());
-        assert_eq!(store.view().unwrap().closed_head("main").unwrap().tab, newer);
         store.edit(|data| data.restore_closed("main", newer, before, target.clone())).unwrap();
-        let store = Store::open(root.path()).unwrap();
+        assert!(store.edit(|data| data.restore_closed("main", newer, before, target.clone())).is_err());
+        let mut store = Store::open(root.path()).unwrap();
+        let peer_order = store.view().unwrap().closed_head().unwrap().order;
+        store.edit(|data| data.restore_closed("peer", peer, peer_order, target.clone())).unwrap();
         let data = store.view().unwrap();
-        assert_eq!(data.closed_head("main").unwrap().tab, older);
-        assert_eq!(data.closed_head("peer").unwrap().tab, peer);
+        assert_eq!(data.closed_head().unwrap().tab, older);
+        assert_eq!(data.conversations[&peer].place, target);
         assert!(!data.conversations[&newer].archived);
         assert_eq!(data.conversations[&newer].draft, "sample draft");
         assert_eq!(data.conversations[&newer].place, target);
@@ -1211,7 +1678,7 @@ mod tests {
         let target = |id: &str| Tab { id: id.into(), session_id: format!("{id}-session"), place: place.clone(),
             kind: Some("terminal".into()), declared: true };
         serde_json::to_value(CloseRecord {
-            window: "main".into(),
+            display: None, window: "main".into(),
             targets: vec![target("tab-1"), target("tab-2")],
             trial_tabs: vec![tab],
             trial_results: vec![super::super::close::TrialTarget { tab_id: tab, allocation: Uuid::nil(), place: place.clone(),
@@ -1511,7 +1978,7 @@ mod tests {
         assert_eq!((closed.account, closed.archived, closed.draft.as_str()), (account, true, "sample draft"));
         assert_eq!(closed.cwd, PathBuf::from("C:\\fixture\\サンプル企画"));
         assert_eq!((data.conversations[&opening].agent, data.conversations[&opening].session.clone()), (AgentKind::Codex, None));
-        assert_eq!(data.closed_head("main").unwrap().tab, tab);
+        assert_eq!(data.closed_head().unwrap().tab, tab);
         assert_eq!(data.close_order, 3);
         assert_eq!(serde_json::to_value(&data.closes[&Uuid::nil()]).unwrap(), first_version_close(tab));
         assert_eq!(data.closes[&Uuid::nil()].recoverable().count(), 1);

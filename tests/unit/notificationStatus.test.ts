@@ -1,32 +1,23 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { WORKING_INDICATOR_PATTERNS } from "../../src/components/terminal/XTermWrapper";
 import { deriveDisplayStatus, dispatchStateLabel } from "../../src/lib/notificationStatus";
-import type { PaneMetadata } from "../../src/stores/paneMetadataStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 describe("deriveDisplayStatus", () => {
-  const now = 1_725_000_000_000;
-
   it.each([
-    [undefined, "idle"],
-    [{ processIsShell: true }, "idle"],
-    [{ processIsShell: false }, "idle"],
-    [{ processIsShell: false, outputActive: true }, "working"],
-    [{ processIsShell: false, workingPatternVisible: true }, "working"],
-    [{ processIsShell: true, outputActive: true, workingPatternVisible: true }, "idle"],
-    [{ agentStatus: "waiting" }, "waiting"],
-    [{ agentStatus: "waiting", processIsShell: false, outputActive: true }, "waiting"],
-    [{ processIsShell: false, backendLastOutputAt: now - 15_000 }, "working"],
-    [{ processIsShell: false, backendLastOutputAt: now - 20_000 }, "idle"],
-    [{ agentStatus: "waiting", processIsShell: false, backendLastOutputAt: now - 1 }, "waiting"],
-    [{ processIsShell: true, backendLastOutputAt: now - 1 }, "idle"],
-  ] as Array<[PaneMetadata | undefined, "waiting" | "working" | "idle"]>)(
-    "derives %j as %s",
-    (meta, expected) => {
-      vi.spyOn(Date, "now").mockReturnValue(now);
-      expect(deriveDisplayStatus(meta)).toBe(expected);
-      vi.restoreAllMocks();
-    },
-  );
+    ["no seat", undefined, "idle"],
+    ["working", sampleSeat("working"), "working"],
+    ["work left after the reply", sampleSeat("background"), "working"],
+    ["a question", sampleSeat("needs_answer"), "waiting"],
+    ["a kind this build does not know, waiting for a person", sampleSeat("unknown", { needs_you: true }), "waiting"],
+    ["unknown", sampleSeat("unknown"), "idle"],
+    ["a finished reply", sampleSeat("ended", { review: true }), "idle"],
+    ["an error", sampleSeat("error"), "idle"],
+    ["a sleeping tab", sampleSeat("working", { dormant: true }), "idle"],
+    ["a tab marked done", sampleSeat("needs_answer", { done_marked: true }), "idle"],
+  ] as const)("shows %s as %s", (_name, seat, expected) => {
+    expect(deriveDisplayStatus(seat)).toBe(expected);
+  });
 });
 
 describe("dispatchStateLabel", () => {

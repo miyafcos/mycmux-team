@@ -23,6 +23,7 @@ async fn checkpoint(f: &Fixture, subscription: &StatusSubscription, at: u64) -> 
     let snapshot = f.feed.frontend_snapshot();
     for frame in &frames {
         let current = snapshot.sessions.iter().find(|record| record.session_id == frame.session_id).unwrap();
+        assert!(frame.status.attention.detail.is_none());
         assert_eq!(current.status, frame.status);
         assert_eq!(current.session_revision, frame.session_revision);
     }
@@ -57,6 +58,8 @@ async fn record_trace() -> Value {
     f.store.ingest("unknown-peer", Evidence::monitor_status(OUTPUT, 1, MonitorStatus::Unknown, None));
     let before = f.store.snapshot(None);
     let (subscription, initial) = f.feed.subscribe();
+    // The hook carries text so a leak is caught even if the fixture is regenerated.
+    assert!(initial.snapshot.sessions.iter().all(|session| session.status.attention.detail.is_none()));
     let mut driver = ManualWait::new();
     let task = driver.start(&f.store);
     assert_eq!(driver.next().await.eligible_sessions, 2);
@@ -156,8 +159,8 @@ async fn connected_subscriber_trace_is_generated_by_the_actual_quiet_driver() {
     println!("WORKER_TRACE {trace}");
 }
 
-/// This fixture is the commander's request-3 trace at 1f1bf857a, SHA256
-/// 25bc6992bc689ea8996c47bdb0eea04e2d14a3c7f01364bfff39db639a0f5640.
+/// Recorded at 9432183bb. SHA256 of the normalized frontend fixture
+/// cd7407b29e47f2299d8b0e3ab5a91c4bb732030c498de807c9813fa8a5d5eda3.
 /// Timestamps, evidence, attention, session epochs, revisions and sequences
 /// must reproduce exactly; only the random feed server epoch is normalized.
 #[tokio::test]

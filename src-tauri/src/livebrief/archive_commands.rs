@@ -46,10 +46,7 @@ fn root(
 ) -> Result<std::path::PathBuf, String> {
     if display_records::enabled() {
         let path = display_records::locate(kind, id, pty, working_dir)?;
-        return path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .ok_or("recordMissing".into());
+        return display_records::display_archive_root(kind, &path);
     }
     if let Some(provider) = crate::agent_home_roots::provider(kind) {
         if !crate::test_profile::is_active() {
@@ -58,9 +55,7 @@ fn root(
             } else {
                 crate::agent_home_roots::for_session(provider, pty)?
             };
-            return crate::agent_home_roots::find_unique(&roots, provider, id)?
-                .map(|(root, _)| root.path)
-                .ok_or("recordMissing".into());
+            return archive_root_in(&roots, provider, id);
         }
     }
     let root = if crate::test_profile::is_active() {
@@ -74,6 +69,30 @@ fn root(
     };
     root.ok_or("recordMissing".into())
 }
+
+fn archive_root_in(
+    roots: &[crate::agent_home_roots::RecordRoot],
+    provider: crate::cli_accounts::CliProvider,
+    id: &str,
+) -> Result<std::path::PathBuf, String> {
+    use crate::agent_home_roots;
+    let found = if provider == crate::cli_accounts::CliProvider::Codex {
+        let plain = |path: &std::path::Path| {
+            crate::commands::terminal::list_record_metadata(path).is_some_and(|m| m.is_file())
+        };
+        agent_home_roots::try_find_unique_with_global(
+            roots,
+            provider,
+            id,
+            |root| archive::codex_history_paths(root, id),
+            |next, previous| !plain(previous) && plain(next),
+        )?
+    } else {
+        agent_home_roots::find_unique(roots, provider, id)?
+    };
+    found.map(|(root, _)| root.path).ok_or("recordMissing".into())
+}
+
 #[tauri::command(async)]
 pub async fn open_transcript_history(window: Window, request: Descriptor) -> Result<Page, String> {
     let owner = window.label().to_string();
@@ -195,4 +214,42 @@ pub async fn heartbeat_transcript_history(
         archive::heartbeat(&owner, &reader_id)
     })
     .await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::agent_home_roots::{self, Origin, RecordRoot, AMBIGUOUS};
+    use crate::cli_accounts::CliProvider::Codex;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn codex_history_finds_a_linked_day_without_widening_other_readers() {
+        let id = "aaaaaaaa-1111-4222-8333-000000000000";
+        let home = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let global = RecordRoot { origin: Origin::Global, path: home.path().join("sessions") };
+        let day = global.path.join("2026/09/12");
+        fs::create_dir_all(day.parent().unwrap()).unwrap();
+        symlink(storage.path(), &day).unwrap();
+        let file = format!("rollout-time-{id}.jsonl");
+        let path = day.join(&file);
+        let roots = std::slice::from_ref(&global);
+        let lookup = || archive_root_in(roots, Codex, id);
+        fs::write(path.with_extension("jsonl.zst"), b"compressed").unwrap();
+        assert_eq!(lookup().unwrap(), global.path);
+        fs::write(&path, format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n")).unwrap();
+        assert_eq!(lookup().unwrap(), global.path);
+        assert!(agent_home_roots::find_unique(roots, Codex, id).unwrap().is_none());
+        let account = RecordRoot {
+            origin: Origin::AccountHome { provider: Codex, profile_id: "codex-A".into() },
+            path: home.path().join("cli_account_homes/codex/codex-A/sessions"),
+        };
+        let linked = account.path.join("2026/09/12");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        symlink(storage.path(), &linked).unwrap();
+        assert_eq!(archive_root_in(std::slice::from_ref(&account), Codex, id).unwrap_err(), "recordMissing");
+        fs::write(account.path.join(file), b"other").unwrap();
+        assert_eq!(archive_root_in(&[global, account], Codex, id).unwrap_err(), AMBIGUOUS);
+    }
 }

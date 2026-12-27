@@ -14,6 +14,7 @@ interface Props {
   showCursor: boolean;
   cursors: Record<string, string>;
   missing: (id: string) => boolean;
+  detectionMessage?: string;
   onSelect: (row: SpecRow, value: string) => void;
   keepFocus: (event: MouseEvent<HTMLButtonElement>) => void;
   labelStyle: CSSProperties;
@@ -25,7 +26,7 @@ const chips: CSSProperties = { display: "flex", flexWrap: "wrap", gap: 4 };
 const defaultChoice = { value: "", label: S.specDefault };
 
 export function ClaudeLaunchRows({
-  profile, localCodexModels, activeRow, showCursor, cursors, missing, onSelect, keepFocus, labelStyle, chipStyle, pressedStyle,
+  profile, localCodexModels, activeRow, showCursor, cursors, missing, detectionMessage, onSelect, keepFocus, labelStyle, chipStyle, pressedStyle,
 }: Props) {
   const label = (row: SpecRow, title: string, tip?: string) => (
     <div title={tip} style={{ ...labelStyle, color: activeRow === row ? "var(--cmux-accent-text)" : labelStyle.color }}>
@@ -61,7 +62,7 @@ export function ClaudeLaunchRows({
           const disabled = id !== "" && missing(id);
           return (
             <button key={id} type="button" aria-pressed={on} aria-disabled={disabled} disabled={disabled}
-              title={disabled ? S.collabMissing(label) : undefined} data-profile-current={(cursors.collab ?? "") === id}
+              title={disabled ? detectionMessage ?? S.collabMissing(label) : undefined} data-profile-current={(cursors.collab ?? "") === id}
               onMouseDown={keepFocus} onClick={() => onSelect("collab", id)}
               style={{ ...chipStyle, ...(on ? pressedStyle : null), opacity: disabled ? 0.55 : 1,
                 outline: showCursor && activeRow === "collab" && (cursors.collab ?? "") === id ? "1px solid var(--cmux-accent)" : undefined }}>

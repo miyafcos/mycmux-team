@@ -1,6 +1,10 @@
 import type { AttentionCard, PrimaryAction, Severity, Waiting } from "../../lib/attentionBridge";
+import type { PaneTab } from "../../types";
 import type { LiveSessionBrief } from "../../lib/livebrief";
+import type { SessionAttention } from "../../stores/sessionAttentionStore";
 import { isSelfDriving } from "./dashboardModel";
+import type { AskQuestionSessionState } from "../../stores/askQuestionStore";
+import { answeredSinceRead, justAnswered } from "./interventionRouting";
 
 const WAITING_PRIORITY: Record<Waiting, number> = { human: 0, work: 1, none: 2 };
 const SEVERITY_PRIORITY: Record<Severity, number> = { blocking: 0, warning: 1, advisory: 2 };
@@ -28,8 +32,11 @@ export type AttentionFactKind = "pendingQuestion" | "queuedInput" | "noUpdate";
 export interface AttentionFactSource {
   now?: number;
   sessionId: string;
+  tab?: PaneTab;
   label: string;
   brief?: LiveSessionBrief;
+  attention?: SessionAttention;
+  ask?: AskQuestionSessionState;
   noUpdateMinutes: number | null;
   /** 入力欄に残ったままの本文 (stallStore の queued_input)。 */
   queuedInput?: string | null;
@@ -39,6 +46,7 @@ export interface AttentionFactCard {
   id: string;
   kind: AttentionFactKind;
   sessionId: string;
+  tab?: PaneTab;
   label: string;
   prompt: string | null;
   options: string[];
@@ -86,11 +94,13 @@ function attentionFactCard(source: AttentionFactSource): AttentionFactCard | nul
   const minutes = typeof source.noUpdateMinutes === "number" && Number.isFinite(source.noUpdateMinutes)
     ? Math.max(0, Math.floor(source.noUpdateMinutes))
     : null;
-  const base = { sessionId: source.sessionId, label, prompt: null, options: [] as string[], minutes, detail: null };
+  const base = { sessionId: source.sessionId, tab: source.tab, label, prompt: null, options: [] as string[], minutes, detail: null };
 
   const brief = source.brief;
   // 質問文を載せられない「質問中」は、読んでも何も分からないので出さない。
-  const prompt = brief && brief.pendingInputKind !== null ? brief.pendingPrompt?.trim() || null : null;
+  const prompt = brief && brief.pendingInputKind !== null && !answeredSinceRead(brief, source.attention)
+    && !justAnswered(source.ask, source.attention, source.now ?? Date.now())
+    ? brief.pendingPrompt?.trim() || null : null;
   if (prompt) {
     return {
       ...base,

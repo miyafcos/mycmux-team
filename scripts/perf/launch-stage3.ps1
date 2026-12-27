@@ -28,7 +28,7 @@ if (Test-Path -LiteralPath $commonStop) {
 # Interpose only at the launch boundary. The original script still clones and
 # strips its resume handles. Normalize shell agents before it starts any PTY.
 function Start-Process {
-  param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory)
+  param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [switch]$PassThru)
   if ($FilePath -ne $ExePath -or ($ArgumentList -join ' ') -ne "--profile $Name") { throw 'Unexpected launch' }
   if (-not $Keep) {
     & python (Join-Path $PSScriptRoot 'prepare-stage3-profile.py') --load $Load --cwd $FixtureDirectory --profile-name $Name
@@ -40,10 +40,8 @@ function Start-Process {
     $retiredCache = [IO.Path]::GetFullPath((Join-Path $profileRoot ('web-profiles.pre-cold-' + [guid]::NewGuid().ToString('N'))))
     if (-not $webCache.StartsWith($profileRoot + '\') -or -not $retiredCache.StartsWith($profileRoot + '\')) { throw 'Cold cache path escaped isolated profile' }
     if (Test-Path -LiteralPath $webCache) { Move-Item -LiteralPath $webCache -Destination $retiredCache }
-    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:LOCALAPPDATA ("com.miyazaki.mycmux\EBWebView-$Name-cold-" + [guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($env:WEBVIEW2_USER_DATA_FOLDER) | Out-Null
   }
-  Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -WindowStyle Hidden
+  Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru:$PassThru
 }
-if ($Keep) { & (Join-Path $repo 'scripts\test-profile.ps1') -Name $Name -ExePath $ExePath -Keep }
-else { & (Join-Path $repo 'scripts\test-profile.ps1') -Name $Name -ExePath $ExePath -CloneData }
+if ($Keep) { & (Join-Path $repo 'scripts\test-profile.ps1') -Name $Name -ExePath $ExePath -ColdWebView:$Cold -Keep }
+else { & (Join-Path $repo 'scripts\test-profile.ps1') -Name $Name -ExePath $ExePath -ColdWebView:$Cold -CloneData }

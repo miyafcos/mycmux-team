@@ -11,6 +11,7 @@ const orderingMocks = vi.hoisted(() => ({
   getPtyMetadataSnapshot: vi.fn(),
   listRunningSessionIds: vi.fn(async () => [] as string[]),
   getWindowFragments: vi.fn(),
+  takePendingAdoption: vi.fn(async (): Promise<unknown[]> => []),
   listPets: vi.fn(),
   loadPersistentData: vi.fn(),
   onCloseRequested: vi.fn(),
@@ -21,6 +22,8 @@ const orderingMocks = vi.hoisted(() => ({
   setAppFrontendVisible: vi.fn(),
 }));
 
+// Its one-time question is covered by ailogAutoSummaryNotice.test.ts.
+vi.mock("../../src/components/ailog/autoSummaryNotice", () => ({ offerAutoSummary: vi.fn() }));
 vi.mock("../../src/lib/paneCloseConfirmation", () => ({ confirmPaneClose: vi.fn(async () => true) }));
 
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false),
@@ -29,6 +32,7 @@ vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
+  emit: vi.fn(async () => {}),
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({
@@ -45,7 +49,7 @@ vi.mock("../../src/lib/ipc", async (importOriginal) => {
     ...actual,
     claimLeader: orderingMocks.claimLeader,
     setWindowCloseIntent: vi.fn(async () => {}),
-    takePendingAdoption: vi.fn(async () => []),
+    takePendingAdoption: orderingMocks.takePendingAdoption,
     killSession: vi.fn(async () => {}),
     publishWindowFragment: vi.fn(async () => {}),
     getPtyMetadataSnapshot: orderingMocks.getPtyMetadataSnapshot,
@@ -67,7 +71,9 @@ vi.mock("../../src/lib/workspaceRestore", async (importOriginal) => {
   };
 });
 
-import { useWorkspacePersist } from "../../src/components/layout/SocketListener";
+import { listAgyTabsToContinue, toConfig, useWorkspacePersist } from "../../src/components/layout/SocketListener";
+import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
+import { resolveTabMark } from "../../src/lib/tabMark";
 import {
   __resetPersistenceCoordinatorForTests,
   currentPersistenceLeaderGeneration,
@@ -90,6 +96,8 @@ import { __resetToastStoreForTests } from "../../src/stores/toastStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Workspace } from "../../src/types";
 
+const singlePaneGrid: Workspace["gridTemplateId"] = "1x1";
+
 function workspace(name: string): Workspace {
   const tab = {
     id: "tab-ordering",
@@ -100,7 +108,7 @@ function workspace(name: string): Workspace {
   return {
     id: "workspace-ordering",
     name,
-    gridTemplateId: "single",
+    gridTemplateId: singlePaneGrid,
     panes: [{
       id: "pane-ordering",
       agentId: tab.agentId,
@@ -121,7 +129,7 @@ function workspaceWithDuplicateAndJunkSessions(): Workspace {
   return {
     id: "workspace-request-parity",
     name: "Request parity",
-    gridTemplateId: "single",
+    gridTemplateId: singlePaneGrid,
     panes: [{
       id: "pane-request-parity",
       agentId: "claude-code",
@@ -195,6 +203,7 @@ async function flushMicrotasks(iterations = 20): Promise<void> {
 describe("SocketListener persistent write ordering", () => {
   // What the next mount loads from disk.
   let startupWorkspaces: unknown[] = [];
+  let publishedWorkspaces: unknown[] = [];
   let host: HTMLDivElement | null = null;
   let root: Root | null = null;
   const originalWorkspaceState = useWorkspaceListStore.getState();
@@ -209,6 +218,11 @@ describe("SocketListener persistent write ordering", () => {
     orderingMocks.claimLeader.mockResolvedValue(true);
     orderingMocks.getPtyMetadataSnapshot.mockResolvedValue({});
     orderingMocks.getWindowFragments.mockResolvedValue([]);
+    if (publishedWorkspaces.length) {
+      orderingMocks.getWindowFragments.mockResolvedValueOnce([{
+        window_label: "main", workspaces: publishedWorkspaces, active_workspace_id: "pair",
+      }]);
+    }
     orderingMocks.listPets.mockResolvedValue([]);
     orderingMocks.loadPersistentData.mockResolvedValue({
       schemaVersion: 1,
@@ -228,6 +242,10 @@ describe("SocketListener persistent write ordering", () => {
     orderingMocks.destroy.mockResolvedValue(undefined);
     orderingMocks.readAgentSessionMappings.mockResolvedValue({});
     orderingMocks.restoreWorkspaceConfigs.mockReturnValue({ activePaneSessionId: null });
+    if (startupWorkspaces.length || publishedWorkspaces.length) {
+      const actual = await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+      orderingMocks.restoreWorkspaceConfigs.mockImplementationOnce(actual.restoreWorkspaceConfigs);
+    }
     orderingMocks.savePersistentData.mockResolvedValue(undefined);
     orderingMocks.setAppFrontendVisible.mockResolvedValue(undefined);
 
@@ -264,7 +282,7 @@ describe("SocketListener persistent write ordering", () => {
   describe("an agy tab in the loaded layout", () => {
     beforeAll(() => {
       startupWorkspaces = [{
-        id: "workspace-agy", name: "agy", grid_template_id: "single", created_at: 1,
+        id: "workspace-agy", name: "agy", grid_template_id: singlePaneGrid, created_at: 1,
         panes: [{ pane_id: "pane-agy", agent_id: "shell-starter", tabs: [{
           tab_id: "tab-agy", session_id: "session-agy", agent_id: "shell-starter",
           type: "terminal", last_process: "agy",
@@ -276,8 +294,121 @@ describe("SocketListener persistent write ordering", () => {
     it("says once that the conversation is not resumed and how to continue it", () => {
       const notices = useToastStore.getState().toasts.filter(({ message }) => message.includes("agy --continue"));
       expect(notices).toHaveLength(1);
-      expect(notices[0].message).toContain("1 件あります (agy / 端末)");
+      expect(notices[0].message).toContain("1 件あります (agy / agy)");
     });
+
+    it("clears the saved Gemini icon and notice only on explicit dismissal", () => {
+      const restored = () => useWorkspaceListStore.getState().getWorkspace("workspace-agy")!;
+      const notice = useToastStore.getState().toasts.find(({ message }) => message.includes("agy --continue"))!;
+      expect(notice.action?.label).toBe("もう出さない");
+      expect(resolveTabMark(restored().panes[0].tabs[0])?.kind).toBe("antigravity");
+      act(() => notice.action!.run());
+      expect(resolveTabMark(restored().panes[0].tabs[0])).toBeNull();
+      expect(listAgyTabsToContinue([toConfig(restored())])).toEqual([]);
+      expect(useToastStore.getState().toasts).not.toContain(notice);
+    });
+
+    it("keeps an automatically selected tab after the toast expires and clears it when visited", async () => {
+      const restored = () => useWorkspaceListStore.getState().getWorkspace("workspace-agy")!;
+      await act(async () => vi.advanceTimersByTimeAsync(31_000));
+      expect(listAgyTabsToContinue([toConfig(restored())])).toHaveLength(1);
+      const pane = document.createElement("div");
+      pane.dataset.sessionId = restored().panes[0].sessionId;
+      host!.appendChild(pane);
+      act(() => pane.click());
+      expect(listAgyTabsToContinue([toConfig(restored())])).toEqual([]);
+      expect(resolveTabMark(restored().panes[0].tabs[0])).toBeNull();
+    });
+  });
+
+  describe("a published layout with unvisited Gemini tabs", () => {
+    const pair = (id: string) => ({
+      id, name: id, grid_template_id: singlePaneGrid, created_at: 1,
+      panes: [{ pane_id: "pane-" + id, agent_id: "shell-starter", active_tab_id: id + "-a",
+        tabs: ["-a", "-b"].map((suffix) => ({
+          tab_id: id + suffix, session_id: "session-" + id + suffix,
+          agent_id: "shell-starter", type: "terminal", last_process: "agy",
+        })),
+      }],
+    });
+    beforeAll(() => { publishedWorkspaces = [pair("pair")]; });
+    afterAll(() => { publishedWorkspaces = []; });
+
+    it("keeps automatic selections pending and observes visits after reload and a later handoff", async () => {
+      const pending = (id: string) => listAgyTabsToContinue([toConfig(
+        useWorkspaceListStore.getState().getWorkspace(id)!,
+      )]);
+      expect(pending("pair")).toHaveLength(2);
+      const actual = await vi.importActual<typeof import("../../src/lib/workspaceRestore")>("../../src/lib/workspaceRestore");
+      orderingMocks.restoreWorkspaceConfigs.mockImplementationOnce(actual.restoreWorkspaceConfigs);
+      orderingMocks.takePendingAdoption.mockResolvedValueOnce([pair("received")]);
+      const event = "mycmux://window-adopt";
+      const receive = vi.mocked(listen).mock.calls.find(([name]) => name === event)?.[1];
+      act(() => receive!({ event, id: 1, payload: { to_label: "main" } }));
+      await flushMicrotasks();
+      expect(pending("received")).toHaveLength(2);
+      act(() => useWorkspaceLayoutStore.getState().setActivePaneTab("pair", "pane-pair", "pair-b"));
+      expect(pending("pair")).toHaveLength(1);
+      expect(resolveTabMark(useWorkspaceListStore.getState().getWorkspace("pair")!.panes[0].tabs[1])).toBeNull();
+
+      act(() => useWorkspaceListStore.getState().setActiveWorkspace("received"));
+      const received = () => useWorkspaceListStore.getState().getWorkspace("received")!.panes[0];
+      const pane = document.createElement("div");
+      pane.dataset.sessionId = received().sessionId;
+      host!.appendChild(pane);
+      act(() => pane.click());
+      expect(pending("received")).toHaveLength(1);
+      expect(resolveTabMark(received().tabs[0])).toBeNull();
+    });
+  });
+
+  describe("two restored Gemini tabs in one pane", () => {
+    beforeAll(() => {
+      startupWorkspaces = [{
+        id: "pair", name: "pair", grid_template_id: singlePaneGrid, created_at: 1,
+        panes: [{ pane_id: "pane-pair", agent_id: "shell-starter", active_tab_id: "first",
+          tabs: ["first", "second"].map((id) => ({
+            tab_id: id, session_id: "session-" + id, agent_id: "shell-starter",
+            label: id, type: "terminal", last_process: "agy",
+          })),
+        }],
+      }];
+    });
+    afterAll(() => { startupWorkspaces = []; });
+
+    it("acknowledges only the tab opened by the user and keeps the other one for the next update", () => {
+      const restored = () => useWorkspaceListStore.getState().getWorkspace("pair")!;
+      expect(listAgyTabsToContinue([toConfig(restored())])).toHaveLength(2);
+      act(() => useWorkspaceLayoutStore.getState().setActivePaneTab("pair", "pane-pair", "second"));
+      expect(restored().panes[0].tabs.map((tab) => tab.lastProcess)).toEqual(["agy", undefined]);
+      expect(listAgyTabsToContinue([toConfig(restored())])).toHaveLength(1);
+      act(() => useWorkspaceLayoutStore.getState().setActivePaneTab("pair", "pane-pair", "first"));
+      expect(listAgyTabsToContinue([toConfig(restored())])).toEqual([]);
+      expect(useToastStore.getState().toasts.some(({ message }) => message.includes("agy --continue"))).toBe(false);
+    });
+  });
+
+  it.each([
+    { label: "empty", extra: { empty_grok: true }, warnings: 0 },
+    { label: "missing", extra: { empty_grok: false }, warnings: 1 },
+    { label: "unspecified", extra: {}, warnings: 1 },
+  ])("only clears a confirmed unused Grok id with $label history", ({ extra, warnings }) => {
+    const restored = workspace("Grok");
+    Object.assign(restored.panes[0].tabs[0], {
+      agentId: "grok", agentKind: "grok", agentSessionId: "11111111-1111-4111-8111-111111111111",
+    });
+    act(() => useWorkspaceListStore.setState({ workspaces: [restored] }));
+    const event = "agent-restore-downgraded";
+    const callback = vi.mocked(listen).mock.calls.find(([name]) => name === event)?.[1];
+    expect(callback).toBeDefined();
+    act(() => callback!({ event, id: 1, payload: {
+      session_id: "session-ordering", kind: "grok", reason: "no history", ...extra,
+    } }));
+    const tab = useWorkspaceListStore.getState().workspaces[0].panes[0].tabs[0];
+    expect(tab.agentSessionId).toBe(warnings ? "11111111-1111-4111-8111-111111111111" : undefined);
+    expect(tab.agentKind).toBe(warnings ? "grok" : undefined);
+    expect(useToastStore.getState().toasts).toHaveLength(warnings);
+    if (warnings) expect(useToastStore.getState().toasts[0].message).toContain("会話の記録が見つかりません");
   });
 
   it("shows a profile-only restore failure and preserves the saved Claude identity", async () => {
@@ -495,6 +626,62 @@ describe("SocketListener persistent write ordering", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  async function startAutosave() {
+    const current = workspace("New layout");
+    act(() => {
+      useWorkspaceListStore.setState((state) => ({
+        workspaces: [current],
+        activeWorkspaceId: current.id,
+        layoutRevision: state.layoutRevision + 1,
+      }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    await flushMicrotasks();
+    expect(orderingMocks.savePersistentData).toHaveBeenCalledOnce();
+  }
+
+  it("stays silent when an autosave retry succeeds within a minute", async () => {
+    orderingMocks.savePersistentData.mockRejectedValueOnce(new Error("busy"));
+    await startAutosave();
+    expect(useToastStore.getState().toasts).toEqual([]);
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(orderingMocks.savePersistentData).toHaveBeenCalledTimes(2);
+    expect(useToastStore.getState().toasts).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("warns once after a minute and clears the warning on the first successful idle retry", async () => {
+    orderingMocks.savePersistentData.mockRejectedValue(new Error("busy"));
+    await startAutosave();
+    expect(useToastStore.getState().toasts).toEqual([]);
+    await act(async () => vi.advanceTimersByTimeAsync(59_999));
+    expect(useToastStore.getState().toasts).toEqual([]);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const notices = useToastStore.getState().toasts;
+    expect(notices.map(toast => toast.message)).toEqual(["配置を保存できていません。自動でやり直しています"]);
+
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(useToastStore.getState().toasts).toEqual(notices);
+    const failures = orderingMocks.savePersistentData.mock.calls.length;
+    expect(failures).toBeGreaterThan(1);
+    orderingMocks.savePersistentData.mockResolvedValue(undefined);
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(orderingMocks.savePersistentData).toHaveBeenCalledTimes(failures + 1);
+    expect(useToastStore.getState().toasts).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not repeat a dismissed save warning as new edits fail", async () => {
+    orderingMocks.savePersistentData.mockRejectedValue(new Error("busy"));
+    await startAutosave();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+    useToastStore.getState().dismissToast(useToastStore.getState().toasts[0].id);
+    act(() => useWorkspaceListStore.setState({ workspaces: [workspace("Another edit")] }));
+    await act(async () => vi.advanceTimersByTimeAsync(90_000));
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
   it("retries a failed production request and clears its failed durability state", async () => {
     const current = workspace("Retry current");
     act(() => {
@@ -524,7 +711,7 @@ describe("SocketListener persistent write ordering", () => {
       failureGeneration: 1,
     });
     __resetToastStoreForTests();
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2); // One retry and one delayed warning.
 
     const retryTimerIndex = timerSpy.mock.calls.findLastIndex(([, delay]) => delay === 5_000);
     expect(retryTimerIndex).toBeGreaterThanOrEqual(0);
@@ -574,7 +761,7 @@ describe("SocketListener persistent write ordering", () => {
       failureGeneration: 2,
     });
     __resetToastStoreForTests();
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2); // One retry and one delayed warning.
 
     const retryTimerIndex = timerSpy.mock.calls.findLastIndex(([, delay]) => delay === 5_000);
     expect(retryTimerIndex).toBeGreaterThanOrEqual(0);
@@ -613,7 +800,7 @@ describe("SocketListener persistent write ordering", () => {
     recordPersistOutcome(outcome);
     expect(outcome).toMatchObject({ status: "failed", failureGeneration: 1 });
     __resetToastStoreForTests();
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2); // One retry and one delayed warning.
 
     const firstRetryTimerIndex = timerSpy.mock.calls.findLastIndex(([, delay]) => delay === 5_000);
     expect(firstRetryTimerIndex).toBeGreaterThanOrEqual(0);
@@ -627,7 +814,7 @@ describe("SocketListener persistent write ordering", () => {
       status: "failed",
       failureGeneration: 1,
     });
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(2); // One retry and one delayed warning.
 
     const rearmedTimerIndex = timerSpy.mock.calls.findLastIndex(([, delay]) => delay === 15_000);
     expect(rearmedTimerIndex).toBeGreaterThan(firstRetryTimerIndex);

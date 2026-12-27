@@ -15,7 +15,7 @@ import {
 import { adjacentWorkspace, lostLastWorkspaceTab } from "../lib/workspaceRemoval";
 import { normalizeWorkspaceColor } from "../lib/workspaceColors";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
-import { isSpentGrokFork } from "../lib/grokFork";
+import { isGrokContinueCommand, isSpentGrokFork } from "../lib/grokFork";
 import {
   PersistentLayoutValidationError,
   persistentLayoutEquals,
@@ -144,7 +144,21 @@ function tabAgentSessionKey(tab: Workspace["panes"][number]["tabs"][number]): st
   return agentSessionIdentityKey(tab.agentKind, tab.agentSessionId, tab.claudeSessionId);
 }
 
-interface AgentSessionFields {
+function clearEndedGrokLaunch(target: Pick<PaneTab, "launchEnv" | "commandArgv">): void {
+  const env = target.launchEnv;
+  if (env?.MYCMUX_RESUME === "grok" || env?.MYCMUX_LAUNCH_TARGET === "grok-resume") {
+    const kept = { ...env };
+    if (kept.MYCMUX_RESUME === "grok") delete kept.MYCMUX_RESUME;
+    if (kept.MYCMUX_LAUNCH_TARGET === "grok-resume") delete kept.MYCMUX_LAUNCH_TARGET;
+    if (Object.keys(kept).length) target.launchEnv = kept;
+    else delete target.launchEnv;
+  }
+  if (env?.MYCMUX_LAUNCH_TARGET !== "shell" && isGrokContinueCommand(target.commandArgv)) {
+    delete target.commandArgv;
+  }
+}
+
+interface AgentSessionFields extends Pick<PaneTab, "launchEnv" | "commandArgv"> {
   claudeSessionId?: string;
   agentKind?: AgentSessionKind;
   agentSessionId?: string;
@@ -154,7 +168,8 @@ interface AgentSessionFields {
 function sameAgentSessionFields(before: AgentSessionFields, after: AgentSessionFields): boolean {
   return before.claudeSessionId === after.claudeSessionId
     && before.agentKind === after.agentKind
-    && before.agentSessionId === after.agentSessionId;
+    && before.agentSessionId === after.agentSessionId
+    && before.launchEnv === after.launchEnv && before.commandArgv === after.commandArgv;
 }
 
 function findAgentSessionTarget(
@@ -411,11 +426,12 @@ interface WorkspaceListState {
    * Sync live agent session metadata (from Rust pty_metadata event) into
    * Pane.claudeSessionId / agentKind / agentSessionId so that toConfig() can
    * persist them. `sessionId` matches either pane.sessionId or any tab.sessionId.
-   * Pass `null` to clear (e.g. when the pane returns to a bare shell).
+   * Recovery clears the old identity with null. Only a confirmed exit consumes launch intent.
    */
   setPaneAgentSessionFromMetadata: (
     sessionId: string,
     payload: PaneAgentSessionPayload | null,
+    reason?: "confirmed-exit",
   ) => PaneAgentSessionUpdateResult;
   setTabLastProcess: (sessionId: string, lastProcess: string | undefined) => void;
 }
@@ -543,7 +559,11 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
       bumpPaintStat("tab-switch");
     }
     const uiState = useUiStore.getState();
-    const currentActivePaneId = uiState.activePaneId;
+    // The dashboard clears the focus. The tab used before it is still the last one of the workspace left behind.
+    const usedBefore = state.workspaces.find((w) => w.id === state.activeWorkspaceId)?.panes.some((pane) => (
+      pane.tabs.some((tab) => tab.id === pane.activeTabId && tab.sessionId === uiState.lastActivePaneId)
+    )) ? uiState.lastActivePaneId : null;
+    const currentActivePaneId = uiState.activePaneId ?? usedBefore;
     let lastActivePaneByWorkspace = state.lastActivePaneByWorkspace;
     if (state.activeWorkspaceId && currentActivePaneId) {
       lastActivePaneByWorkspace = {
@@ -754,7 +774,7 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
     }), source, capability === workspaceGroupingMutationCapability);
   },
 
-  setPaneAgentSessionFromMetadata: (sessionId, payload) => {
+  setPaneAgentSessionFromMetadata: (sessionId, payload, reason) => {
     let result: PaneAgentSessionUpdateResult = { accepted: true, applied: false };
     commitLayoutMutation(set, (state) => {
       if (payload !== null) {
@@ -801,6 +821,7 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
               delete next.claudeSessionId;
               delete next.agentKind;
               delete next.agentSessionId;
+              if (reason === "confirmed-exit") clearEndedGrokLaunch(next);
               return next;
             }
             const next = {
@@ -831,6 +852,7 @@ export const useWorkspaceListStore = create<WorkspaceListState>((set, get) => ({
             delete cleared.claudeSessionId;
             delete cleared.agentKind;
             delete cleared.agentSessionId;
+            if (reason === "confirmed-exit") clearEndedGrokLaunch(cleared);
             nextPane = cleared;
           } else {
             nextPane = {

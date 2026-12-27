@@ -11,6 +11,7 @@ vi.mock("../../src/components/dashboard/useTranscriptHistory", () => ({
 vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: vi.fn() }));
 
 import { ArchiveTranscript } from "../../src/components/dashboard/ArchiveTranscript";
+import { ColumnNavigation } from "../../src/components/dashboard/DashboardChatNavigation";
 import { ReplyComposer } from "../../src/components/dashboard/ReplyComposer";
 import type { DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
 import type { HistoryState, TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
@@ -19,7 +20,9 @@ import { useComposerStore } from "../../src/stores/composerStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useAskQuestionStore } from "../../src/stores/askQuestionStore";
 
-const css = readFileSync(resolve(import.meta.dirname, "../../src/components/terminal/AgentTabConversation.css"), "utf8");
+const css = readFileSync(resolve(import.meta.dirname, "../../src/components/dashboard/Conversation.css"), "utf8");
+const tabCss = readFileSync(resolve(import.meta.dirname, "../../src/components/terminal/AgentTabConversation.css"), "utf8");
+const globalCss = readFileSync(resolve(import.meta.dirname, "../../src/global.css"), "utf8");
 const descriptor: TranscriptDescriptor = { ptySessionId: "compact-session", tabId: "compact-tab", expectedAgentKind: "codex", expectedAgentSessionId: "compact-agent" };
 const diagnostics = [
   { field: "notice", code: "readerBusy", label: "記録の読み取りが混み合っています。少し待ってからもう一度お試しください" },
@@ -29,13 +32,49 @@ const diagnostics = [
 let root: Root, host: HTMLDivElement, state: HistoryState, reader: TranscriptHistoryReader;
 let style: HTMLStyleElement | null;
 
-function ArchiveHarness({ tabPresentation = true, navigation = true, navigationHidden = false }: { tabPresentation?: boolean; navigation?: boolean; navigationHidden?: boolean }) {
-  const [target, setTarget] = useState<HTMLDivElement | null>(null);
-  return <div className={tabPresentation ? "terminal-transcript-panel--tab" : "cmux-dashboard-view"}>
-    <div className="terminal-transcript-panel__head">{navigation ? <div ref={setTarget} hidden={navigationHidden} /> : null}</div>
-    <ArchiveTranscript descriptor={descriptor} prepared={reader} compact tabPresentation={tabPresentation} navigationTarget={target} navigationHidden={navigationHidden} />
+function ArchiveHarness({ dashboard = false, navigation = true, hidden = false }: {
+  dashboard?: boolean; navigation?: boolean; hidden?: boolean;
+}) {
+  const [header, setHeader] = useState<HTMLDivElement | null>(null);
+  return <div className={dashboard ? "cmux-dashboard-view cmux-conversation" : "terminal-transcript-panel--tab cmux-conversation"}>
+    {dashboard && navigation ? <div className="cmux-dashboard-header-navigation" ref={setHeader} hidden={hidden} /> : null}
+    <ColumnNavigation.Provider value={{ header }}>
+      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact />
+    </ColumnNavigation.Provider>
   </div>;
 }
+
+function expectNotice(diagnostic: typeof diagnostics[number]) {
+  const notices = host.querySelectorAll('.cmux-conversation-notice[role="status"]');
+  expect(notices).toHaveLength(1);
+  const notice = notices[0];
+  expect(notice.querySelector("span")?.textContent).toBe(diagnostic.label);
+  expect(notice.hasAttribute("data-error")).toBe(diagnostic.field === "error");
+  expect(notice.closest("[hidden], .cmux-dashboard-sr-only, .cmux-dashboard-header-navigation")).toBeNull();
+  expect(notice.nextElementSibling).toBe(host.querySelector('[role="log"]'));
+  const reopen = notice.querySelector("button")!;
+  expect(reopen.textContent).toBe("もう一度開く");
+  expect(reopen.disabled).toBe(false);
+  return reopen;
+}
+
+// Delimit only at the selector's top level: attribute values and :is(...)
+// can contain whitespace and commas without starting another compound.
+const splitAtTopLevel = (value: string, delimiter: RegExp): string[] => {
+  let depth = 0, start = 0, quote = "";
+  const parts: string[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index];
+    if (character === "\\") { index++; continue; }
+    if (quote) { if (character === quote) quote = ""; continue; }
+    if (character === '"' || character === "'") { quote = character; continue; }
+    if (character === "(" || character === "[") depth++;
+    else if (character === ")" || character === "]") depth--;
+    else if (depth === 0 && delimiter.test(character)) { parts.push(value.slice(start, index).trim()); start = index + 1; }
+  }
+  parts.push(value.slice(start).trim());
+  return parts.filter(Boolean);
+};
 
 function composerCard(): DashboardCardModel {
   const tab = { id: "compact-tab", sessionId: "compact-session", agentId: "codex", agentKind: "codex" as const, label: "Target", type: "terminal" as const };
@@ -54,8 +93,8 @@ beforeEach(() => {
     timestamp: null, text: "Recorded message", bodyRef: null, callId: null, tool: null, target: null, aliases: [],
   }], pages: [], olderCursor: "older", newerCursor: "tail", continuation: null, reachedStart: false, reachedFence: true,
     loading: null, following: true, newTail: false, error: null, notice: null, version: 0 };
-  reader = { getSnapshot: () => state, subscribe: () => () => {}, get snapshot() { return state; }, visible: true,
-    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), setFollowing: vi.fn(),
+  reader = { getSnapshot: () => state, subscribe: () => () => {}, get snapshot() { return state; }, visible: true, full: () => false,
+    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setDrawnRows: vi.fn(), setSelection: vi.fn(), setAnchor: vi.fn(), setFollowing: vi.fn(),
     cancelSearch: vi.fn(), reopen: vi.fn(), load: vi.fn(), latest: vi.fn(), first: vi.fn(),
   } as unknown as TranscriptHistoryReader;
   useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, questionGuardBySession: {},
@@ -71,37 +110,40 @@ afterEach(async () => {
 });
 
 describe("compact conversation tab boundaries", () => {
-  it.each(diagnostics)("A-1 puts $field in the tab header without a separate notice row", async diagnostic => {
+  it.each(diagnostics)("A-1 shows the tab $field above the log with a way to reopen the record", async diagnostic => {
     state = { ...state, [diagnostic.field]: diagnostic.code };
     await act(async () => root.render(<ArchiveHarness />));
-    const mark = host.querySelector('.terminal-transcript-panel__head [role="img"]');
-    expect(mark?.getAttribute("aria-label")).toBe(diagnostic.label);
-    expect(mark?.getAttribute("title")).toBe(diagnostic.label);
-    if (diagnostic.field === "error") expect(mark?.getAttribute("data-dashboard-status")).toBe("error");
-    expect(host.querySelector(".cmux-archive-notice")).toBeNull();
+    expect(host.querySelector(".cmux-archive-actions")).toBeNull();
+    const reopen = expectNotice(diagnostic);
+    await act(async () => reopen.click());
+    expect(reader.reopen).toHaveBeenCalledTimes(1);
   });
 
-  it.each(diagnostics)("A-2 retains the dashboard $field row even with a navigation portal", async diagnostic => {
+  it.each(diagnostics)("A-2 keeps the dashboard $field above the log with a navigation portal", async diagnostic => {
     state = { ...state, [diagnostic.field]: diagnostic.code };
-    await act(async () => root.render(<ArchiveHarness tabPresentation={false} />));
-    const mark = host.querySelector('.cmux-archive-notice [role="img"]');
-    expect(mark?.getAttribute("aria-label")).toBe(diagnostic.label);
-    expect(host.querySelector(".terminal-transcript-panel__head .agent-tab-archive-status")).toBeNull();
+    await act(async () => root.render(<ArchiveHarness dashboard />));
+    expect(host.querySelector(".cmux-dashboard-header-navigation .cmux-archive-actions")).not.toBeNull();
+    expectNotice(diagnostic);
   });
 
-  it("keeps the tab's diagnostics readable until its navigation target exists", async () => {
+  it("keeps diagnostics readable before and after the dashboard navigation target mounts", async () => {
     state = { ...state, notice: "readerBusy", error: "permissionDenied" };
-    await act(async () => root.render(<ArchiveHarness navigation={false} />));
-    expect(host.querySelectorAll(".cmux-archive-notice")).toHaveLength(2);
+    await act(async () => root.render(<ArchiveHarness dashboard navigation={false} />));
+    const reopen = expectNotice(diagnostics[1]);
+    expect(host.querySelector(".cmux-archive-actions")).toBeNull();
+    await act(async () => root.render(<ArchiveHarness dashboard />));
+    expect(host.querySelector(".cmux-dashboard-header-navigation .cmux-archive-actions")).not.toBeNull();
+    expect(expectNotice(diagnostics[1])).toBe(reopen);
   });
 
-  it("puts both tab diagnostics after the four navigation actions", async () => {
-    state = { ...state, notice: "readerBusy", error: "permissionDenied" };
-    await act(async () => root.render(<ArchiveHarness />));
-    const actions = host.querySelector(".terminal-transcript-panel__head .cmux-archive-actions")!;
-    expect([...actions.children].slice(0, 4).map(child => child.getAttribute("aria-label"))).toEqual(["最初へ", "前の指示へ", "次の指示へ", "最新へ"]);
-    expect([...actions.children].slice(4, 6).map(child => child.getAttribute("aria-label"))).toEqual(diagnostics.map(diagnostic => diagnostic.label));
-    expect(host.querySelector(".cmux-archive-notice")).toBeNull();
+  it("keeps the error separate from the header actions and floating jumps", async () => {
+    state = { ...state, notice: "readerBusy", error: "permissionDenied", following: false };
+    await act(async () => root.render(<ArchiveHarness dashboard />));
+    const labels = (selector: string) => [...host.querySelectorAll(selector)].map(child => child.getAttribute("aria-label"));
+    expect(labels(".cmux-dashboard-header-navigation .cmux-archive-actions > *")).toEqual(["最初へ", "前の指示へ", "次の指示へ"]);
+    expect(labels(".cmux-dashboard-chat-latest button")).toEqual(["前の指示へ", "次の指示へ", "最新へ"]);
+    expectNotice(diagnostics[1]);
+    expect(host.textContent).not.toContain(diagnostics[0].label);
   });
 
   it("A-4 collapses the empty tab note and omits the redundant dashboard target", async () => {
@@ -116,7 +158,7 @@ describe("compact conversation tab boundaries", () => {
       // jsdom cannot measure geometry. Apply just the real :empty rule to
       // verify it removes this retained slot (including grid gap) from layout.
       style = document.createElement("style");
-      style.textContent = css.match(/\.terminal-transcript-panel--tab \.cmux-dashboard-composer-note:empty\s*\{[^}]*\}/)?.[0] ?? "";
+      style.textContent = tabCss.match(/\.terminal-transcript-panel--tab \.cmux-dashboard-composer-note:empty\s*\{[^}]*\}/)?.[0] ?? "";
       document.head.append(style);
       expect(getComputedStyle(note!).display).toBe("none");
     }
@@ -126,123 +168,144 @@ describe("compact conversation tab boundaries", () => {
     expect(host.querySelector("textarea")?.getAttribute("aria-description")).toBe("送信先：Target");
   });
 
-  it("A-5 confines every CSS selector to the tab or its surface/fallback", () => {
-    const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
-    const stack: string[] = [];
-    const splitSelectors = (value: string) => {
-      let depth = 0, start = 0;
-      const selectors: string[] = [];
-      for (let index = 0; index < value.length; index++) {
-        if (value[index] === "(" || value[index] === "[") depth++;
-        else if (value[index] === ")" || value[index] === "]") depth--;
-        else if (value[index] === "," && depth === 0) { selectors.push(value.slice(start, index).trim()); start = index + 1; }
-      }
-      selectors.push(value.slice(start).trim());
-      return selectors;
-    };
+  it("A-5 scopes the shared conversation and the surrounding tab styles independently", () => {
+    const scopes = [
+      { sheet: css, prefix: /^\.cmux-conversation(?=$|[\s.:>])/ },
+      { sheet: tabCss, prefix: /^(?:\.terminal-transcript-panel--tab\b|\.agent-tab-conversation-fallback\b|\[data-agent-tab-surface\])/ },
+    ];
     let checked = 0;
-    for (const match of clean.matchAll(/([^{}]*)([{}])/g)) {
-      if (match[2] === "}") { stack.pop(); continue; }
-      const prelude = match[1].trim();
-      if (!prelude.startsWith("@") && !stack.some(parent => /^@(container|media|keyframes)\b/.test(parent))) {
-        for (const selector of splitSelectors(prelude)) {
-          expect(selector, "Unscoped conversation CSS").toMatch(/^(?:\.terminal-transcript-panel--tab\b|\.agent-tab-conversation-fallback\b|\[data-agent-tab-surface\])/);
-          checked++;
+    for (const { sheet, prefix } of scopes) {
+      const clean = sheet.replace(/\/\*[\s\S]*?\*\//g, "");
+      const stack: string[] = [];
+      for (const match of clean.matchAll(/([^{}]*)([{}])/g)) {
+        if (match[2] === "}") { stack.pop(); continue; }
+        const prelude = match[1].trim();
+        if (!prelude.startsWith("@") && !stack.some(parent => parent.startsWith("@keyframes"))) {
+          for (const selector of splitAtTopLevel(prelude, /,/)) {
+            expect(selector, "Unscoped conversation CSS").toMatch(prefix);
+            checked++;
+          }
         }
+        stack.push(prelude);
       }
-      stack.push(prelude);
     }
     expect(checked).toBeGreaterThan(50);
+    expect(tabCss).not.toContain(".cmux-archive-row");
   });
 });
 
 describe("tab archive diagnostic visibility and announcements", () => {
-  it.each(diagnostics)("N-1 keeps the $field status row visible while navigation is hidden", async diagnostic => {
+  it.each(diagnostics)("N-1 keeps the $field status visible while the navigation target is hidden", async diagnostic => {
     state = { ...state, [diagnostic.field]: diagnostic.code };
-    await act(async () => root.render(<ArchiveHarness navigationHidden />));
-    const mark = host.querySelector('.cmux-archive-notice [role="img"]');
-    expect(mark?.getAttribute("aria-label")).toBe(diagnostic.label);
-    expect(mark?.closest(".cmux-archive-notice")?.getAttribute("role")).toBe("status");
-    expect(mark?.closest("[hidden]")).toBeNull();
-    expect(host.querySelector(".terminal-transcript-panel__head .agent-tab-archive-status")).toBeNull();
+    await act(async () => root.render(<ArchiveHarness dashboard hidden />));
+    expect(host.querySelector(".cmux-dashboard-header-navigation[hidden] .cmux-archive-actions")).not.toBeNull();
+    expectNotice(diagnostic);
   }, 10000);
 
-  it("N-2 moves both diagnostics between the header and body without remounting", async () => {
+  it("N-2 preserves the log and the single live error while hiding and showing navigation", async () => {
     state = { ...state, notice: "readerBusy", error: "permissionDenied" };
-    await act(async () => root.render(<ArchiveHarness navigationHidden={false} />));
+    await act(async () => root.render(<ArchiveHarness dashboard />));
     const transcript = host.querySelector("[data-archive-view]");
-    for (const hidden of [false, true, false]) {
-      await act(async () => root.render(<ArchiveHarness navigationHidden={hidden} />));
+    const log = host.querySelector("[role=log]");
+    const notice = host.querySelector(".cmux-conversation-notice");
+    for (const hidden of [true, false]) {
+      await act(async () => root.render(<ArchiveHarness dashboard hidden={hidden} />));
       expect(host.querySelector("[data-archive-view]")).toBe(transcript);
-      expect(host.querySelectorAll(".cmux-archive-notice")).toHaveLength(hidden ? 2 : 0);
-      expect(host.querySelectorAll(".terminal-transcript-panel__head .agent-tab-archive-status")).toHaveLength(hidden ? 0 : 2);
-      const selector = hidden ? '.cmux-archive-notice [role="img"]' : ".terminal-transcript-panel__head .agent-tab-archive-status";
-      expect([...host.querySelectorAll(selector)].map(mark => mark.getAttribute("aria-label")))
-        .toEqual(hidden ? [diagnostics[1].label, diagnostics[0].label] : diagnostics.map(diagnostic => diagnostic.label));
+      expect(host.querySelector("[role=log]")).toBe(log);
+      expect(host.querySelector(".cmux-conversation-notice")).toBe(notice);
+      expectNotice(diagnostics[1]);
     }
   }, 10000);
 
-  it.each([true, false])("N-3 keeps exactly one live status row in the body with diagnostics=%s", async populated => {
+  it.each([true, false])("N-3 announces only the visible diagnostic once with diagnostics=%s", async populated => {
     if (populated) state = { ...state, notice: "readerBusy", error: "permissionDenied" };
     await act(async () => root.render(<ArchiveHarness />));
-    const live = host.querySelectorAll('[data-archive-live="true"]');
-    expect(live).toHaveLength(1);
-    expect(live[0].getAttribute("role")).toBe("status");
-    expect(live[0].classList.contains("cmux-dashboard-sr-only")).toBe(true);
-    expect(live[0].classList.contains("cmux-archive-notice")).toBe(false);
-    expect(live[0].closest(".terminal-transcript-panel__head")).toBeNull();
-    expect(live[0].closest("[data-archive-view]")).not.toBeNull();
-    expect(live[0].textContent).toBe(populated ? `${diagnostics[1].label} ${diagnostics[0].label}` : "");
+    const messages = [...host.querySelectorAll('[data-archive-view] [role="status"]')].map(row => row.textContent);
+    // The separate live region for new replies stays silent while following.
+    expect(messages).toEqual(populated ? [`${diagnostics[1].label}もう一度開く`, ""] : [""]);
+    expect(host.querySelector("[data-archive-live]")).toBeNull();
+    expect(host.querySelectorAll(".cmux-conversation-notice")).toHaveLength(populated ? 1 : 0);
   }, 10000);
 
   it.each([
-    { scenario: "hidden navigation", props: { navigationHidden: true } },
+    { scenario: "hidden navigation", props: { hidden: true } },
     { scenario: "missing navigation target", props: { navigation: false } },
-    { scenario: "dashboard presentation", props: { tabPresentation: false } },
-  ])("N-4 removes the live row when switching to $scenario", async ({ props }) => {
+    { scenario: "visible navigation", props: {} },
+  ])("N-4 announces the remaining notice once after switching to a dashboard with $scenario", async ({ props }) => {
     state = { ...state, notice: "readerBusy", error: "permissionDenied" };
     await act(async () => root.render(<ArchiveHarness />));
-    expect(host.querySelectorAll('[data-archive-live="true"]')).toHaveLength(1);
-    await act(async () => root.render(<ArchiveHarness {...props} />));
+    expectNotice(diagnostics[1]);
+    state = { ...state, error: null };
+    await act(async () => root.render(<ArchiveHarness dashboard {...props} />));
+    expectNotice(diagnostics[0]);
+    expect(host.textContent).not.toContain(diagnostics[1].label);
     expect(host.querySelector("[data-archive-live]")).toBeNull();
-    expect(host.querySelectorAll('.cmux-archive-notice[role="status"]')).toHaveLength(2);
   }, 10000);
 });
 
 describe("tab archive row geometry and keyboard focus CSS", () => {
-  it("C1a-B14 keeps the measured separator gap in the system canvas under forced colors", () => {
+  it("keeps the file list outside the jump buttons while reading earlier replies", () => {
+    const away = '.cmux-conversation .cmux-archive-transcript:has(> .cmux-dashboard-chat-latest[data-following="false"])';
+    const rule = css.split(away)[1]?.split("}")[0];
+    expect(rule).toContain("padding-bottom: 44px;");
+  });
+
+  it("C1a-B14 preserves the user's bubble in forced colors with a system border", () => {
     const forced = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/)?.[1];
     expect(forced).toBeDefined();
-    expect(forced).toMatch(/\.cmux-archive-row\[data-kind="user"\]\[data-prev-kind\]\s*\{[^}]*border-top-color:\s*Canvas\s*;/);
+    expect(forced).toMatch(/\.cmux-conversation \.cmux-dashboard-msg\.is-user\s*\{[^}]*border:\s*1px solid CanvasText;/);
     expect(forced).not.toContain("forced-color-adjust: none");
   });
 
-  it("C1a-B18 restores compact evidence padding at normal and narrow tab widths", () => {
-    expect(css).toContain(".terminal-transcript-panel--tab .cmux-archive-evidence { padding: 7px 9px; }");
-    const narrow = css.split("@container agent-conversation (max-width: 360px)")[1]?.split("@container")[0];
-    expect(narrow).toContain(".terminal-transcript-panel--tab .cmux-archive-evidence { padding: 5px 6px; }");
+  it("C1a-B18 keeps questions, boundaries and reports inside the lane at normal and narrow widths", () => {
+    expect(css).toContain(".cmux-conversation .cmux-asked ol { margin: .3em 0 0; padding-left: 1.7em;");
+    expect(css).toContain(".cmux-conversation .cmux-conversation-mark { padding: 8px 0;");
+    const steps = ".cmux-conversation .cmux-archive-row[data-step] > .cmux-dashboard-msg.is-agent";
+    expect(css).toContain(steps + " { padding-left: 24px;");
+    const narrow = css.split("@container conversation (max-width: 260px)")[1]?.split("@media")[0];
+    expect(narrow).toContain(steps + " { padding-left: 10px; }");
+    expect(narrow).toContain(".cmux-conversation .cmux-dashboard-msg.is-user { max-width: 100%; }");
   });
 
-  it("C1a-B21 draws navigation focus rings inside the horizontal scrolling viewport", () => {
-    expect(css).toMatch(/\.agent-tab-navigation\s*\{[^}]*overflow-x:\s*auto;/);
-    const rule = css.match(/\.terminal-transcript-panel--tab button:focus-visible\s*\{([^}]*)\}/)?.[1];
-    expect(rule).toContain("outline: 2px solid var(--cmux-accent)");
-    expect(rule).toContain("outline-offset: -2px");
-    const globalCss = readFileSync(resolve(import.meta.dirname, "../../src/global.css"), "utf8");
-    expect(globalCss).toContain("outline-offset: 1px !important;");
-    // The global !important rule defeats the generic inward tab rule.
-    // This more specific important declaration must also beat it when global.css loads last.
-    expect(css).toContain(".terminal-transcript-panel--tab .agent-tab-navigation button:focus-visible { outline-offset: -2px !important; }");
+  it("C1a-B21 leaves room for the keyboard focus ring around floating navigation buttons", () => {
+    const jumps = css.match(/\.cmux-conversation \.cmux-dashboard-chat-latest\s*\{([^}]*)\}/)?.[1];
+    expect(jumps).toContain("position: absolute;");
+    expect(jumps).toContain("bottom: 10px;");
+    expect(jumps).toContain("gap: 6px;");
+    expect(jumps).not.toMatch(/overflow[^:]*:\s*(hidden|clip)/);
+    expect(globalCss).toMatch(/button:focus-visible,[^{}]*\{[^}]*outline:\s*2px solid var\(--cmux-accent\) !important;[^}]*outline-offset:\s*1px !important;/);
+    expect(css).not.toMatch(/\.cmux-dashboard-chat-latest[^{]*\{[^}]*outline:\s*none/);
   });
 
-  it("S-1 keeps both separator rules and all their declarations inside the measured row", () => {
-    expect(css).toContain('.terminal-transcript-panel--tab .cmux-archive-row[data-kind="user"][data-prev-kind] { position: relative; border-top: 10px solid transparent; padding-top: 11px; background-clip: padding-box; }');
-    expect(css).toContain('.terminal-transcript-panel--tab .cmux-archive-row[data-kind="user"][data-prev-kind]::before { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: 1px solid color-mix(in srgb, var(--cmux-border) 70%, transparent); pointer-events: none; }');
+  it("keeps both transcripts on a 68-character reading lane with monospace code", () => {
+    expect(css).toContain("--cmux-read-font-size: var(--cmux-chat-text-size, calc(var(--cmux-font-size-md) * 1.1));");
+    expect(css).toContain("--cmux-chat-lane: calc(68 * var(--cmux-read-font-size));");
+    const page = css.match(/\.cmux-conversation \.cmux-archive-log,\s*\.cmux-conversation \.cmux-dashboard-chat\s*\{([^}]*)\}/)?.[1];
+    expect(page).toContain("font-family: var(--cmux-font-read);");
+    expect(page).toContain("font-size: var(--cmux-read-font-size);");
+    expect(css).toMatch(/\.cmux-conversation \.cmux-dashboard-markdown-inline-code\s*\{[^}]*font-family: var\(--cmux-font-mono\);/);
+    expect(css).toMatch(/\.cmux-conversation \.cmux-dashboard-markdown-code\s*\{[^}]*font-family: var\(--cmux-font-mono\);/);
   });
 
-  it("S-3 draws the active search ring of a separated user row below the separator", () => {
-    expect(css).toContain('.terminal-transcript-panel--tab .cmux-archive-row[data-kind="user"][data-prev-kind].cmux-archive-search-active { outline-color: transparent; box-shadow: inset 0 0 0 2px var(--cmux-accent); }');
-    expect(css).toContain('.terminal-transcript-panel--tab .cmux-archive-row[data-kind="user"][data-prev-kind].cmux-archive-search-active::before { border-top-color: transparent; }');
+  it("S-1 keeps the spacing inside measured rows regardless of the previous kind", () => {
+    const page = css.match(/\.cmux-conversation \.cmux-archive-log,\s*\.cmux-conversation \.cmux-dashboard-chat\s*\{([^}]*)\}/)?.[1];
+    expect(page).toContain("gap: 0;");
+    const row = css.match(/\.cmux-conversation \.cmux-archive-row,[^{]*\{([^}]*)\}/)?.[1];
+    expect(row).toContain("box-sizing: border-box;");
+    expect(row).toContain("max-width: var(--cmux-chat-lane);");
+    expect(row).toContain("padding: 0 0 10px;");
+    expect(css).toContain('.cmux-conversation .cmux-archive-row[data-kind="user"] { padding-top: 14px; }');
+    expect(css).toContain('.cmux-conversation .cmux-archive-row[data-step] { padding-bottom: 5px; }');
+    expect(css).toContain('.cmux-conversation .cmux-archive-row[data-step="last"] { padding-bottom: 12px; }');
+    expect(css).not.toContain("data-prev-kind");
+  });
+
+  it("S-3 distinguishes the active search result and jump target without changing row height", () => {
+    expect(css).toContain('.cmux-conversation .cmux-archive-row[data-transcript-search-match="true"] { border-radius: 8px; background: color-mix(in srgb, var(--cmux-accent) 8%, transparent); }');
+    const active = css.match(/\.cmux-conversation \.cmux-archive-row\.cmux-archive-search-active,\s*\.cmux-conversation \.cmux-archive-row\[data-transcript-jump-active="true"\],[^{]*\{([^}]*)\}/)?.[1];
+    expect(active).toContain("background: color-mix(in srgb, var(--cmux-accent) 17%, transparent);");
+    expect(active).toContain("box-shadow: 0 0 0 5px color-mix(in srgb, var(--cmux-accent) 17%, transparent);");
+    expect(active).not.toMatch(/(?:margin|padding|border(?:-width)?):/);
   });
 
   it("S-2 forbids vertical outer margins on archive rows across every source CSS file", () => {
@@ -251,34 +314,17 @@ describe("tab archive row geometry and keyboard focus CSS", () => {
       const path = resolve(directory, entry.name);
       return entry.isDirectory() ? cssFiles(path) : entry.isFile() && entry.name.endsWith(".css") ? [path] : [];
     });
-    // Delimit only at the selector's top level: attribute values and :is(...)
-    // can contain whitespace and commas without starting another compound.
-    const splitAtTopLevel = (value: string, delimiter: RegExp): string[] => {
-      let depth = 0, start = 0, quote = "";
-      const parts: string[] = [];
-      for (let index = 0; index < value.length; index++) {
-        const character = value[index];
-        if (character === "\\") { index++; continue; }
-        if (quote) { if (character === quote) quote = ""; continue; }
-        if (character === '"' || character === "'") { quote = character; continue; }
-        if (character === "(" || character === "[") depth++;
-        else if (character === ")" || character === "]") depth--;
-        else if (depth === 0 && delimiter.test(character)) { parts.push(value.slice(start, index).trim()); start = index + 1; }
-      }
-      parts.push(value.slice(start).trim());
-      return parts.filter(Boolean);
-    };
     const checkedFiles: string[] = [], violations: string[] = [];
     let checkedRules = 0;
     for (const path of cssFiles(source).sort()) {
       const content = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-      if (!content.includes(".cmux-archive-row")) continue;
+      if (!/\.(?:cmux-archive-row|cmux-conversation-tail)\b/.test(content)) continue;
       const name = relative(source, path).replaceAll("\\", "/");
       checkedFiles.push(name);
       for (const rule of content.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
         for (const selector of splitAtTopLevel(rule[1], /,/)) {
           const compounds = splitAtTopLevel(selector, /[\s>+~]/);
-          if (!/\.cmux-archive-row\b/.test(compounds[compounds.length - 1] ?? "")) continue;
+          if (!/\.(?:cmux-archive-row|cmux-conversation-tail)\b/.test(compounds[compounds.length - 1] ?? "")) continue;
           checkedRules++;
           for (const declaration of rule[2].matchAll(/(?:^|;)\s*(margin(?:-top|-bottom|-block(?:-start|-end)?)?)\s*:/gi)) {
             violations.push(`${name}: ${selector}: ${declaration[1]}`);
@@ -287,21 +333,24 @@ describe("tab archive row geometry and keyboard focus CSS", () => {
       }
     }
     expect(checkedFiles).toEqual(expect.arrayContaining([
-      "components/terminal/AgentTabConversation.css", "global.css", "components/dashboard/DashboardChatSurface.css",
+      "components/dashboard/Conversation.css", "global.css", "components/dashboard/AttachmentImages.css",
     ]));
     expect(checkedRules).toBeGreaterThan(10);
     expect(violations).toEqual([]);
   });
 
   it("R-1 draws the view switch focus ring inward while retaining its clipped container", () => {
-    expect(css).toContain(".terminal-transcript-panel--tab .agent-tab-view-switch button:focus-visible { outline-offset: -2px !important; }");
-    expect(css).toMatch(/\.terminal-transcript-panel--tab \.agent-tab-view-switch\s*\{[^}]*overflow:\s*hidden;/);
-    expect(css).toContain(".terminal-transcript-panel--tab button:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: -2px; }");
+    expect(globalCss).toMatch(/\.pane-agent-content-switch\s*\{[^}]*overflow:\s*hidden;/);
+    // The global keyboard ring would otherwise be clipped at the edge of the switch.
+    expect(globalCss).toContain("outline-offset: 1px !important;");
+    const rule = globalCss.match(/\.pane-agent-content-switch > button:focus-visible\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toContain("outline: 2px solid var(--cmux-accent);");
+    expect(rule).toContain("outline-offset: -2px !important;");
   });
 });
 
 describe("C1a-B20 measured row spacing", () => {
-  it("keeps the same row offset through repeated measurements of internal separator gaps", async () => {
+  it("keeps the same row offset through repeated measurements of differently padded rows", async () => {
     const heights = [75, 96, 75, 96, 75, 96];
     state = { ...state, following: false, items: heights.map((_, index) => ({
       ...state.items[0], occurrenceId: `measured:${index}`, sourceStart: String(index * 10),

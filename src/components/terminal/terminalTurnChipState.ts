@@ -18,6 +18,18 @@ export function viewportIsAtBottom(buffer: { viewportY: number; baseY: number })
   return buffer.viewportY >= buffer.baseY;
 }
 
+/**
+ * Call right after a fit. The fit has moved the buffer's viewport with the reflowed lines, but
+ * xterm's scrollbar still stands on the old row until something scrolls. Anything that scrolls from
+ * there, even `scrollToBottom()` by zero lines, can be read as someone scrolling up by the rows the
+ * reflow added, and the terminal stops following its output. Forgetting the row xterm last synced
+ * makes the sync it has queued for the resize put the scrollbar where the buffer is.
+ */
+export function resyncScrollbarAfterFit(term: object): void {
+  const viewport = (term as { _core?: { _viewport?: { _latestYDisp?: number } } })._core?._viewport;
+  if (viewport) viewport._latestYDisp = undefined;
+}
+
 export type TurnChipMode = "scroll" | "transcript";
 
 export interface TurnChipState {

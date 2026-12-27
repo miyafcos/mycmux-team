@@ -1,16 +1,15 @@
 //! Office document conversion: docx/xlsx/pptx to preview HTML, and the Word
 //! editor round trip back from HTML into `word/document.xml`.
 //!
-//! Both directions walk the OOXML by hand rather than through a document model,
-//! so only the formatting the editor can produce survives; anything richer is
-//! detected by `unsupported_docx_editing_feature` and refused before it can be
-//! silently dropped from the user's file.
+//! The preview is lossy. Saving compares it with the editor's HTML and
+//! patches only changed blocks in the original document.
 
-use kuchikiki::traits::TendrilSink;
+mod word_save;
+
 use kuchikiki::{NodeData, NodeRef};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -43,17 +42,43 @@ fn xml_local_name(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
-fn decode_xml_text(value: &quick_xml::events::BytesText<'_>) -> String {
-    value
-        .decode()
-        .map(|text| text.into_owned())
-        .unwrap_or_default()
+// quick-xml splits references out of text. Join the whole OOXML text element
+// before formatting it, so a run of numeric references stays a single run.
+fn append_xml_text(reader: &mut Reader<&[u8]>, value: &mut String) {
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(text)) => value.push_str(&text.decode().unwrap_or_default()),
+            Ok(Event::CData(text)) => value.push_str(&text.decode().unwrap_or_default()),
+            Ok(Event::GeneralRef(reference)) => {
+                if let Ok(Some(ch)) = reference.resolve_char_ref() {
+                    value.push(ch);
+                } else {
+                    let name = String::from_utf8_lossy(reference.as_ref());
+                    if let Some(text) = quick_xml::escape::resolve_xml_entity(&name) {
+                        value.push_str(text);
+                    } else {
+                        // Never expand a document-defined entity or silently drop it.
+                        value.push('&');
+                        value.push_str(&name);
+                        value.push(';');
+                    }
+                }
+            }
+            Ok(Event::End(_) | Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
 }
 
 fn xml_attr_value(element: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     element.attributes().flatten().find_map(|attribute| {
         if xml_local_name(attribute.key.as_ref()) == key {
-            Some(String::from_utf8_lossy(attribute.value.as_ref()).to_string())
+            Some(
+                attribute
+                    .decode_and_unescape_value(element.decoder())
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&attribute.value).into_owned()),
+            )
         } else {
             None
         }
@@ -89,7 +114,7 @@ impl DocxRunFormat {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct DocxParagraphFormat {
     style_id: Option<String>,
     alignment: Option<String>,
@@ -308,7 +333,7 @@ fn docx_paragraph_tag(format: &DocxParagraphFormat) -> &'static str {
     }
 }
 
-fn docx_paragraph_style_attr(format: &DocxParagraphFormat) -> String {
+fn docx_paragraph_style(format: &DocxParagraphFormat) -> String {
     let mut style = String::new();
     if let Some(alignment) = format.alignment.as_deref() {
         push_style_declaration(&mut style, "text-align", alignment);
@@ -317,11 +342,19 @@ fn docx_paragraph_style_attr(format: &DocxParagraphFormat) -> String {
         let inches = indent as f32 / 1440.0;
         push_style_declaration(&mut style, "margin-left", &format!("{inches:.2}in"));
     }
-    if style.is_empty() {
-        String::new()
-    } else {
-        format!(" style=\"{}\"", style)
+    style
+}
+
+fn push_docx_style(html: &mut String, format: &DocxParagraphFormat) {
+    let style = docx_paragraph_style(format);
+    if !style.is_empty() {
+        html.push_str(&format!(" style=\"{style}\""));
     }
+}
+
+fn office_read_error(error: String) -> String {
+    crate::diag_warn!("artifact", "Office read: {error}");
+    "資料の内容を読み取れなかった。上の「既定のアプリで開く」を押す。".to_string()
 }
 
 fn open_office_archive(path: &Path) -> Result<ZipArchive<File>, String> {
@@ -336,11 +369,11 @@ fn read_archive_text_entry<R: Read + Seek>(
 ) -> Result<String, String> {
     let mut entry = archive
         .by_name(entry_name)
-        .map_err(|error| format!("Office entry not found ({entry_name}): {error}"))?;
+        .map_err(|error| format!("Office entry not found: {error}"))?;
     let mut contents = String::new();
     entry
         .read_to_string(&mut contents)
-        .map_err(|error| format!("Failed to read Office XML ({entry_name}): {error}"))?;
+        .map_err(|error| format!("Failed to read Office XML: {error}"))?;
     Ok(contents)
 }
 
@@ -363,9 +396,11 @@ fn archive_entry_names<R: Read + Seek>(
     Ok(names)
 }
 
+#[cfg(test)]
 pub(super) fn read_zip_text_entry(path: &Path, entry_name: &str) -> Result<String, String> {
-    let mut archive = open_office_archive(path)?;
-    read_archive_text_entry(&mut archive, entry_name)
+    open_office_archive(path)
+        .and_then(|mut archive| read_archive_text_entry(&mut archive, entry_name))
+        .map_err(office_read_error)
 }
 
 // --- Pictures ----------------------------------------------------------
@@ -686,6 +721,28 @@ fn resolve_package_target(part_name: &str, target: &str) -> String {
     segments.join("/")
 }
 
+// A note part belongs to its source through a package relationship. Slide
+// and notes part numbers need not agree. Never follow an external target.
+fn read_note_part<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    source: &str,
+    kind: &str,
+) -> Option<String> {
+    let relationship = read_archive_text_entry(archive, &part_relationships_name(source))
+        .ok()
+        .and_then(|rels| {
+            parse_package_relationships(&rels)
+                .into_iter()
+                .find(|rel| rel.relationship_type.ends_with(kind))
+        });
+    let part = match relationship {
+        Some(rel) if !rel.external => resolve_package_target(source, &rel.target),
+        None if kind == "/footnotes" => "word/footnotes.xml".to_string(),
+        _ => return None,
+    };
+    read_archive_text_entry(archive, &part).ok()
+}
+
 fn read_archive_image_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     entry_name: &str,
@@ -841,13 +898,27 @@ struct MediaBudget {
     resolved: HashMap<String, MediaImage>,
 }
 
-/// Word keeps relationships for pictures that editing has since removed: one
-/// real document declares 21 image relationships for the 10 pictures its body
-/// still names. Resolving the other 11 would read and encode bytes nothing
-/// displays, and spend the budget on them. The id is matched with its quotes so
-/// that `rId1` cannot match `rId18`.
-fn relationship_is_referenced(part_xml: &str, rel_id: &str) -> bool {
-    part_xml.contains(&format!("\"{rel_id}\"")) || part_xml.contains(&format!("'{rel_id}'"))
+// Compare decoded IDs, including numeric references, without loading pictures
+// left in the relationships file after a shape was removed.
+fn referenced_media_ids(part_xml: &str) -> HashSet<String> {
+    let mut reader = Reader::from_str(part_xml);
+    let mut ids = HashSet::new();
+    loop {
+        let element = match reader.read_event() {
+            Ok(Event::Start(element) | Event::Empty(element)) => element,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => continue,
+        };
+        let keys: &[&[u8]] = match xml_local_name(element.name().as_ref()) {
+            b"blip" => &[b"embed", b"link"],
+            b"imagedata" => &[b"id", b"href"],
+            _ => continue,
+        };
+        if let Some(id) = xml_first_attr_value(&element, keys) {
+            ids.insert(id);
+        }
+    }
+    ids
 }
 
 /// Resolves the picture relationships one part actually names, up front, so
@@ -864,8 +935,13 @@ fn collect_part_media<R: Read + Seek>(
     let Ok(rels_xml) = read_archive_text_entry(archive, &part_relationships_name(part_name)) else {
         return MediaMap { images };
     };
-    for (id, relationship) in parse_media_relationships(&rels_xml) {
-        if !relationship_is_referenced(part_xml, &id) {
+    let relationships = parse_media_relationships(&rels_xml);
+    if relationships.is_empty() {
+        return MediaMap { images };
+    }
+    let referenced = referenced_media_ids(part_xml);
+    for (id, relationship) in relationships {
+        if !referenced.contains(&id) {
             continue;
         }
         let (key, entry_name) = if relationship.external {
@@ -997,11 +1073,21 @@ fn apply_docx_run_property(
     }
 }
 
+// Both HTML and XML normalize literal carriage returns to line feeds.
+fn escape_docx_text(text: &str) -> String {
+    let escaped = escape_html(text);
+    if escaped.contains('\r') {
+        escaped.replace('\r', "&#13;")
+    } else {
+        escaped
+    }
+}
+
 fn push_html_text(target: &mut String, text: &str, format: &DocxRunFormat) {
     if !text.is_empty() {
         let (open, close) = docx_run_format_html_open_close(format);
         target.push_str(&open);
-        target.push_str(&escape_html(text));
+        target.push_str(&escape_docx_text(text));
         target.push_str(&close);
     }
 }
@@ -1012,17 +1098,16 @@ fn flush_docx_paragraph(
     format: &DocxParagraphFormat,
     preserve_empty: bool,
 ) {
-    let trimmed = paragraph.trim();
-    if !trimmed.is_empty() || preserve_empty {
+    if !paragraph.is_empty() || preserve_empty {
         let tag = docx_paragraph_tag(format);
         body.push('<');
         body.push_str(tag);
-        body.push_str(&docx_paragraph_style_attr(format));
+        push_docx_style(body, format);
         body.push('>');
-        if trimmed.is_empty() {
+        if paragraph.is_empty() {
             body.push_str("<br>");
         } else {
-            body.push_str(trimmed);
+            body.push_str(paragraph);
         }
         body.push_str("</");
         body.push_str(tag);
@@ -1034,23 +1119,27 @@ fn flush_docx_paragraph(
 /// The XML-only view of the Word preview, which the paragraph, table and
 /// formatting tests pin. The preview itself goes through
 /// `docx_xml_to_html_with_media` so that pictures resolve against the package.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn docx_xml_to_html(xml: &str) -> String {
-    docx_xml_to_html_with_media(xml, &MediaMap::empty())
+    docx_xml_to_html_with_media(xml, &MediaMap::empty(), &mut Vec::new())
 }
 
-fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
+const DOCX_EMPTY_HTML: &str =
+    "<p class=\"office-empty\">この Word 文書には、読み取れる文字がありません。</p>";
+
+fn docx_xml_to_html_with_media(
+    xml: &str,
+    media: &MediaMap,
+    footnote_ids: &mut Vec<String>,
+) -> String {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
     let mut body = String::new();
     let mut paragraph = String::new();
-    let mut cell = String::new();
     let mut paragraph_format = DocxParagraphFormat::default();
     let mut run_format = DocxRunFormat::default();
-    let mut in_text = false;
-    let mut in_table = false;
-    let mut in_cell = false;
+    // Write the cell as it is read so a nested table stays inside its td.
+    let mut table_depth = 0usize;
     let mut in_paragraph_properties = false;
     let mut in_run_properties = false;
     let mut equation_depth = 0usize;
@@ -1069,6 +1158,21 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
 
     loop {
         match reader.read_event() {
+            Ok(Event::Start(element) | Event::Empty(element))
+                if fallback_depth == 0
+                    && drawing_depth == 0
+                    && xml_local_name(element.name().as_ref()) == b"footnoteReference" =>
+            {
+                if let Some(id) = xml_attr_value(&element, b"id") {
+                    footnote_ids.push(id);
+                    let target = if table_depth > 0 {
+                        &mut body
+                    } else {
+                        &mut paragraph
+                    };
+                    target.push_str(&format!("<sup>{}</sup>", footnote_ids.len()));
+                }
+            }
             Ok(Event::Start(element)) => {
                 let qname = element.name();
                 let name = xml_local_name(qname.as_ref());
@@ -1093,7 +1197,11 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                         }
                     }
                     b"blip" | b"imagedata" if drawing_depth > 0 => {
-                        let target = if in_cell { &mut cell } else { &mut paragraph };
+                        let target = if table_depth > 0 {
+                            &mut body
+                        } else {
+                            &mut paragraph
+                        };
                         target.push_str(&docx_media_html(media, &element, name, drawing_extent));
                     }
                     b"p" if drawing_depth > 0 => {
@@ -1105,25 +1213,45 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                         flush_docx_paragraph(&mut body, &mut paragraph, &paragraph_format, false);
                         paragraph_format = DocxParagraphFormat::default();
                         body.push_str("<table><tbody>\n");
-                        in_table = true;
+                        table_depth += 1;
                     }
-                    b"p" if !in_table => {
+                    b"p" if table_depth == 0 => {
                         paragraph.clear();
                         paragraph_format = DocxParagraphFormat::default();
                     }
-                    b"pPr" if drawing_depth == 0 => in_paragraph_properties = true,
+                    b"pPr" if drawing_depth == 0 => {
+                        if table_depth > 0 {
+                            paragraph_format = DocxParagraphFormat::default();
+                        }
+                        in_paragraph_properties = true;
+                    }
                     b"r" if drawing_depth == 0 => run_format = DocxRunFormat::default(),
                     b"rPr" if drawing_depth == 0 => in_run_properties = true,
-                    b"tr" if in_table && drawing_depth == 0 => body.push_str("<tr>"),
-                    b"tc" if in_table && drawing_depth == 0 => {
-                        in_cell = true;
-                        cell.clear();
+                    b"tr" if table_depth > 0 && drawing_depth == 0 => body.push_str("<tr>"),
+                    b"tc" if table_depth > 0 && drawing_depth == 0 => {
+                        body.push_str("<td>");
                     }
                     b"oMath" | b"oMathPara" if drawing_depth == 0 => {
                         equation_depth += 1;
                         run_format.equation = true;
                     }
-                    b"t" => in_text = true,
+                    b"t" | b"delText" => {
+                        let mut text = String::new();
+                        append_xml_text(&mut reader, &mut text);
+                        if drawing_depth > 0 {
+                            drawing_text.push_str(&escape_html(&text));
+                        } else {
+                            let mut format = run_format.clone();
+                            format.equation |= equation_depth > 0;
+                            format.strike |= name == b"delText";
+                            let target = if table_depth > 0 {
+                                &mut body
+                            } else {
+                                &mut paragraph
+                            };
+                            push_html_text(target, &text, &format);
+                        }
+                    }
                     _ => {
                         if drawing_depth == 0 {
                             if in_paragraph_properties {
@@ -1149,14 +1277,23 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                         }
                     }
                     b"blip" | b"imagedata" if drawing_depth > 0 => {
-                        let target = if in_cell { &mut cell } else { &mut paragraph };
+                        let target = if table_depth > 0 {
+                            &mut body
+                        } else {
+                            &mut paragraph
+                        };
                         target.push_str(&docx_media_html(media, &element, name, drawing_extent));
                     }
-                    b"tab" => {
+                    b"p" if table_depth == 0 && drawing_depth == 0 => {
+                        paragraph_format = DocxParagraphFormat::default();
+                        flush_docx_paragraph(&mut body, &mut paragraph, &paragraph_format, true);
+                    }
+                    // Inside `<w:pPr>` it only sets where tabs stop, which is no text.
+                    b"tab" if !in_paragraph_properties => {
                         if drawing_depth > 0 {
                             drawing_text.push(' ');
-                        } else if in_cell {
-                            cell.push(' ');
+                        } else if table_depth > 0 {
+                            body.push(' ');
                         } else {
                             paragraph.push(' ');
                         }
@@ -1164,8 +1301,8 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                     b"br" => {
                         if drawing_depth > 0 {
                             drawing_text.push_str("<br>");
-                        } else if in_cell {
-                            cell.push_str("<br>");
+                        } else if table_depth > 0 {
+                            body.push_str("<br>");
                         } else {
                             paragraph.push_str("<br>");
                         }
@@ -1180,25 +1317,6 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                             }
                         }
                     }
-                }
-            }
-            Ok(Event::Text(text)) => {
-                if !in_text || fallback_depth > 0 {
-                    continue;
-                }
-                let decoded = decode_xml_text(&text);
-                if drawing_depth > 0 {
-                    drawing_text.push_str(&escape_html(&decoded));
-                    continue;
-                }
-                let mut effective_run_format = run_format.clone();
-                if equation_depth > 0 {
-                    effective_run_format.equation = true;
-                }
-                if in_cell {
-                    push_html_text(&mut cell, &decoded, &effective_run_format);
-                } else {
-                    push_html_text(&mut paragraph, &decoded, &effective_run_format);
                 }
             }
             Ok(Event::End(element)) => {
@@ -1222,8 +1340,8 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                             if !trimmed.is_empty() {
                                 let markup =
                                     format!("<span class=\"office-textbox\">{trimmed}</span>");
-                                if in_cell {
-                                    cell.push_str(&markup);
+                                if table_depth > 0 {
+                                    body.push_str(&markup);
                                 } else {
                                     paragraph.push_str(&markup);
                                 }
@@ -1232,33 +1350,38 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
                             drawing_extent = None;
                         }
                     }
-                    b"t" => in_text = false,
-                    b"p" if !in_table && drawing_depth == 0 => {
+                    b"p" if table_depth == 0 && drawing_depth == 0 => {
                         flush_docx_paragraph(&mut body, &mut paragraph, &paragraph_format, true);
                         paragraph_format = DocxParagraphFormat::default();
                     }
-                    b"pPr" if drawing_depth == 0 => in_paragraph_properties = false,
+                    b"pPr" if drawing_depth == 0 => {
+                        in_paragraph_properties = false;
+                        // The cell preview concatenates paragraphs inside a single td.
+                        if table_depth > 0
+                            && body.ends_with("<td>")
+                            && paragraph_format.alignment.is_some()
+                        {
+                            paragraph_format.indent_twips = None;
+                            body.pop();
+                            push_docx_style(&mut body, &paragraph_format);
+                            body.push('>');
+                        }
+                    }
                     b"rPr" if drawing_depth == 0 => in_run_properties = false,
                     b"r" if drawing_depth == 0 => run_format = DocxRunFormat::default(),
                     b"oMath" | b"oMathPara" if drawing_depth == 0 => {
                         equation_depth = equation_depth.saturating_sub(1);
                     }
-                    b"tc" if in_table && drawing_depth == 0 => {
-                        let trimmed = cell.trim();
-                        body.push_str("<td>");
-                        if trimmed.is_empty() {
-                            body.push_str("&nbsp;");
-                        } else {
-                            body.push_str(trimmed);
-                        }
+                    b"tc" if table_depth > 0 && drawing_depth == 0 => {
                         body.push_str("</td>");
-                        cell.clear();
-                        in_cell = false;
                     }
-                    b"tr" if in_table && drawing_depth == 0 => body.push_str("</tr>\n"),
+                    b"tr" if table_depth > 0 && drawing_depth == 0 => body.push_str("</tr>\n"),
                     b"tbl" if drawing_depth == 0 => {
-                        body.push_str("</tbody></table>\n");
-                        in_table = false;
+                        table_depth = table_depth.saturating_sub(1);
+                        body.push_str("</tbody></table>");
+                        if table_depth == 0 {
+                            body.push('\n');
+                        }
                     }
                     _ => {}
                 }
@@ -1270,8 +1393,7 @@ fn docx_xml_to_html_with_media(xml: &str, media: &MediaMap) -> String {
     }
     flush_docx_paragraph(&mut body, &mut paragraph, &paragraph_format, false);
     if body.trim().is_empty() {
-        "<p class=\"office-empty\">No readable text was found in this Word document.</p>"
-            .to_string()
+        DOCX_EMPTY_HTML.to_string()
     } else {
         body
     }
@@ -1296,32 +1418,73 @@ fn docx_media_html(
     }
 }
 
-pub(super) fn docx_to_html(path: &Path) -> Result<String, String> {
-    let mut archive = open_office_archive(path)?;
-    let xml = read_archive_text_entry(&mut archive, "word/document.xml")?;
+fn append_docx_footnotes(html: &mut String, xml: &str, ids: &[String]) {
+    let mut reader = Reader::from_str(xml);
+    let mut notes = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) if xml_local_name(tag.name().as_ref()) == b"footnote" => {
+                let Ok(body) = reader.read_text(tag.name()) else {
+                    break;
+                };
+                if let Some(id) = xml_attr_value(&tag, b"id") {
+                    notes.insert(id, body);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    // Only references in the body count, not separators or unused notes.
+    for (index, id) in ids.iter().enumerate() {
+        if let Some(note) = notes.get(id) {
+            html.push_str(&format!("<aside><strong>脚注 {}</strong>", index + 1));
+            html.push_str(&docx_xml_to_html(note));
+            html.push_str("</aside>\n");
+        }
+    }
+}
+
+fn read_docx_with_html(path: &Path) -> Result<(String, String, MediaMap), String> {
+    let mut archive = open_office_archive(path).map_err(office_read_error)?;
+    let xml =
+        read_archive_text_entry(&mut archive, "word/document.xml").map_err(office_read_error)?;
     let mut budget = MediaBudget::default();
-    // Only the main document part is previewed today, so only its pictures are
-    // resolved; headers, footers and footnotes are not read at all.
     let media = collect_part_media(&mut archive, "word/document.xml", &xml, &mut budget);
-    Ok(docx_xml_to_html_with_media(&xml, &media))
+    let mut footnote_ids = Vec::new();
+    let mut html = docx_xml_to_html_with_media(&xml, &media, &mut footnote_ids);
+    if !footnote_ids.is_empty() {
+        if let Some(notes) = read_note_part(&mut archive, "word/document.xml", "/footnotes") {
+            append_docx_footnotes(&mut html, &notes, &footnote_ids);
+        }
+    }
+    Ok((xml, html, media))
 }
 
-fn docx_default_section_properties() -> String {
-    r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#.to_string()
+pub(super) fn docx_to_html(path: &Path) -> Result<String, String> {
+    read_docx_with_html(path).map(|(_, html, _)| html)
 }
 
-fn docx_section_properties(original_xml: &str) -> String {
-    let Some(start) = original_xml.rfind("<w:sectPr") else {
-        return docx_default_section_properties();
-    };
-    let tail = &original_xml[start..];
-    if let Some(end) = tail.find("</w:sectPr>") {
-        return tail[..end + "</w:sectPr>".len()].to_string();
-    }
-    if let Some(end) = tail.find("/>") {
-        return tail[..end + 2].to_string();
-    }
-    docx_default_section_properties()
+pub(super) fn editable_docx_html(
+    path: &Path,
+    lines: Option<&[Option<usize>]>,
+) -> Result<String, String> {
+    docx_to_html(path).map(|html| word_save::numbered_html(&html, lines))
+}
+
+pub(super) struct WordNotes {
+    asides: Vec<String>,
+    numbers: Vec<String>,
+}
+
+pub(super) fn html_fragment_to_docx_document_xml(
+    path: &Path,
+    fragment: &str,
+    lines: Option<&[Option<usize>]>,
+    previous_notes: Option<&WordNotes>,
+) -> Result<(String, Vec<Option<usize>>, WordNotes), String> {
+    let (xml, original, media) = read_docx_with_html(path)?;
+    word_save::apply_edits(&xml, &original, fragment, &media, lines, previous_notes)
 }
 
 fn html_attr(node: &NodeRef, name: &str) -> Option<String> {
@@ -1638,7 +1801,7 @@ fn push_docx_run(target: &mut String, text: &str, format: &DocxRunFormat) {
         target.push_str("</w:rPr>");
     }
     target.push_str("<w:t xml:space=\"preserve\">");
-    target.push_str(&escape_html(text));
+    target.push_str(&escape_docx_text(text));
     target.push_str("</w:t></w:r>");
 }
 
@@ -1666,22 +1829,21 @@ fn docx_inline_runs(node: &NodeRef, target: &mut String, format: &DocxRunFormat)
     }
 }
 
-fn docx_paragraph_xml(node: &NodeRef, style: Option<&str>, prefix: Option<&str>) -> Option<String> {
-    let text = text_content(node);
-    if text.trim().is_empty() && prefix.is_none() {
-        return None;
-    }
-    let paragraph_format = docx_paragraph_format_from_node(node, style);
+fn docx_paragraph_xml(node: &NodeRef, format: &DocxParagraphFormat) -> String {
     let mut paragraph = String::from("<w:p>");
-    push_docx_paragraph_properties(&mut paragraph, &paragraph_format);
-    if let Some(prefix) = prefix {
-        push_docx_run(&mut paragraph, prefix, &DocxRunFormat::default());
-    }
-    for child in node.children() {
-        docx_inline_runs(&child, &mut paragraph, &DocxRunFormat::default());
+    push_docx_paragraph_properties(&mut paragraph, format);
+    // An empty contenteditable paragraph uses a single placeholder break.
+    let mut children = node.children();
+    let placeholder = children.next().is_some_and(|first| {
+        element_name(&first).as_deref() == Some("br") && children.next().is_none()
+    });
+    if !placeholder {
+        for child in node.children() {
+            docx_inline_runs(&child, &mut paragraph, &DocxRunFormat::default());
+        }
     }
     paragraph.push_str("</w:p>");
-    Some(paragraph)
+    paragraph
 }
 
 fn docx_table_xml(node: &NodeRef) -> Option<String> {
@@ -1696,10 +1858,14 @@ fn docx_table_xml(node: &NodeRef) -> Option<String> {
                 .map(|cell| {
                     let cell_node = cell.as_node().clone();
                     let mut cell_xml = String::from("<w:tc><w:p>");
+                    push_docx_paragraph_properties(
+                        &mut cell_xml,
+                        &docx_paragraph_format_from_node(&cell_node, None),
+                    );
                     for child in cell_node.children() {
                         docx_inline_runs(&child, &mut cell_xml, &DocxRunFormat::default());
                     }
-                    if text_content(&cell_node).trim().is_empty() {
+                    if text_content(&cell_node).is_empty() {
                         cell_xml.push_str("<w:r><w:t></w:t></w:r>");
                     }
                     cell_xml.push_str("</w:p></w:tc>");
@@ -1722,135 +1888,6 @@ fn docx_table_xml(node: &NodeRef) -> Option<String> {
     ))
 }
 
-fn docx_block_xml(node: &NodeRef, target: &mut Vec<String>) {
-    match node.data() {
-        NodeData::Text(text) => {
-            let value = text.borrow();
-            if !value.trim().is_empty() {
-                target.push(format!(
-                    "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                    escape_html(value.trim())
-                ));
-            }
-        }
-        NodeData::Element(element) => {
-            let name = element.name.local.to_string();
-            match name.as_str() {
-                "script" | "style" => {}
-                "h1" => {
-                    if let Some(paragraph) = docx_paragraph_xml(node, Some("Heading1"), None) {
-                        target.push(paragraph);
-                    }
-                }
-                "h2" => {
-                    if let Some(paragraph) = docx_paragraph_xml(node, Some("Heading2"), None) {
-                        target.push(paragraph);
-                    }
-                }
-                "h3" | "h4" | "h5" | "h6" => {
-                    if let Some(paragraph) = docx_paragraph_xml(node, Some("Heading3"), None) {
-                        target.push(paragraph);
-                    }
-                }
-                "p" | "div" | "blockquote" => {
-                    if let Some(paragraph) = docx_paragraph_xml(node, None, None) {
-                        target.push(paragraph);
-                    }
-                }
-                "ul" => {
-                    if let Ok(items) = node.select("li") {
-                        for item in items {
-                            if let Some(paragraph) =
-                                docx_paragraph_xml(item.as_node(), None, Some("- "))
-                            {
-                                target.push(paragraph);
-                            }
-                        }
-                    }
-                }
-                "ol" => {
-                    if let Ok(items) = node.select("li") {
-                        for (index, item) in items.enumerate() {
-                            if let Some(paragraph) = docx_paragraph_xml(
-                                item.as_node(),
-                                None,
-                                Some(&format!("{}. ", index + 1)),
-                            ) {
-                                target.push(paragraph);
-                            }
-                        }
-                    }
-                }
-                "table" => {
-                    if let Some(table) = docx_table_xml(node) {
-                        target.push(table);
-                    }
-                }
-                "section" | "article" | "main" | "body" => {
-                    for child in node.children() {
-                        docx_block_xml(&child, target);
-                    }
-                }
-                _ => {
-                    if let Some(paragraph) = docx_paragraph_xml(node, None, None) {
-                        target.push(paragraph);
-                    }
-                }
-            }
-        }
-        _ => {
-            for child in node.children() {
-                docx_block_xml(&child, target);
-            }
-        }
-    }
-}
-
-pub(super) fn html_fragment_to_docx_document_xml(fragment: &str, original_xml: &str) -> String {
-    let document = kuchikiki::parse_html()
-        .one(format!(
-            "<!doctype html><html><body>{fragment}</body></html>"
-        ))
-        .document_node;
-    let body = document
-        .select_first("body")
-        .ok()
-        .map(|node| node.as_node().clone())
-        .unwrap_or(document);
-    let mut blocks = Vec::new();
-    for child in body.children() {
-        docx_block_xml(&child, &mut blocks);
-    }
-    if blocks.is_empty() {
-        blocks.push("<w:p/>".to_string());
-    }
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}{}</w:body></w:document>"#,
-        blocks.join(""),
-        docx_section_properties(original_xml)
-    )
-}
-
-pub(super) fn unsupported_docx_editing_feature(document_xml: &str) -> Option<&'static str> {
-    const UNSUPPORTED_MARKERS: &[(&str, &str)] = &[
-        ("<w:drawing", "images or drawings"),
-        ("<w:pict", "legacy images or drawings"),
-        ("<w:object", "embedded objects"),
-        ("<w:altChunk", "embedded external document chunks"),
-        ("<w:footnoteReference", "footnotes"),
-        ("<w:endnoteReference", "endnotes"),
-        ("<w:commentReference", "comments"),
-        ("<w:ins", "tracked insertions"),
-        ("<w:del", "tracked deletions"),
-        ("<w:numPr", "Word-managed numbering"),
-        ("<w:gridSpan", "merged table cells"),
-        ("<w:vMerge", "merged table cells"),
-    ];
-    UNSUPPORTED_MARKERS
-        .iter()
-        .find_map(|(marker, label)| document_xml.contains(marker).then_some(*label))
-}
-
 pub(super) fn xlsx_shared_strings_xml_to_vec(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -1858,7 +1895,6 @@ pub(super) fn xlsx_shared_strings_xml_to_vec(xml: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut current = String::new();
     let mut in_item = false;
-    let mut in_text = false;
 
     loop {
         match reader.read_event() {
@@ -1867,21 +1903,14 @@ pub(super) fn xlsx_shared_strings_xml_to_vec(xml: &str) -> Vec<String> {
                     current.clear();
                     in_item = true;
                 }
-                b"t" if in_item => in_text = true,
+                // Plain text, rich runs and phonetic runs (rPh) all use t.
+                b"t" if in_item => append_xml_text(&mut reader, &mut current),
                 _ => {}
             },
-            Ok(Event::Text(text)) if in_item && in_text => {
-                current.push_str(&decode_xml_text(&text));
+            Ok(Event::End(element)) if xml_local_name(element.name().as_ref()) == b"si" => {
+                values.push(std::mem::take(&mut current));
+                in_item = false;
             }
-            Ok(Event::End(element)) => match xml_local_name(element.name().as_ref()) {
-                b"t" => in_text = false,
-                b"si" => {
-                    values.push(current.clone());
-                    current.clear();
-                    in_item = false;
-                }
-                _ => {}
-            },
             Ok(Event::Eof) => break,
             Err(_) => break,
             _ => {}
@@ -1898,7 +1927,6 @@ pub(super) fn xlsx_sheet_xml_to_html(xml: &str, shared_strings: &[String]) -> St
     let mut body = String::new();
     let mut cell_type = String::new();
     let mut cell_value = String::new();
-    let mut in_value = false;
     let mut in_row = false;
 
     body.push_str("<table><tbody>\n");
@@ -1913,14 +1941,10 @@ pub(super) fn xlsx_sheet_xml_to_html(xml: &str, shared_strings: &[String]) -> St
                     cell_type = xml_attr_value(&element, b"t").unwrap_or_default();
                     cell_value.clear();
                 }
-                b"v" | b"t" => in_value = true,
+                b"v" | b"t" => append_xml_text(&mut reader, &mut cell_value),
                 _ => {}
             },
-            Ok(Event::Text(text)) if in_value => {
-                cell_value.push_str(&decode_xml_text(&text));
-            }
             Ok(Event::End(element)) => match xml_local_name(element.name().as_ref()) {
-                b"v" | b"t" => in_value = false,
                 b"c" if in_row => {
                     let value = if cell_type == "s" {
                         cell_value
@@ -1934,11 +1958,10 @@ pub(super) fn xlsx_sheet_xml_to_html(xml: &str, shared_strings: &[String]) -> St
                         cell_value.clone()
                     };
                     body.push_str("<td>");
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
+                    if value.is_empty() {
                         body.push_str("&nbsp;");
                     } else {
-                        body.push_str(&escape_html(trimmed));
+                        body.push_str(&escape_html(&value));
                     }
                     body.push_str("</td>");
                     cell_value.clear();
@@ -2192,7 +2215,7 @@ fn xlsx_to_html(path: &Path) -> Result<String, String> {
         .unwrap_or_default();
     let sheets = archive_entry_names(&mut archive, "xl/worksheets/sheet", ".xml")?;
     if sheets.is_empty() {
-        return Ok("<p class=\"office-empty\">No readable worksheets were found.</p>".to_string());
+        return Ok("<p class=\"office-empty\">読み取れるシートがありません。</p>".to_string());
     }
 
     let mut body = String::new();
@@ -2202,7 +2225,7 @@ fn xlsx_to_html(path: &Path) -> Result<String, String> {
     for (index, sheet_name) in sheets.iter().take(6).enumerate() {
         let xml = read_archive_text_entry(&mut archive, sheet_name)?;
         body.push_str(&format!(
-            "<section class=\"sheet\"><h2>Sheet {}</h2>",
+            "<section class=\"sheet\"><h2>シート {}</h2>",
             index + 1
         ));
         body.push_str(&xlsx_sheet_xml_to_html(&xml, &shared_strings));
@@ -2230,7 +2253,8 @@ fn pptx_slide_xml_to_blocks(xml: &str) -> Vec<PptxSlideBlock> {
     let mut blocks = Vec::new();
     let mut current = String::new();
     let mut in_paragraph = false;
-    let mut in_text = false;
+    let mut in_notes = false;
+    let mut skip_placeholder = false;
     // `<p:bg>` holds the slide's background fill. It is the same picture on
     // every slide of a themed deck, so repeating it would drown the content and
     // spend the whole picture budget on wallpaper.
@@ -2238,9 +2262,16 @@ fn pptx_slide_xml_to_blocks(xml: &str) -> Vec<PptxSlideBlock> {
 
     loop {
         match reader.read_event() {
+            Ok(Event::Start(element) | Event::Empty(element))
+                if in_notes && xml_local_name(element.name().as_ref()) == b"ph" =>
+            {
+                // Page numbers, headers and slide thumbnails are not speaker notes.
+                skip_placeholder = xml_attr_value(&element, b"type").is_some_and(|t| t != "body");
+            }
             Ok(Event::Start(element)) => {
                 let qname = element.name();
                 match xml_local_name(qname.as_ref()) {
+                    b"notes" => in_notes = true,
                     // Only a start tag opens a region; `<p:bg/>` on its own
                     // holds no fill and must not leave the depth raised.
                     b"bg" => background_depth += 1,
@@ -2254,7 +2285,9 @@ fn pptx_slide_xml_to_blocks(xml: &str) -> Vec<PptxSlideBlock> {
                         current.clear();
                         in_paragraph = true;
                     }
-                    b"t" if in_paragraph => in_text = true,
+                    b"t" if in_paragraph && !skip_placeholder => {
+                        append_xml_text(&mut reader, &mut current);
+                    }
                     _ => {}
                 }
             }
@@ -2267,18 +2300,15 @@ fn pptx_slide_xml_to_blocks(xml: &str) -> Vec<PptxSlideBlock> {
                     )));
                 }
             }
-            Ok(Event::Text(text)) if in_text => current.push_str(&decode_xml_text(&text)),
             Ok(Event::End(element)) => {
                 let qname = element.name();
                 match xml_local_name(qname.as_ref()) {
+                    b"sp" => skip_placeholder = false,
                     b"bg" => background_depth = background_depth.saturating_sub(1),
-                    b"t" => in_text = false,
                     b"p" if in_paragraph => {
-                        let trimmed = current.trim();
-                        if !trimmed.is_empty() {
-                            blocks.push(PptxSlideBlock::Text(trimmed.to_string()));
+                        if !current.trim().is_empty() {
+                            blocks.push(PptxSlideBlock::Text(std::mem::take(&mut current)));
                         }
-                        current.clear();
                         in_paragraph = false;
                     }
                     _ => {}
@@ -2292,10 +2322,7 @@ fn pptx_slide_xml_to_blocks(xml: &str) -> Vec<PptxSlideBlock> {
     blocks
 }
 
-/// The text-only view of a slide, which the slide test pins. The preview
-/// itself keeps the pictures interleaved with the text through
-/// `pptx_slide_html`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Notes need the same text decoding as slides, without slide thumbnails.
 pub(super) fn pptx_slide_xml_to_paragraphs(xml: &str) -> Vec<String> {
     pptx_slide_xml_to_blocks(xml)
         .into_iter()
@@ -2335,7 +2362,7 @@ fn pptx_to_html(path: &Path) -> Result<String, String> {
     let mut archive = open_office_archive(path)?;
     let slides = archive_entry_names(&mut archive, "ppt/slides/slide", ".xml")?;
     if slides.is_empty() {
-        return Ok("<p class=\"office-empty\">No readable slides were found.</p>".to_string());
+        return Ok("<p class=\"office-empty\">読み取れるスライドがありません。</p>".to_string());
     }
 
     let mut body = String::new();
@@ -2347,13 +2374,25 @@ fn pptx_to_html(path: &Path) -> Result<String, String> {
         let media = collect_part_media(&mut archive, slide_name, &xml, &mut budget);
         let slide_html = pptx_slide_html(&xml, &media);
         body.push_str(&format!(
-            "<section class=\"slide\"><h2>Slide {}</h2>",
+            "<section class=\"slide\"><h2>スライド {}</h2>",
             index + 1
         ));
         if slide_html.is_empty() {
-            body.push_str("<p class=\"office-empty\">No text on this slide.</p>");
+            body.push_str("<p class=\"office-empty\">このスライドに文字はありません。</p>");
         } else {
             body.push_str(&slide_html);
+        }
+        if let Some(notes) = read_note_part(&mut archive, slide_name, "/notesSlide") {
+            let paragraphs = pptx_slide_xml_to_paragraphs(&notes);
+            if !paragraphs.is_empty() {
+                body.push_str("<aside><strong>ノート</strong>");
+                for text in paragraphs {
+                    body.push_str("<p>");
+                    body.push_str(&escape_html(&text));
+                    body.push_str("</p>");
+                }
+                body.push_str("</aside>");
+            }
         }
         body.push_str("</section>\n");
     }
@@ -2368,11 +2407,13 @@ fn office_document_body_html(path: &Path) -> Result<String, String> {
         .as_deref()
     {
         Some("docx") | Some("docm") | Some("dotx") | Some("dotm") => docx_to_html(path),
-        Some("xlsx") | Some("xlsm") | Some("xltx") | Some("xltm") => xlsx_to_html(path),
-        Some("pptx") | Some("pptm") | Some("potx") | Some("potm") | Some("ppsx") | Some("ppsm") => {
-            pptx_to_html(path)
+        Some("xlsx") | Some("xlsm") | Some("xltx") | Some("xltm") => {
+            xlsx_to_html(path).map_err(office_read_error)
         }
-        _ => Err("This Office format cannot be previewed in-app yet.".to_string()),
+        Some("pptx") | Some("pptm") | Some("potx") | Some("potm") | Some("ppsx") | Some("ppsm") => {
+            pptx_to_html(path).map_err(office_read_error)
+        }
+        _ => Err("この形式は表示できない。上の「既定のアプリで開く」を押す。".to_string()),
     }
 }
 
@@ -2387,17 +2428,13 @@ pub(super) fn office_to_static_html(path: &Path) -> String {
         .unwrap_or_default();
     let source_path = path.to_string_lossy();
     let preview = ensure_artifact_file_within_read_limit(path, "preview")
+        .map_err(office_read_error)
         .and_then(|_| office_document_body_html(path))
-        .unwrap_or_else(|error| {
-            format!(
-                "<p class=\"office-empty\">{}</p>",
-                escape_html(&format!(
-                    "{error} Use the Open button in the toolbar to edit/check this document in the desktop app."
-                ))
-            )
+        .unwrap_or_else(|message| {
+            format!(r#"<p class="office-empty">{}</p>"#, escape_html(&message))
         });
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{}</style></head><body><section class=\"office-shell\"><header class=\"office-header\"><div class=\"office-type\">{}</div><h1>{}</h1><dl><dt>Folder</dt><dd>{}</dd><dt>Path</dt><dd>{}</dd></dl><p class=\"office-note\">Use Open in the toolbar to edit this document in the default desktop app.</p></header><main class=\"office-preview\">{}</main></section></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{}</style></head><body><section class=\"office-shell\"><header class=\"office-header\"><div class=\"office-type\">{}</div><h1>{}</h1><dl><dt>フォルダ</dt><dd>{}</dd><dt>ファイル</dt><dd>{}</dd></dl><p class=\"office-note\">編集するときは、上の「既定のアプリで開く」を押してください。</p></header><main class=\"office-preview\">{}</main></section></body></html>",
         r#"html{background:#edf1f5;color:#1f2937}body{margin:0;min-height:100vh;padding:28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;box-sizing:border-box}.office-shell{width:min(1040px,100%);margin:0 auto;box-sizing:border-box;border:1px solid #d6dbe3;background:#fff;box-shadow:0 18px 50px rgba(15,23,42,.10)}.office-header{padding:24px 28px 18px;border-bottom:1px solid #e5e7eb}.office-type{display:inline-flex;align-items:center;height:24px;padding:0 9px;border:1px solid #c8d0da;background:#f5f7fa;color:#475569;font-size:11px;font-weight:700;letter-spacing:0;text-transform:uppercase}h1{margin:14px 0 16px;font-size:25px;line-height:1.2;font-weight:720;letter-spacing:0;color:#111827;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:72px minmax(0,1fr);gap:6px 14px;margin:0;padding:14px 0;border-top:1px solid #eef2f7}dt{color:#64748b;font-size:12px;font-weight:700}dd{margin:0;color:#1f2937;font-size:13px;line-height:1.45;overflow-wrap:anywhere}.office-note{margin:12px 0 0;color:#475569;font-size:13px;line-height:1.55}.office-preview{padding:28px;font-size:14px;line-height:1.65}.office-preview p{margin:0 0 .85em}.office-preview h2{margin:0 0 12px;font-size:16px;line-height:1.3;color:#111827}.office-preview table{width:100%;border-collapse:collapse;margin:0 0 18px;display:block;overflow-x:auto}.office-preview th,.office-preview td{border:1px solid #d8dee8;padding:7px 9px;vertical-align:top;min-width:56px}.office-preview tr:nth-child(even) td{background:#fbfcfe}.office-preview .mycmux-equation,.office-preview [data-mycmux-equation]{display:inline-block;margin:0 .12em;padding:.06em .34em;border:1px solid #bfdbfe;border-radius:4px;background:#eff6ff;color:#1d4ed8;font-family:'Cambria Math','Times New Roman',serif;font-style:italic;white-space:pre-wrap}.sheet,.slide{margin:0 0 22px;padding-bottom:18px;border-bottom:1px solid #eef2f7}.office-empty{color:#64748b;font-style:italic}.office-preview img{max-width:100%;height:auto;vertical-align:middle}.office-preview .media-missing{display:inline-block;padding:1px 7px;border:1px dashed #c8d0da;background:#f8fafc;color:#64748b;font-size:12px;font-style:normal;vertical-align:middle}.office-preview .office-textbox{display:inline-block;padding:0 7px;border-left:2px solid #d8dee8;color:#334155}.office-preview .slide-figure,.office-preview .sheet-figure{margin:0 0 12px}@media(max-width:640px){body{padding:14px}.office-header,.office-preview{padding:18px}h1{font-size:21px}dl{grid-template-columns:1fr;gap:4px}}"#,
         escape_html(office_kind_label(path)),
         escape_html(file_name),
@@ -3044,6 +3081,727 @@ mod tests {
         assert_eq!(html.trim(), "<p>Hello</p>");
     }
 
+    fn save_word_edit(path: &Path, from: &str, to: &str) -> Result<String, String> {
+        use super::super::{
+            read_editable_artifact_inner, save_editable_artifact_inner, SaveOptions,
+        };
+        let source = read_editable_artifact_inner(path.to_string_lossy().into_owned())?;
+        // These fixtures exercise a confirmed overwrite without a revision.
+        let html = docx_to_html(path)?;
+        assert!(html.contains(from), "{html}");
+        save_editable_artifact_inner(
+            source.source_path,
+            source.source_kind,
+            html.replacen(from, to, 1),
+            SaveOptions::default(),
+        )?;
+        read_zip_text_entry(path, "word/document.xml")
+    }
+
+    const HEADER_SECTION: &str = r#"<w:sectPr><w:headerReference w:type="default" r:id="h1"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#;
+
+    fn word_with_header(dir: &Path, body: &str) -> (PathBuf, String) {
+        let bom = '\u{feff}';
+        let xml = format!(
+            r#"{bom}<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+ xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"
+ xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"
+ xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+ xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+ xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+ <w:body>
+  {body}
+  {HEADER_SECTION}
+ </w:body>
+</w:document>"#
+        );
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="h1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+            <Relationship Id="n1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+            <Relationship Id="i1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/photo.png"/>
+        </Relationships>"#;
+        let path = office_file(dir, "header.docx", &[
+            ("word/document.xml", xml.as_bytes()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/header1.xml", br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:hdr>"#),
+            ("word/footnotes.xml", br#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="5"><w:p><w:r><w:t>More</w:t></w:r></w:p></w:footnote></w:footnotes>"#),
+            ("word/media/photo.png", PNG_BYTES),
+        ]);
+        (path, xml)
+    }
+
+    fn check_word_namespaces(xml: &str) {
+        use quick_xml::name::{Namespace, ResolveResult};
+        let mut reader = quick_xml::NsReader::from_str(xml);
+        let mut header = false;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(tag) | Event::Empty(tag) => {
+                    let ns = reader.resolve_element(tag.name()).0;
+                    assert!(!matches!(ns, ResolveResult::Unknown(_)));
+                    for attr in tag.attributes() {
+                        let attr = attr.unwrap();
+                        if attr.key.as_ref().starts_with(b"xmlns") {
+                            continue;
+                        }
+                        let ns = reader.resolve_attribute(attr.key).0;
+                        assert!(!matches!(ns, ResolveResult::Unknown(_)), "{attr:?}");
+                        if tag.name().as_ref() == b"w:headerReference"
+                            && attr.key.as_ref() == b"r:id"
+                        {
+                            assert_eq!(ns, ResolveResult::Bound(Namespace(
+                                b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                            )));
+                            assert_eq!(attr.value.as_ref(), b"h1");
+                            header = true;
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(header);
+    }
+
+    #[test]
+    fn word_save_keeps_the_original_namespace_scope_of_header_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(dir.path(), "<w:p><w:r><w:t>Day</w:t></w:r></w:p>");
+        let saved = save_word_edit(&path, "Day", "May").unwrap();
+        check_word_namespaces(&saved);
+        assert_eq!(saved, xml.replace(">Day<", ">May<"));
+    }
+
+    #[test]
+    fn word_save_changes_only_the_edited_text_in_a_mixed_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            &format!(
+                r#"<w:p w14:paraId="01020304"><w:pPr><w:pStyle w:val="Body"/><w:spacing w:after="44"/></w:pPr><w:r><w:t>先頭</w:t></w:r><w:r><w:rPr><w:b/><w:lang w:val="en-US"/></w:rPr><w:t>Q&amp;A</w:t></w:r></w:p>
+  <w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr><w:r><w:t>Name</w:t><w:tab/><w:t>Score</w:t></w:r></w:p>
+  <w:p></w:p><w:p/><w:p><w:pPr><w:spacing w:after="60"/></w:pPr></w:p>
+  <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Left</w:t></w:r></w:p><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  <w:p><m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p>
+  <w:p><w:r><w:footnoteReference w:id="5"/></w:r></w:p>
+  <w:p><w:r>{}</w:r></w:p>
+  <w:p><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+                inline_picture("i1", None)
+            ),
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert!(html.contains("<p>Name Score</p>"));
+        assert!(html.contains("<sup>1</sup>") && html.contains("More"));
+        assert!(html.contains("<img src="));
+        let saved = save_word_edit(&path, "先頭", "冒頭").unwrap();
+        check_word_namespaces(&saved);
+        assert_eq!(saved, xml.replace("先頭", "冒頭"));
+        assert_eq!(docx_to_html(&path).unwrap(), html.replace("先頭", "冒頭"));
+    }
+
+    #[test]
+    fn word_save_refuses_only_edits_that_would_drop_word_features() {
+        let dir = tempfile::tempdir().unwrap();
+        for (feature, part) in [
+            ("タブ", "<w:r><w:tab/></w:r>"),
+            ("数式", "<m:oMath><m:r><m:t>1</m:t></m:r></m:oMath>"),
+            ("脚注", r#"<w:r><w:footnoteReference w:id="5"/></w:r>"#),
+            ("画像", "<w:r><w:drawing/></w:r>"),
+            ("フィールド", r#"<w:fldSimple w:instr="PAGE"/>"#),
+            (
+                "フィールド",
+                "<w:r><w:fldChar/><w:instrText>PAGE</w:instrText></w:r>",
+            ),
+        ] {
+            let (path, xml) = word_with_header(
+                dir.path(),
+                &format!("<w:p>{part}<w:r><w:t>Old</w:t></w:r></w:p>"),
+            );
+            let xml = xml.replace(">Old<", ">New<");
+            assert_eq!(save_word_edit(&path, "Old", "New").unwrap(), xml);
+            let error = save_word_edit(&path, "New", "<strong>New</strong>").unwrap_err();
+            assert!(
+                error.contains(feature) && error.contains("既定のアプリで開く"),
+                "{error}"
+            );
+            assert_eq!(
+                read_zip_text_entry(&path, "word/document.xml").unwrap(),
+                xml
+            );
+        }
+
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:p><w:r><w:footnoteReference w:id="5"/></w:r></w:p>"#,
+        );
+        assert!(save_word_edit(&path, "More", "Changed")
+            .unwrap_err()
+            .contains("脚注"));
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            xml
+        );
+    }
+
+    #[test]
+    fn word_save_matches_shifted_blocks_and_preserves_new_blank_paragraphs() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let (path, _) = word_with_header(
+            dir.path(),
+            &format!(
+                r#"<w:p><w:r><w:t>First</w:t></w:r></w:p>{table}<w:p w14:paraId="01020304"/>"#
+            ),
+        );
+        let saved = save_word_edit(&path, "First</p>", "First</p><p><br></p><p>Next</p>").unwrap();
+        assert!(saved.contains(table));
+        assert!(saved.contains(&format!(r#"{table}<w:p w14:paraId="01020304"/>"#)));
+        assert_eq!(
+            docx_to_html(&path).unwrap().matches("<p><br></p>").count(),
+            2
+        );
+        let saved = saved.replace(">B<", ">C<");
+        assert_eq!(save_word_edit(&path, "AB", "AC").unwrap(), saved);
+        assert!(save_word_edit(&path, "AC", "<strong>AC</strong>")
+            .unwrap_err()
+            .contains("複数の段落"));
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn word_save_keeps_paragraph_and_run_properties_when_formatting_another_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:p w14:paraId="02020202"><w:pPr><w:ind w:left="333" w:hanging="100"/><w:spacing w:line="360"/><w:sectPr><w:headerReference w:type="default" r:id="h1"/></w:sectPr></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t>First</w:t></w:r><w:r><w:rPr><w:i/><w:lang w:val="fr-FR"/></w:rPr><w:t>First</w:t></w:r></w:p>"#,
+        );
+        let saved = save_word_edit(&path, "First", "<strong>First</strong>").unwrap();
+        check_word_namespaces(&saved);
+        assert_eq!(
+            saved,
+            xml.replace(
+                "<w:i/></w:rPr><w:t>First",
+                r#"<w:b/><w:i/></w:rPr><w:t xml:space="preserve">First"#
+            )
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert!(save_word_edit(&path, &html, "")
+            .unwrap_err()
+            .contains("セクション区切り"));
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn word_save_edits_a_single_cell_without_rebuilding_its_neighbour() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="Grid"/></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="1000"/></w:tcPr><w:p><w:r><w:t>Old</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let saved = save_word_edit(&path, "Old", "New").unwrap();
+        assert_eq!(saved, xml.replace(">Old<", ">New<"));
+    }
+
+    #[test]
+    fn word_save_matches_edited_headings_across_insertions_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let heading = r#"<w:p><w:pPr><w:pStyle w:val="1"/><w:spacing w:line="360"/><w:ind w:firstLine="220"/></w:pPr><w:r><w:rPr><w:lang w:val="ja-JP"/></w:rPr><w:t>第1章</w:t></w:r></w:p>"#;
+        let (path, xml) = word_with_header(dir.path(), heading);
+        assert_eq!(
+            save_word_edit(&path, "<p>第1章", "<p><br></p><p>第2章").unwrap(),
+            xml.replace("<w:body>", "<w:body><w:p></w:p>")
+                .replace("第1章", "第2章")
+        );
+        let previous =
+            r#"<w:p><w:pPr><w:pStyle w:val="Body"/></w:pPr><w:r><w:t>第1問</w:t></w:r></w:p>"#;
+        let (path, xml) = word_with_header(dir.path(), &format!("{previous}{heading}"));
+        let html = docx_to_html(&path).unwrap();
+        assert_eq!(
+            save_word_edit(&path, &html, "<p>第2章</p>").unwrap(),
+            xml.replace(previous, "").replace("第1章", "第2章")
+        );
+    }
+
+    #[test]
+    fn word_save_uses_the_live_footnotes_after_deleting_a_reference() {
+        use super::super::{
+            read_editable_artifact_inner, save_editable_artifact_inner, SaveOptions,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let (path, _) = word_with_header(
+            dir.path(),
+            r#"<w:p><w:r><w:t>A</w:t><w:footnoteReference w:id="5"/></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>"#,
+        );
+        let source = path.to_string_lossy().into_owned();
+        let read = || read_editable_artifact_inner(source.clone()).unwrap();
+        let save = |content: String, revision| {
+            save_editable_artifact_inner(
+                source.clone(),
+                "office".to_owned(),
+                content,
+                SaveOptions {
+                    expected_source_revision: revision,
+                    ..Default::default()
+                },
+            )
+        };
+        let initial = read();
+        let edit = initial.content.split_once("</p>").unwrap().1.to_owned();
+        assert!(edit.contains("More"));
+        let first = save(edit.clone(), Some(initial.source_revision)).unwrap();
+        assert!(!read().content.contains("More"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(save(edit.replace("More", "Wrong"), Some(first.source_revision)), Err(e) if e.contains("脚注"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let next = edit.replace(">B<", ">BC<");
+        save(next.clone(), Some(first.source_revision)).unwrap();
+        save(next.replace(">BC<", ">BCD<"), None).unwrap();
+        assert!(read().content.contains(">BCD<"));
+        assert!(!read_zip_text_entry(&path, "word/document.xml")
+            .unwrap()
+            .contains("footnoteReference"));
+    }
+
+    #[test]
+    fn word_save_keeps_aligned_cell_run_properties_and_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:jc w:val="center"/><w:ind w:left="720"/></w:pPr><w:bookmarkStart w:id="3" w:name="Name"/><w:r><w:rPr><w:rFonts w:ascii="Arial" w:eastAsia="Yu Gothic"/><w:spacing w:val="2"/><w:shd w:fill="FFFF00"/></w:rPr><w:t>太郎</w:t></w:r><w:bookmarkEnd w:id="3"/></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        assert_eq!(
+            save_word_edit(&path, "太郎", "次郎").unwrap(),
+            xml.replace("太郎", "次郎")
+        );
+    }
+
+    #[test]
+    fn word_save_retains_bookmark_boundaries_on_reformat_and_checks_removal_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = r#"<w:bookmarkStart w:id="7" w:name="_Toc42"/>"#;
+        let end = r#"<w:bookmarkEnd w:id="7"/>"#;
+        let (path, _) = word_with_header(
+            dir.path(),
+            &format!(
+                r#"<w:p><w:r><w:t>A</w:t></w:r>{start}<w:r><w:t>BC</w:t></w:r>{end}<w:r><w:t>D</w:t></w:r></w:p>"#
+            ),
+        );
+        let saved = save_word_edit(&path, "ABCD", "<strong>ABC</strong>D").unwrap();
+        let (_, tail) = saved.split_once(start).unwrap();
+        let (marked, _) = tail.split_once(end).unwrap();
+        assert!(marked.contains(">BC</w:t>"));
+        assert_eq!(
+            docx_to_html(&path)
+                .unwrap()
+                .replace("</strong><strong>", ""),
+            "<p><strong>ABC</strong>D</p>\n"
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert!(!save_word_edit(&path, &html, "")
+            .unwrap()
+            .contains("bookmark"));
+        let (path, xml) = word_with_header(
+            dir.path(),
+            &format!(
+                r#"<w:p>{start}<w:r><w:t>A</w:t></w:r><w:bookmarkEnd w:id="8"/></w:p><w:p>{end}<w:r><w:t>B</w:t></w:r></w:p>"#
+            ),
+        );
+        assert!(save_word_edit(&path, "<p>A</p>", "")
+            .unwrap_err()
+            .contains("ブックマーク"));
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            xml
+        );
+    }
+
+    #[test]
+    fn word_save_keeps_nested_tables_when_editing_body_and_merged_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Above</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Below</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Next</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let saved = save_word_edit(&path, "Body", "Copy").unwrap();
+        assert_eq!(saved, xml.replace("Body", "Copy"));
+        let html = docx_to_html(&path).unwrap();
+        assert!(html.contains("<td>Above<table>") && html.contains("Below</td><td>Next"));
+        let edited = html.replace("Inside", "In").replace("Below", "After");
+        assert_eq!(
+            save_word_edit(&path, &html, &edited).unwrap(),
+            saved.replace("Inside", "In").replace("Below", "After")
+        );
+        assert_eq!(docx_to_html(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn word_save_removes_an_indistinguishable_blank_before_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        for part in [
+            r#"<w:r><w:br w:type="page"/></w:r>"#,
+            r#"<w:r><w:t></w:t><w:br w:type="page"/></w:r>"#,
+            "<w:pPr><w:sectPr/></w:pPr>",
+        ] {
+            let (path, xml) = word_with_header(
+                dir.path(),
+                &format!("<w:p/><w:p>{part}</w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>"),
+            );
+            let saved = save_word_edit(&path, "<p><br></p>", "").unwrap();
+            assert_eq!(saved, xml.replacen("<w:p/>", "", 1));
+            assert!(save_word_edit(&path, "<p><br></p>", "").is_err());
+            assert_eq!(
+                read_zip_text_entry(&path, "word/document.xml").unwrap(),
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn word_save_edits_ruby_text_but_never_flattens_it_when_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(dir.path(), "<w:p><w:r><w:ruby><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>");
+        assert!(save_word_edit(&path, "漢字", "<strong>漢字</strong>")
+            .unwrap_err()
+            .contains("ルビ"));
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            xml
+        );
+        assert_eq!(
+            save_word_edit(&path, "かんじ漢字", "かんし漢詩").unwrap(),
+            xml.replace("かんじ", "かんし").replace("漢字", "漢詩")
+        );
+    }
+
+    #[test]
+    fn word_save_edits_both_sides_of_tabs_and_removes_a_complete_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:tabs><w:tab w:val="right" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>氏名</w:t><w:tab/></w:r><w:hyperlink r:id="link"><w:r><w:t>点数</w:t></w:r></w:hyperlink></w:p>"#;
+        let (path, xml) = word_with_header(dir.path(), &format!("{line}<w:p/>"));
+        let saved = save_word_edit(&path, "氏名 点数", "姓名 得点数").unwrap();
+        assert_eq!(saved, xml.replace("氏名", "姓名").replace("点数", "得点数"));
+        assert!(save_word_edit(&path, "姓名 得点数", "姓名-得点数")
+            .unwrap_err()
+            .contains("タブ"));
+        assert_eq!(
+            save_word_edit(&path, "<p>姓名 得点数</p>", "").unwrap(),
+            xml.replace(line, "")
+        );
+        let (path, xml) = word_with_header(
+            dir.path(),
+            "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r></w:p>",
+        );
+        assert_eq!(
+            save_word_edit(&path, "A B", "B A").unwrap(),
+            xml.replace(">A<", ">B<")
+                .replacen("<w:tab/><w:t>B", "<w:tab/><w:t>A", 1)
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert!(save_word_edit(&path, &html, "<p><br></p>")
+            .unwrap()
+            .contains("<w:p></w:p>"));
+        let settings = line.split_once("</w:pPr>").unwrap().0;
+        let (path, _) = word_with_header(
+            dir.path(),
+            &format!("{settings}</w:pPr><w:r><w:t>First</w:t></w:r></w:p>"),
+        );
+        assert!(save_word_edit(&path, "First", "<strong>First</strong>")
+            .unwrap()
+            .contains(settings));
+    }
+
+    #[test]
+    fn word_save_compares_text_edits_with_the_same_picture_and_note_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            &format!(
+                r#"<w:p><w:r><w:footnoteReference w:id="5"/></w:r></w:p><w:p><w:r>{}<w:drawing><w:txbxContent><w:p><w:r><w:t xml:space="preserve"> Box </w:t></w:r></w:p></w:txbxContent></w:drawing><w:footnoteReference w:id="5"/></w:r><m:oMath><m:r><m:t>42</m:t></m:r></m:oMath><w:ins><w:r><w:t>Old</w:t></w:r></w:ins><w:r><w:t>中</w:t><w:t>End</w:t></w:r></w:p>"#,
+                inline_picture("i1", None)
+            ),
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert!(html.contains("<sup>2</sup>") && html.contains("<img src="));
+        assert!(html.contains(r#"<span class="office-textbox">Box</span>"#));
+        let edited = html.replace("Old中End", "New中終");
+        let saved = save_word_edit(&path, &html, &edited).unwrap();
+        assert_eq!(saved, xml.replace("Old", "New").replace("End", "終"));
+        assert_eq!(docx_to_html(&path).unwrap(), edited);
+        for (from, to) in [(">42<", ">43<"), ("<sup>2", "<sup>3")] {
+            assert!(save_word_edit(&path, from, to).is_err());
+            assert_eq!(
+                read_zip_text_entry(&path, "word/document.xml").unwrap(),
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn word_save_does_not_flatten_a_link_on_a_line_join_or_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "<w:r><w:t>Read</w:t></w:r>";
+        let link = r#"<w:hyperlink r:id="link"><w:r><w:t>Me</w:t></w:r></w:hyperlink>"#;
+        for (source, after) in [
+            (
+                format!("<w:p>{prefix}</w:p><w:p>{link}</w:p>"),
+                "<p>ReadMe</p>",
+            ),
+            (format!("<w:p>{prefix}{link}</w:p>"), "<p>Read</p><p>Me</p>"),
+        ] {
+            let (path, xml) = word_with_header(dir.path(), &source);
+            let html = docx_to_html(&path).unwrap();
+            assert!(save_word_edit(&path, &html, after)
+                .unwrap_err()
+                .contains("リンク"));
+            assert_eq!(
+                read_zip_text_entry(&path, "word/document.xml").unwrap(),
+                xml
+            );
+        }
+    }
+
+    #[test]
+    fn word_save_edits_the_second_identical_paragraph_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, xml) = word_with_header(
+            dir.path(),
+            r#"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:fldSimple w:instr="PAGE"><w:r><w:t>A</w:t></w:r></w:fldSimple></w:p>"#,
+        );
+        let html = docx_to_html(&path).unwrap();
+        assert_eq!(
+            save_word_edit(&path, &html, "<p>A</p><p>B</p>").unwrap(),
+            xml.replace(
+                ">A</w:t></w:r></w:fldSimple>",
+                ">B</w:t></w:r></w:fldSimple>"
+            )
+        );
+    }
+
+    #[test]
+    fn word_save_removal_protects_shared_ranges_and_allows_self_contained_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = format!(
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="_GoBack"/><w:r>{}</w:r><m:oMath><m:r><m:t>1</m:t></m:r></m:oMath><w:r><w:ruby><w:rt><w:r><w:t>あ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>亜</w:t></w:r></w:rubyBase></w:ruby></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            inline_picture("i1", None)
+        );
+        let (path, xml) = word_with_header(dir.path(), &format!("{part}<w:p/>"));
+        let html = docx_to_html(&path).unwrap();
+        assert_eq!(
+            save_word_edit(&path, &html, "<p><br></p>").unwrap(),
+            xml.replace(&part, "")
+        );
+        for (tag, reason) in [
+            ("fldChar", "フィールド"),
+            ("commentRangeStart", "コメント"),
+            ("moveToRangeEnd", "変更履歴"),
+        ] {
+            let (path, xml) = word_with_header(
+                dir.path(),
+                &format!(r#"<w:p><w:{tag} w:id="1"/><w:r><w:t>Line</w:t></w:r></w:p><w:p/>"#),
+            );
+            assert!(save_word_edit(&path, "<p>Line</p>", "")
+                .unwrap_err()
+                .contains(reason));
+            assert_eq!(
+                read_zip_text_entry(&path, "word/document.xml").unwrap(),
+                xml
+            );
+        }
+    }
+
+    #[test]
+    fn word_save_preserves_untouched_paragraphs_and_cells() {
+        use super::super::{
+            read_editable_artifact_inner, save_editable_artifact_inner, SaveOptions,
+        };
+
+        // Read the actual saved paragraphs (including each cell) independently of the preview.
+        fn paragraphs(xml: &str) -> Vec<String> {
+            let mut reader = Reader::from_str(xml);
+            let mut result = Vec::new();
+            let mut text = String::new();
+            loop {
+                match reader.read_event().unwrap() {
+                    Event::Start(tag) if tag.name().as_ref() == b"w:t" => {
+                        let raw = reader.read_text(tag.name()).unwrap();
+                        text.push_str(&quick_xml::escape::unescape(&raw).unwrap());
+                    }
+                    Event::End(tag) if tag.name().as_ref() == b"w:p" => {
+                        result.push(std::mem::take(&mut text));
+                    }
+                    Event::Eof => return result,
+                    _ => {}
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let xml = word_document(
+            r#"<w:p><w:r><w:rPr><w:b/><w:rFonts w:ascii="A&amp;B&#26085;"/></w:rPr><w:t>Q&amp;A</w:t></w:r></w:p>
+            <w:p><w:r><w:t>x &lt; 3 かつ y &gt; 2</w:t></w:r></w:p>
+            <w:p><w:r><w:t xml:space="preserve">&#32;&quot;&#26085;&apos;&#x65E5;&#13;&amp;lt; </w:t></w:r></w:p>
+            <w:tbl><w:tr>
+              <w:tc><w:p><w:r><w:t>a &amp; b</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t xml:space="preserve"> &#x65E5;&#26085; &lt; </w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>&#160;</w:t></w:r></w:p></w:tc>
+            </w:tr></w:tbl>"#,
+        );
+        let path = office_file(
+            dir.path(),
+            "edit.docx",
+            &[("word/document.xml", xml.as_bytes())],
+        );
+        let source = read_editable_artifact_inner(path.to_string_lossy().into_owned()).unwrap();
+        let edited = source.content.replacen("2</p>", "2追記</p>", 1);
+        let mut expected = paragraphs(&xml);
+        expected[1].push_str("追記");
+        save_editable_artifact_inner(
+            source.source_path,
+            source.source_kind,
+            edited,
+            SaveOptions::default(),
+        )
+        .unwrap();
+
+        let saved = read_zip_text_entry(&path, "word/document.xml").unwrap();
+        assert_eq!(paragraphs(&saved), expected);
+        assert!(saved.contains(r#"w:ascii="A&amp;B&#26085;""#));
+        let reopened = docx_to_html(&path).unwrap();
+        assert!(reopened.contains("font-family:'A&amp;B日'"));
+        assert!(reopened.contains("<strong>Q&amp;A</strong>"));
+        assert!(reopened.contains("<td>a &amp; b</td><td> 日日 &lt; </td><td></td>"));
+    }
+
+    #[test]
+    fn openpyxl_numeric_references_show_japanese_in_inline_cells() {
+        // Rows from a worksheet serialized by openpyxl, without styles or column widths.
+        let sheet = br#"<worksheet><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>&#22238;</t></is></c>
+            <c r="B1" t="inlineStr"><is><t>&#31185;&#30446;</t></is></c>
+            <c r="C1" t="inlineStr"><is><t>&#30452;&#12375;</t></is></c>
+            <c r="D1" t="inlineStr"><is><t>&#26399;&#26085;</t></is></c></row>
+            <row r="2"><c r="A2" t="n"><v>1</v></c>
+            <c r="B2" t="inlineStr"><is><t>&#22269;&#35486;</t></is></c></row>
+            </sheetData></worksheet>"#;
+        let html = xlsx_preview(&[("xl/worksheets/sheet1.xml", sheet)]);
+        assert!(html.contains("<tr><td>回</td><td>科目</td><td>直し</td><td>期日</td></tr>"));
+        assert!(html.contains("<tr><td>1</td><td>国語</td></tr>"));
+    }
+
+    #[test]
+    fn excel_decodes_shared_and_inline_runs_phonetics_and_cached_values_once() {
+        let strings = br#"<sst><si><r><t>Q&amp;A </t></r><r><t>&#x65E5;</t></r>
+            <rPh sb="4" eb="5"><t>&#x30CB;&#x30C1;</t></rPh></si></sst>"#;
+        let sheet = br#"<worksheet><sheetData><row>
+            <c t="&#115;"><v>&#48;</v></c>
+            <c t="inlineStr"><is><t>&#26085;</t><rPh sb="0" eb="1"><t>&#12491;&#12481;</t></rPh></is></c>
+            <c t="str"><v>x &lt; 3 &amp; y &gt; 2 &amp;lt; &quot;&apos;</v></c>
+            </row></sheetData></worksheet>"#;
+        let html = xlsx_preview(&[
+            ("xl/sharedStrings.xml", strings),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        assert!(html.contains("Q&amp;A 日"));
+        assert_eq!(html.matches("ニチ").count(), 2);
+        assert!(html.contains("<td>x &lt; 3 &amp; y &gt; 2 &amp;lt; &quot;&#39;</td>"));
+    }
+
+    #[test]
+    fn word_save_preserves_revisions_and_protects_deleted_text_and_footnotes() {
+        let xml = word_document(
+            r#"<w:p><w:del><w:r><w:delText>1 &lt; 2</w:delText></w:r></w:del>
+            <w:ins><w:r><w:t>3 &gt; 2 &amp; &#26085;</w:t></w:r></w:ins>
+            <w:r><w:footnoteReference w:id="&#50;"/></w:r></w:p>"#,
+        );
+        let notes = br#"<w:footnotes xmlns:w="w">
+            <w:footnote w:id="1"><w:p><w:r><w:t>unused</w:t></w:r></w:p></w:footnote>
+            <w:footnote w:id="2"><w:p><w:r><w:t>Q&amp;A &#x65E5;</w:t></w:r></w:p></w:footnote>
+            </w:footnotes>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = office_file(
+            dir.path(),
+            "notes.docx",
+            &[
+                ("word/document.xml", xml.as_bytes()),
+                ("word/footnotes.xml", notes),
+            ],
+        );
+        let html = office_document_body_html(&path).unwrap();
+        assert!(html.contains("text-decoration:line-through"));
+        assert!(html.contains("1 &lt; 2"));
+        assert!(html.contains("3 &gt; 2 &amp; 日"));
+        assert!(html.contains("Q&amp;A 日"));
+        assert!(!html.contains("unused"));
+        assert!(save_word_edit(&path, "1 &lt; 2", "0 &lt; 2").is_err());
+        assert_eq!(
+            read_zip_text_entry(&path, "word/document.xml").unwrap(),
+            xml
+        );
+        let saved = save_word_edit(&path, "3 &gt; 2", "4 &gt; 2").unwrap();
+        assert_eq!(
+            saved,
+            xml.replace("3 &gt; 2 &amp; &#26085;", "4 &gt; 2 &amp; 日")
+        );
+    }
+
+    #[test]
+    fn slide_and_its_own_speaker_notes_keep_references() {
+        let slide = br#"<p:sld xmlns:p="p" xmlns:a="a">
+            <a:p><a:r><a:t>Q&amp;A &lt;&#26085;&gt;</a:t></a:r></a:p></p:sld>"#;
+        let rels = br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide&#51;.xml"/></Relationships>"#;
+        let notes = br#"<p:notes xmlns:p="p" xmlns:a="a">
+            <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>&quot;&#x65E5;&quot; &amp; A</a:t></a:r></a:p></p:txBody></p:sp>
+            <p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:fld><a:t>placeholder</a:t></a:fld></a:p></p:txBody></p:sp>
+            </p:notes>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = office_file(
+            dir.path(),
+            "notes.pptx",
+            &[
+                ("ppt/slides/slide1.xml", slide),
+                ("ppt/slides/_rels/slide1.xml.rels", rels),
+                ("ppt/notesSlides/notesSlide3.xml", notes),
+            ],
+        );
+        let html = office_document_body_html(&path).unwrap();
+        assert!(html.contains("<p>Q&amp;A &lt;日&gt;</p>"));
+        assert!(html.contains("&quot;日&quot; &amp; A"));
+        assert!(!html.contains("placeholder"));
+    }
+
+    #[test]
+    fn picture_references_and_descriptions_decode_xml_attributes_once() {
+        let picture = anchored_picture(
+            "rId&#50;",
+            None,
+            Some("&quot;Q&amp;A&apos; &lt;&#x65E5;&gt;"),
+        );
+        let html = xlsx_picture_preview(
+            &worksheet(r#"<drawing r:id="rId1"/>"#),
+            &sheet_relationships("rId1", "../drawings/drawing1.xml"),
+            &excel_drawing(&picture),
+            &relationships(&[("rId2", "../media/a&amp;b.png", false)]),
+            &[("xl/media/a&b.png", PNG_BYTES)],
+        );
+        assert!(html.contains(r#"alt="&quot;Q&amp;A&#39; &lt;日&gt;""#));
+    }
+
     #[test]
     fn a_slide_picture_is_rendered_next_to_its_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -3139,7 +3897,7 @@ mod tests {
     }
 
     /// One sheet of one cell, before any picture is added to it.
-    const PLAIN_SHEET_HTML: &str = "<section class=\"sheet\"><h2>Sheet 1</h2><table><tbody>\n<tr><td>42</td></tr>\n</tbody></table>\n</section>\n";
+    const PLAIN_SHEET_HTML: &str = "<section class=\"sheet\"><h2>シート 1</h2><table><tbody>\n<tr><td>42</td></tr>\n</tbody></table>\n</section>\n";
 
     #[test]
     fn a_sheet_reaches_its_drawing_through_its_own_relationships() {
@@ -3337,6 +4095,38 @@ mod tests {
         let html = xlsx_preview(&[("xl/worksheets/sheet1.xml", sheet.as_bytes())]);
 
         assert_eq!(html, PLAIN_SHEET_HTML);
+    }
+
+    #[tokio::test]
+    async fn broken_office_files_keep_read_errors_in_diagnostics_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("broken.xlsx");
+        std::fs::write(&sheet, b"PK\x03\x04").unwrap();
+        let doc = office_file(dir.path(), "incomplete.docx", &[]);
+        let slides = office_file(
+            dir.path(),
+            "invalid.pptx",
+            &[("ppt/slides/slide-private.xml", b"\xff")],
+        );
+        let message = "資料の内容を読み取れなかった。上の「既定のアプリで開く」を押す。";
+
+        crate::diag::with_test_dir(dir.path().to_path_buf(), async {
+            for path in [&sheet, &doc, &slides] {
+                let html = office_to_static_html(path);
+                let (_, body) = html.split_once(r#"<main class="office-preview">"#).unwrap();
+                let (body, _) = body.split_once("</main>").unwrap();
+                assert_eq!(body, format!(r#"<p class="office-empty">{message}</p>"#));
+            }
+            assert_eq!(docx_to_html(&doc).unwrap_err(), message);
+            assert_eq!(read_zip_text_entry(&doc, "word/document.xml").unwrap_err(), message);
+        })
+        .await;
+
+        let log = std::fs::read_to_string(dir.path().join("diag.log")).unwrap();
+        assert!(log.contains("Failed to read Office archive"));
+        assert!(log.contains("Office entry not found"));
+        assert!(log.contains("Failed to read Office XML"));
+        assert!(!log.contains("slide-private"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { emit } from "@tauri-apps/api/event";
 
-import type { AskScreen } from "./askQuestionScan";
+import { screenContentKey, type AskScreen } from "./askQuestionScan";
 
 interface PublishedAskEvidence {
   attentionId: string;
@@ -8,6 +8,7 @@ interface PublishedAskEvidence {
 }
 
 const publishedBySession = new Map<string, PublishedAskEvidence>();
+let nextQuestion = 1;
 const evidenceQueueBySession = new Map<string, Promise<unknown>>();
 
 function enqueueEvidence<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
@@ -20,26 +21,6 @@ function enqueueEvidence<T>(sessionId: string, operation: () => Promise<T>): Pro
   return next;
 }
 
-function askQuestionIdentity(screen: AskScreen): string {
-  return JSON.stringify({
-    kind: screen.kind,
-    question: screen.question,
-    header: screen.header ?? null,
-    multiSelect: screen.multiSelect,
-    tabs: screen.tabs.map((tab) => ({
-      label: tab.label,
-      answered: tab.answered,
-      active: tab.active,
-    })),
-    options: screen.options.map((option) => ({
-      index: option.index,
-      label: option.label,
-      description: option.description ?? null,
-      role: option.role,
-    })),
-  });
-}
-
 function sameTabbedFlow(previous: AskScreen, next: AskScreen): boolean {
   if (previous.tabs.length === 0 || next.tabs.length === 0) return false;
   const previousLabels = previous.tabs.map((tab) => tab.label);
@@ -48,19 +29,16 @@ function sameTabbedFlow(previous: AskScreen, next: AskScreen): boolean {
     && previousLabels.every((label, index) => label === nextLabels[index]);
 }
 
-function sameScreenContent(previous: AskScreen, next: AskScreen): boolean {
-  return askQuestionIdentity(previous) === askQuestionIdentity(next);
-}
-
 export function askQuestionAttentionId(sessionId: string, screen: AskScreen): string {
   const previous = publishedBySession.get(sessionId);
   if (
     previous
-    && (sameScreenContent(previous.screen, screen) || sameTabbedFlow(previous.screen, screen))
+    && (screenContentKey(previous.screen) === screenContentKey(screen) || sameTabbedFlow(previous.screen, screen))
   ) {
     return previous.attentionId;
   }
-  return `ask:${sessionId}:${askQuestionIdentity(screen)}`;
+  // Prompt text and options are only compared locally.
+  return `ask:${sessionId}:${nextQuestion}`;
 }
 
 async function publishEvidence(payload: Record<string, unknown>): Promise<boolean> {
@@ -80,12 +58,13 @@ export async function publishAskQuestionEvidence(
   screen: AskScreen,
   observedAt = Date.now(),
   canonicalAttention?: { attentionId: string | null; kind: string },
+  republish = false,
 ): Promise<boolean> {
   return enqueueEvidence(sessionId, async () => {
     const attentionId = askQuestionAttentionId(sessionId, screen);
     const previous = publishedBySession.get(sessionId);
     if (
-      previous?.attentionId === attentionId
+      !republish && previous?.attentionId === attentionId
       && (!canonicalAttention
         || (canonicalAttention.attentionId === attentionId && canonicalAttention.kind === "input"))
     ) {
@@ -97,14 +76,17 @@ export async function publishAskQuestionEvidence(
       session_id: sessionId,
       attention: "input",
       attention_id: attentionId,
-      detail: screen.question,
+      detail: null,
       observed_at: observedAt,
       confidence: 0.9,
       stale_after: 30_000,
       complete: true,
       resync: false,
     });
-    if (published) publishedBySession.set(sessionId, { attentionId, screen });
+    if (published) {
+      if (previous?.attentionId !== attentionId) nextQuestion++;
+      publishedBySession.set(sessionId, { attentionId, screen });
+    }
     return published;
   });
 }
@@ -148,5 +130,6 @@ export async function clearAskQuestionEvidence(
 
 export function resetAskQuestionEvidenceForTests(): void {
   publishedBySession.clear();
+  nextQuestion = 1;
   evidenceQueueBySession.clear();
 }

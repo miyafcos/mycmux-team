@@ -18,6 +18,8 @@ export const resumeRecoveryStrings = {
   confirmWorking: "\u4f1a\u8a71\u306f\u4f5c\u696d\u4e2d\u3067\u3059\u3002\u6b62\u3081\u308b\u3068\u9032\u884c\u4e2d\u306e\u51e6\u7406\u304c\u4e2d\u65ad\u3055\u308c\u307e\u3059\u3002",
   confirmHidden: "\u30a6\u30a3\u30f3\u30c9\u30a6\u306b\u8868\u793a\u3055\u308c\u3066\u3044\u306a\u3044\u4f1a\u8a71\u3092\u6b62\u3081\u307e\u3059\u3002",
   confirmStop: "\u6b62\u3081\u3066\u958b\u304d\u76f4\u3059",
+  missingTitle: "この会話の番号が分かりません",
+  declined: "起動しませんでした。このタブを開き直すと、もう一度選べます。",
   cancel: "\u3084\u3081\u308b",
   restoreTitle: "\u4fdd\u5b58\u3055\u308c\u305f\u4f1a\u8a71\u3092\u78ba\u304b\u3081\u3066\u304f\u3060\u3055\u3044",
   restoreBody: "\u3053\u306e\u4f1a\u8a71\u306f\u81ea\u52d5\u3067\u59cb\u307e\u308a\u3001\u624b\u5165\u529b\u306e\u30e1\u30c3\u30bb\u30fc\u30b8\u306f\u8a18\u9332\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002\u958b\u304f\u4f1a\u8a71\u3092\u9078\u3093\u3067\u304f\u3060\u3055\u3044\u3002",
@@ -30,7 +32,7 @@ export const resumeRecoveryStrings = {
   reopened: "\u5225\u306e\u30bf\u30d6\u3067\u4f1a\u8a71\u304c\u7d42\u4e86\u3057\u305f\u306e\u3067\u3001\u3053\u306e\u30bf\u30d6\u3067\u518d\u958b\u3057\u307e\u3057\u305f\u3002",
 };
 
-export type ResumeRecoveryModel = { type: "conflict"; hiddenOwner: boolean; owner?: AgentResumeOwnerLocation | null } | { type: "restore"; choice: AgentRestoreChoice };
+export type ResumeRecoveryModel = { type: "conflict"; hiddenOwner: boolean; owner?: AgentResumeOwnerLocation | null } | { type: "restore"; choice: AgentRestoreChoice } | { type: "missing" };
 export interface AgentResumeRecoveryPanelProps {
   model: ResumeRecoveryModel;
   confirmation: { working: boolean; hidden: boolean } | null;
@@ -42,6 +44,7 @@ export interface AgentResumeRecoveryPanelProps {
   onOriginal(id: string): void;
   onSaved(): void;
   onConfirm(yes: boolean): void;
+  onCancel?(): void;
 }
 
 export function AgentResumeRecoveryPanel(props: AgentResumeRecoveryPanelProps) {
@@ -52,14 +55,16 @@ export function AgentResumeRecoveryPanel(props: AgentResumeRecoveryPanelProps) {
   const location = props.model.type === "conflict" ? props.model.owner : null;
   const conflictTitle = location ? s.conflictAt.replace("{workspace}", location.workspaceName).replace("{pane}", location.paneName) : s.conflictTitle;
   const confirmTitle = location ? s.confirmNamed.replace("{pane}", location.paneName) : s.confirmTitle;
+  const missing = props.model.type === "missing";
+  const title = props.model.type === "conflict" ? conflictTitle : missing ? s.missingTitle : s.restoreTitle;
   const candidateLabel = (id: string): string => {
     const candidate = props.model.type === "restore" ? props.model.choice.candidateDetails?.find(candidate => candidate.agentSessionId === id) : undefined;
     const date = candidate?.lastWrittenAt ? new Intl.DateTimeFormat("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(candidate.lastWrittenAt)) : s.dateUnknown;
     return `${candidate?.title ?? s.candidateFallback} (${date})`;
   };
   const buttonStyle = { padding: "7px 10px", border: "1px solid var(--cmux-border, #555)", borderRadius: 5, background: "var(--cmux-surface, #222)", color: "inherit", cursor: "pointer" };
-  return <div data-agent-resume-recovery={props.model.type} style={{ position: "absolute", inset: 0, zIndex: 60, overflow: "auto", display: "grid", placeItems: "center", padding: 16, background: "var(--cmux-bg, #181818)", color: "var(--cmux-text, #ededed)", fontFamily: "var(--cmux-font-ui)", fontSize: 13 }}>
-    <div role={props.confirmation ? "alertdialog" : "region"} aria-label={props.confirmation ? confirmTitle : props.model.type === "conflict" ? conflictTitle : s.restoreTitle} style={{ maxWidth: 520, width: "100%" }}>
+  return <div data-agent-resume-recovery={props.model.type} style={{ position: "absolute", inset: 0, zIndex: 60, overflow: "auto", display: "grid", placeItems: "center", padding: 16, background: "var(--cmux-bg, #181818)", color: "var(--cmux-text, #ededed)", fontFamily: "var(--cmux-font-ui)", fontSize: "var(--cmux-text-13)" }}>
+    <div role={props.confirmation ? "alertdialog" : "region"} aria-label={props.confirmation ? confirmTitle : title} style={{ maxWidth: 520, width: "100%" }}>
       {props.confirmation ? <>
         <strong>{confirmTitle}</strong>
         {props.confirmation.working && <p>{s.confirmWorking}</p>}
@@ -69,8 +74,8 @@ export function AgentResumeRecoveryPanel(props: AgentResumeRecoveryPanelProps) {
           <button style={buttonStyle} onClick={() => props.onConfirm(false)}>{s.cancel}</button>
         </div>
       </> : <>
-        <strong>{props.model.type === "conflict" ? conflictTitle : s.restoreTitle}</strong>
-        <p>{props.model.type === "conflict" ? s.conflictBody : s.restoreBody}</p>
+        <strong>{title}</strong>
+        {!missing && <p>{props.model.type === "conflict" ? s.conflictBody : s.restoreBody}</p>}
         {props.model.type === "conflict" && props.model.hiddenOwner && <p>{s.hiddenOwner}</p>}
         {location?.otherWindow && <p>{s.otherWindow}</p>}
         {props.model.type === "restore" && candidates.length === 0 && <p>{s.noOriginal}</p>}
@@ -81,11 +86,12 @@ export function AgentResumeRecoveryPanel(props: AgentResumeRecoveryPanelProps) {
           {props.model.type === "conflict" ? <>
             <button style={buttonStyle} disabled={props.busy || props.model.hiddenOwner} onClick={props.onOpenOwner}>{s.openOwner}</button>
             <button style={buttonStyle} disabled={props.busy} onClick={props.onTakeover}>{s.takeover}</button>
-          </> : <>
+          </> : !missing && <>
             <button style={buttonStyle} disabled={props.busy || !original} onClick={() => original && props.onOriginal(original)}>{s.original}</button>
             <button style={buttonStyle} disabled={props.busy} onClick={props.onSaved}>{s.saved}</button>
           </>}
           <button style={buttonStyle} disabled={props.busy} onClick={props.onFresh}>{s.fresh}</button>
+          {missing && <button style={buttonStyle} disabled={props.busy} onClick={props.onCancel}>{s.cancel}</button>}
         </div>
       </>}
     </div>

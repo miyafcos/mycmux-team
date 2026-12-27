@@ -113,6 +113,22 @@ describe("AI log store U0", () => {
     await first;
   });
 
+  it("keeps the open transcript when its individual summary arrives", async () => {
+    const detailKey = { kind: "codex", sessionId: "current" };
+    const transcript = { messages: [], truncated: false, omittedCount: 0 };
+    useAilogStore.setState({ detailKey, transcript });
+    const updated = { session: detailKey, summary: { outcome: "done" } };
+    vi.mocked(ailogSessionSummarize).mockResolvedValueOnce();
+    vi.mocked(ailogSessionDetail).mockResolvedValueOnce(updated as any);
+    vi.mocked(ailogSummarizeStatus).mockResolvedValueOnce({
+      running: true, sessionsDone: 1, sessionsTotal: 2, sessionsRemaining: 1,
+      lastFinishedAt: 0, lastError: null, elapsedMs: 0, estimatedInputChars: 0, inputTokens: 0, outputTokens: 0,
+    });
+    await useAilogStore.getState().summarizeSession(detailKey.kind, detailKey.sessionId);
+    expect(useAilogStore.getState().detail).toEqual(updated);
+    expect(useAilogStore.getState().transcript).toBe(transcript);
+  });
+
   it("does not restore a detail that closed while its individual summary was running", async () => {
     const pending = deferred<void>();
     vi.mocked(ailogSessionSummarize).mockReturnValue(pending.promise);

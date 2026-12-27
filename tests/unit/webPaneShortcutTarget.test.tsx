@@ -8,6 +8,7 @@ import { usePaneDragStore } from "../../src/stores/paneDragStore";
 import { useSavepointDragStore } from "../../src/stores/savepointDragStore";
 import { useWebPaneTranscriptStore } from "../../src/stores/webPaneTranscriptStore";
 import { useUiStore } from "../../src/stores/uiStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { focusController } from "../../src/lib/focusController";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { closePaneOperation, resetPaneCloseOperationsForTests } from "../../src/lib/paneCloseOperation";
@@ -18,6 +19,8 @@ import { useSettingsStore } from "../../src/stores/settingsStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { isEditableTarget } from "../../src/lib/keybindings";
+import { isOperatorFocusBlocked } from "../../src/lib/operatorFocusRequest";
+import { openResumePanel } from "../helpers/openResumePanel";
 import { makeAppShellKeydown } from "./fixtures/appShellKeydown";
 
 vi.mock("../../src/lib/ipc");
@@ -55,6 +58,7 @@ let subscriptions: Map<number, Subscription>;
 let callbacks: Map<number, (event: unknown) => void>;
 let metadata: { currentWebview: { label: string }; currentWindow: { label: string } };
 let nextId: number;
+const returnInput = vi.fn();
 let received: ReturnType<typeof vi.fn>;
 let shellHandler: ((event: KeyboardEvent) => void) | undefined;
 
@@ -62,6 +66,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
   vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  returnInput.mockClear();
   subscriptions = new Map(); callbacks = new Map(); nextId = 0;
   metadata = { currentWebview: { label: "main" }, currentWindow: { label: "main" } };
   vi.stubGlobal("__TAURI_INTERNALS__", {
@@ -70,6 +75,10 @@ beforeEach(() => {
       const id = ++nextId; callbacks.set(id, callback); return id;
     },
     invoke: async (command: string, args: { event?: string; target?: Subscription["target"]; handler?: number; eventId?: number }) => {
+      if (command === "plugin:event|emit" && args.event === "mycmux:web-pane-return-focus") {
+        returnInput((args as { payload?: unknown }).payload);
+        return;
+      }
       if (command === "plugin:event|listen") {
         const id = ++nextId;
         subscriptions.set(id, {
@@ -142,7 +151,280 @@ async function emitShortcut(owner: string, overrides: Record<string, unknown> = 
   });
 }
 
+describe("native web pane input ownership", () => {
+  it.each(["web", "browser"] as const)("returns the %s child to its terminal after workspace, pane and tab shortcuts", async type => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => window.setTimeout(() => run(0), 1));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => window.clearTimeout(id));
+    const source = useWorkspaceListStore.getState().workspaces[0];
+    const pane = source.panes[0];
+    const origin = type === "web" ? pane.tabs[0] : { ...pane.tabs[0], type, presetId: undefined,
+      sourceKind: "html" as const, htmlPath: "/synthetic/preview.html" };
+    const tab = { id: "end-tab", sessionId: "end", agentId: "shell-starter", type: "terminal" as const };
+    const terminal = { id: "end-pane", sessionId: "end", agentId: tab.agentId, activeTabId: tab.id, tabs: [tab] };
+    const input = document.body.appendChild(document.createElement("textarea"));
+    input.className = "xterm-helper-textarea";
+    const unregister = focusController.registerTerminal("end", {
+      focus: () => input.focus(), containsActiveElement: () => document.activeElement === input,
+    });
+    shellHandler = makeAppShellKeydown({ current: {} }, useWorkspaceListStore, useUiStore,
+      useKeybindingStore.getState().getActionsForEvent, isEditableTarget, closePaneOperation, focusController,
+      useWorkspaceLayoutStore.getState().setActivePaneTab, () => "end");
+    window.addEventListener("keydown", shellHandler);
+    try {
+      await mount("mycmux-w1");
+      for (const [key, remembered] of [["Tab", false], ["Tab", true], ["ArrowRight", false], ["PageDown", false]] as const) {
+        const web = { ...pane, tabs: key === "PageDown" ? [origin, tab] : [origin] };
+        const workspaces: Workspace[] = [{ ...source, panes: key === "ArrowRight" ? [web, terminal] : [web] }];
+        const hidden = { ...tab, id: "hidden-tab", sessionId: "hidden" };
+        if (key === "Tab") workspaces.push({ ...source, id: "next", panes: [
+          remembered ? { ...terminal, tabs: [hidden, tab] } : terminal,
+        ] });
+        await act(async () => {
+          useWorkspaceListStore.setState({ workspaces, activeWorkspaceId: source.id,
+            lastActivePaneByWorkspace: remembered ? { next: hidden.sessionId } : {} });
+          useUiStore.getState().setActivePaneId("web-session");
+        });
+        input.blur(); returnInput.mockClear();
+        await emitShortcut("mycmux-w1", { key, code: key, altKey: key !== "Tab" });
+        await act(async () => vi.advanceTimersByTimeAsync(5));
+        expect(returnInput).toHaveBeenCalledExactlyOnceWith({ owner: "mycmux-w1", tabId: "web-tab" });
+        expect(useUiStore.getState().activePaneId).toBe("end");
+        expect(document.activeElement).toBe(input);
+      }
+    } finally { unregister(); input.remove(); }
+  });
+
+  it.each(["shortcut", "close", "close before window focus"])(
+    "releases another pane's composer on web input return via %s", async route => {
+      vi.useFakeTimers();
+      vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => window.setTimeout(() => run(0), 1));
+      vi.stubGlobal("cancelAnimationFrame", (id: number) => window.clearTimeout(id));
+      useSettingsStore.setState({ paneComposerEnabled: true });
+      const source = useWorkspaceListStore.getState().workspaces[0];
+      const web = source.panes[0];
+      const terminal = (id: string) => {
+        const tab = { id: id + "-tab", sessionId: id, agentId: "shell-starter", type: "terminal" as const };
+        return { id, sessionId: id, agentId: tab.agentId, activeTabId: tab.id, tabs: [tab] };
+      };
+      const first = terminal("first");
+      const last = terminal("last");
+      const panes = route === "shortcut" ? [first, web, last] : [first, { ...web, tabs: [...web.tabs, ...last.tabs] }];
+      useWorkspaceListStore.setState({ workspaces: [{ ...source, panes, splitColumns: panes.map(p => [p.id]) }] });
+      const composer = document.body.appendChild(document.createElement("div"));
+      composer.dataset.composerSession = first.sessionId;
+      const draft = composer.appendChild(document.createElement("textarea"));
+      draft.value = "unfinished draft";
+      const input = document.body.appendChild(document.createElement("textarea"));
+      input.className = "xterm-helper-textarea";
+      const unregister = focusController.registerTerminal(last.sessionId, {
+        focus: () => input.focus(), containsActiveElement: () => document.activeElement === input,
+      });
+      try {
+        await mount("main");
+        draft.focus();
+        useUiStore.getState().setActivePaneId(web.sessionId);
+        const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+        if (route === "shortcut") {
+          shellHandler = makeAppShellKeydown({ current: {} }, useWorkspaceListStore, useUiStore,
+            useKeybindingStore.getState().getActionsForEvent, isEditableTarget, closePaneOperation, focusController,
+            useWorkspaceLayoutStore.getState().setActivePaneTab, () => last.sessionId);
+          window.addEventListener("keydown", shellHandler);
+          await emitShortcut("main", { key: "ArrowRight", code: "ArrowRight", altKey: true });
+          expect(returnInput).toHaveBeenCalledExactlyOnceWith({ owner: "main", tabId: "web-tab" });
+        } else {
+          await act(async () => {
+            useWorkspaceListStore.setState({ workspaces: [{ ...source, panes: [first, { ...last, id: web.id }],
+              splitColumns: [[first.id], [web.id]] }] });
+            useUiStore.getState().setActivePaneId(last.sessionId);
+          });
+          const entry = [...subscriptions.values()].find(item => item.event === "mycmux:web-pane-input-returned")!;
+          focused.mockReturnValue(route === "close");
+          callbacks.get(entry.handler)!({ payload: null });
+          if (route === "close before window focus") {
+            expect(document.activeElement).toBe(draft);
+            focused.mockReturnValue(true);
+            window.dispatchEvent(new Event("focus"));
+          }
+        }
+        await act(async () => vi.advanceTimersByTimeAsync(5));
+        expect(useUiStore.getState().activePaneId).toBe(last.sessionId);
+        expect(document.activeElement).toBe(input);
+        expect(draft.value).toBe("unfinished draft");
+      } finally { unregister(); composer.remove(); input.remove(); }
+    },
+  );
+
+  it("keeps the destination composer and ignores late or superseded window focus", async () => {
+    vi.useFakeTimers();
+    const tab = { id: "target", agentId: "shell", sessionId: "terminal", type: "terminal" as const };
+    useWorkspaceListStore.setState(state => ({ workspaces: state.workspaces.map(ws => ({ ...ws,
+      panes: [{ ...ws.panes[0], sessionId: tab.sessionId, tabs: [tab], activeTabId: tab.id }],
+    })) }));
+    useUiStore.getState().setActivePaneId(tab.sessionId);
+    await mount("main");
+    const entry = [...subscriptions.values()].find(item => item.event === "mycmux:web-pane-input-returned")!;
+    const returned = () => callbacks.get(entry.handler)!({ payload: null });
+    const focus = vi.spyOn(focusController, "focusSessionSoon").mockImplementation(() => {});
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const draft = document.body.appendChild(document.createElement("textarea"));
+    try {
+      draft.dataset.composerSession = tab.sessionId;
+      draft.focus(); returned();
+      expect(document.activeElement).toBe(draft);
+      draft.dataset.composerSession = "other";
+      draft.setAttribute("aria-modal", "true"); returned();
+      draft.removeAttribute("aria-modal");
+      useDashboardViewStore.setState({ open: true }); returned();
+      useDashboardViewStore.setState({ open: false });
+      for (const reason of ["selection", "timeout", "unmount"]) {
+        focused.mockReturnValue(false); returned();
+        if (reason === "selection") useUiStore.getState().bumpFocusRevision();
+        if (reason === "timeout") await vi.advanceTimersByTimeAsync(1_000);
+        if (reason === "unmount") await act(async () => roots[0].root.render(null));
+        focused.mockReturnValue(true);
+        window.dispatchEvent(new Event("focus"));
+        expect(document.activeElement).toBe(draft);
+      }
+      expect(focus).not.toHaveBeenCalled();
+    } finally { draft.remove(); }
+  });
+
+  it("targets the visible terminal after a child yields input on hide or close, preserving editors and overlays", async () => {
+    await mount("main");
+    const entry = [...subscriptions.values()].find(item => item.event === "mycmux:web-pane-input-returned")!;
+    expect(entry.target).toEqual({ kind: "Webview", label: "main" });
+    const returned = () => callbacks.get(entry.handler)!({ payload: null });
+    const focus = vi.spyOn(focusController, "focusSessionSoon").mockImplementation(() => {});
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    returned();
+    expect(focus).not.toHaveBeenCalled();
+    const tab = { id: "target", agentId: "shell", sessionId: "terminal", type: "terminal" as const };
+    await act(async () => {
+      useWorkspaceListStore.setState(state => ({ workspaces: state.workspaces.map(ws => ({ ...ws,
+        panes: [{ ...ws.panes[0], sessionId: tab.sessionId, tabs: [tab], activeTabId: tab.id }],
+      })) }));
+      useUiStore.getState().setActivePaneId(tab.sessionId);
+    });
+    returned();
+    expect(focus).toHaveBeenCalledExactlyOnceWith("terminal");
+    const reply = document.body.appendChild(document.createElement("textarea"));
+    try {
+      reply.focus(); returned();
+      expect(document.activeElement).toBe(reply);
+      reply.blur(); reply.setAttribute("aria-modal", "true"); returned();
+      reply.removeAttribute("aria-modal");
+      useDashboardViewStore.setState({ open: true }); returned();
+      useDashboardViewStore.setState({ open: false });
+      hasFocus.mockReturnValue(false); returned();
+      expect(focus).toHaveBeenCalledOnce();
+    } finally { reply.remove(); }
+  });
+
+  it("returns web input to the visible terminal with a resume checkbox focused", async () => {
+    await mount("main");
+    const entry = [...subscriptions.values()].find(item => item.event === "mycmux:web-pane-input-returned")!;
+    const focus = vi.spyOn(focusController, "focusSessionSoon").mockImplementation(() => {});
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const tab = { id: "target", agentId: "shell", sessionId: "terminal", type: "terminal" as const };
+    await act(async () => {
+      useWorkspaceListStore.setState(state => ({ workspaces: state.workspaces.map(ws => ({ ...ws,
+        panes: [{ ...ws.panes[0], sessionId: tab.sessionId, tabs: [tab], activeTabId: tab.id }],
+      })) }));
+      useUiStore.getState().setActivePaneId(tab.sessionId);
+    });
+    const list = await openResumePanel();
+    try {
+      list.panel.querySelector("input")!.focus();
+      callbacks.get(entry.handler)!({ payload: null });
+      expect(focus).toHaveBeenCalledExactlyOnceWith("terminal");
+    } finally { await list.close(); }
+  });
+
+  it("ignores a remembered hidden tab when a closing web pane hands input back", async () => {
+    await mount("main");
+    const entry = [...subscriptions.values()].find(item => item.event === "mycmux:web-pane-input-returned")!;
+    const focus = vi.spyOn(focusController, "focusSessionSoon").mockImplementation(() => {});
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const visible = { id: "visible", agentId: "shell", sessionId: "terminal", type: "terminal" as const };
+    const hidden = { ...visible, id: "hidden", sessionId: "previous" };
+    await act(async () => {
+      useWorkspaceListStore.setState(state => ({ workspaces: state.workspaces.map(ws => ({ ...ws,
+        panes: [{ ...ws.panes[0], sessionId: visible.sessionId, tabs: [hidden, visible], activeTabId: visible.id }],
+      })) }));
+      useUiStore.getState().setActivePaneId(hidden.sessionId);
+      callbacks.get(entry.handler)!({ payload: null });
+    });
+    expect(useUiStore.getState().activePaneId).toBe(visible.sessionId);
+    expect(focus).toHaveBeenCalledExactlyOnceWith(visible.sessionId);
+  });
+
+  it("does not take input from a web pane on no-op, rejected or background activity", async () => {
+    await mount("main");
+    await emitShortcut("main");
+    await emitShortcut("main", { isComposing: true });
+    await act(async () => { useUiStore.getState().setActivePaneId("end"); });
+    await emitShortcut("main", { tabId: "missing" });
+    expect(returnInput).not.toHaveBeenCalled();
+  });
+
+  it("does not request input when replies finish or a question arrives in the background", async () => {
+    await mount("main");
+    const raise = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const request = vi.spyOn(focusController, "request");
+    const before = useUiStore.getState().activePaneId;
+    let seq = 0;
+    for (const kind of ["working", "ended", "needs_answer"] as const) {
+      const seat = sampleSeat(kind, { review: kind === "ended" });
+      useSessionAttentionStore.getState().applyChanged({
+        v: 2, kind: "event", event: "status.changed", server_epoch: "test", seq: ++seq,
+        session_id: "background", session_revision: seq,
+        status: { seat, session_epoch: 1, lifecycle: "alive", ui_state: "unknown",
+          attention: { attention_id: null, kind: "none", detail: null, state_since: seq } },
+      });
+      expect(useSessionAttentionStore.getState().seatBySession.background.kind).toBe(kind);
+      expect(useUiStore.getState().activePaneId).toBe(before);
+    }
+    expect(raise).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(returnInput).not.toHaveBeenCalled();
+  });
+
+  it("shows one link refusal in the owning window without displaying the URL", async () => {
+    vi.useFakeTimers();
+    await mount("mycmux-w1");
+    const entry = [...subscriptions.values()].find(item => item.event === "web-pane-link-blocked")!;
+    expect(entry.target).toEqual({ kind: "Webview", label: "mycmux-w1" });
+    const notify = callbacks.get(entry.handler)!;
+    await act(async () => { notify({ payload: null }); notify({ payload: null }); });
+    const notices = document.querySelectorAll('[role="status"]');
+    expect([...notices].map(notice => notice.textContent))
+      .toEqual(["このリンクは開けません。別のリンクを選んでください。"]);
+    await act(async () => vi.advanceTimersByTimeAsync(8_000));
+    expect(document.querySelector('[role="status"]')).toBeNull();
+  });
+});
+
 describe("F4 actual shortcut subscription", () => {
+  it("allows shortcuts and operator focus with the resume list, while another popup still blocks both", async () => {
+    await mount("main");
+    const list = await openResumePanel();
+    const popup = document.createElement("div");
+    try {
+      expect(isOperatorFocusBlocked()).toBe(false);
+      await emitShortcut("main");
+      expect(received).toHaveBeenCalledOnce();
+      popup.dataset.cmuxNativeWebviewOccluder = "overlap";
+      document.body.append(popup);
+      expect(isOperatorFocusBlocked()).toBe(true);
+      await emitShortcut("main");
+      expect(received).toHaveBeenCalledOnce();
+    } finally {
+      popup.remove();
+      await list.close();
+    }
+  });
+
   it("registers each controller with its own Webview target", async () => {
     await mount("main"); await mount("mycmux-w1");
     const shortcutListeners = [...subscriptions.values()].filter((entry) => entry.event === "mycmux:web-pane-keydown");

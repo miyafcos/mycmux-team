@@ -17,7 +17,7 @@ export default function GridPicker({ selected, onSelect }: GridPickerProps) {
     <div>
       <div
         style={{
-          fontSize: 12,
+          fontSize: "var(--cmux-text-12)",
           color: "var(--cmux-text-tertiary)",
           marginBottom: 8,
           fontFamily: "var(--cmux-font-ui)",

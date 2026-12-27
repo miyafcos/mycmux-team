@@ -54,6 +54,7 @@ interface ArtifactEditorToolbarProps {
   isDirty: boolean;
   isBusy: boolean;
   isSourceMode?: boolean;
+  scriptsDisabled?: boolean;
   sourcePath?: string;
   sourceKind?: ArtifactSourceKind;
   onStartEdit: () => void;
@@ -123,7 +124,7 @@ const kindBadgeStyle: CSSProperties = {
   border: "1px solid color-mix(in srgb, var(--cmux-border, #3a3a3a) 76%, transparent)",
   background: "color-mix(in srgb, var(--cmux-popover, #1e1e1e) 84%, #ffffff 7%)",
   color: "color-mix(in srgb, var(--cmux-text-secondary) 92%, var(--cmux-text, #f3f4f6))",
-  fontSize: 10,
+  fontSize: "var(--cmux-text-10)",
   fontWeight: 700,
   letterSpacing: 0,
   boxSizing: "border-box",
@@ -134,7 +135,7 @@ const fileNameStyle: CSSProperties = {
   overflow: "hidden",
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   fontWeight: 650,
   lineHeight: "16px",
 };
@@ -145,7 +146,7 @@ const parentPathStyle: CSSProperties = {
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
   color: "color-mix(in srgb, var(--cmux-text-secondary) 86%, transparent)",
-  fontSize: 11,
+  fontSize: "var(--cmux-text-11)",
   lineHeight: "13px",
 };
 
@@ -173,7 +174,7 @@ const groupLabelStyle: CSSProperties = {
   flex: "0 0 auto",
   padding: "0 4px",
   color: "color-mix(in srgb, var(--cmux-text-secondary) 90%, transparent)",
-  fontSize: 10,
+  fontSize: "var(--cmux-text-10)",
   fontWeight: 700,
   lineHeight: "22px",
   letterSpacing: 0,
@@ -186,7 +187,7 @@ const selectStyle: CSSProperties = {
   borderRadius: 5,
   background: "color-mix(in srgb, var(--cmux-popover, #1e1e1e) 78%, #ffffff 9%)",
   color: "var(--cmux-text, #f3f4f6)",
-  fontSize: 11,
+  fontSize: "var(--cmux-text-11)",
   fontWeight: 650,
   letterSpacing: 0,
   padding: "0 6px",
@@ -305,7 +306,7 @@ function statusStyle(isDirty: boolean, isEditing: boolean, isBusy: boolean): CSS
     border: "1px solid color-mix(in srgb, var(--cmux-border, #3a3a3a) 74%, transparent)",
     color: "color-mix(in srgb, var(--cmux-text-secondary) 82%, var(--cmux-text, #f3f4f6))",
     background: `color-mix(in srgb, ${color} 8%, var(--cmux-popover, #1e1e1e) 92%)`,
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 650,
     letterSpacing: 0,
     whiteSpace: "nowrap",
@@ -338,7 +339,7 @@ function ToolbarButton({
       style={buttonStyle(variant, disabled, Boolean(label))}
     >
       {children}
-      {label && <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0 }}>{label}</span>}
+      {label && <span style={{ fontSize: "var(--cmux-text-12)", fontWeight: 700, letterSpacing: 0 }}>{label}</span>}
     </button>
   );
 }
@@ -425,6 +426,7 @@ function ArtifactEditorToolbarImpl({
   isDirty,
   isBusy,
   isSourceMode,
+  scriptsDisabled,
   sourcePath,
   sourceKind,
   onStartEdit,
@@ -445,6 +447,17 @@ function ArtifactEditorToolbarImpl({
   // encoding without saying so. Neither gets the editor buttons.
   const canUseEditor = sourceKind !== "pdf" && sourceKind !== "text";
 
+  const openSourceButton = (
+    <ToolbarButton
+      title={artifactEditorStrings.openInDesktopApp}
+      label={scriptsDisabled ? artifactEditorStrings.openInDesktopApp : undefined}
+      disabled={!sourcePath || isBusy}
+      onClick={onOpenSource}
+    >
+      <ExternalLink size={iconSize} />
+    </ToolbarButton>
+  );
+
   return (
     <div style={shellStyle}>
       <div style={topRowStyle}>
@@ -463,13 +476,7 @@ function ArtifactEditorToolbarImpl({
           >
             <Pencil size={iconSize} />
           </ToolbarButton>}
-          <ToolbarButton
-            title={artifactEditorStrings.openInDesktopApp}
-            disabled={!sourcePath || isBusy}
-            onClick={onOpenSource}
-          >
-            <ExternalLink size={iconSize} />
-          </ToolbarButton>
+          {!scriptsDisabled && openSourceButton}
           <ToolbarButton
             title={artifactEditorStrings.showLocation}
             disabled={!sourcePath || isBusy}
@@ -480,15 +487,22 @@ function ArtifactEditorToolbarImpl({
         </div>
       </div>
 
+      {scriptsDisabled && (
+        <div style={{ ...commandRowStyle, flexWrap: "wrap", fontSize: "var(--cmux-text-12)" }}>
+          <span role="status">{artifactEditorStrings.scriptsDisabled}</span>
+          {openSourceButton}
+        </div>
+      )}
+
       {isEditing && canUseEditor && (
       <div data-artifact-edit-controls="true" style={commandRowStyle}>
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.fileActions}>
-          <span style={groupLabelStyle}>File</span>
+          <span style={groupLabelStyle}>ファイル</span>
           <ToolbarButton
-            title={isDirty ? "Save changes to the source file" : "No changes to save"}
+            title={isDirty ? "元のファイルに保存" : "保存する変更はありません"}
             disabled={!isDirty || isBusy}
             variant="primary"
-            label="Save"
+            label="保存"
             onClick={onSave}
           >
             <Save size={iconSize} />
@@ -508,7 +522,7 @@ function ArtifactEditorToolbarImpl({
 
         {!isSourceMode && <>
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.textFormatting}>
-          <span style={groupLabelStyle}>Text</span>
+          <span style={groupLabelStyle}>文字</span>
           <ToolbarButton title={artifactEditorStrings.bold} disabled={commandDisabled} onClick={() => onCommand("bold")}>
             <Bold size={iconSize} />
           </ToolbarButton>
@@ -532,7 +546,7 @@ function ArtifactEditorToolbarImpl({
         </div>
 
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.paragraphFormatting}>
-          <span style={groupLabelStyle}>Para</span>
+          <span style={groupLabelStyle}>段落</span>
           <ToolbarButton title={artifactEditorStrings.alignLeft} disabled={commandDisabled} onClick={() => onCommand("alignLeft")}>
             <AlignLeft size={iconSize} />
           </ToolbarButton>
@@ -551,7 +565,7 @@ function ArtifactEditorToolbarImpl({
         </div>
 
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.documentStructure}>
-          <span style={groupLabelStyle}>Struct</span>
+          <span style={groupLabelStyle}>見出し・リスト</span>
           <ToolbarButton title={artifactEditorStrings.heading} disabled={commandDisabled} onClick={() => onCommand("heading")}>
             <Heading2 size={iconSize} />
           </ToolbarButton>
@@ -564,7 +578,7 @@ function ArtifactEditorToolbarImpl({
         </div>
 
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.insert}>
-          <span style={groupLabelStyle}>Insert</span>
+          <span style={groupLabelStyle}>{artifactEditorStrings.insert}</span>
           <ToolbarButton title={artifactEditorStrings.link} disabled={commandDisabled} onClick={() => onCommand("link")}>
             <Link size={iconSize} />
           </ToolbarButton>
@@ -574,7 +588,7 @@ function ArtifactEditorToolbarImpl({
         </div>
 
         <div style={groupStyle} role="group" aria-label={artifactEditorStrings.tableEditing}>
-          <span style={groupLabelStyle}>Table</span>
+          <span style={groupLabelStyle}>表</span>
           <ToolbarButton title={artifactEditorStrings.addRow} disabled={commandDisabled} onClick={() => onCommand("addRow")}>
             <Plus size={iconSize} />
           </ToolbarButton>

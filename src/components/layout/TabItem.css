@@ -1,0 +1,44 @@
+.cmux-workspace-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--cmux-text-14);
+  line-height: 1.25;
+}
+
+.cmux-workspace-name-full {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+/* Put the ellipsis at the start of the second line. The inner bdi keeps the name's own reading order. */
+.cmux-workspace-name-tail {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cmux-workspace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.cmux-workspace-actions .tab-close-btn {
+  flex-shrink: 0;
+  padding: 2px 4px;
+  border: none;
+  background: none;
+  color: var(--cmux-text-tertiary);
+  font-size: var(--cmux-text-12);
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.tab-workspace-item:is(:hover, :focus-within) .tab-close-btn {
+  opacity: 1;
+}

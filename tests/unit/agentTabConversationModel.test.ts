@@ -25,6 +25,15 @@ describe("conversation availability uses existing read evidence", () => {
     expect(conversationFallback({ ...input, history: { ...history, pages: [{ diagnostics: [{ reason: "incompleteRecord" }] }] } as never })).toBeNull();
     expect(conversationFallback({ ...input, history: { ...history, items: [{ kind: "source" }] } as never })).toBe("partial");
   });
+  it("keeps the failure during an automatic retry only for the same live conversation", () => {
+    const failed = { ...history, items: [], status: "error" as const, error: "readerBusy" };
+    expect(conversationFallback({ ...input, history: failed })).toBe("unreadable");
+    const retry = { ...failed, status: "opening" as const, error: null, retrying: failed.error };
+    expect(conversationFallback({ ...input, history: retry })).toBe("unreadable");
+    expect(conversationFallback({ ...input, history: { ...retry, retrying: "recordMissing" } })).toBe("missing");
+    expect(conversationFallback({ ...input, history: retry, descriptor: { ...descriptor, expectedAgentSessionId: "other" } })).toBe("loading");
+    expect(conversationFallback({ ...input, history: { ...history, retrying: failed.error } })).toBeNull();
+  });
   it("uses empty for a slash-only Claude archive projected without items or diagnostics", () => {
     const slashOnly = { ...history, items: [], pages: [{ diagnostics: [] }],
       reachedStart: true, reachedFence: true, loading: null } as unknown as HistoryState;
@@ -40,6 +49,10 @@ describe("conversation availability uses existing read evidence", () => {
   it("keeps a loaded window of only tool calls, results and diagnostics on the conversation", () => {
     const toolsOnly = { ...history, items: [{ kind: "toolCall" }, { kind: "diagnostic" }, { kind: "toolResult" }, { kind: "attachment" }, { kind: "boundary" }] } as unknown as HistoryState;
     expect(conversationFallback({ ...input, history: toolsOnly })).toBeNull();
+  });
+  it.each(["toolStart", "toolEnd"])("keeps the conversation when the recent events hold only %s", type => {
+    const work = [{ kind: { type, tool: "Read" } }] as unknown as SemanticEventEnvelope[];
+    expect(conversationFallback({ ...input, archiveEnabled: false, events: work })).toBeNull();
   });
   it.each([
     { ...history, items: [{ kind: "diagnostic" }] },
@@ -63,6 +76,43 @@ describe("conversation availability uses existing read evidence", () => {
     expect(conversationFallback({ ...input, archiveEnabled, brief: { ...brief, telemetryHealth: "unlinked" } })).toBe("empty");
     expect(conversationFallback({ ...input, archiveEnabled, brief })).toBeNull();
     expect(conversationFallback({ ...input, archiveEnabled, brief: { ...brief, telemetryHealth: "ended" } })).toBeNull();
+  });
+  it("shows a record the archive has read while the brief still reports that same record missing", () => {
+    const missing = { ...brief, telemetryHealth: "unavailable", telemetryDetail: "recordNotFound", agentSessionId: "agent" } as LiveSessionBrief;
+    expect(conversationFallback({ ...input, brief: missing })).toBeNull();
+    expect(conversationFallback({ ...input, brief: { ...missing, agentSessionId: "other" } })).toBe("empty");
+    expect(conversationFallback({ ...input, brief: { ...missing, telemetryHealth: "unlinked" } })).toBe("empty");
+    expect(conversationFallback({ ...input, brief: missing, archiveEnabled: false })).toBe("empty");
+    expect(conversationFallback({ ...input, brief: missing, descriptor: null })).toBe("empty");
+    for (const state of [
+      { ...history, items: [] },
+      { ...history, status: "opening" },
+      { ...history, status: "error", error: "recordMissing" },
+      { ...history, descriptor: { ...descriptor, expectedAgentSessionId: "other" } },
+    ]) expect(conversationFallback({ ...input, brief: missing, history: state as unknown as HistoryState })).toBe("empty");
+  });
+  it("shows a confirmed history error only for the same resumed Codex conversation", () => {
+    const resumed = { ...descriptor, expectedAgentKind: "codex" as const };
+    const failed = { ...history, descriptor: resumed, status: "error" as const, error: "recordMissing", items: [] };
+    for (const report of [
+      { ...brief, telemetryHealth: "unavailable", telemetryDetail: "recordNotFound", agentKind: "codex", agentSessionId: "agent" },
+      { ...brief, telemetryHealth: "unlinked", agentKind: "", agentSessionId: "" },
+    ]) {
+      const state = { ...input, agentKind: "codex", resumedCodexId: "agent", descriptor: resumed, brief: report, history: failed };
+      expect(conversationFallback(state)).toBe("missing");
+      expect(conversationFallback({ ...state, history: { ...failed, error: "readError" } })).toBe("unreadable");
+      expect(conversationFallback({ ...state, resumedCodexId: undefined })).toBe("empty");
+      expect(conversationFallback({ ...state, resumedCodexId: "other" })).toBe("empty");
+      expect(conversationFallback({ ...state, brief: { ...report, agentSessionId: "other" } })).toBe("empty");
+      expect(conversationFallback({ ...state, history: { ...failed, descriptor: { ...resumed, tabId: "other" } } })).toBe("empty");
+      const reading = { ...failed, status: "opening" as const, error: null };
+      expect(conversationFallback({ ...state, history: reading })).toBe("empty");
+      expect(conversationFallback({ ...state, history: { ...reading, retrying: "recordMissing" } })).toBe("missing");
+      expect(conversationFallback({ ...state, history: { ...reading, retrying: "readError" } })).toBe("unreadable");
+      expect(conversationFallback({ ...state, resumedCodexId: undefined, history: { ...reading, retrying: "readError" } })).toBe("empty");
+      expect(conversationFallback({ ...state, history: { ...failed, error: "bindingChanged" } })).toBe("empty");
+      expect(conversationFallback({ ...state, archiveEnabled: false })).toBe("empty");
+    }
   });
   it("handles startup, empty events, partial semantic coverage and recovery", () => {
     expect(conversationFallback({ ...input, brief: { ...brief, telemetryHealth: "unlinked" } })).toBe("empty");

@@ -4,9 +4,6 @@
 export const agentServiceVisibilityStrings = {
   tabLabel: "使うサービス",
   heading: "使うサービス（すべての場所）",
-  note: "起動メニューや新しいワークスペース、エージェント設計、履歴からの再開で使うサービスを選びます。オフにするとアプリ全体の選択肢から隠れますが、セッションや使用量の記録は残ります。",
-  firstRunNote: "最初は、Claude Code と Codex に加えて、この PC で見つかったサービスだけをオンにしています。",
-  webNote: "Web の項目 (ChatGPT・Gemini など) は、下の「Web（起動メニューのみ）」で切り替えます。",
 
   // 各サービスの行の右に出す、この PC での見つかり方
   detected: "この PC で見つかりました",
@@ -15,11 +12,8 @@ export const agentServiceVisibilityStrings = {
   notChecked: "まだ確かめていません",
   detectFailed: "確認できませんでした",
 
-  // 設定の「ランチャーと再開」の「新規に起動（起動メニューのみ）」の下に出す案内
-  launcherMoreNote: "ここに無いサービスは、上の「使うサービス（すべての場所）」でオンにするとここにも出ます。",
-
   // エージェント設計で、表示できるサービスが 1 つも無いとき
-  agentDesignNone: "表示するサービスがありません。設定の「ランチャーと再開」でオンにしてください。",
+  agentDesignNone: "表示するサービスがありません。設定の「アカウント・使用量」の「使うサービス」でオンにしてください。",
 
   // ふりかえり (AI ログ) の空の状態の文。names は表示中のサービス名 (例: ["Claude Code", "Codex"])
   ailogEmptyBody: (names: readonly string[]) =>

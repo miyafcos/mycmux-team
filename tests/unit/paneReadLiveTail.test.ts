@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPaneTail } from "../../src/components/layout/socketCommands";
-import { terminalSizeCache } from "../../src/components/terminal/terminalCache";
+import { liveTerms, terminalSizeCache, type CachedTerm } from "../../src/components/terminal/terminalCache";
 import { __headlessBufferCacheSizeForTests, __resetHeadlessBufferCacheForTests, getHeadlessBufferLines, readHeadlessBufferLines } from "../../src/components/terminal/headlessBuffer";
 import { __resetPtyReadGenerationsForTests, observePtyEpoch, replacePtyReadOwners } from "../../src/lib/ptyReadGeneration";
 import { TerminalDeadlineError } from "../../src/lib/terminalDeadline";
@@ -63,6 +63,46 @@ beforeEach(() => {
   replace(frame()); mocks.read.mockImplementation(async (_id: string, cursor?: Cursor) => response(cursor));
 });
 afterEach(() => { vi.useRealTimers(); __resetHeadlessBufferCacheForTests(); terminalSizeCache.clear(); replacePtyReadOwners(owner, new Set()); });
+
+describe("a read of a terminal that is being drawn", () => {
+  const modes = { synchronizedOutputMode: true };
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mocks.visible.mockReturnValue(true);
+    modes.synchronizedOutputMode = true;
+    liveTerms.set("front", { modes, options: {} } as unknown as CachedTerm["term"]);
+    mocks.lines.mockImplementation(() => modes.synchronizedOutputMode ? ["1023"] : ["1023", "› 書きかけ"]);
+  });
+  afterEach(() => { liveTerms.clear(); });
+
+  it("waits for the whole frame", async () => {
+    const read = readPaneTail("front", 24);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mocks.lines).not.toHaveBeenCalled();
+    modes.synchronizedOutputMode = false;
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(read).resolves.toEqual(["1023", "› 書きかけ"]);
+  });
+
+  it("goes to the backend when the screen stays behind", async () => {
+    mocks.visible.mockReturnValue(false);
+    const read = readPaneTail("front", 24);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mocks.read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(read).resolves.toEqual(expected());
+    expect(mocks.lines).not.toHaveBeenCalled();
+  });
+
+  it("does not wait on for a CLI that ended halfway", async () => {
+    const read = readPaneTail("front", 24);
+    await vi.advanceTimersByTimeAsync(70);
+    expect(mocks.lines).toHaveBeenCalledTimes(1);
+    await expect(read).resolves.toEqual(["1023"]);
+  });
+});
 
 describe("stage 0 background pane reads", () => {
   it("T1 reconstructs a 120x40 positioned Codex-like frame without a renderer size cache", async () => {

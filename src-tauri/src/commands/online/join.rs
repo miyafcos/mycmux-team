@@ -137,19 +137,18 @@ fn join_savepoint_full_checked(bundle_dir: &Path, config_path: &Path, home: &Pat
             let resume_session_id = Uuid::new_v4().to_string();
             let target = project_dir.join(format!("{resume_session_id}.jsonl"));
             if identity.kind == SavepointAgentKind::ClaudeCodex {
-                crate::agent_transcript::copy_claude_transcript(&transcript, &target)?;
+                crate::agent_transcript::clone_claude_transcript(&transcript, &target, &resume_session_id)?;
             } else {
                 let runtime = crate::test_profile::runtime_dir_from(home.to_path_buf());
                 crate::claude_launch::publish_transcript(&target, &runtime, &resume_session_id, launch_profile.as_ref(), |staged| {
-                    crate::transcript_io::copy("online.join", &transcript, staged).map(|_| ())
-                        .map_err(|e| format!("Failed to stage {}: {e}", transcript.display()))
+                    crate::agent_transcript::clone_claude_transcript(&transcript, staged, &resume_session_id)
                 })?;
             }
+            // The copy already has its own ID. Forking again would leave an unused copy.
             let command_argv = vec![
                 if identity.kind == SavepointAgentKind::ClaudeCodex { "claude-codex".to_string() } else { "claude".to_string() },
                 "--resume".to_string(),
                 resume_session_id.clone(),
-                "--fork-session".to_string(),
             ];
             (resume_session_id, command_argv)
         }

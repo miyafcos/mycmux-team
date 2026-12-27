@@ -84,6 +84,7 @@ const REJECT_ALWAYS: &str = "reject_always";
 
 /// A Gemini question comes as a permission request whose tool call id starts like this.
 const QUESTION_PREFIX: &str = "interaction_";
+const QUESTION_TOOL: &str = "ask_user_question";
 const DEFAULT_QUESTION: &str = "Choose an option.";
 
 /// Grok's background command wakes use prompt ids that start like this; they are not a turn's end.
@@ -257,8 +258,18 @@ pub(super) fn permission(agent: Agent, params: &Value) -> Option<PermissionReque
 /// card says why. `announced` is what was said of the call before it asked.
 pub(super) fn hold_unread(agent: Agent, params: &Value, announced: Option<&Value>, request: &mut PermissionRequest) {
     // What was announced as an operation is not a question, whatever the request says.
-    if matches!(request.prompt, Prompt::Question { .. }) && announced.is_some_and(approval::operates) {
-        decline_only(request);
+    if let Prompt::Question { questions } = &mut request.prompt {
+        let mut unread = announced.is_some_and(approval::operates);
+        if let Some(question) = questions.first_mut().filter(|question| !unread && question.reason.is_none()) {
+            question.reason = announced.and_then(approval::question_body);
+            unread = question.reason.is_none() && announced.is_some_and(|call| call["name"] == QUESTION_TOOL);
+        }
+        // The notice kind is chosen before the card reaches Interactions.
+        if !super::interactions::fits(&request.prompt) {
+            decline_only(request, approval::LONG);
+        } else if unread {
+            decline_only(request, approval::MOVED);
+        }
         return;
     }
     let (Prompt::CommandApproval { can_accept, reason, .. } | Prompt::FileApproval { can_accept, reason, .. }) =
@@ -274,12 +285,11 @@ pub(super) fn hold_unread(agent: Agent, params: &Value, announced: Option<&Value
     }
 }
 
-/// A question that turned out to be about an operation: an answer could allow it unseen, so it is an
-/// approval that can only be declined.
-fn decline_only(request: &mut PermissionRequest) {
+/// A reply could authorize an unseen operation. Remove the choices from the answer as well as the card.
+fn decline_only(request: &mut PermissionRequest, reason: &str) {
     request.choices = Choices::Approval { allow_once: None, reject_once: None };
     request.prompt = Prompt::CommandApproval {
-        command: first_text(&[&request.call["title"]]), cwd: None, reason: Some(approval::MOVED.to_owned()),
+        command: first_text(&[&request.call["title"]]), cwd: None, reason: Some(reason.to_owned()),
         network_context: None, additional_permissions: None, approval_details: None, can_accept: false,
     };
 }
@@ -309,7 +319,7 @@ pub(super) fn withdraw_if_moved(request: &mut PermissionRequest, update: &Value)
         return false;
     }
     if matches!(request.prompt, Prompt::Question { .. }) && approval::operates(update) {
-        decline_only(request);
+        decline_only(request, approval::MOVED);
         return true;
     }
     if !approval::moved(&request.call, update, true) {
@@ -341,9 +351,14 @@ fn gemini_question(item_id: &str, call: &Value, options: &[Opt]) -> Option<(Prom
     if options.is_empty() {
         return None;
     }
+    let reason = approval::question_body(call);
+    if call["name"] == QUESTION_TOOL && reason.is_none() {
+        return None;
+    }
     let question = text(&call["title"]).map_or_else(|| DEFAULT_QUESTION.to_owned(), |title| bounded(&title, 2000));
     let prompt = Prompt::Question { questions: vec![Question {
-        id: item_id.to_owned(), header: "Question".to_owned(), question, is_other: false, is_secret: false, multi_select: None, reason: None,
+        id: item_id.to_owned(), header: "Question".to_owned(), question, is_other: false, is_secret: false, multi_select: None,
+        reason,
         options: Some(options.iter().map(|(name, _)| QuestionOption { label: name.clone(), description: name.clone() }).collect()),
     }] };
     Some((prompt, Choices::Choose { options }))
@@ -1425,6 +1440,111 @@ mod tests {
             let mut said = approval::Announced::default();
             said.note(&operation);
             assert_eq!(answer(&asked(&plain, said.of("interaction_1")), &yes), None, "{operation}");
+        }
+    }
+
+    #[test]
+    fn gemini_shows_the_question_body_and_empty_locations_do_not_prevent_a_reply() {
+        let options = json!([{"optionId": "a", "name": "Alpha", "kind": "allow_once"}]);
+        let id = "interaction_pick";
+        let yes = Answer::Respond { answers: BTreeMap::from([(id.to_owned(), vec!["Alpha".to_owned()])]) };
+        let plain = json!({"toolCallId": id, "kind": "other", "title": "Pick one", "locations": []});
+        let mut named = plain.clone();
+        named["name"] = json!("ask_user_question");
+        named["content"] = json!([
+            {"type":"content", "content":{"type":"text","text":"First line"}},
+            {"type":"content", "content":{"type":"text","text":"Second line"}},
+        ]);
+        for (call, earlier, body) in [
+            (&plain, &plain, None),
+            (&named, &named, Some("First line\nSecond line")),
+            (&plain, &named, Some("First line\nSecond line")),
+        ] {
+            let mut notes = Announced::default();
+            notes.note(earlier);
+            let params = request_params(call.clone(), options.clone());
+            let mut request = permission(Agent::Gemini, &params).unwrap();
+            hold_unread(Agent::Gemini, &params, notes.of(id), &mut request);
+            let Prompt::Question { questions } = &request.prompt else { panic!("missing question") };
+            assert_eq!(questions[0].question, "Pick one");
+            assert_eq!(questions[0].reason.as_deref(), body);
+            assert!(!withdraw_if_moved(&mut request, &json!({"toolCallId":id, "locations":[]})));
+            assert_eq!(answer(&request, &yes), Some(selected("a")));
+        }
+        for (key, value) in [
+            ("content", json!([])), ("name", json!("run_command")), ("locations", json!([{"path": "f"}])), ("locations", json!(false)),
+            ("args", json!([])), ("rawInput", json!({"command":"x"})), ("content", json!([{"type":"terminal"}])),
+        ] {
+            let mut call = named.clone();
+            call[key] = value;
+            let params = request_params(call, options.clone());
+            let mut request = permission(Agent::Gemini, &params).unwrap();
+            hold_unread(Agent::Gemini, &params, None, &mut request);
+            assert!(!matches!(request.prompt, Prompt::Question { .. }));
+            assert_eq!(answer(&request, &yes), None);
+            assert_eq!(answer(&request, &Answer::Accept), None);
+        }
+    }
+
+    #[test]
+    fn gemini_question_notifications_can_repeat_the_name_without_the_body() {
+        let id = "interaction_pick";
+        let name = json!({"toolCallId": id, "name": "ask_user_question", "title": "Pick one"});
+        let mut full = name.clone();
+        full["content"] = json!([{"type":"content", "content":{"type":"text", "text":"Which color?"}}]);
+        let update = json!({"toolCallId": id, "name": "ask_user_question", "status": "pending"});
+        let options = json!([{"optionId": "a", "name": "Blue", "kind": "allow_once"}]);
+        let reply = Answer::Respond { answers: BTreeMap::from([(id.to_owned(), vec!["Blue".to_owned()])]) };
+        let ask = |notes: &Announced, call: &Value| {
+            let params = request_params(call.clone(), options.clone());
+            let mut request = permission(Agent::Gemini, &params).unwrap();
+            hold_unread(Agent::Gemini, &params, notes.of(id), &mut request);
+            request
+        };
+
+        let plain = json!({"toolCallId": id, "title": "Pick one"});
+        let mut notes = Announced::default();
+        notes.note(&name);
+        assert_eq!(answer(&ask(&notes, &name), &reply), None);
+        assert_eq!(answer(&ask(&notes, &plain), &reply), None);
+        let mut request = ask(&notes, &full);
+        assert_eq!(answer(&request, &reply), Some(selected("a")));
+        assert!(!withdraw_if_moved(&mut request, &update));
+        assert_eq!(answer(&request, &reply), Some(selected("a")));
+
+        let mut notes = Announced::default();
+        notes.note(&full);
+        notes.note(&update);
+        for call in [&full, &plain] {
+            let request = ask(&notes, call);
+            let Prompt::Question { questions } = &request.prompt else { panic!("missing question") };
+            assert_eq!(questions[0].reason.as_deref(), Some("Which color?"));
+            assert_eq!(answer(&request, &reply), Some(selected("a")));
+        }
+    }
+
+    #[test]
+    fn a_gemini_operation_survives_kind_changes_and_eviction_of_its_details() {
+        let id = "interaction_op";
+        let plain = json!({"toolCallId": id, "kind": "other", "title": "Continue?"});
+        let params = request_params(plain.clone(), json!([{"optionId": "yes", "name": "Yes", "kind": "allow_once"}]));
+        let yes = Answer::Respond { answers: BTreeMap::from([(id.to_owned(), vec!["Yes".to_owned()])]) };
+        for count in [0, 64, 4097] {
+            let mut notes = Announced::default();
+            notes.note(&json!({"toolCallId": id, "kind":"execute"}));
+            for index in 0..count {
+                notes.note(&json!({"toolCallId":format!("call_{index}"), "kind":"edit"}));
+            }
+            for refresh in [false, true] {
+                if refresh { notes.note(&plain); }
+                let mut request = permission(Agent::Gemini, &params).unwrap();
+                hold_unread(Agent::Gemini, &params, notes.of(id), &mut request);
+                assert!(matches!(request.prompt, Prompt::CommandApproval { can_accept: false, .. }));
+                assert_eq!(answer(&request, &yes), None);
+                assert_eq!(answer(&request, &Answer::Accept), None);
+                assert_eq!(answer(&request, &Answer::Decline), Some(cancelled()));
+            }
+            assert!(notes.of("interaction_unrelated").is_none());
         }
     }
 

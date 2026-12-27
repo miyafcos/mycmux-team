@@ -2,8 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useShallow } from "zustand/react/shallow";
 
 import { focusController, registerFocusReturnOwner } from "../../lib/focusController";
-import { observeActiveSession, observeAheadSessions } from "../../lib/backgroundAiScheduler";
-import { isEditableTarget } from "../../lib/keybindings";
+import { observeActiveSession, observeAheadSessions, suggestionState } from "../../lib/backgroundAiScheduler";
+import { isEditableTarget, isNonTerminalEditor } from "../../lib/keybindings";
+import { getTabDisplayFullLabel } from "../../lib/tabDisplayLabel";
 import { useDashboardBackground } from "./dashboardBackground";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import type { AttentionCard, SessionRef } from "../../lib/attentionBridge";
@@ -42,8 +43,9 @@ import {
 } from "../../stores/liveBriefStore";
 import { usePaneMetadataStore, useUiStore, useWorkspaceListStore } from "../../stores/workspaceStore";
 import { jumpToPaneTab } from "../../lib/jumpToPaneTab";
+import { markSeatsOpened } from "../../lib/ipc";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
-import { useDelegationParents } from "./useDelegationParents";
+import { useDelegationFragments } from "./useDelegationFragments";
 import { usePeerWindowTabs } from "./usePeerWindowTabs";
 import { openSessionInWindow } from "../../lib/agentResumeOwner";
 import { windowLabel } from "../../lib/windowContext";
@@ -53,29 +55,26 @@ import { useStallStore } from "../../stores/stallStore";
 import { useWorkOrderStore } from "../../stores/workOrderStore";
 import { connectReportInboxStatusFeed, useReportInboxStore } from "../../stores/reportInboxStore";
 import { hasMountedTerminal, hasTerminalBuffer } from "../terminal/XTermWrapper";
-import {
-  ASK_QUESTION_POLL_MS,
-  refreshAskQuestionFromTail,
-  useAskQuestionStore,
-} from "../../stores/askQuestionStore";
+import { useAskQuestionStore } from "../../stores/askQuestionStore";
+import { watchAskQuestions } from "./askQuestionWatch";
 import { DashboardSessionList, useFrozenCardOrder } from "./DashboardSessionList";
-import { useDashboardTabOrder } from "./useDashboardTabOrder";
+import { useDashboardTabOrder, useFoldedChildren } from "./useDashboardTabOrder";
 import { tabRole } from "./dashboardTabOrder";
 import { AttentionCards } from "./AttentionCards";
 import type { AttentionFactSource } from "./attentionModel";
 import { AskStrip } from "./AskStrip";
 import { buildAskStripItems } from "./askStripModel";
 import {
-  isAskQuestionBusy,
-  submitAskQuestionChoice,
-  submitAskQuestionReview,
-  toggleAskQuestionDraft,
-} from "./askQuestionRouting";
+  answerWithDigit,
+  plainDigit,
+} from "./askQuestionDigits";
+import { beginTerminalVisit } from "../terminal/useTerminalVisit";
 import { dashboardMenuKeys, syncDashboardMenuPopup } from "./dashboardMenuKeys";
 import { WatchStatusRow } from "./WatchStatusRow";
 import {
   applyDashboardFilters,
   buildDashboardCards,
+  isAgentCard,
   needsHumanCards,
   orderDashboardCards,
   partitionDashboardCards,
@@ -83,20 +82,25 @@ import {
 } from "./dashboardModel";
 import { orderCardsByAttentionSection } from "./dashboardAttentionOrder";
 import { dashboardStrings } from "./dashboardStrings";
-import { stateLabels } from "./stateLabels";
 import {
+  ANSWER_SETTLES_MS,
   chooseOption,
   isInterventionAccepted,
+  justAnswered as isJustAnswered,
   questionModel,
   useInterventionFeedbackStore,
+  waitsForAnswer,
 } from "./interventionRouting";
 import { ReplyComposer } from "./ReplyComposer";
 import { QuestionCard } from "./QuestionCard";
-import { WorkOrderContract } from "./WorkOrderContract";
+import { useJustAnswered } from "./TerminalAnswerRow";
+import { PausedWorkOrders, WorkOrderContract } from "./WorkOrderContract";
 import { targetKey } from "../../lib/livebrief";
 import { LayoutMinimapPanel } from "./LayoutMinimapPanel";
-import { resolveDisplayState } from "./dashboardModel";
+import { cardWords, resolveDisplayState } from "./dashboardModel";
+import { seatWaitLeft } from "../../lib/seatPresentation";
 import { ChatColumn } from "./ChatColumn";
+import { DashboardColumnContext } from "./dashboardColumnContext";
 import { TrialConversation } from "../terminal/TrialConversation";
 import { trialTabName, trialUiEnabled, type AgentWireTabProjection } from "../../lib/agentWireProduct";
 import {
@@ -160,6 +164,35 @@ interface TrialDashboardSelection {
   select: (tab?: string) => void;
 }
 
+const reportLabels = {
+  "done-marker": "完了の報告が届きました。",
+  verdict: "判定が届きました。",
+  "test-pass": "テストが通りました。",
+  "test-fail": "テストが失敗しました。",
+  "turn-ended": "応答が終わりました。",
+  "process-exit": "プログラムが終了しました。",
+};
+
+function ReportList() {
+  const batches = useReportInboxStore(state => state.dispatchBatchesById);
+  const rows = Object.values(batches).reverse().flatMap(report => {
+    if (!report) return [];
+    return report.batch.assignments.flatMap(assignment => {
+      const member = report.membersByAssignmentId[assignment.id];
+      if (assignment.state !== "received" || !member?.evidences.length) return [];
+      const index = member.evidences.length - 1;
+      return <li key={assignment.id}>
+        <strong>{member.label}</strong> {member.evidenceNotes[index]?.detail || reportLabels[member.evidences[index].kind]}
+      </li>;
+    });
+  });
+  if (!rows.length) return null;
+  return <section className="cmux-dashboard-reports">
+    <strong>報告</strong>
+    <ul aria-label="報告">{rows}</ul>
+  </section>;
+}
+
 function ColumnComposer({ card, cards, questionActive, active }: {
   card: DashboardCardModel | null;
   cards: readonly DashboardCardModel[];
@@ -167,11 +200,12 @@ function ColumnComposer({ card, cards, questionActive, active }: {
   active: boolean;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
+  const justAnswered = useJustAnswered(card?.tab.sessionId, card?.attention);
   return <>
     {card && <WorkOrderContract card={card} mentionTargets={cards} reportInboxOpen={false}
       onFix={() => input.current?.focus()} />}
     <ReplyComposer card={card} inputRef={input} mentionTargets={cards} inbox={!card}
-      showSuggestions={active && !!card} questionActive={questionActive} showsSentBubbles />
+      showSuggestions={active && !!card} questionActive={questionActive && !justAnswered} showsSentBubbles />
   </>;
 }
 
@@ -192,11 +226,19 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   const resizeRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const suppressDashboardListClickRef = useRef(false);
   const clickedRowRef = useRef<string | null>(null);
+  const [previewLauncherId, setPreviewLauncherId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [listHovered, setListHovered] = useState(false);
   useEffect(() => {
     const intervalId = window.setInterval(() => setNow(Date.now()), 15_000);
     return () => window.clearInterval(intervalId);
+  }, []);
+  // Rows still without a seat say so as soon as the start-up wait ends.
+  useEffect(() => {
+    const left = seatWaitLeft();
+    if (!left) return;
+    const timeoutId = window.setTimeout(() => setNow(Date.now()), left + 1);
+    return () => window.clearTimeout(timeoutId);
   }, []);
   const [listFocused, setListFocused] = useState(false);
   const [resizingMinimap, setResizingMinimap] = useState(false);
@@ -256,7 +298,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   );
   const workspaces = useWorkspaceListStore((state) => state.workspaces);
   const peerWindowTabs = usePeerWindowTabs();
-  const delegationParents = useDelegationParents(workspaces);
+  useDelegationFragments(workspaces);
   const dragItem = usePaneDragStore((state) => state.item);
   const dragPointer = usePaneDragStore((state) => state.pointer);
   const dashboardChatDropPreview = usePaneDragStore((state) => state.dashboardChatDropPreview);
@@ -268,12 +310,13 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     lastLogAt: state.lastLogAt,
   })));
   const stallsBySession = useStallStore((state) => state.entries);
+  const peerSilence = useStallStore((state) => state.peerSilence);
   const attentionState = useSessionAttentionStore(useShallow((state) => ({
     attentionBySession: state.attentionBySession,
     statusSignalsBySession: state.statusSignalsBySession,
+    seatBySession: state.seatBySession,
     dormantCompletionsBySession: state.dormantCompletionsBySession,
     seenAttentionByTab: state.seenAttentionByTab,
-    doneMarkByTab: state.doneMarkByTab,
   })));
   const briefsBySession = useLiveBriefStore((state) => state.briefsBySession);
   const observationsBySession = useLiveBriefStore((state) => state.observationsBySession);
@@ -295,25 +338,38 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     lastLogAtBySession: metadataState.lastLogAt,
     attentionBySession: attentionState.attentionBySession,
     statusSignalsBySession: attentionState.statusSignalsBySession,
+    seatBySession: attentionState.seatBySession,
     observationsBySession,
     dormantCompletionsBySession: attentionState.dormantCompletionsBySession,
     seenAttentionByTab: attentionState.seenAttentionByTab,
-    doneMarkByTab: attentionState.doneMarkByTab,
-    stallsBySession,
+    stallsBySession, peerSilence,
     briefsBySession,
-    delegationParents,
     now,
     hasTerminalBuffer,
-  }), [dashboardSentAtBySession, recentBySession, eventsBySession, listEventsBySession, attentionState, briefsBySession, observationsBySession, delegationParents, metadataState, now, stallsBySession, workspaces, peerWindowTabs]);
+  }), [dashboardSentAtBySession, recentBySession, eventsBySession, listEventsBySession, attentionState, briefsBySession, observationsBySession, metadataState, now, stallsBySession, peerSilence, workspaces, peerWindowTabs]);
+  const askBySession = useAskQuestionStore((state) => state.bySession);
+  // What was answered here comes back on its own when the answer did not arrive.
+  const nextAnswerDue = useMemo(() => Math.min(...Object.values(askBySession)
+    .map((ask) => (ask.answered?.at ?? 0) + ANSWER_SETTLES_MS).filter((due) => due > now)), [askBySession, now]);
+  useEffect(() => {
+    if (!Number.isFinite(nextAnswerDue)) return;
+    const timeoutId = window.setTimeout(() => setNow(Math.max(Date.now(), nextAnswerDue)), nextAnswerDue - Date.now());
+    return () => window.clearTimeout(timeoutId);
+  }, [nextAnswerDue]);
   const attentionFactSources = useMemo<AttentionFactSource[]>(() => cards.map((card) => ({
     sessionId: card.tab.sessionId,
+    tab: card.tab,
     label: card.label,
     brief: card.brief,
+    attention: card.attention,
+    ask: askBySession[card.tab.sessionId],
     noUpdateMinutes: card.noUpdateMinutes,
     now: card.now,
     queuedInput: card.stall?.reason === "queued_input" ? card.stall.detail ?? null : null,
-  })), [cards]);
+  })), [askBySession, cards]);
   const yourTurnCard = cards.find((card) => card.tab.id === yourTurnTabId);
+  const yourTurnWords = yourTurnCard ? cardWords(yourTurnCard) : null;
+  const yourTurnAnswered = Boolean(yourTurnCard && isJustAnswered(askBySession[yourTurnCard.tab.sessionId], yourTurnCard.attention, now));
   const minimapDisplayStateByTabId = useMemo(() => new Map(cards.map((card) => [card.tab.id, resolveDisplayState(card)] as const)), [cards]);
   const filteredCards = useMemo(() => applyDashboardFilters(cards, {
     query: viewState.query,
@@ -324,8 +380,10 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   }), [cards, viewState.query]);
 
   const frozen = !viewState.sessionListCollapsed && (listHovered || listFocused || !!dragItem);
-  const listOrder = useDashboardTabOrder(cards, filteredCards, minimapDisplayStateByTabId, frozen);
-  const { visibleCards } = listOrder;
+  const foldHeld = !viewState.sessionListCollapsed && (listHovered || !!dragItem);
+  const foldedChildren = useFoldedChildren(cards, viewState.chatColumnTabIds, peerWindowTabs, now);
+  const listOrder = useDashboardTabOrder(cards, filteredCards, minimapDisplayStateByTabId, frozen,
+    foldedChildren, Boolean(viewState.query), foldHeld);
   // A display toggle must not change background observation priorities or
   // the existing Tab shortcut for urgent sessions.
   const liveOrdered = useMemo(() => orderDashboardCards(filteredCards, "attention"), [filteredCards]);
@@ -353,6 +411,9 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   });
   const chatColumnCards = chatColumnSlots.flatMap((slot) => slot.kind === "chat" ? [slot.card] : []);
   const activeColumnTabId = chatColumnTabIds[activeChatColumn] ?? null;
+  useEffect(() => {
+    if (previewLauncherId && previewLauncherId !== activeColumnTabId) setPreviewLauncherId(null);
+  }, [activeColumnTabId, previewLauncherId]);
   const renderedColumnKey = JSON.stringify(chatColumnSlots.map(slot => slot.kind === "chat" ? slot.card.tab.id : slot.kind));
   const compactScrollTimerRef = useRef<number | null>(null);
   const selectSettledCompactColumn = useCallback(() => {
@@ -411,14 +472,13 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   const activeColumnEvents = activeColumnSessionId ? eventsBySession[activeColumnSessionId] : undefined;
   const activeColumnTranscriptEvents = activeColumnEvents
     ?? (activeColumnSessionId ? listEventsBySession[activeColumnSessionId] ?? [] : []);
-  const askBySession = useAskQuestionStore((state) => state.bySession);
   const activeColumnAsk = activeColumnSessionId ? askBySession[activeColumnSessionId]?.screen : undefined;
   const activeColumnQuestion = activeColumnCard?.telemetryHealth !== "ended"
-    && (activeColumnAsk ?? questionModel(activeColumnCard?.brief, activeColumnTranscriptEvents));
-  const inlinePrompt = activeColumnCard && activeColumnCard.telemetryHealth !== "ended" && !activeColumnCard.dormantCompletion
-    && activeColumnCard.tab.type !== "web" && activeColumnCard.tab.type !== "launcher"
-    && (!activeColumnCard.attention || activeColumnCard.attention.kind === "input")
-    ? activeColumnAsk?.question?.trim() : undefined;
+    && (activeColumnAsk ?? questionModel(activeColumnCard?.brief, activeColumnTranscriptEvents, activeColumnCard?.attention));
+  // The question, or the review of its answers, is on a card in this column.
+  const askedInColumn = Boolean(activeColumnAsk) && activeColumnCard && activeColumnCard.telemetryHealth !== "ended"
+    && !activeColumnCard.dormantCompletion && activeColumnCard.tab.type !== "web" && activeColumnCard.tab.type !== "launcher"
+    && (!activeColumnCard.attention || activeColumnCard.attention.kind === "input");
   const activeColumnCwd = activeColumnSessionId ? metadataState.metadata[activeColumnSessionId]?.cwd ?? null : null;
   useEffect(() => {
     if (!activeColumnCard || !activeColumnSessionId) {
@@ -430,7 +490,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       displayState: resolveDisplayState(activeColumnCard),
       questionActive: Boolean(activeColumnQuestion),
       eventSeq: briefsBySession[activeColumnSessionId]?.eventSeq ?? 0,
-      tabLabel: activeColumnCard.label ?? null,
+      tabLabel: getTabDisplayFullLabel(activeColumnCard.tab),
       cwd: activeColumnCwd,
     });
   }, [activeColumnCard, activeColumnSessionId, activeColumnQuestion, briefsBySession, activeColumnCwd]);
@@ -438,14 +498,14 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   // Sessions on screen that the reader has not opened yet. Preparing their
   // suggestion now is what turns a first visit from a 30-80s wait into an
   // answer that is already there; the scheduler bounds how many actually run.
-  const aheadKey = observedCards.map((card) => `${card.tab.sessionId}:${resolveDisplayState(card)}`).join(",");
+  const aheadKey = observedCards.map((card) => `${card.tab.sessionId}:${suggestionState(resolveDisplayState(card))}`).join(",");
   useEffect(() => {
     observeAheadSessions(observedCards.map((card) => ({
       sessionId: card.tab.sessionId,
       displayState: resolveDisplayState(card),
       questionActive: false,
       eventSeq: briefsBySession[card.tab.sessionId]?.eventSeq ?? 0,
-      tabLabel: card.label ?? null,
+      tabLabel: getTabDisplayFullLabel(card.tab),
       cwd: metadataState.metadata[card.tab.sessionId]?.cwd ?? null,
     })));
     // observedCards is rebuilt on every poll; aheadKey keeps this to real changes.
@@ -560,17 +620,44 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     brief: card.brief,
     events: listEventsBySession?.[card.tab.sessionId],
     ask: askBySession[card.tab.sessionId],
-  }))), [askBySession, filteredCards, listEventsBySession]);
+    attention: card.attention,
+  })), now), [askBySession, filteredCards, listEventsBySession, now]);
   // 「既読にする」対象は未読の done 通知そのもの。表示状態 (done) とは一致しないことがある。
   const clearableCards = useMemo(
-    () => cards.filter((card) => card.attentionCategory === "done" && card.attention?.attentionId),
+    () => cards.filter((card) => card.attentionCategory === "done"),
     [cards],
   );
   const filterActive = Boolean(viewState.query);
 
+  const jumpingToTab = useRef(false);
   useEffect(() => {
+    const ui = useUiStore.getState();
+    const previous = ui.activePaneId ?? ui.lastActivePaneId;
+    const main = useDashboardViewStore.getState().open && !isDetachedDashboardHost();
     focusController.request("programmatic", { sessionId: null, focus: false });
-    window.setTimeout(() => rootRef.current?.focus(), 0);
+    const timer = window.setTimeout(() => rootRef.current?.focus(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      // Button, Escape and shell toggle all unmount after the panes become visible.
+      const canReturn = () => document.hasFocus() && !useDashboardViewStore.getState().open;
+      if (!main || jumpingToTab.current || !canReturn() || isNonTerminalEditor(document.activeElement)) return;
+      const { zoomedPaneId, activePaneId, lastActivePaneId } = useUiStore.getState();
+      const visible = useWorkspaceListStore.getState().getActiveWorkspace()?.panes
+        .filter(pane => !zoomedPaneId || pane.id === zoomedPaneId)
+        .map(pane => (pane.tabs.find(tab => tab.id === pane.activeTabId) ?? pane.tabs[0])?.sessionId) ?? [];
+      // Opening clears the active tab, so one that is active now was chosen from here. While the chosen
+      // or the previous tab is still visible, input never moves to a neighbour, even if it is no terminal.
+      // Undoing a rearrangement from here goes back to the tab used before it.
+      const kept = [activePaneId, lastActivePaneId, previous].find(id => id && visible.includes(id));
+      const terminal = focusController.resolveEligibleTerminal(...(kept ? [kept] : visible));
+      const sessionId = kept ?? terminal ?? visible[0];
+      if (!sessionId) return;
+      focusController.request("programmatic", { sessionId, focus: false });
+      if (!terminal) return;
+      focusController.focusSessionSoon(terminal, {
+        immediate: true, requireRegisteredTarget: true, requireEligibleTerminal: true, focusGuard: canReturn,
+      });
+    };
   }, []);
 
   useEffect(() => {
@@ -594,38 +681,31 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
   useEffect(() => connectLiveBriefStore(), []);
   useEffect(() => connectReportInboxStatusFeed(), []);
 
-  const displayedAskSessionKey = [...new Set([
-    ...chatColumnCards.filter((card) => card.tab.agentKind === "claude" || card.tab.agentKind === "claude-codex").map((card) => card.tab.sessionId),
-    ...observedCards.filter((card) => card.tab.agentKind === "claude" || card.tab.agentKind === "claude-codex").map((card) => card.tab.sessionId),
-  ])].join(",");
+  // A mounted terminal reads its own screen until the dashboard covers it. Its question is read from here
+  // only while there is one, so that opening the dashboard does not load the output of every pane.
+  const displayedAskSessionKey = [...new Set([...chatColumnCards, ...observedCards]
+    .filter((card) => (card.tab.agentKind === "claude" || card.tab.agentKind === "claude-codex")
+      && card.seat?.kind !== "stopped" && !card.seat?.dormant
+      && card.volatileMetadata?.ptyAlive !== false && card.telemetryHealth !== "ended")
+    .filter((card) => askBySession[card.tab.sessionId]?.screen || waitsForAnswer(card.brief, card.attention) || !hasMountedTerminal(card.tab.sessionId))
+    .map((card) => card.tab.sessionId))].join(",");
+  // `telemetryHealth` also says ended when only the record cannot be read, so it does not count here.
+  const endedAskSessionKey = cards.filter((card) => askBySession[card.tab.sessionId]?.screen
+    && (card.seat?.kind === "stopped" || card.seat?.kind === "cut" || card.seat?.dormant || card.volatileMetadata?.ptyAlive === false))
+    .map((card) => card.tab.sessionId).join(",");
+  useEffect(() => {
+    // Nobody is left to take the answer.
+    for (const sessionId of endedAskSessionKey ? endedAskSessionKey.split(",") : []) {
+      useAskQuestionStore.getState().clearScreen(sessionId, null);
+    }
+  }, [endedAskSessionKey]);
   const liveAskSessionKey = cards
     .filter((card) => card.tab.agentKind === "claude" || card.tab.agentKind === "claude-codex")
     .map((card) => card.tab.sessionId)
     .join(",");
   useEffect(() => {
     useAskQuestionStore.getState().pruneSessions(liveAskSessionKey ? liveAskSessionKey.split(",") : []);
-    const sessionIds = displayedAskSessionKey ? displayedAskSessionKey.split(",") : [];
-    let cancelled = false;
-    let running = false;
-    const tick = async () => {
-      if (running || cancelled) return;
-      running = true;
-      try {
-      for (const sessionId of sessionIds) {
-        if (cancelled) return;
-        if (hasMountedTerminal(sessionId)) continue;
-        await refreshAskQuestionFromTail(sessionId);
-      }
-      } finally {
-        running = false;
-      }
-    };
-    void tick();
-    const timer = window.setInterval(() => { void tick(); }, ASK_QUESTION_POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
+    return watchAskQuestions(displayedAskSessionKey ? displayedAskSessionKey.split(",") : []);
   }, [displayedAskSessionKey, liveAskSessionKey]);
 
   // Reuse the dashboard's existing LiveBrief data. This only derives cards
@@ -942,6 +1022,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     // Mouse selection leaves focus on the dashboard so the list can unfreeze.
     // It must not arm the dashboard's Enter shortcut for the clicked tab.
     clickedRowRef.current = document.activeElement === rootRef.current ? tabId : null;
+    setPreviewLauncherId(null);
     leaveTrial?.();
     viewState.selectConversation(tabId);
   }, [leaveTrial, viewState.selectConversation]);
@@ -1060,20 +1141,19 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     resizeMinimap(next);
   }, [canResizeMinimap, minimapMaxWidth, minimapWidth, resizeMinimap]);
 
-  const close = useCallback(() => {
-    onClose();
-    focusController.focusSessionSoon(useUiStore.getState().lastActivePaneId);
-  }, [onClose]);
-  const jumpToCard = useCallback((card: Pick<DashboardCardModel, "workspaceId" | "paneId" | "tab" | "windowLabel">) => {
+  const jumpToCard = useCallback((card: Pick<DashboardCardModel, "workspaceId" | "paneId" | "tab" | "windowLabel">, inTerminal = false) => {
     if (card.windowLabel) {
       if (card.windowLabel !== windowLabel()) {
-        void openSessionInWindow(card.windowLabel, card.tab.sessionId).catch(() => {
+        void openSessionInWindow(card.windowLabel, card.tab.sessionId, ...(inTerminal ? [true] as const : [])).catch(() => {
           useToastStore.getState().pushToast(dashboardStrings.attentionActionFailed, "error");
         });
       }
       return;
     }
+    jumpingToTab.current = true;
     jumpToPaneTab(card);
+    // The setup screen keeps its fields, but would stay in front of the tab.
+    useUiStore.getState().setWorkspaceSetupVisible(false);
     onClose();
   }, [onClose]);
   const jumpToTabId = useCallback((workspaceId: string, paneId: string, tabId: string) => {
@@ -1102,15 +1182,14 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       // from the bindings keeps it right on macOS, where the keys are ⇧⌘G.
       if (actions.includes("dashboard.open")) return;
       const target = event.target as HTMLElement | null;
-      const numberKey = /^[1-9]$/.test(event.key) ? Number(event.key) : 0;
+      const numberKey = plainDigit(event);
       if (leaveTrial) {
         if (event.isComposing || event.keyCode === 229) return;
-        const overlayAnswer = yourTurnCard && numberKey && !event.repeat
-          && !event.ctrlKey && !event.metaKey && !event.altKey
+        const overlayAnswer = yourTurnCard && numberKey
           && target?.closest?.(".cmux-your-turn-overlay [data-dashboard-question]");
         if (event.key !== "Escape" && !overlayAnswer) return;
       }
-      if (target?.closest?.("[data-launcher-pane], [aria-modal=true]")) return;
+      if (target?.closest?.("[data-launcher-pane], [data-history-palette], [aria-modal=true]")) return;
       if (event.key === "Escape" && target?.closest?.(".cmux-dashboard-chat-actions[data-open=true]")) return;
       if (!leaveTrial && !isEditableTarget(target)) {
         const columnAction = actions.find((action) => action.startsWith("dashboard.column."));
@@ -1179,35 +1258,14 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         && (!editable || askQuestionTarget.contains(target)),
       );
       if (numberKey > 0 && askShortcutCard && allowAskQuestionShortcut) {
-        const askSessionId = askShortcutCard.tab.sessionId;
-        const screen = useAskQuestionStore.getState().bySession[askSessionId]?.screen;
-        if (screen) {
+        if (answerWithDigit(askShortcutCard.tab.sessionId, numberKey)) {
           event.preventDefault();
           event.stopPropagation();
-          if (screen.kind === "review") {
-            const submit = screen.options.find((item) => (
-              item.index === numberKey && item.index === 1 && item.role === "submit"
-            ));
-            if (submit) {
-              if (isAskQuestionBusy(askSessionId)) return;
-              void submitAskQuestionReview(askSessionId);
-            }
-            return;
-          }
-          const option = screen.options.find((item) => item.index === numberKey && item.role === "option");
-          if (option && option.index !== null) {
-            if (isAskQuestionBusy(askSessionId)) return;
-            if (screen.multiSelect && option.checked !== undefined) {
-              toggleAskQuestionDraft(askSessionId, option.index);
-            } else {
-              void submitAskQuestionChoice(askSessionId, option.index);
-            }
-          }
           return;
         }
       }
       const questionSession = target?.closest?.<HTMLElement>("[data-dashboard-question]")?.dataset.dashboardQuestion;
-      if (questionSession && !askQuestionTarget && !event.isComposing && !event.repeat && numberKey > 0) {
+      if (questionSession && !askQuestionTarget && numberKey > 0) {
         const store = useLiveBriefStore.getState();
         const brief = store.briefsBySession[questionSession];
         const model = questionModel(brief, store.eventsBySession[questionSession] ?? store.listEventsBySession[questionSession]);
@@ -1222,9 +1280,13 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       const delta = event.key === "j" || event.key === "ArrowDown" ? 1 : event.key === "k" || event.key === "ArrowUp" ? -1 : 0;
       const focusedRow = !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey
         ? target?.closest?.(".cmux-dash-row-title")?.closest<HTMLElement>("[data-dashboard-row]") : null;
+      const focusedLine = !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey
+        ? target?.closest?.<HTMLElement>(".cmux-dash-list-finished") : null;
       const rowShortcut = focusedRow && (delta || event.key === "Escape" || event.key === "/"
         || (event.key === "Tab" && !event.shiftKey)
-        || (event.key === "Enter" && focusedRow.dataset.dashboardRow === selectedCard?.tab.id));
+        || (event.key === "Enter" && focusedRow.dataset.dashboardRow === selectedCard?.tab.id))
+        // Enter, Space and Tab stay the button's own.
+        || focusedLine && (delta || event.key === "Escape" || event.key === "/");
       if ((editable && !rowShortcut) || questionSession || askQuestionTarget) {
         if (event.isComposing) return;
         if (event.key === "Escape" && viewState.query) {
@@ -1238,7 +1300,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        close();
+        onClose();
         return;
       }
       if (event.key === "/") {
@@ -1263,7 +1325,10 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         clickedRowRef.current = null;
         viewState.setSelectedTabId(id);
         // A full set of pinned columns can reject the selection.
-        if (!focusedRow || useDashboardViewStore.getState().selectedTabId !== id) return;
+        if (useDashboardViewStore.getState().selectedTabId !== id) return;
+        // After a mouse click the dashboard itself owns the next arrow key.
+        setPreviewLauncherId(cards.some(card => card.tab.id === id && card.tab.type === "launcher") ? id : null);
+        if (!(focusedRow || focusedLine)) return;
         const rows = rootRef.current?.querySelectorAll<HTMLElement>("[data-dashboard-row]");
         Array.from(rows ?? []).find(row => row.dataset.dashboardRow === id)?.querySelector<HTMLButtonElement>(".cmux-dash-row-title")?.focus();
       };
@@ -1285,18 +1350,23 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         selectRow(urgentCards[(index + 1 + urgentCards.length) % urgentCards.length].tab.id);
         return;
       }
-      if (delta && visibleCards.length) {
+      // A collapsed list hides its lines.
+      const stops = viewState.sessionListCollapsed ? listOrder.stops.filter(stop => stop.line === undefined) : listOrder.stops;
+      if (delta && stops.length) {
         event.preventDefault();
         event.stopPropagation();
         const current = focusedRow?.dataset.dashboardRow ?? selectedCard?.tab.id;
-        const index = visibleCards.findIndex(card => card.tab.id === current);
-        const next = index < 0 ? (delta > 0 ? 0 : visibleCards.length - 1) : (index + delta + visibleCards.length) % visibleCards.length;
-        selectRow(visibleCards[next].tab.id);
+        const index = stops.findIndex(stop => focusedLine
+          ? stop.line === focusedLine.dataset.finishedSection : stop.id === current);
+        const next = stops[index < 0 ? (delta > 0 ? 0 : stops.length - 1) : (index + delta + stops.length) % stops.length];
+        if (next.id !== undefined) selectRow(next.id);
+        else Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".cmux-dash-list-finished") ?? [])
+          .find(line => line.dataset.finishedSection === next.line)?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [cards, close, closeChatColumn, focusActiveChatColumnHeader, jumpToCard, selectedCard, urgentCards, viewState, visibleCards, leaveTrial, yourTurnCard]);
+  }, [cards, onClose, closeChatColumn, focusActiveChatColumnHeader, jumpToCard, selectedCard, urgentCards, viewState, listOrder.stops, leaveTrial, yourTurnCard]);
 
   const clearDone = () => {
     for (const card of clearableCards) {
@@ -1304,13 +1374,19 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         useSessionAttentionStore.getState().markSeen(card.tab.id, card.attention.attentionId);
       }
     }
+    const shown = clearableCards.flatMap(({ tab, seat, attention }) => seat?.turn_ended_at == null ? [] : [{
+      sessionId: tab.sessionId, reply: { turn_ended_at: seat.turn_ended_at, attention_id: attention?.attentionId ?? null },
+    }]);
+    void (async () => markSeatsOpened(shown.map(item => item.sessionId), shown.map(item => item.reply)))().catch((error: unknown) => {
+      console.warn("[mycmux] could not mark the replies as read:", error);
+    });
   };
   const listControls = {
     query: viewState.query,
     searchInputRef: searchRef,
     onQueryChange: viewState.setQuery,
     onListFocusChange: setListFocused,
-    onClose: close,
+    onClose,
     clearDoneCount: clearableCards.length,
     onClearDone: clearDone,
     filteredSummary: filterActive ? dashboardStrings.filteredSummary(filteredCards.length, cards.length) : null,
@@ -1324,17 +1400,21 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     onBlur={event => { if (event.target === event.currentTarget) clickedRowRef.current = null; }}
     style={wallpaper.style} onPointerDownCapture={beginDashboardPointerDrag} onClickCapture={suppressDashboardListClick}>
     {yourTurnCard ? <section className="cmux-your-turn-overlay" aria-label={`あなたの番 — ${yourTurnCard.label}`}>
-      <div className="cmux-your-turn-overlay-head"><strong>{yourTurnCard.label} <DashboardStatusMark state={resolveDisplayState(yourTurnCard)} label={stateLabels(resolveDisplayState(yourTurnCard)).tooltip} /></strong>
+      <div className="cmux-your-turn-overlay-head"><strong>{yourTurnCard.label} {yourTurnWords ? <DashboardStatusMark showUnknown state={yourTurnWords.mark} label={yourTurnWords.label} title={yourTurnWords.hint ?? undefined} /> : null}</strong>
         <DashboardIconButton icon={ArrowLeft} label="一覧に戻る" className="cmux-your-turn" onClick={() => useDashboardViewStore.setState({ yourTurnTabId: null })} /></div>
-      <QuestionCard brief={yourTurnCard.brief} events={eventsBySession[yourTurnCard.tab.sessionId]}
+      {yourTurnAnswered ? null : <QuestionCard brief={yourTurnCard.brief} events={eventsBySession[yourTurnCard.tab.sessionId]}
         targetLabel={yourTurnCard.label} sessionId={yourTurnCard.tab.sessionId} attention={yourTurnCard.attention}
         onFocusComposer={(brief) => {
           useComposerStore.getState().beginAnswer(yourTurnCard.tab.sessionId, brief);
           yourTurnComposerRef.current?.focus();
-        }} />
+        }}
+        onTerminal={() => {
+          if (!yourTurnCard.windowLabel || yourTurnCard.windowLabel === windowLabel()) beginTerminalVisit(yourTurnCard.tab.id, yourTurnCard.tab.sessionId);
+          jumpToCard(yourTurnCard, true);
+        }} />}
       <ReplyComposer card={yourTurnCard} inputRef={yourTurnComposerRef} mentionTargets={cards}
-        questionActive={yourTurnCard.telemetryHealth !== "ended" && Boolean(askBySession[yourTurnCard.tab.sessionId]?.screen
-          ?? questionModel(yourTurnCard.brief, eventsBySession[yourTurnCard.tab.sessionId]))} />
+        questionActive={!yourTurnAnswered && yourTurnCard.telemetryHealth !== "ended" && Boolean(askBySession[yourTurnCard.tab.sessionId]?.screen
+          ?? questionModel(yourTurnCard.brief, eventsBySession[yourTurnCard.tab.sessionId], yourTurnCard.attention))} />
     </section> : null}
     <div className="cmux-dashboard-toolbar">
       <strong>{dashboardStrings.buttonTitle}</strong>
@@ -1357,7 +1437,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
         </div>
       </details>
     </div>
-    <AskStrip items={inlinePrompt ? askItems.filter(item => item.tabId !== activeColumnTabId || item.prompt !== inlinePrompt) : askItems}
+    <AskStrip items={askedInColumn ? askItems.filter(item => item.tabId !== activeColumnTabId) : askItems}
       onSelect={(item) => selectQuestion(item.tabId, item.sessionId)} />
     <div
       className="cmux-dashboard-shell"
@@ -1371,11 +1451,12 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
     >
       <DashboardSessionList
         {...listControls}
-        attentionCount={urgentCards.length}
+        attentionCount={needsHumanCards(cards).length}
         mode={listOrder.mode}
         onModeChange={listOrder.changeMode}
         sections={listOrder.sections}
         replacedLauncherId={listOrder.launcherBefore(viewState.selectedTabId)}
+        onToggleFinished={listOrder.toggleFinished}
         hideWorkspaceBadge={false}
         selectedTabId={selectedCard?.tab.id ?? null}
         now={now}
@@ -1409,6 +1490,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
             data-dashboard-chat-cap-pulse={chatColumnCapPulse > 0 && !reducedMotion ? chatColumnCapPulse : undefined}
             style={{ "--dashboard-chat-columns": Math.max(chatColumnSlots.length, 1) } as CSSProperties}
           >
+            {renderedChatColumns.length === 0 && <div className="cmux-dashboard-chat-columns-empty">{dashboardStrings.chatColumnsEmpty}</div>}
             {renderedChatColumns.map((slot) => {
               const slotId = chatSlotId(slot);
               const index = chatColumnTabIds.indexOf(slotId);
@@ -1508,6 +1590,8 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
                     <button type="button" data-dashboard-chat-column-close={slotId} className="cmux-dashboard-chat-column-close" aria-label={`${dashboardStrings.attentionTitle} を閉じる`} title={`${dashboardStrings.attentionTitle} を閉じる`} onClick={(event) => { event.stopPropagation(); closeChatColumn(index, slot); }}><X aria-hidden="true" /></button>
                   </header>
                   <div className="cmux-dashboard-chat-column-body" data-dashboard-inbox-column="true">
+                    <PausedWorkOrders />
+                    <ReportList />
                     <AttentionCards {...attentionActions} sessions={attentionFactSources} />
                   </div>
                   {motion !== "exit" &&
@@ -1522,9 +1606,14 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
               const columnEvents = webTranscript
                 ? webTranscript.events
                 : events ?? listEventsBySession[card.tab.sessionId] ?? [];
-              return <ChatColumn
-                key={card.tab.id}
+              const shell = (card.tab.type == null || card.tab.type === "terminal") && !isAgentCard(card)
+                && !card.tab.agentKind && !card.metadata?.agentKind && !card.brief?.agentKind
+                && !card.tab.agentSessionId && !card.tab.claudeSessionId && !card.metadata?.agentSessionId
+                && !card.brief?.agentSessionId && !columnEvents.length;
+              const mode = previewLauncherId === card.tab.id ? "launcherPreview" : shell ? "shell" : null;
+              const column = <ChatColumn
                 card={card}
+                covered={Boolean(activeTrialTab || yourTurnCard)}
                 events={columnEvents}
                 now={now}
                 active={index === activeChatColumn}
@@ -1545,9 +1634,9 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
                   && yourTurnCard?.tab.sessionId !== card.tab.sessionId
                   ? <ColumnComposer card={card} cards={cards} active={!activeTrialTab && index === activeChatColumn}
                       questionActive={card.telemetryHealth !== "ended"
-                        && Boolean(askBySession[card.tab.sessionId]?.screen ?? questionModel(card.brief, columnEvents))} />
+                        && Boolean(askBySession[card.tab.sessionId]?.screen ?? questionModel(card.brief, columnEvents, card.attention))} />
                   : null}
-                onJump={() => jumpToCard(card)}
+                onJump={(inTerminal) => jumpToCard(card, inTerminal)}
                 onReorderKeyDown={(event) => reorderChatColumnFromHeader(index, event)}
                 onPreviewArtifact={viewState.openOrReloadPreviewColumn}
                 webTranscript={webTranscript}
@@ -1558,6 +1647,7 @@ function DashboardView({ onClose, trial }: { onClose: () => void; trial?: TrialD
                   ? webTranscript.fetchedAt != null
                   : eventsFetchedAtBySession[card.tab.sessionId] != null}
               />;
+              return <DashboardColumnContext.Provider key={card.tab.id} value={mode}>{column}</DashboardColumnContext.Provider>;
             })}
             {dashboardChatDropPreview?.kind === "insert" ? <span className="cmux-dashboard-chat-drop-indicator" aria-hidden="true" data-dashboard-chat-insert-index={dashboardChatDropPreview.index} style={{ left: dashboardChatDropPreview.offsetX }} /> : null}
             {dashboardChatDropPreview?.kind === "full" ? <span className="cmux-dashboard-chat-drop-capped" role="img" aria-label={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)} title={dashboardStrings.chatColumnCapLabel(viewState.chatColumnLimit)}>{viewState.chatColumnLimit}</span> : null}

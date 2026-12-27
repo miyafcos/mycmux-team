@@ -14,6 +14,9 @@ vi.mock("@tauri-apps/plugin-shell", () => ({ open: vi.fn() }));
 vi.mock("../../src/components/skills/skillLaunch", () => ({ startSkill: mocks.launch }));
 import { AgentDesignView } from "../../src/components/agentDesign/AgentDesignView";
 import { AgentDesignPanel } from "../../src/components/agentDesign/AgentDesignPanel";
+import { focusController } from "../../src/lib/focusController";
+import { useUiStore } from "../../src/stores/uiStore";
+import { OVERLAY_EXIT_MS } from "../../src/hooks/useDeferredUnmount";
 import { AgentDesignButton } from "../../src/components/agentDesign/AgentDesignButton";
 import { ItemList, UsageNote } from "../../src/components/agentDesign/Information";
 import { AmountBand, ItemDetail } from "../../src/components/agentDesign/ui";
@@ -163,6 +166,38 @@ describe("agent design stage A", () => {
     expect(detail.textContent).toContain(s.ruleNames.ownAndSyncedListed);
     expect(detail.textContent).toContain(s.proposals.shadow);
   });
+  it("closes on the first Escape after a titlebar click and returns input to the same terminal", async () => {
+    vi.useFakeTimers();
+    const previous = useUiStore.getState().activePaneId;
+    const session = "design-terminal";
+    const terminal = document.createElement("textarea");
+    terminal.className = "xterm-helper-textarea";
+    document.body.append(terminal);
+    useUiStore.setState({ activePaneId: session });
+    const unregister = focusController.registerTerminal(session, {
+      focus: () => terminal.focus(),
+      containsActiveElement: () => document.activeElement === terminal,
+      isEligible: () => true,
+    });
+    try {
+      await act(async () => root.render(<AgentDesignButton />));
+      terminal.focus();
+      const entry = host.querySelector<HTMLButtonElement>('button[aria-controls="agent-design-panel"]')!;
+      await act(async () => { entry.focus(); entry.click(); });
+      expect(entry.getAttribute("aria-expanded")).toBe("true");
+      await key("Escape", document.activeElement);
+      expect(entry.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => { vi.advanceTimersByTime(OVERLAY_EXIT_MS); });
+      await act(async () => { vi.advanceTimersByTime(50); });
+      expect(document.querySelector("#agent-design-panel")).toBeNull();
+      expect(document.activeElement).toBe(terminal);
+    } finally {
+      unregister();
+      useUiStore.setState({ activePaneId: previous });
+      vi.useRealTimers();
+    }
+  });
+
   it("replaces the sole titlebar entry with the full agent design overlay", async () => {
     await act(async () => root.render(<AgentDesignButton />));
     const entry = document.querySelector<HTMLButtonElement>('button[aria-label="' + s.title + '"]')!;

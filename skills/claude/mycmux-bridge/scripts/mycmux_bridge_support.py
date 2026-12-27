@@ -45,11 +45,13 @@ class BridgeBase:
         request: Callable[[str, dict[str, Any]], Any],
         *,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
         observations: int = DEFAULT_OBSERVATIONS,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
     ) -> None:
         self.request = request
         self.sleep = sleep
+        self.clock = clock
         self.observations = max(1, observations)
         self.poll_seconds = max(0.0, poll_seconds)
         self._ask_input_revisions: dict[str, int] = {}
@@ -486,7 +488,10 @@ class BridgeBase:
             raise BridgeError("prompt_changed", "cursor is not on the free-text row")
         if ask_vim_mode(lines) not in (None, "INSERT"):
             raise BridgeError("prompt_changed", FREE_TEXT_VIM)
-        self._write_ask(session_id, latest_state, lines, text=text)
+        # Focusing the row does not pin the terminal height.
+        if not free_text_fits(lines, row["index"], text):
+            raise BridgeError("prompt_changed", FREE_TEXT_TOO_LONG)
+        self._write_ask(session_id, latest_state, lines, expected_prompt_hash, text=text)
 
     def _move_ask_cursor(self, session_id, current, state, identity, target, tab_index):
         """Move within one ordered menu, verifying the cursor and all rows at every step."""
@@ -629,23 +634,41 @@ class BridgeBase:
             self.sleep(self.poll_seconds)
         raise BridgeError("verification_unavailable", f"{action} did not advance")
 
-    def _write_ask(self, session_id, state, lines, *, text="", key=None, stage="editing"):
+    def _write_ask(self, session_id, state, lines, prompt_hash, *, text="", key=None, stage="editing"):
         revision = self._ask_input_revision(session_id)
-        self._ensure_input_revision(state, revision)
-        args = self._send_args(session_id, state=state, text=text, key=key,
-                               require_attention=state["view"]["attention"]["kind"] != "none",
-                               expected_input_revision=revision)
-        target = self._ask_targets.get(session_id)
-        if target and self._exact_registry_entry(session_id)["tab_id"] != target["tab_id"]:
-            raise BridgeError("stale_target", "the displayed Ask tab changed")
-        if target and target.get("transcript"):
-            if not same_pending_ask(target, read_ask_transcript(target["transcript"])):
-                raise BridgeError("prompt_changed", "the pending Ask changed before writing")
         previous = self._ask_stages[session_id]
-        self._ask_stages[session_id] = "unknown"
-        result = self.request("pane.send_text", args)
-        if isinstance(result, dict) and result.get("sent") is False:
+        for attempt in range(self.observations):
+            if attempt:
+                # Refused before anything was written: the state was reported again
+                # after it was read, as it is after each key redraws the screen.
+                # The question, its ID and our own input revision are what count.
+                self.sleep(self.poll_seconds)
+                fresh, lines, ask = self._observe_ask(session_id)
+                self._ensure_same_target(state, fresh)
+                if ask_fingerprint(ask) != prompt_hash:
+                    raise BridgeError("prompt_changed", "AskUserQuestion prompt changed before response")
+                # A pane made smaller in the meantime may no longer show a long answer.
+                row = free_text_row(ask) if len(text) > 1 else None
+                if row is not None and not free_text_fits(lines, row["index"], text):
+                    raise BridgeError("prompt_changed", FREE_TEXT_TOO_LONG)
+                state = fresh
+            self._ensure_input_revision(state, revision)
+            args = self._send_args(session_id, state=state, text=text, key=key,
+                                   require_attention=state["view"]["attention"]["kind"] != "none",
+                                   expected_input_revision=revision)
+            target = self._ask_targets.get(session_id)
+            if target and self._exact_registry_entry(session_id)["tab_id"] != target["tab_id"]:
+                raise BridgeError("stale_target", "the displayed Ask tab changed")
+            if target and target.get("transcript"):
+                if not same_pending_ask(target, read_ask_transcript(target["transcript"])):
+                    raise BridgeError("prompt_changed", "the pending Ask changed before writing")
+            self._ask_stages[session_id] = "unknown"
+            result = self.request("pane.send_text", args)
+            if not isinstance(result, dict) or result.get("sent") is not False:
+                break
             self._ask_stages[session_id] = previous
+            if result.get("reason") != "session_revision":
+                break
         if (not accepted_write(result) or result.get("sessionId", session_id) != session_id
                 or not (confirmed_key_write(result) if key else accepted_ask_text(result, session_id, text))):
             raise BridgeError("write_failed", "AskUserQuestion input was not accepted")
@@ -676,7 +699,7 @@ class BridgeBase:
             raise BridgeError("prompt_changed", "AskUserQuestion prompt changed before response")
         if expected_tab_id is not None and self._exact_registry_entry(session_id)["tab_id"] != expected_tab_id:
             raise BridgeError("stale_target", "AskUserQuestion tab changed before review submission")
-        self._write_ask(session_id, latest_state, latest_screen, text=digit, stage=stage)
+        self._write_ask(session_id, latest_state, latest_screen, expected_prompt_hash, text=digit, stage=stage)
 
     def _send_ask_key(
         self, session_id: str, key: str, state: dict[str, Any], expected_prompt_hash: str,
@@ -690,7 +713,7 @@ class BridgeBase:
             raise BridgeError("prompt_changed", FREE_TEXT_VIM)
         if expected_tab_id is not None and self._exact_registry_entry(session_id)["tab_id"] != expected_tab_id:
             raise BridgeError("stale_target", "AskUserQuestion tab changed before review submission")
-        self._write_ask(session_id, latest_state, lines, key=key, stage=stage)
+        self._write_ask(session_id, latest_state, lines, expected_prompt_hash, key=key, stage=stage)
 
     def _observe_ask(self, session_id: str) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
         state = self._status_entry(session_id)
@@ -854,15 +877,44 @@ class BridgeBase:
         if value is None:
             raise BridgeError("verification_unavailable", "AskUserQuestion input revision is unavailable")
         return value
-    def _ensure_sendable(self, state: dict[str, Any], expected_attention: str) -> None:
+    @staticmethod
+    def _ensure_live(state: dict[str, Any]) -> None:
         view = state.get("view")
         if not isinstance(view, dict):
             raise BridgeError("verification_unavailable", "canonical state omitted view")
         if view.get("lifecycle") != "alive" or view.get("health") != "fresh":
-            raise BridgeError("stale_target", "target is not alive and fresh")
-        attention = view.get("attention")
-        if not isinstance(attention, dict) or attention.get("kind") != expected_attention:
-            raise BridgeError("stale_target", f"target attention is not {expected_attention}")
+            raise BridgeError("stale_target", "送信先の状態を確認できません。タブを開いて状態を確認してください。")
+        if not isinstance(view.get("attention"), dict):
+            raise BridgeError("stale_target", "送信先の状態が分かりません。タブを開いて確認してください。")
+
+    def _ensure_sendable(self, state: dict[str, Any], expected_attention: str | None = None) -> str:
+        self._ensure_live(state)
+        return self._check_attention(state, expected_attention)
+
+    @staticmethod
+    def _check_attention(state: dict[str, Any], expected: str | None) -> str:
+        kind = state["view"]["attention"].get("kind")
+        seat = state.get("seat")
+        status = seat.get("kind") if isinstance(seat, dict) else None
+        # A reply that was cut off, or one whose limit is over, stays so until the next message.
+        waits_for_more = status == "cut" or (status == "limit" and seat.get("limit_reset") is True)
+        # Older apps omit seat. Newer ones also report done for errors and limits.
+        if kind == "error" or status == "error":
+            reason = "送信先でエラーが起きています。タブを開いてエラーを解消してください。"
+        elif (kind == "rate_limited" or status == "limit") and not waits_for_more:
+            reason = "送信先が利用上限に達しています。利用できるようになってから送ってください。"
+        elif kind == "done" and seat is not None and not waits_for_more and (status != "ended" or seat.get("needs_you")):
+            reason = "送信先は返答終了の状態ではありません。タブを開いて質問やエラーがないか確認してください。"
+        elif (expected is None and kind in ("none", "done")) or (expected is not None and kind == expected):
+            return kind
+        elif kind == "input":
+            reason = "送信先に質問があります。タブを開いて質問に答えてください。"
+        elif kind == "approval":
+            reason = "送信先が許可を待っています。タブを開いて許可するか選んでください。"
+        else:
+            reason = "送信先の状態が変わりました。タブを開いて入力欄を確認してください。"
+        raise BridgeError("stale_target", reason)
+
     def _ensure_same_session(self, before: dict[str, Any], after: dict[str, Any]) -> None:
         before_view = before.get("view") or {}
         after_view = after.get("view") or {}
@@ -876,7 +928,7 @@ class BridgeBase:
         before_attention = before_view.get("attention") or {}
         after_attention = after_view.get("attention") or {}
         if before_attention.get("attention_id") != after_attention.get("attention_id"):
-            raise BridgeError("stale_target", "attention id changed")
+            raise BridgeError("stale_target", "送信先の状態が変わりました。タブを開いて入力欄を確認してください。")
     def _send_args(
         self,
         session_id: str,
@@ -886,6 +938,7 @@ class BridgeBase:
         key: str | None = None,
         require_attention: bool = False,
         expected_input_revision: int | None = None,
+        expected_conversation: str | None = None,
     ) -> dict[str, Any]:
         view = state["view"]
         attention = view.get("attention") or {}
@@ -918,6 +971,8 @@ class BridgeBase:
         if attention_id is not None and (not isinstance(attention_id, str) or not attention_id):
             raise BridgeError("verification_unavailable", "canonical attention id is invalid")
         args["expectedAttentionId"] = attention_id or None
+        if expected_conversation is not None:
+            args["expectedAgentSessionId"] = expected_conversation
         return args
     @staticmethod
     def _result(kind: str, session_id: str, detail: str) -> dict[str, Any]:
@@ -954,15 +1009,31 @@ def ask_fingerprint(ask: dict[str, Any]) -> str:
     raw = json.dumps(ask, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 INPUT_LINE_PATTERNS = (
-    ("Codex", re.compile(r"^\s*›(?:[ \t\xa0]+(.*))?$")),
+    ("Codex", re.compile(r"^\s*[›»](?:[ \t\xa0]+(.*))?$")),
     ("Claude Code", re.compile(r"^\s*[>❯](?:[ \t\xa0]+(.*))?$")),
     ("PowerShell", re.compile(r"^\s*PS(?: [^>\r\n]*)?>[ \t]*(.*)$")),
     ("cmd", re.compile(r"^\s*[A-Za-z]:[\\/][^>\r\n]*>[ \t]*(.*)$")),
     ("shell", re.compile(r"^\s*(?:[\w.-]+@[\w.-]+(?::[^$#\r\n]*)?)?[$#](?:[ \t]+(.*))?$")),
 )
 
+INPUT_RULE = re.compile(r"[─━]{3,}")
+CLAUDE_CLIPPED_RULE = re.compile(r"[─━]{3,}\s*↑\s*[1-9]\d*\s+more(?:\s*[─━]+)?")
+CLAUDE_PASTE = re.compile(r"\[Pastedtext#(\d+)\+([1-9]\d{0,4})lines?\]")
+
+
 def current_input_line(lines: Sequence[str]) -> tuple[int, str, str] | None:
     """Locate the last recognizable prompt; retain wrapped input below it."""
+    # A scrolled Claude composer can hide the prompt itself. Ignore boxes in history.
+    if any("↑" in row for row in lines):
+        bottom = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 6), -1)
+                       if INPUT_RULE.fullmatch(lines[i].strip())), None)
+        if bottom and not any(row.lstrip().startswith(("❯", "›", "»", ">")) for row in lines[bottom + 1:]):
+            for top in range(bottom - 1, -1, -1):
+                row = lines[top].strip()
+                if INPUT_RULE.fullmatch(row):
+                    break
+                if CLAUDE_CLIPPED_RULE.fullmatch(row) and top + 1 < bottom:
+                    return top + 2, "Claude Code", "\n".join(lines[top + 1:bottom])
     for index in range(len(lines) - 1, -1, -1):
         for kind, pattern in INPUT_LINE_PATTERNS:
             match = pattern.match(lines[index].rstrip("\r\n"))
@@ -981,34 +1052,61 @@ def draft_visible(
     if not compact_text:
         return False
 
+    def input_rows(body: str) -> list[str]:
+        rows = []
+        for row in body.split("\n"):
+            if INPUT_RULE.fullmatch(row.strip()):
+                break
+            rows.append(row)
+        return rows
+
+    def prior_draft() -> bool:
+        # A fold can hide text that was already in the composer before our write.
+        previous = current_input_line(baseline) if baseline else None
+        if not previous or previous[1] != "Claude Code":
+            return False
+        body = "\n".join(input_rows(previous[2])).strip()
+        return bool(body) and not re.fullmatch(r'Try "[^"\n]+"', body)
+
     def occurrences(screen: Sequence[str]) -> int:
         input_line = current_input_line(screen)
-        area = input_line[2] if input_line is not None else "\n".join(screen)
-        if input_line is not None:
-            input_rows = []
-            for row in area.split("\n"):
-                if "\u2500" in row and re.fullmatch(r"[\s\u2500]+", row):
-                    break
-                input_rows.append(row)
-            area = "\n".join(input_rows)
-            first = input_rows[0].strip() if input_rows else ""
-            if re.fullmatch(
-                r"\[(?:Pasted Content \d+ chars|Pasted text #\d+ \+\d+ lines)\]",
-                first,
-            ):
-                return 1
-        compact_area = re.sub(r"\s+", "", area)
         if input_line is None:
-            return compact_area.count(compact_text)
+            return re.sub(r"\s+", "", "\n".join(screen)).count(compact_text)
+        number, kind, body = input_line
+        rows = input_rows(body)
+        first = rows[0].strip() if rows else ""
+        compact_area = re.sub(r"\s+", "", "".join(rows))
+        if kind == "Claude Code":
+            if number > 1 and CLAUDE_CLIPPED_RULE.fullmatch(screen[number - 2].strip()):
+                return int(bool(compact_area) and compact_text.endswith(compact_area) and not prior_draft())
+            if not first and not text.startswith(("\n", "\r")):
+                return 0
+            if re.fullmatch(r"\[PastedContent\d+chars\]", compact_area):
+                return 1
+            markers = list(CLAUDE_PASTE.finditer(compact_area))
+            if markers and "".join(m[0] for m in markers) == compact_area:
+                breaks = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n").count("\n")
+                if len(markers) == 1:
+                    return int(not breaks or int(markers[0][2]) in (breaks, breaks + 1))
+                # Each fragment counts its own newlines. A partial paste must not submit.
+                return int(len({m[1] for m in markers}) == len(markers)
+                           and sum(int(m[2]) for m in markers) == breaks and not prior_draft())
+        elif re.fullmatch(r"\[(?:Pasted Content \d+ chars|Pasted text #\d+ \+\d+ lines)\]", first):
+            return 1
         if len(compact_text) > 40 and len(compact_area) >= 40 and compact_text.endswith(compact_area):
             return 1
+        if kind == "Claude Code":
+            return int(compact_area == compact_text)
         # A wrapped body must start on the input line, not in a footer/output below it.
-        first_line_length = len(re.sub(r"\s+", "", area.partition("\n")[0]))
+        first_line_length = len(re.sub(r"\s+", "", first))
         return sum(match.start() < first_line_length
                    for match in re.finditer(re.escape(compact_text), compact_area))
 
     count = occurrences(lines)
-    return count > (occurrences(baseline) if baseline is not None else 0)
+    if baseline is None:
+        return count > 0
+    # A second copy can appear during a delayed paste. Never submit both.
+    return count == occurrences(baseline) + 1
 
 def accepted_ask_text(result, session_id, text):
     # A plain text write may only acknowledge a queued byte count. Still
@@ -1132,6 +1230,33 @@ def delivery_evidence(before, lines, expected, *, resolved, header_review=False,
 
 def accepted_write(result: Any) -> bool:
     return isinstance(result, dict) and result.get("sent") is not False and result.get("ok") is not False
+
+def text_write_status(reply: Any) -> bool | str:
+    if not isinstance(reply, dict):
+        return "unknown"
+    if reply.get("textWritten") is True:
+        return True
+    reason = reply.get("reason")
+    if (reply.get("writeMayHaveOccurred") is True or reply.get("enterWritten", False) is None
+            or reason in ("send_deadline", "timeout")
+            or (reason == "codex_startup_timeout" and reply.get("textWritten") is not False)):
+        return "unknown"
+    if reply.get("textWritten") is False or reason in (
+        "incomplete_expectations", "stale_expectations", "unknown_session", "target_changed",
+        "attention_id", "session_epoch", "session_revision", "input_revision",
+        "text_too_long", "pending_prompt", "stale_staged_draft", "send_in_progress",
+    ):
+        return False
+    # Older text-only writes acknowledge the queued bytes without confirming delivery.
+    queued = reply.get("queuedBytes")
+    if accepted_write(reply) and reply.get("outcome") != "unknown" and (
+        reply.get("sent") is True or reply.get("unverified") is True
+        or (type(queued) is int and queued > 0)
+    ):
+        return True
+    return "unknown"
+
+
 def confirmed_key_write(result: Any) -> bool:
     return isinstance(result, dict) and result.get("ok") is True and result.get("confirmed") is True
 def state_transition_signature(state: dict[str, Any]) -> tuple[Any, ...]:
@@ -1647,8 +1772,9 @@ COLUMN_GAP = re.compile(r" {4,}")
 TRAILING_TICK = re.compile(r"\s*[✔✓]$")
 # A narrow pane can wrap a footer within a chord. Validate its joined rows as
 # a whole, accepting only its own "·"-separated chords and no trailing output.
+EDITOR = r"(?:VS Code|Devin Desktop|Sublime Text|IntelliJ IDEA|Android Studio|[^\s·]+)"
 FOOTER_CHORD = (r"(?:Enter to select|↑/↓ to navigate|Tab/Arrow keys to navigate|n to add notes"
-                r"|Tab to switch questions|ctrl\+g to edit in (?:VS Code|Devin Desktop|Sublime Text|IntelliJ IDEA|Android Studio|[^\s·]+)|Esc to cancel)")
+                rf"|Tab to switch questions|ctrl\+g to edit in {EDITOR}|Esc to cancel)")
 FOOTER_TAIL = re.compile(rf"^(?:--\s[A-Z]+(?:\s[A-Z]+)*\s--\s*·\s*)?(?:·\s*)?{FOOTER_CHORD}(?:\s*·\s*{FOOTER_CHORD})*\s*·?$")
 
 
@@ -1844,7 +1970,9 @@ ASK_HEADER = re.compile(r"^Ask · (\S.*)$")
 ASK_TABS = re.compile(r"^Ask {2,}(.+?) {2,}Submit$")
 ASK_NAV = "↑/↓ to navigate · "
 ASK_SWITCH = "←/→ to switch · "
-ASK_EDIT = "ctrl+g to edit in Notepad"
+ASK_BACK = "← to go back · "
+ASK_PLAN = re.compile(r"Planning: \S.*")
+ASK_EDIT = re.compile(rf"ctrl\+g to edit in ({EDITOR})")
 ASK_PLACEHOLDER = "Type something else"
 ASK_OVERFLOW = re.compile(r"^↑ \d+ more lines?$")
 
@@ -1853,10 +1981,17 @@ def ask_frame(lines: Sequence[str]) -> int | None:
     """Index of the current Ask heading, bounded by the last horizontal rule."""
     for i in range(len(lines) - 1, -1, -1):
         if SEPARATOR.fullmatch(lines[i]):
-            if i + 1 < len(lines) and lines[i + 1].startswith(("Ask · ", "Ask  ")):
-                return i + 1
+            # In plan mode the file of the plan stands above the heading.
+            header = i + 2 if i + 1 < len(lines) and ASK_PLAN.fullmatch(lines[i + 1]) else i + 1
+            if header < len(lines) and lines[header].startswith(("Ask · ", "Ask  ")):
+                return header
             break
     return None
+
+
+def ask_rule(lines: Sequence[str], header: int) -> int:
+    """Index of the rule above a current Ask heading, -1 where the heading is the first row."""
+    return header - (2 if header > 1 and ASK_PLAN.fullmatch(lines[header - 1]) else 1)
 
 
 def ask_action_problem(lines, target):
@@ -1900,7 +2035,7 @@ def frame_start(lines, ask):
     """Find the top rule, including legacy layouts with an inner separator."""
     if ask.get("_modern"):
         header = ask_frame(lines)
-        return header - 1 if header else None
+        return ask_rule(lines, header) if header else None
     for i in range(len(lines) - 2, -1, -1):
         if SEPARATOR.fullmatch(lines[i]):
             header = next((s.strip() for s in lines[i + 1:] if s.strip()), "")
@@ -1968,8 +2103,6 @@ def ask_footer(rows: list[str], tabbed: bool, width: int, *, display_only: bool 
     select = "enter to select · esc to cancel"
     toggle = "space to toggle · esc to cancel"
     confirm = "enter to confirm · esc to cancel"
-    submit_text = "enter to submit · " + ASK_EDIT
-    insert = "-- INSERT -- · "
     switch = ASK_SWITCH if tabbed else ""
     # Complete hints also occur reflowed across rows. Only the abbreviations
     # depend on the width. Bounds were measured by resizing the same ConPTY.
@@ -1977,8 +2110,8 @@ def ask_footer(rows: list[str], tabbed: bool, width: int, *, display_only: bool 
         ASK_NAV + switch + select: "select",
         ASK_NAV + switch + toggle: "toggle",
         ASK_NAV + confirm: "confirm",
-        insert + ASK_NAV + submit_text: "input",
-        insert + ASK_NAV + ASK_EDIT: "multi_input",
+        # The review of a single question, which comes up when nothing was ticked.
+        **({} if tabbed else {ASK_NAV + ASK_BACK + select: "review"}),
     }
     if 45 <= width <= (68 if tabbed else 52):
         # Below 51 columns tabbed questions drop the switch hint too.
@@ -1991,14 +2124,31 @@ def ask_footer(rows: list[str], tabbed: bool, width: int, *, display_only: bool 
         footers[select] = "select"
     if 45 <= width <= 53:
         footers[confirm] = "confirm"
-    if 45 <= width <= 61:
-        footers[insert + ASK_EDIT] = "multi_input"
-    if 45 <= width <= 79:
-        footers[insert + submit_text] = "input"
     for i in range(max(0, len(rows) - 4), len(rows)):
         tail = rows[i:]
-        if all(tail) and (action := footers.get(" ".join(tail))):
+        if not all(tail):
+            continue
+        text = " ".join(tail)
+        if action := footers.get(text):
             return i, action
+        if edit := ASK_EDIT.search(text):
+            mark = "-- INSERT -- · " if text.startswith("-- ") else ""
+            # In vim mode the row ends with the editor, so a name cut short
+            # looks like another one. Take only the names that were recorded.
+            if mark and edit[1] not in {"Notepad", "Vim", "VS Code"}:
+                continue
+            for hint, action in ((
+                (f"enter to submit · {edit[0]}", "input"), (edit[0], "multi_input"),
+            ) if mark else (
+                (f"enter to submit · {edit[0]} · esc to cancel", "input"),
+                (f"enter to confirm · {edit[0]} · esc to cancel", "multi_input"),
+            )):
+                whole = mark + ASK_NAV + hint
+                fits = width >= len(whole) + 4
+                # The navigation hint goes first where the whole does not fit.
+                # The vim row of 2.1.346 could also wrap with it.
+                if (text == whole and (fits or mark)) or (text == mark + hint and not fits and width >= 45):
+                    return i, action
     return None
 
 
@@ -2047,7 +2197,8 @@ def ask_review_rows(lines: list[str], tabs: list[dict[str, Any]]) -> dict[str, l
 def scan_ask_frame(lines: Sequence[str], start: int, keep_answer_rows: bool,
                    evidence: bool = False) -> dict[str, Any] | None:
     """Parse only a complete Ask frame. A cropped question cannot identify a safe answer."""
-    if start == 0 or not SEPARATOR.fullmatch(lines[start - 1]):
+    rule = ask_rule(lines, start)
+    if rule < 0 or not SEPARATOR.fullmatch(lines[rule]):
         return None
     rows = [line.strip() for line in lines[start:]]
     while rows and not rows[-1]:
@@ -2060,7 +2211,7 @@ def scan_ask_frame(lines: Sequence[str], start: int, keep_answer_rows: bool,
         if bar is None:
             return None
         body, tabs = bar
-    footer = ask_footer(rows, bool(tabs), len(lines[start - 1].rstrip()), display_only=not evidence)
+    footer = ask_footer(rows, bool(tabs), len(lines[rule].rstrip()), display_only=not evidence)
     if footer is None:
         return None
     bound, action = footer
@@ -2100,9 +2251,10 @@ def scan_ask_frame(lines: Sequence[str], start: int, keep_answer_rows: bool,
     if not question_rows or not options or cursors != 1:
         return None
     if [o["label"] for o in options] == ["Submit answers", "Cancel"]:
-        if submit or any(descriptions) or action != "select" or any("checked" in o for o in options):
+        if (submit or any(descriptions) or action != ("select" if tabs else "review")
+                or any("checked" in o for o in options)):
             return None
-        answers = ask_review_rows(question_rows, tabs)
+        answers = ask_review_rows(question_rows, tabs or [{"label": header[1], "answered": True}])
         if not answers:
             return None
         options[0]["role"], options[1]["role"] = "submit", "cancel"

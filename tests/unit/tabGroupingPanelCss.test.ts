@@ -112,6 +112,22 @@ describe("TabGroupingPanel CSS contract", () => {
     }
   });
 
+  it("keeps the accent background and ink together when hovering a primary button", () => {
+    expect(css).toMatch(/\.cmux-tab-grouping-button\.is-primary\s*\{[^}]*color:\s*var\(--cmux-on-accent\)[^}]*background:\s*var\(--cmux-accent\)/);
+    expect(css).toContain(".cmux-tab-grouping-button:hover:not(:disabled):not(.is-primary)");
+  });
+
+  it("fits names into narrow panes and drops the age and service before the name", () => {
+    expect(css).toMatch(/\.cmux-tab-grouping-pane\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*container-type:\s*inline-size/);
+    expect(css).toMatch(/\.cmux-tab-grouping-chip\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/);
+    expect(css).toMatch(/@container [^{]*\{\s*\.cmux-tab-grouping-live-age\s*\{\s*display:\s*none/);
+    expect(css).toMatch(/@container [^{]*\{\s*\.cmux-tab-grouping-live-agent\s*\{\s*display:\s*none/);
+  });
+
+  it("centers the pane width estimate with the count controls", () => {
+    expect(css).toMatch(/\.cmux-tab-grouping-stepper > \.cmux-tab-grouping-note\s*\{\s*margin:\s*0;/);
+  });
+
   it("defines the editable-map interaction and fixed-age contracts", () => {
     for (const selector of [
       ".cmux-tab-grouping-editmap",

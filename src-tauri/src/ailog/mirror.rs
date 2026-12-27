@@ -52,15 +52,15 @@ pub(crate) struct MirrorConfig {
     pub state_path: PathBuf,
 }
 
+pub(crate) fn full_text_root(value: Option<String>) -> Option<PathBuf> {
+    value.filter(|root| !root.trim().is_empty()).map(PathBuf::from)
+}
+
 impl MirrorConfig {
     fn configured(app_handle: &AppHandle) -> Result<Option<Self>, String> {
-        let tier2_root = crate::db::storage::load(app_handle)
+        let tier2_root = full_text_root(crate::db::storage::load(app_handle)
             .ok()
-            .and_then(|data| data.settings.ailog_mirror_full_text_root)
-            .and_then(|value| {
-                let trimmed = value.trim();
-                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-            });
+            .and_then(|data| data.settings.ailog_mirror_full_text_root));
         let Some(tier2_root) = tier2_root else {
             return Ok(None);
         };
@@ -160,7 +160,7 @@ pub fn start_scheduler(app_handle: AppHandle) {
                 let ready = tauri::async_runtime::spawn_blocking(move || {
                     crate::ailog::db_path().is_ok_and(|p| hold.can_resume(disk_space::available(&p)))
                 }).await.unwrap_or(false);
-                if ready { run_index_pass(&retry_app, Some(hold)).await; }
+                if ready { run_index_pass(&retry_app, Some(hold), false).await; }
             }
             if last_warning().0.is_some() {
                 let app = retry_app.clone();
@@ -174,7 +174,7 @@ pub fn start_scheduler(app_handle: AppHandle) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            run_index_pass(&app_handle, crate::commands::ailog::deferred_index()).await;
+            run_index_pass(&app_handle, crate::commands::ailog::deferred_index(), true).await;
             let app_handle = app_handle.clone();
             let result = tauri::async_runtime::spawn_blocking(move || run_configured(&app_handle, false)).await;
             match result {
@@ -197,9 +197,13 @@ pub(crate) fn retry_args(hold: Option<crate::ailog::index::IndexHold>) -> crate:
 
 // Ordinary scheduled passes stay incremental. Only retry a rebuild explicitly
 // requested before the storage hold.
-async fn run_index_pass(app_handle: &AppHandle, hold: Option<crate::ailog::index::IndexHold>) {
+async fn run_index_pass(
+    app_handle: &AppHandle,
+    hold: Option<crate::ailog::index::IndexHold>,
+    scheduled: bool,
+) {
     let args = retry_args(hold);
-    match crate::commands::ailog::ailog_index_start(app_handle.clone(), args).await {
+    match crate::commands::ailog::start_index(app_handle.clone(), args, scheduled).await {
         Ok(result) if result.already_running => {
             crate::diag_warn!("ailog_mirror", "index already running; skipping this tick");
         }
@@ -286,7 +290,6 @@ pub(crate) fn set_full_text_root<T: crate::db::storage::PersistentDataTarget + ?
     target: &T,
     root: Option<String>,
 ) -> Result<FullTextRootSave, String> {
-    let root = root.map(|value| value.trim().to_owned());
     if root.as_deref().is_some_and(|value| !Path::new(value).is_absolute() || value.contains('\0')) {
         return Err("ailog.mirror.root_not_absolute".into());
     }

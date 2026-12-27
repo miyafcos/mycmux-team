@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { activitySections, orderSource, projectHierarchy, tabRole, type OrderSection } from "../../src/components/dashboard/dashboardTabOrder";
-import type { DashboardDisplayState } from "../../src/components/dashboard/dashboardModel";
+import type { SeatSection } from "../../src/lib/seatPresentation";
 import type { PaneTab, Workspace } from "../../src/types";
 
 function seat(n: number, data: Partial<PaneTab> = {}): PaneTab {
@@ -42,7 +42,7 @@ function sample() {
 const registry = [{ label: "白樺（制作）", section: "book", path: "D:/shirakaba" }];
 const links = new Map([["15", "14"], ...[16, 17, 18, 19].map(n => [String(n), "15"] as const)] as const);
 function ids(sections: OrderSection[]) { return sections.map(section => section.rows.map(r => Number(r.id))); }
-function states(pairs: Array<[number, DashboardDisplayState]>) {
+function states(pairs: Array<[number, SeatSection]>) {
   return new Map(pairs.map(([id, state]) => [String(id), state]));
 }
 
@@ -59,23 +59,30 @@ describe("dashboard project and activity lists", () => {
 
   it("matches the full activity order, including documents and launchers at their original locations", () => {
     const source = orderSource(cards(...sample()));
-    const status = new Map<string, DashboardDisplayState>(source.tabs.map(t => [t.id, "idle"]));
+    const status = new Map<string, SeatSection>(source.tabs.map(t => [t.id, "idle"]));
     for (const n of [6, 10, 16, 17, 18, 19]) status.set(String(n), "running");
-    for (const n of [15, 23, 30]) status.set(String(n), "done");
+    for (const n of [15, 23, 30]) status.set(String(n), "ended");
     const sections = activitySections(source, status, new Set());
     expect(sections.map(s => s.title)).toEqual(["作業中", "返答終了", "待機", "mycmux の資料", "書架のランチャー", "白樺の資料とランチャー"]);
     expect(ids(sections)).toEqual([[6, 10, 16, 17, 18, 19], [15, 23, 30],
       [1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 14, 24, 31], [20, 21], [22], [25, 26, 27, 28, 29]]);
   });
 
-  it("puts answers above running and separates all other conversation states", () => {
+  it("lists the headings in the order of the request, answers first", () => {
     const source = orderSource(cards(place("a", "A", Array.from({ length: 13 }, (_, i) => seat(i + 1)))));
-    const status = states([[1, "running"], [2, "idle"], [3, "needsHuman"], [4, "done"], [5, "error"], [6, "noUpdate"],
-      [7, "acknowledged"], [8, "delegated"], [9, "delegationUnknown"], [10, "stopped"], [11, "idle"], [13, "needsHuman"]]);
+    const status = states([[1, "running"], [2, "idle"], [3, "needsAnswer"], [4, "ended"], [5, "review"], [6, "limit"],
+      [7, "done"], [8, "dormant"], [9, "stopped"], [10, "unknown"], [11, "idle"], [13, "needsAnswer"]]);
     const sections = activitySections(source, status, new Set(["11", "13"]));
-    expect(sections[0].title).toBe("要回答");
-    expect(ids(sections)).toEqual([[3, 13], [1], [4], [2], [5], [6], [7], [8], [9], [10], [12], [11]]);
-    expect(sections.at(-1)?.title).toBe("未起動");
+    expect(sections.map(s => s.title)).toEqual(
+      ["要回答", "要確認", "作業中", "返答終了", "待機", "利用上限", "完了", "休止", "終了済み", "状態確認不能", "未起動", ""]);
+    expect(ids(sections)).toEqual([[3, 13], [5], [1], [4], [2], [6], [7], [8], [9], [10], [11], [12]]);
+  });
+
+  it("groups only unopened unknown seats under not started", () => {
+    const source = orderSource(cards(place("a", "A", [seat(1), seat(2, { lifecycle: "declared" }), seat(3)])));
+    const sections = activitySections(source, states([[1, "unknown"], [2, "unknown"], [3, "unknown"]]), new Set(["1", "2"]));
+    expect(sections.map(s => s.title)).toEqual(["状態確認不能", "未起動"]);
+    expect(ids(sections)).toEqual([[3], [1, 2]]);
   });
 
   it("keeps conversations on the Web and separates viewers", () => {

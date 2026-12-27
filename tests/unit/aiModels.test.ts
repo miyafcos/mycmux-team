@@ -15,17 +15,19 @@ describe("aiModels catalog", () => {
     expect(AI_PROVIDERS.map((p) => p.id)).toEqual(["codex", "claude-code"]);
   });
 
-  it("defaults to codex / gpt-5.6-luna", () => {
-    // Mirrored in src-tauri/src/db/storage.rs; pinned by
+  it("defaults to codex / gpt-6.3-astra", () => {
+    // Mirrored in src-tauri/src/ai/mod.rs; pinned by
     // tests/test_ai_settings_contract.py.
     expect(DEFAULT_AI_PROVIDER).toBe("codex");
-    expect(DEFAULT_AI_MODEL).toBe("gpt-5.6-luna");
+    expect(DEFAULT_AI_MODEL).toBe("gpt-6.3-astra");
     expect(aiProviderDef("codex").defaultModel).toBe(DEFAULT_AI_MODEL);
   });
 
   it("lists every provider's own default among its presets", () => {
     for (const provider of AI_PROVIDERS) {
-      expect(provider.presets.map((p) => p.id)).toContain(provider.defaultModel);
+      // Claude Code starts on the family alias, which is not a listed ID.
+      const offered = provider.presets.map((p) => p.id).concat(provider.id === "claude-code" ? ["haiku"] : []);
+      expect(offered).toContain(provider.defaultModel);
     }
   });
 });
@@ -54,8 +56,8 @@ describe("normalizeAiModel", () => {
   });
 
   it("falls back to the provider default when blank or absent", () => {
-    expect(normalizeAiModel("   ", "codex")).toBe("gpt-5.6-luna");
-    expect(normalizeAiModel(undefined, "claude-code")).toBe("claude-haiku-4-5-20251001");
+    expect(normalizeAiModel("   ", "codex")).toBe("gpt-6.3-astra");
+    expect(normalizeAiModel(undefined, "claude-code")).toBe("haiku");
   });
 });
 
@@ -79,8 +81,10 @@ describe("classifyModelForProvider", () => {
 
 describe("modelForProviderSwitch", () => {
   it("replaces a model belonging to the provider being left", () => {
-    expect(modelForProviderSwitch("claude-code", "gpt-5.6-luna")).toBe("claude-haiku-4-5-20251001");
-    expect(modelForProviderSwitch("codex", "claude-sonnet-5")).toBe("gpt-5.6-luna");
+    expect(modelForProviderSwitch("claude-code", "gpt-5.6-luna")).toBe("haiku");
+    expect(modelForProviderSwitch("codex", "claude-sonnet-5")).toBe("gpt-6.3-astra");
+    // A family alias belongs to Claude Code.
+    expect(modelForProviderSwitch("codex", "opus")).toBe("gpt-6.3-astra");
   });
 
   it("keeps a model that already fits the new provider", () => {

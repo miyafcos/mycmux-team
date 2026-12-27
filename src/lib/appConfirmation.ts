@@ -6,6 +6,7 @@ export interface AppConfirmationOptions {
   kind?: "info" | "warning" | "error";
   okLabel?: string;
   cancelLabel?: string;
+  closingTabs?: readonly string[];
   /** The person asked for this from outside the window (its taskbar button): a minimized one must come back to be answered. */
   restoreWindow?: boolean;
 }
@@ -87,7 +88,36 @@ function showNext(): void {
   cancel.textContent = request.options.cancelLabel ?? "キャンセル";
   accept.textContent = request.options.okLabel ?? "OK";
   actions.append(cancel, accept);
-  panel.append(title, body, actions);
+  panel.append(title, body);
+  const scrollAreas: HTMLElement[] = [];
+  if (request.options.closingTabs?.length) {
+    // A max-height alone does not constrain max-content grid tracks. Give the list the remaining height.
+    Object.assign(panel.style, {
+      display: "flex", flexDirection: "column",
+      boxSizing: "border-box", overflow: "hidden", rowGap: "min(2vh, 12px)", padding: "min(3vh, var(--cmux-space-6))",
+    });
+    title.style.margin = "0";
+    for (const fixed of [title, body, actions]) fixed.style.flexShrink = "0";
+    // Leave room for both actions even with exceptionally long unsaved file names.
+    body.style.maxHeight = "55vh";
+    const list = document.createElement("ul");
+    list.setAttribute("aria-label", "閉じるタブ");
+    list.style.flexShrink = "1";
+    list.style.paddingInlineStart = "1.5em";
+    list.style.whiteSpace = "pre-wrap";
+    for (const name of request.options.closingTabs) {
+      const row = document.createElement("li");
+      row.textContent = name;
+      list.append(row);
+    }
+    panel.append(list);
+    scrollAreas.push(body, list);
+    for (const area of scrollAreas) {
+      area.tabIndex = -1;
+      Object.assign(area.style, { margin: "0", minHeight: "0", overflowY: "auto", overflowWrap: "anywhere" });
+    }
+  }
+  panel.append(actions);
   backdrop.append(panel);
   const restoreBackground = isolateOverlayBackground(target, "confirmation", focus.origin);
   target.append(backdrop);
@@ -124,7 +154,10 @@ function showNext(): void {
     } else if (event.key === "Tab") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      (document.activeElement === cancel ? accept : cancel).focus();
+      const stops = [cancel, accept, ...scrollAreas.filter(area => area.scrollHeight > area.clientHeight)];
+      const current = stops.findIndex(stop => stop === document.activeElement);
+      const next = current < 0 ? 0 : (current + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
+      stops[next].focus();
     } else if (!(event.target instanceof Node) || !backdrop.contains(event.target)) {
       event.stopImmediatePropagation();
     }
@@ -138,7 +171,7 @@ function showNext(): void {
   window.addEventListener("keydown", keydown, true);
   window.addEventListener("beforeunload", windowClosed);
   window.addEventListener("pagehide", windowClosed);
-  cancel.focus();
+  cancel.focus({ preventScroll: scrollAreas.length > 0 });
   if ("__TAURI_INTERNALS__" in window) {
     try {
       const currentWindow = getCurrentWindow();

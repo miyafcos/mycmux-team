@@ -247,6 +247,7 @@ interface AilogState {
   refreshBreakdown: (options?: RefreshOptions) => Promise<void>;
   refreshSessions: (options?: RefreshOptions) => Promise<void>;
   openDetail: (kind: string, sessionId: string) => Promise<void>;
+  refreshDetail: () => Promise<void>;
   loadTranscript: (kind: string, sessionId: string) => Promise<void>;
   summarizeSession: (kind: string, sessionId: string) => Promise<void>;
   closeDetail: () => void;
@@ -1219,15 +1220,21 @@ export const useAilogStore = create<AilogState>((set, get) => ({
   },
 
   openDetail: async (kind, sessionId) => {
-    const mySeq = ++detailSeq;
     transcriptSeq += 1;
     set({ detailLoading: true, detailError: null, detailKey: { kind, sessionId }, detail: null, transcript: null, transcriptLoading: false, transcriptError: null, sessionSummarizeError: null });
+    await get().refreshDetail();
+  },
+
+  refreshDetail: async () => {
+    const key = get().detailKey;
+    if (!key) return;
+    const mySeq = ++detailSeq;
     try {
-      const detail = await ailogSessionDetail(kind, sessionId);
+      const detail = await ailogSessionDetail(key.kind, key.sessionId);
       if (mySeq !== detailSeq) return;
-      set({ detail, detailLoading: false });
+      set({ detail, detailLoading: false, detailError: null });
     } catch (error) {
-      if (mySeq !== detailSeq) return;
+      if (mySeq !== detailSeq || get().detail) return;
       set({ detailLoading: false, detailError: errorMessage(error) });
     }
   },
@@ -1256,7 +1263,7 @@ export const useAilogStore = create<AilogState>((set, get) => ({
     try {
       await ailogSessionSummarize(kind, sessionId);
       await Promise.all([
-        isCurrentDetail() ? get().openDetail(kind, sessionId) : Promise.resolve(),
+        isCurrentDetail() ? get().refreshDetail() : Promise.resolve(),
         get().refreshSummarizeStatus(),
       ]);
       if (startedWithoutDetail || isCurrentDetail()) set({ sessionSummarizing: false });

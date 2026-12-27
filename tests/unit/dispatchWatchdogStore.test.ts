@@ -3,14 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   claim: vi.fn<() => Promise<boolean>>(),
   scan: vi.fn<() => Promise<unknown[]>>(),
+  tabs: vi.fn<() => Promise<unknown[]>>(),
 }));
 
 vi.mock("../../src/lib/ipc", async () => {
   const actual = await vi.importActual<typeof import("../../src/lib/ipc")>("../../src/lib/ipc");
   return {
     ...actual,
+    getAwakeMs: async () => 0,
     dispatchClaimWatchdog: mocks.claim,
     dispatchScan: mocks.scan,
+    getWindowTabIndex: mocks.tabs,
   };
 });
 
@@ -22,6 +25,9 @@ import { useUiStore, useWorkspaceLayoutStore, useWorkspaceListStore } from "../.
 import { focusController } from "../../src/lib/focusController";
 import type { DispatchEntry } from "../../src/lib/ipc";
 import type { Workspace } from "../../src/types";
+import * as awakeClock from "../../src/lib/awakeClock";
+import { useStallStore } from "../../src/stores/stallStore";
+import { peerIndex } from "./fixtures/peerWindowTabs";
 
 const NOW = Date.parse("2026-08-14T10:00:00.000Z");
 const MINUTE = 60_000;
@@ -45,7 +51,8 @@ function installBrowserGlobals(): FakeDocument {
 }
 
 async function settle(): Promise<void> {
-  for (let index = 0; index < 6; index += 1) await Promise.resolve();
+  // Flush the clock and peer reads without assuming a fixed number of microtasks.
+  await vi.advanceTimersByTimeAsync(0);
 }
 
 let fakeDocument: FakeDocument;
@@ -56,6 +63,7 @@ beforeEach(() => {
   fakeDocument = installBrowserGlobals();
   mocks.claim.mockReset().mockResolvedValue(true);
   mocks.scan.mockReset().mockResolvedValue([]);
+  mocks.tabs.mockReset().mockResolvedValue([]);
   useDispatchWatchdogStore.getState().clear();
   useSettingsStore.setState({
     notificationsEnabled: true,
@@ -239,18 +247,79 @@ describe("connectDispatchWatchdog toasts", () => {
     disconnect();
   });
 
+  it("rechecks the ledger and remote tab after sleep during the peer read", async () => {
+    const before = useStallStore.getState().sleeps;
+    let sleeps = before;
+    vi.spyOn(awakeClock, "readAwake").mockImplementation(async () => ({ at: performance.now(), sleeps }));
+    mocks.scan.mockResolvedValue([ledgerEntry({ tabSessionId: "peer-session", hasAsk: true })]);
+    mocks.tabs.mockResolvedValue(peerIndex());
+    const disconnect = connectDispatchWatchdog();
+    const confirmations = () => useDispatchWatchdogStore.getState().queue[0]?.confirmations;
+    try {
+      await settle();
+      expect(confirmations()).toBe(1);
+      mocks.tabs.mockImplementationOnce(async () => {
+        sleeps += 1;
+        return peerIndex();
+      });
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(mocks.scan).toHaveBeenCalledTimes(3);
+      expect(mocks.tabs).toHaveBeenCalledTimes(3);
+      expect(confirmations()).toBe(0);
+      expect(useToastStore.getState().toasts).toHaveLength(0);
+
+      useStallStore.setState({ sleeps });
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(confirmations()).toBe(1);
+      expect(useToastStore.getState().toasts).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(confirmations()).toBe(2);
+      expect(useToastStore.getState().toasts).toHaveLength(1);
+    } finally {
+      disconnect();
+      useStallStore.setState({ sleeps: before });
+    }
+  });
+
+  it.each(["notificationsEnabled", "dispatchWatchdogNotify", "dispatchWatchdogEnabled"] as const)(
+    "rechecks %s if it changes during the second scan", async (key) => {
+      const entries = [ledgerEntry({ tabSessionId: "live-ask", hasAsk: true })];
+      mocks.scan.mockResolvedValue(entries);
+      const disconnect = connectDispatchWatchdog();
+      try {
+        await settle();
+        expect(useDispatchWatchdogStore.getState().queue[0]?.confirmations).toBe(1);
+        let finish!: (value: DispatchEntry[]) => void;
+        mocks.scan.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        useSettingsStore.getState().setDispatchWatchdogIntervalMinutes(6);
+        await settle();
+        useSettingsStore.setState({ [key]: false });
+        finish(entries);
+        await settle();
+        expect(useToastStore.getState().toasts).toHaveLength(0);
+        expect(useDispatchWatchdogStore.getState().notifiedKeys.size).toBe(0);
+        if (key === "dispatchWatchdogEnabled") expect(useDispatchWatchdogStore.getState().queue).toEqual([]);
+        else expect(useDispatchWatchdogStore.getState().telemetry.notifySuppressed).toBe(true);
+      } finally {
+        disconnect();
+      }
+    },
+  );
+
   it("opens the pane the toast is about, closing the dashboard over it", () => {
     const setActiveWorkspace = vi.fn();
     const setActivePaneTab = vi.fn();
     useWorkspaceListStore.setState({ setActiveWorkspace });
     useWorkspaceLayoutStore.setState({ setActivePaneTab });
     useDashboardViewStore.setState({ open: true });
-    useUiStore.setState({ zoomedPaneId: null });
+    useUiStore.setState({ zoomedPaneId: null, workspaceSetupVisible: true });
     const request = vi.spyOn(focusController, "request").mockImplementation(() => {});
 
     openWatchdogSession("live-long");
 
     expect(useDashboardViewStore.getState().open).toBe(false);
+    // Left open behind the dashboard, it would cover the tab.
+    expect(useUiStore.getState().workspaceSetupVisible).toBe(false);
     expect(setActiveWorkspace).toHaveBeenCalledWith("ws-dev");
     expect(setActivePaneTab).toHaveBeenCalledWith("ws-dev", "pane-1", "tab-long");
     expect(request).toHaveBeenCalledWith("programmatic", { sessionId: "live-long", focus: true });

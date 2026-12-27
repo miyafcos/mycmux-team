@@ -76,6 +76,8 @@ describe("TerminalTranscriptPanel", () => {
   it("renders the session's conversation inside the pane", async () => {
     await mountPanel();
     expect(document.querySelector("[data-terminal-transcript-panel]")).not.toBeNull();
+    // Ctrl+wheel over it sizes the conversation.
+    expect(document.querySelector("[data-terminal-transcript-panel][data-conversation-text]")).not.toBeNull();
     expect(document.body.textContent).toContain("最初の指示");
     expect(document.body.textContent).toContain("次の指示");
     expect(document.body.textContent).toContain(terminalTurnStrings.conversationHistory);

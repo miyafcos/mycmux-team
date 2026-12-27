@@ -1,10 +1,12 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { isScreenDocked } from "./lib/settingsDock";
 import { recordPerf } from "./lib/perfTimeline";
+import { reportRendererReady } from "./lib/perfDiagnostics";
 import { connectOperatorFocusWindowNavigation } from "./lib/operatorFocusRequest";
+import { connectClosedTabRequests } from "./lib/closedTabRestore";
 import { startAgentServiceDetectionOnStartup } from "./stores/agentServiceDetectionStore";
 import { startAutomaticUpdateChecks } from "./lib/updateAvailabilityScheduler";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import {
   useWorkspaceListStore,
@@ -18,6 +20,8 @@ import {
   onPtyMetadata,
   onPtyWorkDone,
   getLaunchCwd,
+  layoutPublicationId,
+  readWindowCloseIntentDocument,
   revealMainWindow,
   readAgentSessionMappings,
   getTerminalConfig,
@@ -48,6 +52,7 @@ import ErrorBoundary, { AppFontScope } from "./components/common/ErrorBoundary";
 import ToastHost from "./components/common/ToastHost";
 import ClosingNotice from "./components/common/ClosingNotice";
 import { initDefaultShell } from "./lib/agents";
+import { followBrowserTabTitles } from "./lib/browserTabTitles";
 import { isSavepointTransferPath, receiveSavepointTransfer } from "./lib/savepointTransfer";
 import { useToastStore } from "./stores/toastStore";
 import { onlineStrings } from "./components/online/onlineStrings";
@@ -56,10 +61,15 @@ import { connectSessionAttentionStore } from "./stores/sessionAttentionStore";
 import { connectStallStore } from "./stores/stallStore";
 import { connectDispatchWatchdog } from "./stores/dispatchWatchdogStore";
 import { startAutoPaneNaming, stopAutoPaneNaming } from "./lib/autoPaneNaming";
+import { startSeatTabs } from "./lib/seatTabs";
+import { startTabNames } from "./lib/tabNames";
+import { startNameRunner } from "./lib/autoNameAiRunner";
+import { startFinishedChildWatch } from "./lib/finishedChildWatch";
+import { watchUserPresence } from "./lib/userPresence";
 import { IS_MAC } from "./lib/keybindings";
 import { routeReplyImageDrop } from "./components/dashboard/replyImages";
 import { handleTerminalPathDrop } from "./components/terminal/terminalPathDrop";
-import { installReloadDraftPersistence } from "./lib/reloadDrafts";
+import { installReloadDraftPersistence, showRecoveryMessage } from "./lib/reloadDrafts";
 
 const loadAppShell = () => import("./components/layout/AppShell");
 const AppShell = lazy(loadAppShell);
@@ -177,6 +187,7 @@ function App() {
   useEffect(() => { if (ready) return startAgentServiceDetectionOnStartup(); }, [ready]);
   useEffect(() => { if (ready) return startAutomaticUpdateChecks(); }, [ready]);
   useEffect(() => { if (ready) return connectOperatorFocusWindowNavigation(); }, [ready]);
+  useEffect(() => { if (ready) return connectClosedTabRequests(); }, [ready]);
   const hasRole = useWindowRole();
   // Selecting the workspace itself (not the array) keeps the main window off
   // this subscription entirely: it resolves to a stable null, so unrelated
@@ -186,9 +197,35 @@ function App() {
   );
   const nativeTearoutEnabled = useSettingsStore((state) => state.nativePaneTearoutEnabled);
 
-  useEffect(() => installReloadDraftPersistence(), []);
+  const [recoveryMessage, setRecoveryMessage] = useState<string>();
+  useEffect(() => installReloadDraftPersistence(setRecoveryMessage), []);
+  useEffect(() => {
+    if (!ready || startupMaskVisible || childProbeError) return;
+    const publisher = layoutPublicationId();
+    let live = true;
+    void readWindowCloseIntentDocument(publisher).then(generation => {
+      if (live) reportRendererReady(publisher, generation);
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [ready, startupMaskVisible, childProbeError]);
+  useEffect(() => {
+    if (!ready || startupMaskVisible || !recoveryMessage) return;
+    const show = () => {
+      if (document.hidden) return;
+      showRecoveryMessage(recoveryMessage);
+      setRecoveryMessage(undefined);
+    };
+    if (!document.hidden) return show();
+    document.addEventListener("visibilitychange", show);
+    return () => document.removeEventListener("visibilitychange", show);
+  }, [ready, startupMaskVisible, recoveryMessage]);
+  useEffect(() => watchUserPresence(), []);
+  useEffect(() => { if (ready) return startSeatTabs(); }, [ready]);
+  useEffect(() => { if (ready) return startTabNames(); }, [ready]);
+  useEffect(() => { if (ready && hasRole) return startNameRunner(); }, [ready, hasRole]);
+  useEffect(() => { if (ready) return startFinishedChildWatch(); }, [ready]);
   useWorkspacePersist();
-  useAgentDormancy(ready && hasRole);
+  useAgentDormancy(ready, hasRole);
 
   useEffect(() => {
     if (!ready || !isMain) return;
@@ -219,10 +256,12 @@ function App() {
   }, [ready, hasRole]);
 
   useEffect(() => {
-    if (!ready || !hasRole) return;
+    if (!ready) return;
     startAutoPaneNaming();
     return stopAutoPaneNaming;
-  }, [ready, hasRole]);
+  }, [ready]);
+
+  useEffect(followBrowserTabTitles, []);
 
   useEffect(() => {
     async function bootstrap() {
@@ -293,7 +332,7 @@ function App() {
 
     // Drag-and-drop: route folder drops to the correct terminal pane
     const unlistenDragDrop = getCurrentWebview().onDragDropEvent(async (event) => {
-      if (event.payload.type !== "drop") return;
+      if (event.payload.type !== "drop" || isScreenDocked()) return;
       const { paths, position } = event.payload;
       if (!paths || paths.length === 0) return;
 
@@ -392,19 +431,12 @@ function App() {
       try {
         recordPerf("window.reveal.request", windowLabel());
         if (!isMain) {
-          if (isTearoutChild()) {
-            setStartupMaskVisible(false);
-            await markTearoutChildReady();
-            return;
-          }
-          // Child windows are built hidden (open_child_window →
-          // `.visible(false)`) and reveal themselves once they have painted.
-          // There is no startup session gate to wait for: a child restores
-          // nothing in Phase 3a.
-          const childWindow = getCurrentWindow();
-          await childWindow.show();
+          // Restored children clear their one-shot marker as soon as they report ready.
+          const tearout = isTearoutChild();
+          if (tearout) setStartupMaskVisible(false);
+          await markTearoutChildReady();
+          if (tearout) return;
           recordPerf("window.visible", windowLabel());
-          await childWindow.setFocus();
           setStartupMaskVisible(false);
           requestAnimationFrame(() => requestAnimationFrame(() => recordPerf("workspace.first.frame", windowLabel())));
           return;
@@ -467,12 +499,12 @@ function App() {
             gap: 12,
             padding: 32,
             textAlign: "center",
-            fontSize: 13,
+            fontSize: "var(--cmux-text-13)",
             lineHeight: 1.6,
             userSelect: "text",
           }}
         >
-          <div style={{ fontSize: 18, fontWeight: 700 }}>
+          <div style={{ fontSize: "var(--cmux-text-18)", fontWeight: 700 }}>
             このウィンドウはバックエンドに接続できません
           </div>
           <div style={{ maxWidth: 620 }}>
@@ -490,7 +522,7 @@ function App() {
               background: "rgba(0,0,0,0.35)",
               padding: 12,
               borderRadius: 6,
-              fontSize: 12,
+              fontSize: "var(--cmux-text-12)",
               whiteSpace: "pre-wrap",
             }}
           >

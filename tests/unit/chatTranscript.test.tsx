@@ -7,9 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useComposerStore } from "../../src/stores/composerStore";
 import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
+import { ConversationTail } from "../../src/components/dashboard/ConversationTail";
+import { ColumnNavigation } from "../../src/components/dashboard/DashboardChatNavigation";
 import * as chatModel from "../../src/components/dashboard/chatModel";
 import * as linkedTextModule from "../../src/components/dashboard/DashboardLinkedText";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 import type { SemanticEvent, SemanticEventEnvelope } from "../../src/lib/livebrief";
 
 let sequence = 0;
@@ -70,6 +74,21 @@ describe("ChatTranscript sent images", () => {
 });
 
 describe("ChatTranscript older records", () => {
+  it("keeps a standalone error without a role label only in compact conversations", () => {
+    const events = [envelope({ type: "error", fingerprint: "read", text: "読み込めません" })];
+    const render = (compact: boolean) => {
+      const host = document.createElement("div");
+      host.innerHTML = renderToStaticMarkup(<ChatTranscript events={events} compact={compact} />);
+      return host.querySelector(".is-error")!;
+    };
+    const bubble = render(true);
+    expect(bubble.textContent).toBe("読み込めません");
+    expect(bubble.querySelector(".cmux-dashboard-msg-who")).toBeNull();
+    const history = render(false);
+    expect(history.querySelector(".cmux-dashboard-msg-plain")?.textContent).toBe("読み込めません");
+    expect(history.querySelector(".cmux-dashboard-msg-who span")?.textContent).toBe(dashboardStrings.chatRoleAgent);
+  });
+
   const notice = "これより前は端末で確認してください";
 
   it("says where the earlier conversation is only when the full slice was cut", () => {
@@ -188,14 +207,17 @@ describe("ChatTranscript next-to-latest", () => {
     const body = "one\ntwo\nthree\nfour";
     const text = '<pasted_content id="p1">\n' + body + '\n</pasted_content id="p1">';
     const events = [userMessage(text), envelope({ type: "agentMessage", text })];
-    const navigationTarget = surface === "tab" ? document.createElement("header") : null;
-    await act(async () => root.render(<ChatTranscript compact={surface !== "panel"} navigationTarget={navigationTarget}
-      agentKind="claude" events={events} />));
+    const navigation = surface === "panel" ? null : { header: surface === "column" ? document.createElement("header") : null };
+    const render = (agentKind: "claude" | "codex") => root.render(
+      <ColumnNavigation.Provider value={navigation}>
+        <ChatTranscript compact={surface !== "panel"} agentKind={agentKind} events={events} />
+      </ColumnNavigation.Provider>,
+    );
+    await act(async () => render("claude"));
     expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe(body);
     expect(host.querySelector(".is-agent .cmux-dashboard-markdown")?.textContent).toContain("pasted_content");
     expect(events[0].kind).toMatchObject({ text });
-    await act(async () => root.render(<ChatTranscript compact={surface !== "panel"} navigationTarget={navigationTarget}
-      agentKind="codex" events={events} />));
+    await act(async () => render("codex"));
     expect(host.querySelector(".is-user .cmux-dashboard-msg-plain")?.textContent).toBe(text);
   });
 
@@ -203,20 +225,30 @@ describe("ChatTranscript next-to-latest", () => {
     const target = document.createElement("header");
     document.body.append(target);
     const events = [userMessage("first"), userMessage("last")];
+    const render = (header: HTMLElement | null, compact = true) => root.render(
+      <ColumnNavigation.Provider value={{ header }}>
+        <ChatTranscript compact={compact} events={events} />
+      </ColumnNavigation.Provider>,
+    );
     try {
-      await act(async () => root.render(<ChatTranscript compact events={events} navigationTarget={target} />));
+      await act(async () => render(target));
       expect(host.querySelector("[data-dashboard-user-turn-nav]")).toBeNull();
-      expect([...target.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))
-        .toEqual([PREV_LABEL, NEXT_LABEL]);
-      const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-      target.querySelector("button")!.dispatchEvent(down);
-      expect(down.defaultPrevented).toBe(true);
+      const buttons = [...target.querySelectorAll("button")];
+      expect(buttons.map(button => button.getAttribute("aria-label"))).toEqual(["最初へ", PREV_LABEL, "次の指示へ"]);
+      expect(buttons.map(button => button.disabled)).toEqual([false, false, true]);
+      for (const button of buttons.filter(button => !button.disabled)) {
+        const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+        button.dispatchEvent(down);
+        expect(down.defaultPrevented).toBe(true);
+      }
+      await act(async () => render(null));
+      expect(target.children).toHaveLength(0);
+      expect(host.querySelector("[data-dashboard-user-turn-nav]")).toBeNull();
       await act(async () => root.render(<ChatTranscript compact events={events} />));
-      expect(target.children).toHaveLength(0);
       expect(host.querySelectorAll("[data-dashboard-user-turn-nav]")).toHaveLength(1);
-      await act(async () => root.render(<ChatTranscript events={events} navigationTarget={target} />));
+      await act(async () => render(target, false));
       expect(target.children).toHaveLength(0);
-      expect(host.querySelector(".cmux-dashboard-user-turn-nav-count")).not.toBeNull();
+      expect(host.querySelector("[data-dashboard-user-turn-count]")?.textContent).toBe("2/2");
     } finally {
       target.remove();
     }
@@ -251,6 +283,64 @@ describe("ChatTranscript next-to-latest", () => {
       });
     });
   }
+
+  it("keeps jumps off a short legacy conversation after going to the first message", async () => {
+    await act(async () => root.render(<ChatTranscript compact events={[userMessage("only turn")]} />));
+    const log = host.querySelector<HTMLElement>("[role=log]")!;
+    stubScrollMetrics(log, { scrollHeight: 200, clientHeight: 200, scrollTop: 0 });
+    const first = host.querySelector<HTMLButtonElement>('button[aria-label="最初へ"]')!;
+    await act(async () => first.click());
+    expect(host.querySelectorAll(".cmux-dashboard-chat-latest button")).toHaveLength(0);
+    expect(host.querySelectorAll("[data-dashboard-user-turn-nav] button")).toHaveLength(3);
+  });
+
+  it("announces a new reply but not tool-only updates while reading back in a legacy Grok conversation", async () => {
+    const render = (events: SemanticEventEnvelope[]) => root.render(
+      <ColumnNavigation.Provider value={{ header: null }}>
+        <ChatTranscript compact archiveEnabled={false} agentKind="grok" events={events} />
+      </ColumnNavigation.Provider>,
+    );
+    const initial = [userMessage("Check this"), envelope({ type: "agentMessage", text: "Checking" })];
+    await act(async () => render(initial));
+    const log = host.querySelector<HTMLElement>('[role="log"]')!;
+    const metrics = { scrollHeight: 1000, clientHeight: 200, scrollTop: 800 };
+    stubScrollMetrics(log, metrics);
+    const jumps = host.querySelector(".cmux-dashboard-chat-latest")!;
+    const latest = () => jumps.querySelector<HTMLButtonElement>('button[aria-label="最新へ"]');
+    const announcement = () => jumps.querySelector('[role="status"]')?.textContent;
+    expect(jumps.querySelectorAll("button")).toHaveLength(0);
+    await scrollAwayFromBottom(log, metrics);
+    expect([...jumps.querySelectorAll("button")].map(button => button.getAttribute("aria-label")))
+      .toEqual([PREV_LABEL, "次の指示へ", "最新へ"]);
+    expect(announcement()).toBe("");
+
+    const tools = [...initial,
+      envelope({ type: "toolStart", call_id: "read", tool: "Read", target: null }),
+      envelope({ type: "toolEnd", call_id: "read", tool: "Read", target: null, ok: true, summary: "tool output" }),
+    ];
+    await act(async () => render(tools));
+    expect(latest()?.textContent).toBe("最新へ");
+    expect(announcement()).toBe("");
+    expect(log.textContent).not.toContain("tool output");
+    expect(log.scrollTop).toBe(700);
+
+    const reply = envelope({ type: "agentMessage", text: "Found" });
+    await act(async () => render([...tools, reply]));
+    expect(latest()?.textContent).toBe("新しい返答最新へ");
+    expect(announcement()).toBe("新しい返答");
+    expect(log.scrollTop).toBe(700);
+    await act(async () => latest()!.click());
+    expect(jumps.querySelectorAll("button")).toHaveLength(0);
+    expect(announcement()).toBe("");
+
+    // Grok can also extend the same reply without changing its event ID.
+    await scrollAwayFromBottom(log, metrics);
+    expect(announcement()).toBe("");
+    await act(async () => render([...tools, { ...reply, kind: { type: "agentMessage", text: "Found it" } }]));
+    expect(latest()?.textContent).toBe("新しい返答最新へ");
+    expect(announcement()).toBe("新しい返答");
+    expect(log.scrollTop).toBe(700);
+  });
 
   it("keeps next enabled when the last turn is showing and the view is not following the bottom", async () => {
     const { log, metrics } = await mountThreeTurns();
@@ -769,16 +859,37 @@ describe("ChatTranscript scroll work", () => {
       envelope({ type: "toolStart", call_id: "c", tool: "Read", target: "private target" }),
       envelope({ type: "toolEnd", call_id: "c", tool: "Read", target: "private target", ok: true, summary: "private output" }),
       envelope({ type: "agentMessage", text: "確認できました" })];
-    act(() => root.render(<ChatTranscript compact events={events} displayState="running" />));
+    useSessionAttentionStore.setState({ seatBySession: { seen: sampleSeat("working", { turn_active: true }) } });
+    act(() => root.render(<ChatTranscript compact sessionId="seen" events={events} displayState="running"
+      tail={<ConversationTail sessionId="seen" />} />));
     expect(host.querySelector(".is-user")?.textContent).toBe("お願い");
     expect(host.querySelectorAll(".is-agent")).toHaveLength(2);
     expect(host.querySelector(".is-agent strong")?.textContent).toBe("確認中");
     expect(host.querySelector("details")).toBeNull();
     expect(host.textContent).not.toContain("private");
     expect(host.querySelectorAll(".cmux-dashboard-thinking")).toHaveLength(1);
-    expect(host.querySelector(".cmux-dashboard-thinking")?.textContent).toBe("考え中…");
-    act(() => root.render(<ChatTranscript compact events={events} displayState="done" />));
-    expect(host.textContent).not.toContain("考え中");
+    expect(host.querySelector('[role="log"] > .cmux-conversation-tail:last-child .cmux-dashboard-thinking[role="status"]')?.textContent)
+      .toBe("作業中");
+    act(() => useSessionAttentionStore.setState({ seatBySession: { seen: sampleSeat("ended") } }));
+    expect(host.textContent).not.toContain("作業中");
+    useSessionAttentionStore.setState({ seatBySession: {} });
+  });
+
+  it("draws no tool work in a conversation, failed or not, and says so when only work has happened", () => {
+    const call = (id: string, failed: boolean) => [
+      envelope({ type: "toolStart", call_id: id, tool: "Bash", target: `target ${id}` }),
+      envelope({ type: "toolEnd", call_id: id, tool: "Bash", target: `target ${id}`, ok: false, failed, summary: `output ${id}` }),
+    ];
+    act(() => root.render(<ChatTranscript compact events={[...call("refused", false), ...call("a", true)]} />));
+    expect(host.querySelector("details")).toBeNull();
+    expect(host.textContent).toBe("まだ返事はありません");
+    const events = [userMessage("お願い"), ...call("a", true), ...call("b", false), ...call("c", true)];
+    act(() => root.render(<ChatTranscript compact events={events} />));
+    expect(host.querySelector("details")).toBeNull();
+    expect(host.textContent).toContain("お願い");
+    expect(host.textContent).not.toMatch(/target|output|失敗/);
+    act(() => root.render(<ChatTranscript events={events} />));
+    expect(host.querySelector("summary")?.textContent).toBe("▸ ツール実行 3件");
   });
 
   it("bounds lookups and row renders during settled wheel scrolling", () => {

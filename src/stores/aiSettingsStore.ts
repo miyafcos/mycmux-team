@@ -2,11 +2,22 @@ import { create } from "zustand";
 import {
   DEFAULT_AI_MODEL,
   DEFAULT_AI_PROVIDER,
+  INITIAL_AI_SETS,
   modelForProviderSwitch,
   normalizeAiModel,
   normalizeAiProvider,
   type AiProviderId,
 } from "../lib/aiModels";
+import type { ModelChoice } from "../lib/agentCatalog";
+import type { AiFeatureSet } from "../lib/ipc";
+
+export type AiFeature =
+  | "reply_draft"
+  | "presend"
+  | "session_summary"
+  | "tab_naming"
+  | "tab_sweep"
+  | "tab_rearrange";
 
 // Which CLI the background AI features run on. Persisted in data.json because
 // the Rust consumers resolve this setting before launching a provider CLI.
@@ -66,12 +77,22 @@ export interface PersistedAiSettings {
   aiProvider: AiProviderId;
   aiModel: string;
   aiEnabled: boolean;
+  /** `null` until this build has saved the AI switch. */
+  aiLinkEnabled: boolean | null;
+  aiModelFamily: string | null;
+  aiEffort: string | null;
+  aiFeatureSets: Partial<Record<AiFeature, AiFeatureSet>>;
+  ailogAutoSummaryEnabled: boolean | null;
+  tabNamingAiEnabled: boolean | null;
   persistedAutoPaneNamingEnabled: boolean | null;
   persistedAutoWorkspaceNamingEnabled: boolean | null;
   persistedReplyDraftSuggestionsEnabled: boolean | null;
 }
 
 interface AiSettingsState extends PersistedAiSettings {
+  /** Models Codex lists on this computer; read at start, never saved. */
+  codexModels: readonly ModelChoice[];
+  setCodexModels: (models: readonly ModelChoice[]) => void;
   legacyAiFeatureSettingsMigrationPending: boolean;
   hydrateAiSettings: (
     settings: Partial<PersistedAiSettings> & {
@@ -81,6 +102,12 @@ interface AiSettingsState extends PersistedAiSettings {
   setAiProvider: (provider: AiProviderId) => void;
   setAiModel: (model: string) => void;
   setAiEnabled: (enabled: boolean) => void;
+  setAiModelFamily: (family: string | null) => void;
+  setAiEffort: (effort: string | null) => void;
+  /** `null` puts the feature back on the shared set. */
+  setAiFeatureSet: (feature: AiFeature, set: AiFeatureSet | null) => void;
+  setAilogAutoSummaryEnabled: (enabled: boolean) => void;
+  setTabNamingAiEnabled: (enabled: boolean) => void;
   setPersistedAutoPaneNamingEnabled: (enabled: boolean) => void;
   setPersistedAutoWorkspaceNamingEnabled: (enabled: boolean) => void;
   setPersistedReplyDraftSuggestionsEnabled: (enabled: boolean) => void;
@@ -88,20 +115,38 @@ interface AiSettingsState extends PersistedAiSettings {
   resetAiSettings: () => void;
 }
 
+const UNSAVED_AI_ITEMS = {
+  aiLinkEnabled: null,
+  aiModelFamily: null,
+  aiEffort: null,
+  aiFeatureSets: {},
+  ailogAutoSummaryEnabled: null,
+  tabNamingAiEnabled: null,
+};
+
 export const useAiSettingsStore = create<AiSettingsState>((set) => ({
   aiProvider: DEFAULT_AI_PROVIDER,
   aiModel: DEFAULT_AI_MODEL,
   aiEnabled: true,
+  ...UNSAVED_AI_ITEMS,
   persistedAutoPaneNamingEnabled: null,
   persistedAutoWorkspaceNamingEnabled: null,
   persistedReplyDraftSuggestionsEnabled: null,
   legacyAiFeatureSettingsMigrationPending: false,
+  codexModels: [],
+  setCodexModels: (codexModels) => set({ codexModels }),
   hydrateAiSettings: (settings) => {
     const provider = normalizeAiProvider(settings.aiProvider);
     set({
       aiProvider: provider,
       aiModel: normalizeAiModel(settings.aiModel, provider),
-      aiEnabled: settings.aiEnabled ?? true,
+      aiEnabled: settings.aiLinkEnabled ?? settings.aiEnabled ?? true,
+      aiLinkEnabled: settings.aiLinkEnabled ?? null,
+      aiModelFamily: settings.aiModelFamily ?? null,
+      aiEffort: settings.aiEffort ?? null,
+      aiFeatureSets: settings.aiFeatureSets ?? {},
+      ailogAutoSummaryEnabled: settings.ailogAutoSummaryEnabled ?? null,
+      tabNamingAiEnabled: settings.tabNamingAiEnabled ?? null,
       persistedAutoPaneNamingEnabled: settings.persistedAutoPaneNamingEnabled ?? null,
       persistedAutoWorkspaceNamingEnabled: settings.persistedAutoWorkspaceNamingEnabled ?? null,
       persistedReplyDraftSuggestionsEnabled: settings.persistedReplyDraftSuggestionsEnabled ?? null,
@@ -111,10 +156,32 @@ export const useAiSettingsStore = create<AiSettingsState>((set) => ({
   },
   setAiProvider: (provider) => set((state) => {
     const next = normalizeAiProvider(provider);
-    return { aiProvider: next, aiModel: modelForProviderSwitch(next, state.aiModel) };
+    const model = modelForProviderSwitch(next, state.aiModel);
+    // A family, or a model of the old service, moves to the new service's initial set.
+    if (next !== state.aiProvider && (state.aiModelFamily !== null || model !== state.aiModel)) {
+      return { aiProvider: next, aiModel: INITIAL_AI_SETS[next].model, aiModelFamily: INITIAL_AI_SETS[next].family };
+    }
+    return { aiProvider: next, aiModel: model };
   }),
-  setAiModel: (model) => set((state) => ({ aiModel: normalizeAiModel(model, state.aiProvider) })),
-  setAiEnabled: (aiEnabled) => set({ aiEnabled }),
+  // A typed name replaces the family; otherwise the family would win over it.
+  setAiModel: (model) => set((state) => ({
+    aiModel: normalizeAiModel(model, state.aiProvider),
+    aiModelFamily: null,
+  })),
+  setAiEnabled: (aiEnabled) => set({ aiEnabled, aiLinkEnabled: aiEnabled }),
+  // Claude Code takes the family as the model name; a Codex name is filled in on save.
+  setAiModelFamily: (aiModelFamily) => set((state) => aiModelFamily && state.aiProvider === "claude-code"
+    ? { aiModelFamily, aiModel: aiModelFamily }
+    : { aiModelFamily }),
+  setAiEffort: (aiEffort) => set({ aiEffort }),
+  setAiFeatureSet: (feature, featureSet) => set((state) => {
+    const aiFeatureSets = { ...state.aiFeatureSets };
+    if (featureSet) aiFeatureSets[feature] = featureSet;
+    else delete aiFeatureSets[feature];
+    return { aiFeatureSets };
+  }),
+  setAilogAutoSummaryEnabled: (ailogAutoSummaryEnabled) => set({ ailogAutoSummaryEnabled }),
+  setTabNamingAiEnabled: (tabNamingAiEnabled) => set({ tabNamingAiEnabled }),
   setPersistedAutoPaneNamingEnabled: (enabled) => set({ persistedAutoPaneNamingEnabled: enabled }),
   setPersistedAutoWorkspaceNamingEnabled: (enabled) => set({ persistedAutoWorkspaceNamingEnabled: enabled }),
   setPersistedReplyDraftSuggestionsEnabled: (enabled) => set({
@@ -127,9 +194,11 @@ export const useAiSettingsStore = create<AiSettingsState>((set) => ({
     aiProvider: DEFAULT_AI_PROVIDER,
     aiModel: DEFAULT_AI_MODEL,
     aiEnabled: true,
+    ...UNSAVED_AI_ITEMS,
     persistedAutoPaneNamingEnabled: null,
     persistedAutoWorkspaceNamingEnabled: null,
     persistedReplyDraftSuggestionsEnabled: null,
     legacyAiFeatureSettingsMigrationPending: false,
+    codexModels: [],
   }),
 }));

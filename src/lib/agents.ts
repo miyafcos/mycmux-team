@@ -35,8 +35,8 @@ export async function initDefaultShell(): Promise<void> {
 export const BUILT_IN_AGENTS: AgentDefinition[] = [
   {
     id: "shell-starter",
-    name: "Launch Menu",
-    description: "Choose Claude, Codex, Grok, claude-codex, or a shell",
+    name: "起動メニュー",
+    description: "起動するAIやシェルを選ぶ",
     get command() {
       return bashLauncherScript() && shouldSourceLauncherWithBash(_detectedShell.command)
         ? launcherCommand(_detectedShell.command)
@@ -71,8 +71,8 @@ export const BUILT_IN_AGENTS: AgentDefinition[] = [
   },
   {
     id: "shell",
-    name: "Shell",
-    description: "Default system shell",
+    name: "シェル",
+    description: "既定のシェル",
     get command() { return _detectedShell.command; },
     get args() { return _detectedShell.args; },
     icon: "$",
@@ -101,7 +101,7 @@ export const BUILT_IN_AGENTS: AgentDefinition[] = [
     name: "Grok",
     description: "xAI coding agent",
     command: "grok",
-    args: ["--no-alt-screen"],
+    args: ["--no-alt-screen", "--permission-mode", "auto"],
     icon: "K",
     color: "#f38ba8",
   },
@@ -189,6 +189,6 @@ function isPowerShellLikeShell(command: string): boolean {
   return leaf === "powershell" || leaf === "pwsh";
 }
 
-function isCmdLikeShell(command: string): boolean {
+export function isCmdLikeShell(command: string): boolean {
   return shellLeaf(command) === "cmd";
 }

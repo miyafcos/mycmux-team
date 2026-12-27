@@ -263,7 +263,7 @@ impl ButtonState {
 /// IPC callback can reenter its controller loop and deadlock the whole app.
 #[tauri::command]
 pub async fn snap_layouts_update(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     owner: String,
     rect: Option<ButtonRect>,
 ) -> Result<bool, String> {
@@ -339,7 +339,7 @@ mod native {
     static REJECTIONS: OnceLock<Mutex<RejectedMeasurements>> = OnceLock::new();
 
     struct NativeState {
-        window: tauri::WebviewWindow,
+        window: tauri::Window,
         owner: RefCell<String>,
         logical: Cell<Option<ButtonRect>>,
         pixels: Cell<Option<PixelRect>>,
@@ -492,7 +492,7 @@ mod native {
     }
 
     pub fn update(
-        window: &tauri::WebviewWindow,
+        window: &tauri::Window,
         owner: String,
         rect: Option<ButtonRect>,
         failure: &str,
@@ -564,7 +564,7 @@ mod native {
     }
 
     fn install(
-        window: &tauri::WebviewWindow,
+        window: &tauri::Window,
         parent: HWND,
         owner: String,
         rect: Option<ButtonRect>,

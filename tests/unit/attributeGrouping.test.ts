@@ -106,6 +106,14 @@ describe("attribute judgement and prompt",()=>{
     expect(judged.tabs[0].project).toBe("mycmux");
     expect(judged.issues.map(i=>i.kind)).toEqual(expect.arrayContaining(["重複","欠落","存在しないタブ","確定済みの案件名を優先"]));
   });
+  it("never names a place with the saved placeholder",()=>{
+    // Four of one project stay a group of their own, so the fourth moves to the others.
+    const input=scenario([...Array.from({length:3},()=>({project:"mycmux",workspace:"甲"})),
+      {project:"mycmux",workspace:"乙",title:"作業内容未取得",label:"作業内容未取得・2"}]);
+    const titles=build(input).plan.groups.flatMap(group=>group.layout?.columns.flatMap(column=>column.panes.map(pane=>pane.title)) ?? []);
+    expect(titles).toContain("mycmux");
+    expect(titles.join()).not.toContain("作業内容未取得");
+  });
   it.each(["", "作業内容未取得・2"])("leaves rejected nameless title %s unknown",title=>{
     const input=scenario([{project:"架空の推測",title,label:""}]);
     expect(build(input).tabs[0].project).toBe("");

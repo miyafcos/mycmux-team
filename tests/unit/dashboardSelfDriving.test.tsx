@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildDashboardCards, resolveDisplayState, needsHumanCards, matchesDashboardStateFilter,
+  buildDashboardCards, cardWords, resolveDisplayState, needsHumanCards, matchesDashboardStateFilter,
   partitionDashboardCards, type DashboardCardModel,
 } from "../../src/components/dashboard/dashboardModel";
 import { groupCardsByAttentionSection } from "../../src/components/dashboard/dashboardAttentionOrder";
@@ -10,6 +10,8 @@ import { dashboardStrings } from "../../src/components/dashboard/dashboardString
 import { displayStateColor } from "../../src/components/dashboard/DashboardCardRow";
 import { buildMinimapModel, minimapWorkspaceStrip } from "../../src/components/dashboard/minimapModel";
 import { resolveComposerRoute } from "../../src/components/dashboard/interventionRouting";
+import type { Seat, SeatKind } from "../../src/lib/seat";
+import { sampleSeat } from "../helpers/sampleSeat";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
 
@@ -40,12 +42,14 @@ function workspace(): Workspace {
 function input() {
   return { metadataBySession: {}, volatileMetadataBySession: {}, lastLogBySession: {},
     lastLogAtBySession: {}, attentionBySession: {}, seenAttentionByTab: new Map<string, string>(),
-    doneMarkByTab: new Map<string, number>(), stallsBySession: {}, now: NOW, hasTerminalBuffer: () => true };
+    stallsBySession: {}, now: NOW, hasTerminalBuffer: () => true };
 }
-function card(autonomy: Autonomy, overrides: Partial<DashboardCardModel> = {}): DashboardCardModel {
+const working = sampleSeat("working", { turn_active: true });
+const review = sampleSeat("ended", { review: true });
+function card(autonomy: Autonomy, seat: Seat, overrides: Partial<DashboardCardModel> = {}): DashboardCardModel {
   const ws = workspace(); ws.panes[0].tabs.find(tab => tab.id === "child")!.delegatedByTabId = undefined;
   const built = buildDashboardCards([ws], {
-    ...input(), briefsBySession: { "child-session": brief(autonomy) },
+    ...input(), seatBySession: { "child-session": seat }, briefsBySession: { "child-session": brief(autonomy) },
   }).find(item => item.tab.id === "child")!;
   return { ...built, ...overrides };
 }
@@ -55,25 +59,25 @@ function facts(item: DashboardCardModel, minutes = 45) {
 
 describe("self-driving dashboard acceptance", () => {
   it("T1 keeps an open Claude tool working after 12 quiet minutes and suppresses noUpdate facts", () => {
-    const item = card({ ...active, openToolCount: 1 }, { noUpdateMinutes: 12 });
+    const item = card({ ...active, openToolCount: 1 }, working, { noUpdateMinutes: 12 });
     expect(resolveDisplayState(item)).toBe("running");
     expect(facts(item, 12)).toEqual([]);
     expect(facts(item, 45)).toEqual([]);
     expect(dashboardActivity(item)).toBe("Running tests");
   });
   it("T2 keeps a seven-minute model response wait working after the last tool result", () => {
-    const item = card(active, { noUpdateMinutes: 7 });
+    const item = card(active, working, { noUpdateMinutes: 7 });
     expect(resolveDisplayState(item)).toBe("running");
     expect(dashboardActivity(item)).toBe(dashboardStrings.modelResponseWait);
     expect(dashboardStrings.modelResponseWait).toBe("AI の応答待ち");
   });
-  it.each([0, 5, 60])("T3 reviews a completed turn immediately and after %i minutes, including already-viewed output", minutes => {
-    const item = card(complete, { noUpdateMinutes: minutes, attentionCategory: null });
+  it.each([0, 5, 60])("T3 reviews an unopened reply immediately and after %i minutes", minutes => {
+    const item = card(complete, review, { noUpdateMinutes: minutes, attentionCategory: null });
     expect(resolveDisplayState(item)).toBe("done");
     expect(groupCardsByAttentionSection([item]).needsReview).toEqual([item]);
   });
   it.each(["T4 Monitor", "T6 background command", "T8 ScheduleWakeup", "T9 async agent"])("%s stays working with armed background work", () => {
-    const item = card({ ...complete, armedBackgroundCount: 1 }, { noUpdateMinutes: 45 });
+    const item = card({ ...complete, armedBackgroundCount: 1 }, working, { noUpdateMinutes: 45 });
     expect(resolveDisplayState(item)).toBe("running");
     // The legacy count may consist entirely of wakeups.
     expect(dashboardActivity(item)).toBe(dashboardStrings.stateRunning);
@@ -82,81 +86,81 @@ describe("self-driving dashboard acceptance", () => {
     expect(facts(item)).toEqual([]);
   });
   it("T5 resumes a notification turn then reviews its completion", () => {
-    expect(resolveDisplayState(card(active))).toBe("running");
-    expect(resolveDisplayState(card(complete))).toBe("done");
+    expect(resolveDisplayState(card(active, working))).toBe("running");
+    expect(resolveDisplayState(card(complete, review))).toBe("done");
   });
   it.each(["T6 killed command", "T7 expired Monitor", "T8 expired wakeup", "T12 restarted process"])("%s is reviewable with no remaining background", () => {
-    expect(resolveDisplayState(card(complete))).toBe("done");
+    expect(resolveDisplayState(card(complete, review))).toBe("done");
   });
   it("T10 preserves question and permission priority over self-driving work", () => {
-    const item = card({ ...active, armedBackgroundCount: 1 }, { operationalState: "needsHuman" });
+    const item = card({ ...active, armedBackgroundCount: 1 }, sampleSeat("needs_answer"), { operationalState: "needsHuman" });
     expect(resolveDisplayState(item)).toBe("needsHuman");
     expect(resolveComposerRoute({ ...item.brief!, operationalState: "needsHuman" }, true)).toEqual({ kind: "intervention" });
   });
   it("T11 preserves error and rate-limit priority over self-driving work", () => {
-    expect(resolveDisplayState(card({ ...active, armedBackgroundCount: 1 }, { attentionCategory: "error" }))).toBe("error");
+    expect(resolveDisplayState(card({ ...active, armedBackgroundCount: 1 }, sampleSeat("error"), { attentionCategory: "error" }))).toBe("error");
   });
   it("T13 keeps a thirty-minute open Codex sleep working", () => {
-    const item = card({ ...active, openToolCount: 1 }, { noUpdateMinutes: 30, agentKind: "codex" });
+    const item = card({ ...active, openToolCount: 1 }, working, { noUpdateMinutes: 30, agentKind: "codex" });
     expect(resolveDisplayState(item)).toBe("running");
     expect(facts(item, 30)).toEqual([]);
     expect(resolveComposerRoute(item.brief, true)).toEqual({ kind: "paneSendText" });
   });
-  it.each(["T14 Codex task_complete", "T15 Codex turn_aborted"])("%s is immediately reviewable", () => {
-    expect(resolveDisplayState(card(complete, { agentKind: "codex" }))).toBe("done");
+  it("T14 shows a completed Codex reply for review", () => {
+    expect(resolveDisplayState(card(complete, review, { agentKind: "codex" }))).toBe("done");
   });
-  it("T16 defers a completed delegated seat while its coordinator is alive", () => {
-    const items = buildDashboardCards([workspace()], { ...input(),
-      briefsBySession: { "child-session": brief(complete) },
-      volatileMetadataBySession: { "parent-session": { ptyAlive: true, liveAgentKind: "claude", liveAgentSessionId: "parent-conversation" } },
-    });
-    const item = items.find(item => item.tab.id === "child")!;
-    expect(resolveDisplayState(item)).toBe("delegated");
-    expect(groupCardsByAttentionSection([item]).other).toEqual([item]);
-    expect(needsHumanCards([item])).toEqual([]);
-    expect(dashboardActivity(item)).toBe(dashboardStrings.delegatedTo("Coordinator"));
+  it("T15 keeps a user-interrupted Codex reply out of review", () => {
+    const item = card(complete, sampleSeat("ended", { review: false }), { agentKind: "codex", attentionCategory: "done" });
+    expect(cardWords(item)?.section).toBe("ended");
+    expect(groupCardsByAttentionSection([item]).needsReview).toEqual([]);
   });
-  it.each([{ ptyAlive: false, liveAgentKind: "claude" }, { ptyAlive: true, liveAgentKind: null }])("T17 reviews a worker after its parent process dies: %j", parent => {
+  it.each([
+    { humanSent: false, seat: sampleSeat("ended", { child: true, unread: true, review: false }), section: "ended", label: "返答終了", state: "acknowledged" },
+    { humanSent: true, seat: sampleSeat("ended", { child: false, unread: true, review: true }), section: "review", label: "要確認", state: "done" },
+  ])("T16 shows the backend review flag on a child (human sent: $humanSent) despite conflicting legacy signals", ({ seat, section, label, state }) => {
+    for (const turn of [complete, active]) {
+      const items = buildDashboardCards([workspace()], { ...input(),
+        seatBySession: { "child-session": seat },
+        briefsBySession: { "child-session": brief(turn) },
+        volatileMetadataBySession: { "parent-session": { ptyAlive: true, liveAgentKind: "claude", liveAgentSessionId: "parent-conversation" } },
+      });
+      const item = items.find(item => item.tab.id === "child")!;
+      expect(item.seat).toEqual(seat);
+      expect(resolveDisplayState(item)).toBe(state);
+      expect(cardWords(item)).toMatchObject({ section, label });
+      expect(groupCardsByAttentionSection([item]).needsReview).toEqual(section === "review" ? [item] : []);
+      expect(needsHumanCards([item])).toEqual([]);
+    }
+  });
+  it.each([{ ptyAlive: false, liveAgentKind: "claude" }, { ptyAlive: true, liveAgentKind: null }])("T17 keeps the child out of review while the parent tab is present but its process died: %j", parent => {
     const items = buildDashboardCards([workspace()], { ...input(),
+      seatBySession: { "child-session": sampleSeat("ended", { child: true, review: false, unread: true }) },
       briefsBySession: { "child-session": brief(complete) }, volatileMetadataBySession: { "parent-session": parent },
     });
-    expect(resolveDisplayState(items.find(item => item.tab.id === "child")!)).toBe("done");
+    expect(cardWords(items.find(item => item.tab.id === "child")!)?.section).toBe("ended");
   });
   it("T17 reviews a worker after its parent pane closes", () => {
     const ws = workspace(); ws.panes[0].tabs = ws.panes[0].tabs.filter(tab => tab.id === "child");
-    const item = buildDashboardCards([ws], { ...input(), briefsBySession: { "child-session": brief(complete) },
-      delegationParents: { parent: { tabId: "parent", label: "Coordinator", alive: false, state: "ended", checkedAt: NOW } },
+    const item = buildDashboardCards([ws], { ...input(), seatBySession: { "child-session": review }, briefsBySession: { "child-session": brief(complete) },
     })[0];
     expect(resolveDisplayState(item)).toBe("done");
   });
   it("T18 keeps questions and errors urgent on delegated seats", () => {
     const parent = { tabId: "parent", label: "Coordinator", alive: true };
-    expect(resolveDisplayState(card(complete, { delegationParent: parent, operationalState: "needsHuman" }))).toBe("needsHuman");
-    expect(resolveDisplayState(card(complete, { delegationParent: parent, attentionCategory: "error" }))).toBe("error");
+    expect(resolveDisplayState(card(complete, sampleSeat("needs_answer"), { delegationParent: parent, operationalState: "needsHuman" }))).toBe("needsHuman");
+    expect(resolveDisplayState(card(complete, sampleSeat("error"), { delegationParent: parent, attentionCategory: "error" }))).toBe("error");
   });
-  it("T21 retains manual done, queued input and process-exit priority", () => {
-    expect(resolveDisplayState(card(active, { manualDoneAt: NOW }))).toBe("acknowledged");
-    expect(resolveDisplayState(card(active, { stall: { sessionId: "child-session", reason: "queued_input", since: NOW } }))).toBe("noUpdate");
-    expect(resolveDisplayState(card(active, { stall: { sessionId: "child-session", reason: "pty_dead", since: NOW } }))).toBe("stopped");
-    expect(resolveDisplayState(card(active, { telemetryHealth: "ended" }))).toBe("stopped");
-  });
-  it("T21 keeps manual completion through read-only polls and clears it on the next turn", () => {
-    const markedAt = NOW + 1_000;
-    const polled = { ...brief(complete), lastSuccessfulReadAt: NOW + 60_000, updatedAt: NOW + 60_000 };
-    const inputMarked = { ...input(), now: NOW + 60_000, doneMarkByTab: new Map([["child", markedAt]]) };
-    const acknowledged = buildDashboardCards([workspace()], { ...inputMarked, briefsBySession: { "child-session": polled } }).find(item => item.tab.id === "child")!;
-    expect(resolveDisplayState(acknowledged)).toBe("acknowledged");
-    const nextTurn = { ...brief(active), lastEventAt: NOW + 61_000, lastSuccessfulReadAt: NOW + 61_000, updatedAt: NOW + 61_000 };
-    const resumed = buildDashboardCards([workspace()], { ...inputMarked, briefsBySession: { "child-session": nextTurn } }).find(item => item.tab.id === "child")!;
-    expect(resumed.manualDoneAt).toBeUndefined();
-    expect(resolveDisplayState(resumed)).toBe("running");
+  it("T21 retains queued input and process-exit priority", () => {
+    expect(resolveDisplayState(card(active, working, { stall: { sessionId: "child-session", reason: "queued_input", since: NOW } }))).toBe("running");
+    expect(resolveDisplayState(card(active, sampleSeat("stopped"), { stall: { sessionId: "child-session", reason: "pty_dead", since: NOW } }))).toBe("stopped");
+    expect(resolveDisplayState(card(active, sampleSeat("stopped"), { telemetryHealth: "ended" }))).toBe("stopped");
   });
   it("T22 aligns four section counts, minimap colors, next-attention navigation and filters", () => {
     const states = [
-      card(active, { tab: { ...card(active).tab, id: "working" } }),
-      card(complete, { tab: { ...card(complete).tab, id: "review" } }),
-      card(active, { operationalState: "needsHuman", tab: { ...card(active).tab, id: "answer" } }),
-      card(complete, { delegationParent: { tabId: "parent", label: "Coordinator", alive: true, agentSessionId: "parent-conversation" }, tab: { ...card(complete).tab, id: "other", delegatedByTabId: "parent", delegatedByAgentSessionId: "parent-conversation" } }),
+      card(active, working, { tab: { ...card(active, working).tab, id: "working" } }),
+      card(complete, review, { tab: { ...card(complete, review).tab, id: "review" } }),
+      card(active, sampleSeat("needs_answer"), { operationalState: "needsHuman", tab: { ...card(active, working).tab, id: "answer" } }),
+      card({ ...complete, turnState: "idle" }, sampleSeat("idle"), { tab: { ...card(complete, review).tab, id: "other", delegatedByTabId: "parent", delegatedByAgentSessionId: "parent-conversation" } }),
     ];
     const sections = groupCardsByAttentionSection(states);
     expect(Object.values(sections).map(items => items.length)).toEqual([1, 1, 1, 1]);
@@ -173,77 +177,40 @@ describe("self-driving dashboard acceptance", () => {
     expect(minimapWorkspaceStrip(buildMinimapModel(ws), map).ticks.map(item => item.activity)).toEqual(["working", "idle", "waiting", "idle"]);
   });
   it("keeps unknown transcript state out of review and preserves unlinked no-output facts", () => {
-    const item = card({ ...active, turnState: "unknown" }, { noUpdateMinutes: 90 });
+    const item = card({ ...active, turnState: "unknown" }, sampleSeat("idle"), { noUpdateMinutes: 90 });
     expect(resolveDisplayState(item)).toBe("idle");
     expect(dashboardActivity(item)).toBeNull();
     expect(facts(item, 90)).toEqual([]);
-    const fallback = card(active, { telemetryHealth: "unlinked", brief: { ...brief(active), telemetryHealth: "unlinked" }, lastActivityAt: NOW - 45 * 60_000, group: "idle" });
-    expect(resolveDisplayState(fallback)).toBe("noUpdate");
+    const fallback = card(active, working, { telemetryHealth: "unlinked", brief: { ...brief(active), telemetryHealth: "unlinked" }, lastActivityAt: NOW - 45 * 60_000, group: "idle" });
+    expect(resolveDisplayState(fallback)).toBe("running");
     expect(facts(fallback)).toHaveLength(1);
   });
   it("keeps never-instructed live transcripts idle and open tools ahead of completion", () => {
-    expect(resolveDisplayState(card({ ...complete, turnState: "idle" }))).toBe("idle");
-    expect(resolveDisplayState(card({ ...complete, openToolCount: 1 }))).toBe("running");
+    expect(resolveDisplayState(card({ ...complete, turnState: "idle" }, sampleSeat("idle")))).toBe("idle");
+    expect(resolveDisplayState(card({ ...complete, openToolCount: 1 }, working))).toBe("running");
   });
 });
 
 describe("background work displayed separately from the parent state", () => {
-  const work = { command: 1, agent: 1, monitor: 1 };
-  function withWork(runningBackground: typeof work & { partial?: boolean } = work, backgroundState: "known" | "unknown" = "known") {
-    const item = card({ ...complete, backgroundState, runningBackground,
-      armedBackgroundCount: 1 + runningBackground.command + runningBackground.agent + runningBackground.monitor });
-    return { ...item, agentKind: "claude" as const,
-      tab: { ...item.tab, agentKind: "claude" as const, agentSessionId: "conversation" } };
+  const work = { count: 4, shown: 3, kinds: [
+    { kind: "command" as const, count: 1 }, { kind: "subagent" as const, count: 1 }, { kind: "monitor" as const, count: 1 },
+  ] };
+  function withSeat(kind: SeatKind, over: Partial<Seat> = {}) {
+    return card(active, sampleSeat(kind, { work, ...over }));
   }
-  it("only uses the display summary, never the legacy count that includes scheduled work", () => {
-    const item = withWork();
-    expect(dashboardBackgroundWork(item)).toEqual({ count: 3, kinds: ["command", "agent", "monitor"] });
-    expect(dashboardBackgroundWork(withWork({ command: 3, agent: 0, monitor: 0 }))).toEqual({ count: 3, kinds: ["command"] });
-    expect(dashboardBackgroundWork(withWork({ command: 0, agent: 0, monitor: 0 }))).toBeNull();
-    expect(dashboardBackgroundWork(card({ ...complete, armedBackgroundCount: 3 }))).toBeNull();
-    expect(dashboardBackgroundWork(withWork(work, "unknown"))).toEqual({ count: null, kinds: ["command", "agent", "monitor"] });
-    expect(dashboardBackgroundWork(withWork({ ...work, partial: true }))?.count).toBeNull();
-    expect(dashboardBackgroundWork(withWork({ command: 0, agent: 0, monitor: 0 }, "unknown"))).toBeNull();
-    expect(dashboardActivity(item)).not.toBe(dashboardStrings.backgroundWork(4));
+  it("shows the number the backend says to show", () => {
+    expect(dashboardBackgroundWork(withSeat("working"))).toEqual({ count: 3, kinds: ["command", "agent", "monitor"] });
+    expect(dashboardBackgroundWork(withSeat("working", { work: { count: null, shown: null, kinds: [{ kind: "workflow", count: 2 }] } })))
+      .toEqual({ count: null, kinds: ["agent"] });
+    expect(dashboardBackgroundWork(withSeat("working", { work: { count: 1, shown: 0, kinds: [{ kind: "waiting", count: 1 }] } }))).toBeNull();
+    expect(dashboardBackgroundWork(withSeat("working", { work: { count: 0, shown: 0, kinds: [] } }))).toBeNull();
   });
-
-  it.each([
-    { liveAgentKind: null },
-    { liveAgentKind: "claude", liveAgentSessionId: "replacement" },
-    { liveAgentKind: "codex", liveAgentSessionId: "conversation" },
-  ] as const)("hides a cached shell job after the live agent exits or changes (%j)", observation => {
-    const item = withWork();
-    expect(dashboardBackgroundWork({ ...item,
-      metadata: { ...item.metadata, processIsShell: true, agentKind: "claude", agentSessionId: "conversation" },
-      volatileMetadata: { ptyAlive: true, liveAgentObservationKnown: true, liveAgentObservedAt: NOW, ...observation },
-    })).toBeNull();
+  it.each(["working", "background", "needs_answer", "error"] as const)("keeps the badge while work is left, in %s", kind => {
+    expect(dashboardBackgroundWork(withSeat(kind))?.count).toBe(3);
   });
-
-  it("distinguishes missing process evidence from a confirmed exit in a shell", () => {
-    const item = withWork();
-    expect(dashboardBackgroundWork({ ...item, volatileMetadata: {
-      ptyAlive: true, liveAgentKind: null, liveAgentObservationKnown: false,
-    } })?.count).toBe(3);
-    expect(dashboardBackgroundWork({ ...item,
-      tab: { ...item.tab, agentKind: "claude-codex" },
-      brief: { ...item.brief!, agentKind: "claude-codex" },
-      volatileMetadata: { ptyAlive: true, liveAgentKind: "claude", liveAgentObservationKnown: true,
-        liveAgentSessionId: "conversation" },
-    })?.count).toBe(3);
-  });
-
-  it("never carries a badge over a dead process, stale observation or changed binding", () => {
-    const item = withWork();
-    const live = item.brief!;
-    const proof = { ...live, lastSuccessfulReadAt: NOW };
-    expect(dashboardBackgroundWork({ ...item, readObservation: proof })?.count).toBe(3);
-    for (const patch of [
-      { brief: { ...live, telemetryHealth: "ended" } },
-      { brief: { ...live, agentSessionId: "other" } },
-      { brief: { ...live, ptySessionId: "other" } },
-      { volatileMetadata: { ptyAlive: false } },
-      { readObservation: { ...proof, ptyGeneration: 2 } },
-      { readObservation: { ...proof, lastSuccessfulReadAt: NOW - 31_000 } },
-    ]) expect(dashboardBackgroundWork({ ...item, ...patch })).toBeNull();
+  it("drops the badge once the tab is marked done or asleep, and without a seat", () => {
+    expect(dashboardBackgroundWork(withSeat("working", { done_marked: true }))).toBeNull();
+    expect(dashboardBackgroundWork(withSeat("working", { dormant: true }))).toBeNull();
+    expect(dashboardBackgroundWork({ ...card(active, working), seat: undefined })).toBeNull();
   });
 });

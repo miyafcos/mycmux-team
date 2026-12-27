@@ -15,7 +15,6 @@ import {
   type GroupingScanSource,
   type GroupingTab,
 } from "../../src/components/layout/tabGrouping";
-import { TAB_NAMING_TAIL_LINES } from "../../src/components/layout/tabSweep";
 
 const NOW = 1_800_000_000_000;
 const liveProcess = { process_status: "claude" } as PtyMetadataSnapshot[string];
@@ -210,7 +209,7 @@ describe("scanGroupingContext", () => {
     expect(scan.tabs[0]).toMatchObject({ agentKind: "claude-codex", agentSessionId: "wrapped-conversation" });
   });
 
-  it("uses the measured twelve-line grouping tail without changing the naming tail", async () => {
+  it("uses the measured twelve-line grouping tail", async () => {
     const tail = Array.from({ length: 14 }, (_, index) => `line-${index + 1}`);
     const readTail = vi.fn(async () => tail);
     const scan = await scanGroupingContext(source({
@@ -226,7 +225,6 @@ describe("scanGroupingContext", () => {
     }));
 
     expect(TAB_GROUPING_TAIL_LINES).toBe(12);
-    expect(TAB_NAMING_TAIL_LINES).toBe(14);
     expect(readTail).toHaveBeenCalledWith("session-live", 12);
     expect(scan.tabs[0]?.tail).toEqual(tail.slice(-12));
     expect(groupingPromptPayload(scan).tabs[0]?.tail).toEqual(tail.slice(-12));
@@ -402,6 +400,20 @@ describe("parseGroupingOutput", () => {
     if (parsed.status !== "ok") return;
     expect(parsed.plans).toHaveLength(2);
     expect(parsed.comparisonInsufficient).toBe(false);
+  });
+
+  it("drops a plan from the AI with more than four columns", () => {
+    const five = ["t1", "t2", "t3", "t4", "t5"];
+    const output = validPlanJson(five);
+    Object.assign(output.plans[0].groups[0], {
+      layout: { columns: five.map((id) => ({ panes: [{ title: "母艦", role: "mother", tabIds: [id] }] })) },
+      tabIds: five,
+    });
+    output.plans[0].groups.length = 1;
+    const parsed = parseGroupingOutput(JSON.stringify(output), five, workspaces);
+    expect(parsed.status).toBe("ok");
+    if (parsed.status !== "ok") throw new Error("The other plan should remain valid");
+    expect(parsed.droppedPlans.map(issue => issue.reason).join(" ")).toContain("列数が上限を超えています");
   });
 
   it("describes an invalid existing-container target as a display location", () => {

@@ -246,6 +246,10 @@ pub struct SessionView {
     /// Display proof only. The notification reducer still uses the original evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_turn_active_at: Option<u64>,
+    /// A CLI read only from its screen could not be read. Unlike `health`, which
+    /// any output refreshes, this stays until a complete screen reading arrives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen_unreadable: bool,
 }
 
 impl SessionView {
@@ -263,6 +267,7 @@ impl SessionView {
             last_monitor_at: 0,
             last_output_at: 0,
             hook_turn_active_at: None,
+            screen_unreadable: false,
         }
     }
 }
@@ -279,11 +284,8 @@ pub enum UiSessionState {
 
 /// How long a seat's PTY has to stay quiet before "working" stops being true.
 ///
-/// The only material behind `MonitorStatus::Working` is that the foreground
-/// process is not a shell (`pty/monitor.rs`), and Claude Code keeps node in
-/// front while it waits for a person. A seat therefore claims to be working
-/// from the moment it starts until it is closed, and silence is the only thing
-/// that tells thinking apart from waiting.
+/// A foreground process may be waiting for input even before the shell
+/// prompt returns. Only recent activity keeps a plain terminal busy.
 ///
 /// Measured 2026-09-20 over 260+ samples of seats that really were working
 /// (a turn with 23 s of thinking, a 61 s command): the longest the PTY ever
@@ -535,6 +537,7 @@ pub fn reduce(previous: &SessionView, evidence: &Evidence) -> SessionView {
             complete,
             resync,
         } => {
+            view.screen_unreadable = !*complete;
             if *resync || !*complete {
                 view.health = Health::Degraded;
             } else {
@@ -605,6 +608,8 @@ pub struct SessionStateRecordSnapshot {
     pub input_revision: Option<u64>,
     pub view: SessionView,
     pub ui_state: UiSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<seat::Seat>,
     pub recent_evidence: Vec<Evidence>,
 }
 
@@ -613,9 +618,26 @@ pub struct SessionStateSnapshot {
     pub sessions: Vec<SessionStateRecordSnapshot>,
 }
 
+// Called by the thread that decides the seats.
+#[allow(dead_code)]
+pub mod cli_status;
+pub mod seat;
+mod seat_claude;
+mod seat_claude_rules;
+pub mod seat_clock;
+mod seat_compat;
+pub mod seat_event;
+pub mod seat_facts;
+pub mod seat_hub;
+pub mod seat_inputs;
+mod seat_marks;
+mod seat_plain;
+mod seat_records;
+mod seat_turns;
+pub mod seat_worker;
 mod store;
 pub use store::SessionStateStore;
-pub(crate) use store::ProjectedSession;
+pub(crate) use store::{DecidedSeat, ProjectedSession};
 
 #[derive(Debug, Deserialize)]
 struct ScreenScanEvent {
@@ -623,7 +645,6 @@ struct ScreenScanEvent {
     session_epoch: Option<u64>,
     attention: AttentionKind,
     attention_id: Option<String>,
-    detail: Option<String>,
     observed_at: u64,
     #[serde(default = "default_confidence")]
     confidence: f32,
@@ -633,6 +654,19 @@ struct ScreenScanEvent {
     complete: bool,
     #[serde(default)]
     resync: bool,
+}
+
+impl ScreenScanEvent {
+    fn seat_event(&self) -> Option<seat_event::SeatEvent> {
+        use seat_event::SeatEvent;
+        match self.attention {
+            AttentionKind::Input => Some(SeatEvent::ScreenInput),
+            AttentionKind::Approval => Some(SeatEvent::Screen { approval: true }),
+            // A partial scan or redraw cannot tell us a prompt is gone.
+            AttentionKind::None if self.complete && !self.resync => Some(SeatEvent::Screen { approval: false }),
+            _ => None,
+        }
+    }
 }
 
 fn default_confidence() -> f32 {
@@ -647,11 +681,29 @@ fn default_true() -> bool {
     true
 }
 
+/// What a window read on the screen of a terminal after `mycmux://read-screens`.
+#[derive(Debug, Deserialize)]
+struct ScreenRead {
+    session_id: String,
+    prompt: Option<seat::SeatAskKind>,
+    drawn: bool,
+    #[serde(default)]
+    composer: bool,
+}
+
 pub fn register_frontend_listener(app: &AppHandle, store: SessionStateStore) {
+    app.listen_any("mycmux:screen-read", |event| {
+        if let Ok(read) = serde_json::from_str::<ScreenRead>(event.payload()) {
+            seat_hub::seat_hub().screen_read(&read.session_id, read.prompt, read.drawn, read.composer);
+        }
+    });
     app.listen_any("mycmux:session-state-evidence", move |event| {
         let Ok(payload) = serde_json::from_str::<ScreenScanEvent>(event.payload()) else {
             return;
         };
+        if let Some(event) = payload.seat_event() {
+            seat_hub::seat_hub().send(&payload.session_id, None, event);
+        }
         let session_epoch = payload
             .session_epoch
             .or_else(|| store.current_epoch(&payload.session_id));
@@ -663,7 +715,7 @@ pub fn register_frontend_listener(app: &AppHandle, store: SessionStateStore) {
             signal: EvidenceSignal::ScreenScan {
                 attention: payload.attention,
                 attention_id: payload.attention_id,
-                detail: payload.detail,
+                detail: None,
                 confidence: payload.confidence,
                 stale_after: payload.stale_after,
                 complete: payload.complete,
@@ -674,5 +726,7 @@ pub fn register_frontend_listener(app: &AppHandle, store: SessionStateStore) {
     });
 }
 
+#[cfg(test)]
+mod seat_scene_tests;
 #[cfg(test)]
 mod tests;

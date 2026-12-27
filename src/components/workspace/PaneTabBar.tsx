@@ -1,9 +1,8 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { MessageSquareText, SquareTerminal } from "lucide-react";
-import { useAgentTabViewStore } from "../../stores/agentTabViewStore";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAgentConversationKind } from "../terminal/agentTabConversationModel";
 import { resolveAgentConversationKind } from "../../lib/agentConversationKind";
 import { agentTabStrings } from "../terminal/agentTabStrings";
+import { ContentSwitch, useTabContent } from "../terminal/ContentSwitch";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { RefObject } from "react";
@@ -22,10 +21,16 @@ import { useShallow } from "zustand/react/shallow";
 import type { Pane, PaneTab } from "../../types";
 import { getDefaultAgent } from "../../lib/agents";
 import { getTabDisplayLabel, getTabDisplayFullLabel } from "../../lib/tabDisplayLabel";
-import { resolveTabMark, tabMarkColor, tabMarkSource, type TabMark } from "../../lib/tabMark";
+import TabNameText from "../common/TabNameText";
+import { canRenameByAi, requestTabRename, tabNameHint, useAiNamingOn } from "../../lib/tabNames";
+import { useTabNameStore, type NamePress } from "../../lib/tabNameStore";
+import { shownName } from "../../lib/autoNameOwnership";
+import { observedTabMark, resolveTabMark, tabMarkColor, tabMarkSource, type TabMark } from "../../lib/tabMark";
 import { AGENT_DORMANT_LABEL, dormantAgentDescription } from "../../lib/agentDormancy";
 import { openDormantCompletionRecord } from "../../lib/dormantCompletion";
+import { isScreenDocked } from "../../lib/settingsDock";
 import { crsmCreateHandoff, duplicateAgentSession, type SwitchableCliProvider } from "../../lib/ipc";
+import { requestWindowReload } from "../../lib/reloadDrafts";
 import { cliAccountSessionErrorMessage } from "../../lib/cliAccounts";
 import {
   buildClonedDuplicateSessionPaneOptions,
@@ -40,7 +45,7 @@ import { useDismissOnOutside } from "../../hooks/useDismissOnOutside";
 import { usePaneDragSource } from "../../hooks/usePaneDragSource";
 import { useSavepointPublish } from "../../hooks/useSavepointPublish";
 import { useSavepointDragStore } from "../../stores/savepointDragStore";
-import { capturePaneFocusReturn, captureTemporaryFocusReturn, focusController } from "../../lib/focusController";
+import { captureInputFocusReturn, capturePaneFocusReturn, captureTemporaryFocusReturn, focusController } from "../../lib/focusController";
 import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { beginLayoutOperation, isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import { useUiStore } from "../../stores/uiStore";
@@ -70,25 +75,26 @@ import {
 } from "../online/onlineSavepoints";
 import { requestDashboard } from "../layout/openDashboardForTab";
 import { TAB_RESTORE_CLOSED_EVENT } from "../layout/tabSweep";
+import { ClosedTabsPanel } from "../layout/ClosedTabsPanel";
 import { peekClosedPane } from "../../stores/closedPaneStore";
 import {
   agentWireTrialBoot, trialAgentNames, trialStartEntries, trialTabName, trialUiEnabled, type AgentWireTabProjection,
 } from "../../lib/agentWireProduct";
 import { closeTrialConversation, openTrialConversation, selectTrialTab, trialTabActivity, useTrialConversationStore, useTrialPaneTab, useTrialTabs } from "../../stores/trialConversationStore";
 import { selectClosedTab } from "../../lib/trialClosedTab";
-import { paneTabMenuStrings, paneToolbarStrings, terminalPaneStrings } from "./terminalPaneStrings";
+import { closedTabsStrings, paneTabMenuStrings, paneToolbarStrings, terminalPaneStrings } from "./terminalPaneStrings";
 import { formatShortcutLabel } from "../../lib/keybindings";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { TERMINAL_SEARCH_EVENT } from "../terminal/XTermWrapper";
 import { TerminalHistoryEntry } from "../terminal/TerminalHistoryEntry";
 import { displayedPaneShortcutSource } from "./webPaneShortcuts";
-import { useLiveBriefStore } from "../../stores/liveBriefStore";
-import { useComposerStore } from "../../stores/composerStore";
+import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { useSessionStateClock } from "../../hooks/useSessionStateClock";
-import { isManualDoneMarkValid, sessionLastActivityAt } from "../../lib/manualDoneMark";
-import { useStallStore } from "../../stores/stallStore";
-import { AGENT_DISPLAY_NAMES, presentationAgentSessionId } from "../../lib/agentDisplayKind";
-import { presentSessionState, SESSION_STATE_LABELS } from "../../lib/sessionStatePresentation";
+import { useSeatOpened } from "../../hooks/useSeatOpened";
+import { LauncherCoveredContext } from "../../lib/tabAccounts";
+import { AGENT_DISPLAY_NAMES } from "../../lib/agentDisplayKind";
+import { presentSessionState } from "../../lib/sessionStatePresentation";
+import { seatHint, seatText, seatWords } from "../../lib/seatPresentation";
 
 interface PaneTabBarProps {
   pane: Pane;
@@ -96,6 +102,7 @@ interface PaneTabBarProps {
   hasNotification?: boolean;
   isZoomed?: boolean;
   isVisible?: boolean;
+  terminalVisible?: boolean;
   onClose?: () => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
@@ -399,7 +406,7 @@ export function resolvePaneTabBarActions(
 }
 
 export function formatHiddenTabCount(count: number, mode: PaneTabBarMode): string {
-  return mode === "compact2" || mode === "compact1" || mode === "micro" ? `+${count}` : `裏 ${count}`;
+  return mode === "compact2" || mode === "compact1" || mode === "micro" ? `+${count}` : `ほか ${count}`;
 }
 
 /** Same severity order as the individual status dots. */
@@ -412,7 +419,7 @@ export function resolveHiddenTabStatus(indicators: readonly TabStatusIndicator[]
 
 const publishPopoverButtonStyle: CSSProperties = {
   padding: "6px 11px",
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   lineHeight: 1.4,
   borderRadius: 6,
   border: "1px solid var(--cmux-border)",
@@ -483,7 +490,7 @@ const paneTabContextMenuStyle: CSSProperties = {
   padding: "4px 0",
   boxShadow: "var(--cmux-shadow-pane-menu)",
   minWidth: 160,
-  fontSize: 13,
+  fontSize: "var(--cmux-text-13)",
 };
 
 const paneTabContextMenuItemStyle: CSSProperties = {
@@ -524,6 +531,7 @@ function PaneTabContextMenuItem({
       role="menuitem"
       data-pane-action={actionId}
       aria-disabled={disabled}
+      aria-description={actionId === "agent-tab-content" ? title : undefined}
       title={title}
       onClick={() => {
         if (!disabled) onClick();
@@ -542,6 +550,16 @@ function PaneTabContextMenuItem({
       {children}
     </button>
   );
+}
+
+/** 「名前を付け直す」, with what the last press is doing under it. */
+function RenameByAiLabel({ press }: { press?: NamePress }) {
+  const note = !press ? "" : press.state === "failed" ? paneTabMenuStrings.renameFailed(press.reason)
+    : press.reason || paneTabMenuStrings.renaming;
+  return <>
+    {paneTabMenuStrings.renameByAi}
+    {note && <span style={{ display: "block", maxWidth: 260, fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-secondary)" }}>{note}</span>}
+  </>;
 }
 
 function handlePaneMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
@@ -582,7 +600,7 @@ const TRIAL_TAB_INDICATOR: Partial<Record<AgentWireTabProjection["activity"], Ta
 function TabAgentIcon({ mark, indicator }: { mark: TabMark; indicator: TabStatusIndicator }) {
   return (
     <span data-mark-source={mark.source} style={{ position: "relative", display: "inline-flex", width: 14, height: 14, flexShrink: 0, opacity: mark.dormant ? 0.45 : 1 }}>
-      <AgentKindIcon kind={mark.kind} size={14} />
+      <AgentKindIcon kind={mark.icon ?? mark.kind} size={14} />
       {indicator && (
         <span
           title={TAB_STATUS_INDICATOR_CONFIG[indicator].title}
@@ -732,6 +750,8 @@ function PaneTabListMenu({
   onCloseMenu: () => void;
 }) {
   const menuPos = usePopoverPosition(true, menuRef, anchorRef);
+  const seatBySession = useSessionAttentionStore((s) => s.seatBySession);
+  const heading = useWorkspaceListStore((s) => s.workspaces.find(workspace => workspace.id === workspaceId)?.name);
   const menuRows = resolvePaneTabMenuRows(
     pane.tabs,
     attentionBySession,
@@ -744,11 +764,10 @@ function PaneTabListMenu({
   const renderTabRow = ({ tab, category, hoisted, isPinned }: PaneTabMenuRow, isLastHoisted: boolean) => {
     const isTabActive = tab.id === pane.activeTabId;
     const declared = isDeclaredTab(tab);
-    const tabMeta = metadataBySession[tab.sessionId];
     const rowLive = volatileMetadataBySession[tab.sessionId];
-    const rowMark = resolveTabMark(tab, rowLive?.liveAgentKind, rowLive?.ptyAlive === true);
+    const rowMark = observedTabMark(tab, rowLive);
     const dormantDescription = declared ? undefined : dormantAgentDescription(rowMark);
-    const status = deriveDisplayStatus(tabMeta, volatileMetadataBySession[tab.sessionId]);
+    const status = deriveDisplayStatus(seatBySession[tab.sessionId]);
     const label = getTabDisplayLabel(tab, isTabActive);
     const attention = attentionBySession[tab.sessionId];
     const unreadCategory = isAttentionUnseen(tab.id, attention, seenAttentionByTab)
@@ -763,6 +782,12 @@ function PaneTabListMenu({
       isTabActive,
       hasTerminalBuffer(tab.sessionId),
     );
+    const selectRow = () => {
+      const selectOnly = isScreenDocked();
+      if (selectOnly || !openDormantCompletionRecord(tab, Boolean(dormantDescription))) onSelectTab?.(tab.id);
+      if (!selectOnly && declared) onLaunchDeclaredTab(tab.id);
+      onCloseMenu();
+    };
     return (
       <div
         key={tab.id}
@@ -770,7 +795,8 @@ function PaneTabListMenu({
         data-menu-tab-id={tab.id}
         role="menuitem"
         tabIndex={0}
-        title={[getTabDisplayFullLabel(tab, isTabActive, metadataBySession, volatileMetadataBySession), dormantDescription ?? detail].filter(Boolean).join(" — ")}
+        title={[[getTabDisplayFullLabel(tab, isTabActive, metadataBySession, volatileMetadataBySession), dormantDescription ?? detail].filter(Boolean).join(" — "),
+          ...tabNameHint(tab, label)].join("\n")}
         aria-label={[
           label,
           rowMark?.label ?? null,
@@ -782,17 +808,11 @@ function PaneTabListMenu({
           event.preventDefault(); event.stopPropagation();
           onRenameTab(tab.id, label); onCloseMenu();
         }}
-        onClick={() => {
-          if (!openDormantCompletionRecord(tab, Boolean(dormantDescription))) onSelectTab?.(tab.id);
-          if (declared) onLaunchDeclaredTab(tab.id);
-          onCloseMenu();
-        }}
+        onClick={selectRow}
         onKeyDown={(event) => {
           if (event.currentTarget !== event.target || !isTabActivationKey(event.key)) return;
           event.preventDefault();
-          if (!openDormantCompletionRecord(tab, Boolean(dormantDescription))) onSelectTab?.(tab.id);
-          if (declared) onLaunchDeclaredTab(tab.id);
-          onCloseMenu();
+          selectRow();
         }}
         style={{
           display: "flex",
@@ -832,63 +852,63 @@ function PaneTabListMenu({
           }}
         />
         {rowMark && (
-          <span style={{ opacity: rowMark.dormant ? 0.45 : 1 }}><AgentKindIcon kind={rowMark.kind} size={14} /></span>
+          <span style={{ opacity: rowMark.dormant ? 0.45 : 1 }}><AgentKindIcon kind={rowMark.icon ?? rowMark.kind} size={14} /></span>
         )}
-        {rowMark && (
-          <span
-            className="agent-kind-badge"
-            style={{
-              "--agent-kind-fg": rowMark.color.fg,
-              "--agent-kind-bg": rowMark.color.bg,
-              opacity: rowMark.dormant ? 0.45 : 1,
-            } as AgentKindStyle}
-          >
-            {rowMark.label}
-            {dormantDescription ? `・${AGENT_DORMANT_LABEL}` : ""}
+        <span style={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 4px" }}>
+          <span className="pane-tab-menu-name" style={{ width: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: "var(--cmux-text-12)" }}>
+            {declared ? `＋ ${label}・未起動` : <TabNameText tab={tab} label={label} besides={[heading && shownName(heading)]} />}
           </span>
-        )}
-        <span style={{ flex: 1, minWidth: 0 }}>
-          <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}>
-            {declared ? `＋ ${label}・未起動` : label}
-          </span>
+          {rowMark && (
+            <span
+              className="agent-kind-badge"
+              style={{
+                "--agent-kind-fg": rowMark.color.fg,
+                "--agent-kind-bg": rowMark.color.bg,
+                opacity: rowMark.dormant ? 0.45 : 1,
+              } as AgentKindStyle}
+            >
+              {rowMark.label}
+              {dormantDescription ? `・${AGENT_DORMANT_LABEL}` : ""}
+            </span>
+          )}
+          {category && (
+            <span
+              style={{
+                flexShrink: 0,
+                fontSize: "var(--cmux-font-size-xs)",
+                lineHeight: 1.5,
+                padding: "0 5px",
+                borderRadius: 999,
+                whiteSpace: "nowrap",
+                color: reasonColor,
+                border: `1px solid color-mix(in srgb, ${reasonColor} 45%, transparent)`,
+                background: `color-mix(in srgb, ${reasonColor} 12%, transparent)`,
+              }}
+            >
+              {ATTENTION_REASON_LABEL[category]}
+            </span>
+          )}
+          {showDeferredRestore && (
+            <span
+              className="pane-tab-restore-badge is-label"
+              title="未復元 — クリックで再開"
+              aria-label="未復元 — クリックで再開"
+              style={{
+                color: "var(--cmux-usage-warn)",
+                borderColor: "color-mix(in srgb, var(--cmux-usage-warn) 58%, var(--cmux-border))",
+              }}
+            >
+              未復元
+            </span>
+          )}
           <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
           <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
           {hoisted && detail && (
-            <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--cmux-text-secondary)" }}>
+            <span style={{ width: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-secondary)" }}>
               {detail}
             </span>
           )}
         </span>
-        {category && (
-          <span
-            style={{
-              flexShrink: 0,
-              fontSize: "var(--cmux-font-size-xs)",
-              lineHeight: 1.5,
-              padding: "0 5px",
-              borderRadius: 999,
-              whiteSpace: "nowrap",
-              color: reasonColor,
-              border: `1px solid color-mix(in srgb, ${reasonColor} 45%, transparent)`,
-              background: `color-mix(in srgb, ${reasonColor} 12%, transparent)`,
-            }}
-          >
-            {ATTENTION_REASON_LABEL[category]}
-          </span>
-        )}
-        {showDeferredRestore && (
-          <span
-            className="pane-tab-restore-badge is-label"
-            title="未復元 — クリックで再開"
-            aria-label="未復元 — クリックで再開"
-            style={{
-              color: "var(--cmux-usage-warn)",
-              borderColor: "color-mix(in srgb, var(--cmux-usage-warn) 58%, var(--cmux-border))",
-            }}
-          >
-            未復元
-          </span>
-        )}
         <button
           type="button"
           className="pane-action-btn pane-tab-menu-rename-btn"
@@ -949,10 +969,11 @@ function PaneTabListMenu({
       style={{
         position: "fixed",
         left: menuPos?.left ?? -9999,
+        "--cmux-tab-menu-left": `${menuPos?.left ?? 0}px`,
         top: menuPos?.top ?? -9999,
         visibility: menuPos ? "visible" : "hidden",
         zIndex: 130,
-        width: "min(300px, calc(100vw - 16px))",
+        width: "min(360px, calc(100vw - 16px))",
         maxHeight: "min(360px, calc(100vh - 16px))",
         overflowY: "auto",
         boxSizing: "border-box",
@@ -963,7 +984,7 @@ function PaneTabListMenu({
         // Dropdown-strength elevation: the pane-menu shadow was too faint to
         // separate this from the pane borders it necessarily overlaps.
         boxShadow: "var(--cmux-shadow-dropdown)",
-      }}
+      } as CSSProperties}
     >
       {menuRows.map((row, index) =>
         renderTabRow(row, topGroupCount > 0 && index === topGroupCount - 1),
@@ -988,15 +1009,14 @@ const PaneTabBar = memo(function PaneTabBar({
   onRepaintDisplay,
   hasTerminalBuffer,
   trial,
+  terminalVisible = isVisible && !trial?.tab,
 }: PaneTabBarProps & { trial?: { tab?: AgentWireTabProjection; tabs: AgentWireTabProjection[]; ready: boolean } }) {
   const trialTab = trial?.tab;
   const onStartTrialConversation = () => void openTrialConversation({ workspaceId, paneId: pane.id });
   const showSplitDownButton = useSettingsStore((s) => s.showSplitDownButton);
   const showSplitRightButton = useSettingsStore((s) => s.showSplitRightButton);
   const declaredLaunchEnabled = useSettingsStore((s) => s.declaredLaunchEnabled);
-  const agentTabContent = useSettingsStore((s) => s.agentTabContent);
-  const conversationTabs = useAgentTabViewStore((s) => s.conversationTabs);
-  const selectedTabContent = useAgentTabViewStore((s) => s.views[pane.activeTabId] ?? "conversation");
+  const content = useTabContent(pane.activeTabId);
   const tabMetadata = usePaneMetadataStore(useShallow((s) =>
     pane.tabs.map((tab) => s.metadata[tab.sessionId]),
   ));
@@ -1007,6 +1027,7 @@ const PaneTabBar = memo(function PaneTabBar({
     pane.tabs.map((tab) => s.attentionBySession[tab.sessionId]),
   ));
   const seenAttentionByTab = useSessionAttentionStore((s) => s.seenAttentionByTab);
+  const seatBySession = useSessionAttentionStore((s) => s.seatBySession);
   const metadataBySession = useMemo(() => {
     const next: Record<string, typeof tabMetadata[number]> = {};
     pane.tabs.forEach((tab, index) => {
@@ -1046,11 +1067,13 @@ const PaneTabBar = memo(function PaneTabBar({
   const renameEditorRef = useRef<HTMLDivElement>(null);
   const renameFocusReturnRef = useRef<ReturnType<typeof capturePaneFocusReturn> | null>(null);
   const [editValue, setEditValue] = useState("");
-  const pendingTabClickRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const renameInputReturnRef = useRef<ReturnType<typeof captureInputFocusReturn> | null>(null);
+  const pendingTabClickRef = useRef<{ cancel: () => void; onType?: () => void } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const contextFocusReturnRef = useRef<ReturnType<typeof capturePaneFocusReturn> | null>(null);
   const [accountPanelTab, setAccountPanelTab] = useState<{ tab: PaneTab; provider: SwitchableCliProvider } | null>(null);
+  const [closedListOpen, setClosedListOpen] = useState(false);
   const [publishPopoverOpen, setPublishPopoverOpen] = useState(false);
   const [publishSummary, setPublishSummary] = useState("");
   const publishPopoverRef = useRef<HTMLDivElement>(null);
@@ -1081,12 +1104,15 @@ const PaneTabBar = memo(function PaneTabBar({
     kebabFocusReturnRef.current?.cancel(); kebabFocusReturnRef.current = null;
     publishFocusReturnRef.current?.cancel(); publishFocusReturnRef.current = null;
     renameFocusReturnRef.current?.cancel(); renameFocusReturnRef.current = null;
+    renameInputReturnRef.current = null;
+    pendingTabClickRef.current?.cancel();
     setEditingTabId(null);
     setContextMenu(null);
     setAllTabsOpen(false);
     setKebabOpen(false);
     setPublishPopoverOpen(false);
     setAccountPanelTab(null);
+    setClosedListOpen(false);
   }, [isVisible]);
   const canCloseWholePane = useWorkspaceListStore((state) =>
     (state.workspaces.find((workspace) => workspace.id === workspaceId)?.panes.length ?? 1) > 1,
@@ -1110,32 +1136,15 @@ const PaneTabBar = memo(function PaneTabBar({
   const activeVolatileMeta = activeTab ? volatileMetadataBySession[activeTab.sessionId] : undefined;
   const activeAttention = activeTab ? attentionBySession[activeTab.sessionId] : undefined;
   const activeSessionId = activeTab?.sessionId ?? "";
-  const activeSignals = useSessionAttentionStore((state) => state.statusSignalsBySession[activeSessionId]);
-  const activeBrief = useLiveBriefStore((state) => state.briefsBySession[activeSessionId]);
-  const activeObservation = useLiveBriefStore((state) => state.observationsBySession[activeSessionId]);
-  const activeDoneMark = useSessionAttentionStore((state) => state.doneMarkByTab.get(activeTab?.id ?? ""));
-  const activeLastLogAt = usePaneMetadataStore((state) => state.lastLogAt[activeSessionId]);
-  const activeStall = useStallStore((state) => state.entries[activeSessionId]);
+  const activeSeat = useSessionAttentionStore((state) => state.seatBySession[activeSessionId]);
+  const dashboardOpen = useDashboardViewStore((state) => state.open);
+  const covered = useContext(LauncherCoveredContext);
+  useSeatOpened(activeSessionId, terminalVisible && !dashboardOpen && !covered, undefined,
+    activeMeta?.agentSessionId ?? activeTab?.agentSessionId ?? activeTab?.claudeSessionId);
   const stateNow = useSessionStateClock(isVisible && Boolean(activeTab) && !activeTabDeclared);
-  const dashboardSentAt = useComposerStore(state => state.dashboardSentAtBySession[activeSessionId]);
-  const stateAgentKind = activeMeta?.agentKind ?? activeTab?.agentKind ?? activeVolatileMeta?.liveAgentKind ?? undefined;
-  const activePresentation = presentSessionState({ attention: activeAttention, signals: activeSignals, dashboardSentAt,
-    ptyAlive: activeStall?.reason !== "pty_dead" && activeVolatileMeta?.ptyAlive !== false,
-    liveAgentKind: activeVolatileMeta?.liveAgentKind,
-    liveAgentObservedAt: activeVolatileMeta?.liveAgentObservedAt,
-    brief: activeBrief, observation: activeObservation, now: Math.max(stateNow, dashboardSentAt ?? 0),
-    identity: { sessionId: activeSessionId, agentKind: stateAgentKind,
-      agentSessionId: presentationAgentSessionId(stateAgentKind, activeVolatileMeta,
-        activeMeta?.agentSessionId ?? activeTab?.agentSessionId ?? activeTab?.claudeSessionId) } });
-  const humanCompleted = activeDoneMark !== undefined
-    && activePresentation !== "running" && activePresentation !== "needsHuman" && activePresentation !== "error"
-    && isManualDoneMarkValid({
-    brief: activeBrief, attention: activeAttention, operationalState: activeBrief?.operationalState,
-    attentionCategory: activeTab ? attentionCategory(activeTab.id, activeAttention, seenAttentionByTab) : null,
-    lastActivityAt: sessionLastActivityAt(activeMeta, activeLastLogAt), stall: activeStall,
-  }, activeDoneMark);
-  const activeStateLabel = humanCompleted ? "完了" : activePresentation ? SESSION_STATE_LABELS[activePresentation]
-    : activeMeta?.agentKind ? SESSION_STATE_LABELS.unknown : null;
+  const activePresentation = presentSessionState(activeSeat);
+  const activeWords = activeSeat || activeMeta?.agentKind ? seatWords(activeSeat, stateNow) : null;
+  const activeStateHint = activeSeat ? seatHint(activeSeat) : null;
   // These tooltips used to spell the shortcut out as "Ctrl+Shift+Enter". On
   // macOS the same binding answers to ⇧⌘↩, so the tooltip was naming keys the
   // user does not press — and it went stale whenever the binding was rebound.
@@ -1159,23 +1168,18 @@ const PaneTabBar = memo(function PaneTabBar({
   const published = useOnlineSavepointStore((state) =>
     publishIdentityKey ? state.publishedSessionIds[publishIdentityKey] === true : false,
   );
-  const activeStatus: EffectiveStatus = activePresentation === "running" ? "working"
-    : activePresentation === "needsHuman" ? "waiting"
-    : activePresentation ? "idle" : deriveDisplayStatus(activeMeta, activeVolatileMeta);
-  const activeMark = activeTab ? resolveTabMark(activeTab, activeVolatileMeta?.liveAgentKind, activeVolatileMeta?.ptyAlive === true) : null;
+  const activeStatus: EffectiveStatus = deriveDisplayStatus(activeSeat);
+  const activeMark = activeTab ? observedTabMark(activeTab, activeVolatileMeta) : null;
   const contentAgentKind = resolveAgentConversationKind(activeVolatileMeta, activeMeta?.agentKind,
     activeTab ? resolveTabMark(activeTab)?.kind : undefined);
-  const canSwitchContent = agentTabContent === "conversation" && canSearchTerminal && isAgentConversationKind(contentAgentKind);
-  const tabContent = activeTab && conversationTabs[activeTab.id] ? "conversation" : "terminal";
+  const canSwitchContent = !trialTab && canSearchTerminal && isAgentConversationKind(contentAgentKind);
+  const tabContent = activeTab && content.drawn ? "conversation" : "terminal";
   const searchLabel = tabContent === "conversation" ? agentTabStrings.search : terminalPaneStrings.searchTerminal;
   const searchTitle = canSearchTerminal
     ? tabContent === "conversation" ? terminalPaneStrings.searchConversationTitle(searchShortcut) : terminalPaneStrings.searchTerminalTitle(searchShortcut)
     : terminalPaneStrings.searchUnavailable;
-  const contentSwitchLabel = tabContent === "conversation" ? agentTabStrings.toTerminal : agentTabStrings.toConversation;
-  const contentSwitchDisabled = tabContent === "terminal" && selectedTabContent === "conversation";
-  const switchContent = () => {
-    if (activeTab && canSwitchContent && !contentSwitchDisabled) useAgentTabViewStore.getState().setView(activeTab.id, tabContent === "conversation" ? "terminal" : "conversation");
-  };
+  const contentSwitchLabel = content.selected && !content.disabled && !content.ask ? agentTabStrings.toTerminal : agentTabStrings.toConversation;
+  const switchContent = () => { if (activeTab && canSwitchContent) (content.ask ?? content.change)(); };
   // Heading and icon share the same authority; a live null cannot fall back
   // to the launcher's saved agentId.
   const activeAgentLabel = activeTab?.type === "web" || activeTab?.type === "browser"
@@ -1293,7 +1297,7 @@ const PaneTabBar = memo(function PaneTabBar({
   }, [addPaneToWorkspaceWithOptions, pane.cwd, pane.id, workspaceId]);
 
   useEffect(() => () => {
-    if (pendingTabClickRef.current !== null) clearTimeout(pendingTabClickRef.current);
+    pendingTabClickRef.current?.cancel();
     renameFocusReturnRef.current?.cancel(); contextFocusReturnRef.current?.cancel(); publishFocusReturnRef.current?.cancel();
     allTabsFocusReturnRef.current?.cancel(); kebabFocusReturnRef.current?.cancel();
   }, []);
@@ -1393,13 +1397,20 @@ const PaneTabBar = memo(function PaneTabBar({
   }, [workspaceId, pane.id]);
 
   const finishEditingTab = useCallback(() => {
-    renameFocusReturnRef.current?.(renameEditorRef.current);
+    const editor = renameEditorRef.current;
+    const hadFocus = editor?.contains(editor.ownerDocument.activeElement);
+    renameFocusReturnRef.current?.(editor);
     renameFocusReturnRef.current = null;
+    if (editor && hadFocus && barRef.current?.contains(editor.ownerDocument.activeElement)) {
+      renameInputReturnRef.current?.();
+    }
+    renameInputReturnRef.current = null;
     setEditingTabId(null);
   }, []);
 
   const startEditingTab = useCallback((tabId: string, label: string) => {
     const doc = barRef.current?.ownerDocument;
+    renameInputReturnRef.current ??= captureInputFocusReturn();
     renameFocusReturnRef.current?.cancel();
     renameFocusReturnRef.current = captureFocusReturn(doc?.activeElement instanceof HTMLElement ? doc.activeElement : null, () => renameEditorRef.current);
     contextFocusReturnRef.current?.cancel(); contextFocusReturnRef.current = null;
@@ -1407,8 +1418,7 @@ const PaneTabBar = memo(function PaneTabBar({
     allTabsFocusReturnRef.current?.cancel(); allTabsFocusReturnRef.current = null;
     setContextMenu(null);
     setKebabOpen(false);
-    if (pendingTabClickRef.current !== null) clearTimeout(pendingTabClickRef.current);
-    pendingTabClickRef.current = null;
+    pendingTabClickRef.current?.cancel();
     setAllTabsOpen(false);
     setEditingTabId(tabId);
     setEditValue(label);
@@ -1466,6 +1476,12 @@ const PaneTabBar = memo(function PaneTabBar({
   const displayActionAvailable = (tab?: PaneTab): boolean => Boolean(onRepaintDisplay && tab &&
     (tab.type === undefined || tab.type === "terminal") && !isDeclaredTab(tab));
   const canResetContextTabName = contextTab?.label !== undefined;
+  const namePresses = useTabNameStore((s) => s.presses);
+  const namingOn = useAiNamingOn();
+  const workspaceName = useWorkspaceListStore(s => s.workspaces.find(w => w.id === workspaceId)?.name);
+  const renameByAi = (tabId: string) => {
+    void requestTabRename(tabId).catch(error => console.warn("[mycmux] could not ask for a new tab name:", error));
+  };
   const isContextTabPinned = contextTab !== undefined && contextTab.id === pane.pinnedTabId;
 
   const activeTabLabel = activeTab ? displayTabLabel(activeTab, true) : "";
@@ -1498,7 +1514,7 @@ const PaneTabBar = memo(function PaneTabBar({
     return resolveTabStatusIndicator({
       unreadAttentionCategory: isBlockingAttention(category) ? category : null,
       notificationCount: metadataBySession[tab.sessionId]?.notificationCount ?? 0,
-      displayStatus: deriveDisplayStatus(metadataBySession[tab.sessionId], volatileMetadataBySession[tab.sessionId]),
+      displayStatus: deriveDisplayStatus(seatBySession[tab.sessionId]),
     });
   }));
   const closeTitle = pane.tabs.length > 1 ? paneToolbarStrings.closeTab : paneToolbarStrings.closePane(Math.max(0, pane.tabs.length - 1));
@@ -1516,21 +1532,21 @@ const PaneTabBar = memo(function PaneTabBar({
     title={pane.tabs.length <= 1 && !canCloseWholePane ? paneToolbarStrings.lastPaneCloseUnavailable : closeTitle}>
     <CloseIcon size={10} />
   </button>;
-  const placeCloseLabel = `${paneToolbarStrings.closePaneWithHidden(hiddenTabs.length)}。${paneToolbarStrings.reopenActiveOnly}`;
+  const placeCloseLabel = `${paneToolbarStrings.closePaneWithHidden(hiddenTabs.length)}。${paneToolbarStrings.reopenTerminals}`;
 
   // Each item has one definition, so L29 can replace search/history locally.
   const showHeaderMagnifier = false; // Plan A: search and history stay in the menu only.
   const menuItems: Array<{
     id: string;
-    label?: string;
+    label?: ReactNode;
     show?: boolean;
     disabled?: boolean;
     title?: string;
     run?: () => void;
     content?: ReactNode;
   }> = [
-    { id: "agent-tab-content", label: contentSwitchLabel, show: !trialTab && canSwitchContent, disabled: contentSwitchDisabled,
-      title: contentSwitchDisabled ? agentTabStrings.contentSwitchUnavailable : undefined, run: switchContent },
+    { id: "agent-tab-content", label: contentSwitchLabel, show: canSwitchContent, disabled: content.disabled,
+      title: content.disabled ? agentTabStrings.contentSwitchUnavailable : undefined, run: switchContent },
     { id: "tab-account", label: tabAccountPanelTitle, show: !trialTab && tabAccountProvider(activeTab, activeVolatileMeta?.liveAgentKind) !== null,
       run: () => {
         const provider = tabAccountProvider(activeTab, activeVolatileMeta?.liveAgentKind);
@@ -1546,15 +1562,22 @@ const PaneTabBar = memo(function PaneTabBar({
     })) : []),
     { id: "rename", label: paneTabMenuStrings.rename, show: !trialTab, disabled: !activeTab,
       run: () => { if (activeTab) startEditingTab(activeTab.id, activeTabLabel); } },
-    { id: "reset-name", label: paneTabMenuStrings.resetName, show: !trialTab, disabled: activeTab?.label === undefined,
+    { id: "rename-ai", label: <RenameByAiLabel press={activeTab && namePresses[activeTab.id]} />,
+      show: !trialTab && !!activeTab && canRenameByAi(activeTab, namingOn), run: () => { if (activeTab) renameByAi(activeTab.id); } },
+    { id: "reset-name", label: paneTabMenuStrings.resetName, show: !trialTab && !(activeTab && canRenameByAi(activeTab, namingOn)), disabled: activeTab?.label === undefined,
       title: activeTab?.label === undefined ? terminalPaneStrings.automaticName : undefined,
       run: () => { if (activeTab) setTabLabel(workspaceId, pane.id, activeTab.id, undefined); } },
     { id: "repaint-display", label: terminalPaneStrings.repaintDisplay, show: !trialTab, disabled: !displayActionAvailable(activeTab),
       title: !displayActionAvailable(activeTab) ? terminalPaneStrings.displayRestoreUnavailable : undefined,
       run: () => { if (activeTab) onRepaintDisplay?.(activeTab); } },
+    { id: "reload-ui", label: terminalPaneStrings.reloadWindow, run: () => void requestWindowReload() },
     { id: "search", label: searchLabel, show: !trialTab, disabled: !canSearchTerminal,
       title: searchTitle,
       run: handleSearchTerminal },
+    { id: "conversation-first", label: agentTabStrings.conversationFirst, show: tabContent === "conversation",
+      run: () => { if (activeTab) useDashboardViewStore.getState().requestConversationFirst(activeTab.id); } },
+    { id: "conversation-images", label: agentTabStrings.conversationImages, show: tabContent === "conversation",
+      run: () => { if (activeTab) useDashboardViewStore.getState().requestConversationImages(activeTab.id); } },
     { id: "publish", label: published ? onlineStrings.publishButtonTitleUpdate : onlineStrings.publishButtonTitleNew,
       show: !trialTab && showPublishButton, title: !agentSessionId ? onlineStrings.publishNoSession : undefined,
       run: () => {
@@ -1586,10 +1609,11 @@ const PaneTabBar = memo(function PaneTabBar({
       title: !peekClosedPane() ? terminalPaneStrings.noClosedTab : undefined,
       run: () => { if (peekClosedPane()) window.dispatchEvent(new Event(TAB_RESTORE_CLOSED_EVENT)); },
     }]),
+    { id: "closed-list", label: closedTabsStrings.title, run: () => setClosedListOpen(true) },
     { id: "close-pane", label: paneToolbarStrings.closePaneWithHidden(hiddenTabs.length), show: pane.tabs.length > 1,
       disabled: !canCloseWholePane || !onClose,
-      title: canCloseWholePane ? paneToolbarStrings.reopenActiveOnly
-        : `${paneToolbarStrings.lastPaneCloseUnavailable}。${paneToolbarStrings.reopenActiveOnly}`,
+      title: canCloseWholePane ? paneToolbarStrings.reopenTerminals
+        : `${paneToolbarStrings.lastPaneCloseUnavailable}。${paneToolbarStrings.reopenTerminals}`,
       run: onClose },
   ];
 
@@ -1644,36 +1668,68 @@ const PaneTabBar = memo(function PaneTabBar({
           !event.altKey && !event.ctrlKey && !event.metaKey && (!event.shiftKey || keyboardMenu));
       }}
       onClick={(event) => {
+        if (isScreenDocked()) {
+          event.stopPropagation();
+          onSelectTab?.(tab.id);
+          return;
+        }
         if (event.detail >= 2) {
           event.preventDefault(); event.stopPropagation(); suppressNextTabClick(); startEditingTab(tab.id, label); return;
         }
         if (isEditingTab || focusController.shouldSuppressTabClick() || shouldSuppressClick()) {
           event.preventDefault(); event.stopPropagation(); return;
         }
-        if (!activeTabDeclared && !dormantDescription) {
-          const isNonTerminalHeading = tab.type === "browser" || tab.type === "web" || tab.type === "online";
-          if (!isNonTerminalHeading || event.button !== 0
+        pendingTabClickRef.current?.cancel();
+        const liveHeading = !activeTabDeclared && !dormantDescription;
+        if (liveHeading) {
+          if (event.button !== 0 || isPillControlTarget(event.target)
             || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-          if (pendingTabClickRef.current !== null) clearTimeout(pendingTabClickRef.current);
-          pendingTabClickRef.current = null;
-          onSelectTab?.(tab.id);
-          return;
+          if (tab.type === "browser" || tab.type === "web" || tab.type === "online") {
+            onSelectTab?.(tab.id);
+            return;
+          }
+          if (!terminalVisible || (tab.type !== undefined && tab.type !== "terminal")) return;
         }
-        if (pendingTabClickRef.current !== null) clearTimeout(pendingTabClickRef.current);
         const selectionRevision = useUiStore.getState().focusRevision;
-        pendingTabClickRef.current = setTimeout(() => {
+        const doc = event.currentTarget.ownerDocument;
+        if (liveHeading && doc.activeElement === doc.body) event.currentTarget.focus({ preventScroll: true });
+        const focused = doc.activeElement;
+        const cancel = () => {
+          clearTimeout(timer);
+          doc.removeEventListener("pointerdown", cancel, true);
           pendingTabClickRef.current = null;
+        };
+        const activate = () => {
+          cancel();
+          if (isScreenDocked()) return;
           const state = useWorkspaceListStore.getState();
           const currentPane = state.workspaces.find(workspace => workspace.id === workspaceId)?.panes.find(candidate => candidate.id === pane.id);
           const displayed = currentPane?.tabs.find(candidate => candidate.id === currentPane.activeTabId) ?? currentPane?.tabs[0];
           if (useUiStore.getState().focusRevision !== selectionRevision
             || state.activeWorkspaceId !== workspaceId || displayed?.id !== tab.id) return;
+          if (liveHeading) {
+            if (isPreparingLayoutQuit() || doc.activeElement !== focused
+              || displayedPaneShortcutSource(tab.id)?.sessionId !== tab.sessionId) return;
+            focusController.request("tab-click", { sessionId: tab.sessionId, focus: false });
+            focusController.focusSessionSoon(tab.sessionId, { immediate: true });
+            return;
+          }
           if (!openDormantCompletionRecord(tab, Boolean(dormantDescription))) onSelectTab?.(tab.id);
           if (activeTabDeclared) handleLaunchDeclaredTab(tab.id);
-        }, 250);
+        };
+        const timer = setTimeout(activate, 250);
+        pendingTabClickRef.current = { cancel, onType: liveHeading ? activate : undefined };
+        if (liveHeading) doc.addEventListener("pointerdown", cancel, true);
       }}
       onKeyDown={(event) => {
         if (event.currentTarget !== event.target) return;
+        // Typing resolves a single click before the browser delivers the first character.
+        if (pendingTabClickRef.current?.onType && !event.altKey && !event.ctrlKey && !event.metaKey
+          && (event.key.length === 1 || event.nativeEvent.isComposing || event.key === "Process")) {
+          event.stopPropagation();
+          pendingTabClickRef.current.onType();
+          return;
+        }
         if (!event.altKey && !event.ctrlKey && !event.metaKey
           && (event.key === "ContextMenu" && !event.shiftKey || event.key === "F10" && event.shiftKey)) {
           event.preventDefault(); event.stopPropagation();
@@ -1682,6 +1738,7 @@ const PaneTabBar = memo(function PaneTabBar({
           return;
         }
         if (event.key === "F2") {
+          renameInputReturnRef.current = captureInputFocusReturn();
           event.preventDefault(); event.stopPropagation(); startEditingTab(tab.id, label); return;
         }
         if (!isTabActivationKey(event.key)) return;
@@ -1692,19 +1749,20 @@ const PaneTabBar = memo(function PaneTabBar({
       role="tab"
       aria-selected={!trialTab}
       tabIndex={0}
-      title={tabTitle}
+      title={[tabTitle, ...tabNameHint(tab, label)].join("\n")}
       aria-label={[tabTitle, activeMark?.label, activeUnreadLabel].filter(Boolean).join(": ")}
       className={`pane-tab-pill pane-active-heading${trialTab ? "" : " is-active"}${activeMark ? " has-agent-kind" : ""}${savepointDropTabId === tab.id ? " is-savepoint-write-target" : ""}`}
       style={{ "--agent-kind-color": activeMark?.color.fg, opacity: dormantDescription ? 0.45 : 1 } as AgentKindStyle}
     >
       {activeMark ? <TabAgentIcon mark={activeMark} indicator={activeStatusIndicator} /> : <TabStatusIndicatorDot indicator={activeStatusIndicator} />}
       <span className="pane-active-heading-name" style={{ fontFamily: "var(--cmux-font-mono)", fontSize: "var(--cmux-font-size-xs)" }}>
-        {activeTabDeclared ? `＋ ${label}・未起動` : label}
+        {activeTabDeclared ? `＋ ${label}・未起動` : <TabNameText tab={tab} label={label} besides={[workspaceName && shownName(workspaceName)]} />}
       </span>
       <ClaudeSessionLaunchBadge kind={tab.agentKind} sessionId={tab.agentSessionId ?? tab.claudeSessionId} />
       <TabAccountBadge accountId={tab.agentAccountId} sessionId={tab.sessionId} />
-      {!activeTabDeclared && activeStateLabel ? <span className="pane-session-state" role="status"
-        data-session-state={activePresentation ?? "unknown"}>{activeStateLabel}</span> : null}
+      {!activeTabDeclared && activeWords ? <span className="pane-session-state" role="status"
+        data-session-state={activePresentation ?? "unknown"} title={activeStateHint ?? seatText(activeWords)}>{activeWords.label}
+        {activeWords.details.length ? <span className="pane-session-state-more">{` · ${activeWords.details.join(" · ")}`}</span> : null}</span> : null}
     </div>;
   })();
 
@@ -1713,6 +1771,11 @@ const PaneTabBar = memo(function PaneTabBar({
     <div
       ref={barRef}
       className="pane-tabbar"
+      onMouseDownCapture={event => {
+        if (event.detail < 2 && !editingTabId && event.currentTarget.contains(event.target as Node)) {
+          renameInputReturnRef.current = captureInputFocusReturn();
+        }
+      }}
       onPointerDown={(event) => {
         const target = event.target as HTMLElement;
         if (target.closest(".pane-tab-pill, button, input, textarea, select, [role=menu]")) return;
@@ -1770,7 +1833,7 @@ const PaneTabBar = memo(function PaneTabBar({
           <div className="pane-heading-spacer" aria-hidden="true" />
         </div>
         {hiddenTabs.length > 0 && (
-          <div style={{ position: "relative", flexShrink: 0 }}>
+          <div className="pane-tabs-anchor" style={{ position: "relative", flexShrink: 0 }}>
             <button ref={allTabsTriggerRef} type="button" className="pane-action-btn pane-hidden-tabs"
               title={paneToolbarStrings.allTabs} aria-label={paneToolbarStrings.allTabs}
               aria-haspopup="menu" aria-expanded={allTabsOpen}
@@ -1816,13 +1879,9 @@ const PaneTabBar = memo(function PaneTabBar({
             {isZoomed ? <MinimizeIcon /> : <MaximizeIcon />}
           </button>
         )}
-        {canSwitchContent && visibleActions.includes("zoom") && (
-          <button type="button" className="pane-action-btn pane-agent-content-switch"
-            title={contentSwitchDisabled ? agentTabStrings.contentSwitchUnavailable : contentSwitchLabel}
-            disabled={contentSwitchDisabled} aria-label={contentSwitchLabel} onClick={switchContent}>
-            {tabContent === "conversation" ? <SquareTerminal size={12} aria-hidden="true" /> : <MessageSquareText size={12} aria-hidden="true" />}
-          </button>
-        )}
+        {/* Two words are wider than one icon, so the pair folds first, with the down split, to spare the name. */}
+        {canSwitchContent && visibleActions.includes("split-down")
+          && <ContentSwitch {...content} />}
         {showHeaderMagnifier && <TerminalHistoryEntry sessionId={canSearchTerminal ? activeTab!.sessionId : null}
           visible={isVisible} searchTitle={searchTitle} />}
         {!activeHeading && headerCloseButton}
@@ -1871,6 +1930,7 @@ const PaneTabBar = memo(function PaneTabBar({
       </div>
       {isVisible && accountPanelTab && <TabAccountPanel key={accountPanelTab.tab.sessionId}
         tab={accountPanelTab.tab} provider={accountPanelTab.provider} onClose={() => setAccountPanelTab(null)} />}
+      {isVisible && closedListOpen && <ClosedTabsPanel onClose={() => setClosedListOpen(false)} />}
       {isVisible && publishPopoverOpen && agentSessionId && portalTarget && createPortal(
         <div
           ref={publishPopoverRef}
@@ -1902,10 +1962,10 @@ const PaneTabBar = memo(function PaneTabBar({
               void handlePublishSavepoint("current");
             }}
           >
-            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>
+            <div style={{ fontSize: "var(--cmux-text-13)", fontWeight: 600, marginBottom: 10 }}>
               {published ? onlineStrings.publishDialogTitleUpdate : onlineStrings.publishDialogTitleNew}
             </div>
-            <label style={{ display: "block", fontSize: 11, color: "var(--cmux-text-secondary)" }}>
+            <label style={{ display: "block", fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-secondary)" }}>
               {onlineStrings.publishSummaryLabel}
               <input
                 type="text"
@@ -1933,7 +1993,7 @@ const PaneTabBar = memo(function PaneTabBar({
               stage={publishStage}
               result={publishResult}
             />
-            <div style={{ marginTop: 10, fontSize: 11, lineHeight: 1.55, color: "var(--cmux-text-tertiary)" }}>
+            <div style={{ marginTop: 10, fontSize: "var(--cmux-text-11)", lineHeight: 1.55, color: "var(--cmux-text-tertiary)" }}>
               {onlineStrings.finalizeHint}
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 7, marginTop: 10 }}>
@@ -2008,13 +2068,17 @@ const PaneTabBar = memo(function PaneTabBar({
           <PaneTabContextMenuItem onClick={handleRenameContextTab}>
             {paneTabMenuStrings.rename}
           </PaneTabContextMenuItem>
-          <PaneTabContextMenuItem
+          {contextTab && canRenameByAi(contextTab, namingOn) ? <PaneTabContextMenuItem
+            onClick={() => { renameByAi(contextTab.id); closeContextMenu(); }}
+          >
+            <RenameByAiLabel press={namePresses[contextTab.id]} />
+          </PaneTabContextMenuItem> : <PaneTabContextMenuItem
             disabled={!canResetContextTabName}
             title={!canResetContextTabName ? terminalPaneStrings.automaticName : undefined}
             onClick={handleResetContextTab}
           >
             {paneTabMenuStrings.resetName}
-          </PaneTabContextMenuItem>
+          </PaneTabContextMenuItem>}
           <PaneTabContextMenuItem onClick={handleTogglePinContextTab}>
             {isContextTabPinned ? paneToolbarStrings.unpinTab : paneToolbarStrings.pinTab}
           </PaneTabContextMenuItem>

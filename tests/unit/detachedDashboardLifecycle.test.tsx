@@ -4,20 +4,25 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DetachedWorkspace } from "../../src/lib/detachedPane";
 const mocks = vi.hoisted(() => ({
+  setTitle: vi.fn(async (_title: string) => {}),
+  content: vi.fn(),
   invoke: vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => null),
 }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<object>(), invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ emit: vi.fn(async () => {}), listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({
-  label: "mycmux-w1", setTitle: async () => {}, listen: async () => () => {},
+  label: "mycmux-w1", setTitle: mocks.setTitle, listen: async () => () => {},
   isMaximized: async () => false, onResized: async () => () => {}, onMoved: async () => () => {},
 }) }));
 vi.mock("../../src/components/layout/SocketListener", () => ({ closeWindowWorkspacesAndDestroy: vi.fn() }));
-vi.mock("../../src/components/workspace/WorkspaceView", () => ({ default: () => <div className="xterm"><textarea /></div> }));
+vi.mock("../../src/components/workspace/WorkspaceView", () => ({ default: () => {
+  mocks.content();
+  return <div className="xterm"><textarea /></div>;
+} }));
 vi.mock("../../src/components/workspace/PaneDragOverlay", () => ({ default: () => null }));
 vi.mock("../../src/components/terminal/XTermWrapper", () => ({ default: () => <div className="xterm"><textarea /></div> }));
 vi.mock("../../src/components/workspace/BrowserPane", () => ({ default: () => null }));
-vi.mock("../../src/components/workspace/WebPaneController", () => ({ default: () => null, isChildWebviewPreview: () => false }));
+vi.mock("../../src/components/workspace/WebPaneController", () => ({ default: () => { mocks.content(); return null; }, isChildWebviewPreview: () => false }));
 vi.mock("../../src/components/workspace/WebPaneStatusBar", () => ({ default: () => null }));
 vi.mock("../../src/lib/tearout/runtime", () => ({ useTearoutStore: vi.fn(), regrabTearoutWindow: vi.fn() }));
 vi.mock("../../src/components/dashboard/DashboardView", () => {
@@ -32,6 +37,8 @@ import DetachedPaneShell from "../../src/components/layout/DetachedPaneShell";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
 import { requestDashboard } from "../../src/components/layout/openDashboardForTab";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
+import { updateBrowserTabTitle } from "../../src/lib/browserTabTitles";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
@@ -62,6 +69,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount()); host.remove(); cancelTerminalHistoryRequest(tab.sessionId);
+  usePaneMetadataStore.setState({ volatileMetadata: {} });
   vi.unstubAllGlobals();
 });
 it("closes and clears a native dashboard when the final tab returns without unmounting the shell", async () => {
@@ -76,6 +84,27 @@ it("closes and clears a native dashboard when the final tab returns without unmo
   expect(localStorage.getItem("mycmux:dashboard-chat-column-pins")).toBe('["saved"]');
 });
 describe.each(["native", "legacy"] as const)("%s detached dashboard lifecycle", shell => {
+  it("updates the band and OS title only when the browser's displayed title changes", async () => {
+    const web = { ...tab, type: "web" as const, presetId: "browser", label: "ブラウザ" };
+    const detached = { ...workspace, panes: [{ ...workspace.panes[0], tabs: [web] }] };
+    useWorkspaceListStore.setState({ workspaces: [detached] });
+    await act(async () => root.render(shell === "native" ? <NativePaneShell /> : <DetachedPaneShell workspace={detached} />));
+    for (const title of ["操作の手引き", "次のページ"]) {
+      await act(async () => updateBrowserTabTitle(web.id, title));
+      expect(host.querySelector("span[title]")?.textContent).toBe(title);
+      expect(document.title).toBe(title);
+      expect(mocks.setTitle).toHaveBeenLastCalledWith(title);
+    }
+    mocks.content.mockClear();
+    mocks.setTitle.mockClear();
+    await act(async () => {
+      usePaneMetadataStore.getState().setVolatileMetadata("other", { browserTitle: "別のページ" });
+      usePaneMetadataStore.getState().setVolatileMetadata(web.sessionId, { processTitle: "changed" });
+    });
+    expect(mocks.content).not.toHaveBeenCalled();
+    expect(mocks.setTitle).not.toHaveBeenCalled();
+  });
+
   it("signals each dashboard visibility change once after the terminal style commits", async () => {
     const states: string[] = [];
     const record = () => states.push(host.querySelector<HTMLElement>("[data-detached-terminal]")!.style.visibility);

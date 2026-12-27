@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from "react";
-import { Info, MessageSquareReply } from "lucide-react";
+import { Check, Info, MessageSquareReply, Square, SquareCheck } from "lucide-react";
 import { DashboardGlyph, DashboardIconButton, DashboardStatusMark } from "./DashboardUi";
 import type { MouseEvent } from "react";
 
 import { targetKey, type LiveSessionBrief, type SemanticEventEnvelope, type TranscriptDescriptor } from "../../lib/livebrief";
-import type { AskOption, AskScreen } from "../../lib/askQuestionScan";
+import type { AskScreen } from "../../lib/askQuestionScan";
+import { OWN_ANSWER_PROMPT } from "../../lib/askDialogScan";
+import { sameWithoutSpaces } from "../../lib/wrappedRows";
 import type { SessionAttention } from "../../stores/sessionAttentionStore";
 import {
   type AskQuestionSessionState,
@@ -19,6 +21,7 @@ import {
   isInterventionConflict,
   questionModel,
   useInterventionFeedbackStore,
+  waitsForAnswer,
 } from "./interventionRouting";
 import {
   isAskQuestionBusy,
@@ -40,9 +43,10 @@ export function isInitialQuestionReadFailure(session: AskQuestionSessionState | 
     && !session.inFlight && session.confirmedStage === "idle";
 }
 
-function optionAriaName(option: AskOption): string {
-  if (option.role === "submit") return "回答を送る";
-  return `選択肢 ${option.index}`;
+/** Whether a choice of a question that takes several is ticked. Its button says the same to a screen reader. */
+function Tick({ on }: { on: boolean }) {
+  const Icon = on ? SquareCheck : Square;
+  return <Icon className="cmux-dashboard-qcard-tick" data-ticked={on} aria-hidden="true" />;
 }
 
 function AskScreenCard({
@@ -51,14 +55,18 @@ function AskScreenCard({
   screen,
   targetLabel,
   compact,
+  recordedPrompt,
   onChooseOption,
+  onTerminal,
 }: {
   displayed?: TranscriptDescriptor;
   sessionId: string;
   screen: AskScreen;
   targetLabel: string;
   compact: boolean;
+  recordedPrompt?: string | null;
   onChooseOption?: (index: number) => void;
+  onTerminal?: () => void;
 }) {
   const session = useAskQuestionStore((state) => state.bySession[sessionId]);
   const inFlight = session?.inFlight ?? false;
@@ -71,9 +79,19 @@ function AskScreenCard({
     ? screen.options.filter((option) => option.index === 1 && option.role === "submit")
     : screen.options.filter((option) => option.index !== null && option.role === "option");
   const submitRow = screen.options.find((option) => option.role === "submit" && option.index === null);
+  const ownAnswer = screen.options.find((option) => option.role === "typeSomething");
+  // The newer dialog takes it from the input below; the earlier one is only written in the terminal.
+  const written = screen.dialog && ownAnswer && ownAnswer.label !== OWN_ANSWER_PROMPT ? ownAnswer.label : null;
+  // The list of answers names every question again, and a single one is named by its header.
+  const steps = screen.tabs.length > 1 && !screen.answers?.length ? screen.tabs : [];
+  const inTerminal = screen.kind === "review" ? screen.dialog && dashboardStrings.askQuestionChangeInTerminal
+    : !screen.dialog && ownAnswer && dashboardStrings.otherAnswerInTerminal;
   const reviewSubmit = screen.kind === "review"
     ? screen.options.find((option) => option.index === 1 && option.role === "submit")
     : undefined;
+
+  const prompt = screen.kind === "review" && screen.dialog ? dashboardStrings.askQuestionReview
+    : recordedPrompt && sameWithoutSpaces(recordedPrompt, screen.question) ? recordedPrompt : screen.question;
 
   const binding: [] | [{ displayed: TranscriptDescriptor }] = displayed ? [{ displayed }] : [];
   const runChoice = (index: number) => {
@@ -94,10 +112,11 @@ function AskScreenCard({
     id={!compact ? `dashboard-question-${sessionId}` : undefined}
     data-dashboard-question={!compact ? sessionId : undefined}
     data-ask-question-session={sessionId}
+    data-ask-question-kind={screen.kind}
     data-livebrief-interactive="true"
     tabIndex={0}
     role="group"
-    aria-label={`${screen.question} の回答`}
+    aria-label={prompt}
     className={`cmux-dashboard-qcard${compact ? " is-compact" : ""}`}
     onDoubleClick={stop}
   >
@@ -105,24 +124,30 @@ function AskScreenCard({
       <DashboardStatusMark state="needsHuman" label={dashboardStrings.liveBriefQuestionLabel} />
       <span>{targetLabel}</span>
     </div>}
-    {screen.header ? <div className="cmux-dashboard-qcard-header" data-ask-question-header>{screen.header}</div> : null}
-    {screen.tabs.length ? <div className="cmux-dashboard-qcard-tabs" role="list" aria-label="質問の切り替え">
-      {screen.tabs.map((tab) => <span
+    {screen.header && !steps.length ? <div className="cmux-dashboard-qcard-header" data-ask-question-header>{screen.header}</div> : null}
+    {steps.length ? <div className="cmux-dashboard-qcard-tabs" role="list" aria-label="質問の順番">
+      {steps.map((tab) => <span
         key={tab.label}
         role="listitem"
         data-ask-question-tab={tab.label}
         data-answered={tab.answered ? "true" : "false"}
         data-active={tab.active ? "true" : "false"}
         className={`cmux-dashboard-qcard-tab${tab.active ? " is-active" : ""}${tab.answered ? " is-answered" : ""}`}
-      >{tab.answered ? "☑" : "☐"} {tab.label}</span>)}
+        aria-current={tab.active ? "step" : undefined}
+      >{tab.answered ? <Check role="img" aria-label={dashboardStrings.askQuestionAnswered} /> : null}{tab.label}</span>)}
       <span className="cmux-dashboard-qcard-tab-progress" data-ask-question-tab-progress>
         {dashboardStrings.askQuestionTabProgress(
-          screen.tabs.filter((tab) => tab.answered).length,
-          screen.tabs.length,
+          Math.max(0, steps.findIndex((tab) => tab.active)) + 1,
+          steps.length,
         )}
       </span>
     </div> : null}
-    <div className="cmux-dashboard-qcard-prompt">{screen.question}</div>
+    <div className="cmux-dashboard-qcard-prompt">{prompt}</div>
+    {screen.answers?.length ? <dl className="cmux-dashboard-qcard-answers">
+      {screen.answers.map(({ label, answer }, index) => <div key={index}>
+        <dt>{label}</dt><dd data-unanswered={answer === null || undefined}>{answer ?? dashboardStrings.askQuestionUnanswered}</dd>
+      </div>)}
+    </dl> : null}
     {numberedOptions.length ? <div className="cmux-dashboard-qcard-options">
       {numberedOptions.map((option) => {
         const isChecked = option.index !== null && checked.has(option.index);
@@ -130,14 +155,14 @@ function AskScreenCard({
           key={`${option.index}:${option.label}`}
           type="button"
           disabled={disabled}
-          className={`cmux-dashboard-qcard-option${isChecked ? " is-checked" : ""}${option.current ? " is-current" : ""}`}
+          className={`cmux-dashboard-qcard-option${isChecked ? " is-checked" : ""}${option.current ? " is-current" : ""}${option.role === "submit" ? " is-primary" : ""}`}
           style={{ opacity: disabled ? 0.55 : 1, ...(compact ? { maxWidth: "100%", flexWrap: "wrap", overflowWrap: "anywhere" } as const : {}) }}
-          aria-label={optionAriaName(option)}
           aria-pressed={screen.multiSelect ? isChecked : undefined}
           data-ask-question-option={option.index}
           onClick={(event) => {
             stop(event);
-            if (!onChooseOption) event.currentTarget.blur();
+            // Ticking goes on from here with the next key.
+            if (!onChooseOption && !screen.multiSelect) event.currentTarget.blur();
             if (
               option.index !== null
               && (option.role === "option" || (screen.kind === "review" && option.index === 1 && option.role === "submit"))
@@ -147,18 +172,28 @@ function AskScreenCard({
           }}
         >
           <span className="cmux-dashboard-qcard-badge">{option.index}</span>
-          <span>{screen.multiSelect ? `${isChecked ? "[✔]" : "[ ]"} ${option.label}` : option.label}</span>
+          <span>{screen.multiSelect ? <Tick on={isChecked} /> : null}{option.role === "submit" ? dashboardStrings.askQuestionSubmit : option.label}</span>
           {option.description ? <span className="cmux-dashboard-qcard-desc">{option.description}</span> : null}
         </button>;
       })}
+      {written ? <div className="cmux-dashboard-qcard-written">
+        <span className="cmux-dashboard-qcard-badge" aria-hidden="true" />
+        <span>{screen.multiSelect ? <Tick on={ownAnswer!.checked === true} /> : null}{written}</span>
+        <span className="cmux-dashboard-qcard-desc">{dashboardStrings.askQuestionWritten}</span>
+      </div> : null}
+      {onTerminal && !compact && inTerminal ? <button
+        type="button"
+        disabled={disabled}
+        className="cmux-dashboard-qcard-option is-elsewhere"
+        onClick={(event) => { stop(event); onTerminal(); }}
+      ><span className="cmux-dashboard-qcard-badge" aria-hidden="true" /><span>{inTerminal}</span></button> : null}
     </div> : null}
     {compact ? null : <div className="cmux-dashboard-qcard-footer">
       {submitRow ? <button
         type="button"
         disabled={disabled}
-        className="cmux-dashboard-qcard-option"
+        className="cmux-dashboard-qcard-option is-primary"
         style={{ opacity: disabled ? 0.55 : 1, ...(compact ? { maxWidth: "100%", flexWrap: "wrap", overflowWrap: "anywhere" } as const : {}) }}
-        aria-label="回答を送る"
         data-ask-question-submit="true"
         onClick={(event) => {
           stop(event);
@@ -166,7 +201,7 @@ function AskScreenCard({
           if (isAskQuestionBusy(sessionId)) return;
           void submitAskQuestionMultiSelect(sessionId, ...binding);
         }}
-      >{dashboardStrings.askQuestionSubmit}</button> : null}
+      >{submitRow.label === "Next" ? dashboardStrings.askQuestionNext : dashboardStrings.askQuestionSubmit}</button> : null}
       {screen.kind !== "review" && !screen.multiSelect && numberedOptions.length && numberedOptions.length <= NUMBER_KEY_LIMIT
         ? <DashboardGlyph icon={Info} label={dashboardStrings.numberKeyHint} className="cmux-dashboard-qcard-hint" />
         : null}
@@ -174,7 +209,8 @@ function AskScreenCard({
     {inFlight
       ? <div className="cmux-dashboard-qcard-result" role="status" aria-label="質問の状態" aria-live="polite"><DashboardStatusMark state="sending" label={dashboardStrings.askQuestionSending} /></div>
       : null}
-    {stopReason
+    {/* The next question has come up, and it is what this card shows now. */}
+    {stopReason && stopReason !== "needs_confirmation"
       ? <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由"><DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(stopReason)} /></div>
       : null}
   </section>;
@@ -196,7 +232,8 @@ export function QuestionCard({
   attention: _attention,
   onChooseOption,
   preparingConversation = false,
-  terminalActionShown = false,
+  besideTerminalRow = false,
+  onTerminal,
 }: {
   displayed?: TranscriptDescriptor;
   brief: LiveSessionBrief | undefined;
@@ -208,7 +245,9 @@ export function QuestionCard({
   attention?: SessionAttention;
   onChooseOption?: (index: number) => void;
   preparingConversation?: boolean;
-  terminalActionShown?: boolean;
+  besideTerminalRow?: boolean;
+  /** Opens the terminal for an answer that is not among the choices. */
+  onTerminal?: () => void;
 }) {
   const resolvedSessionId = sessionId ?? brief?.ptySessionId;
   const askSession = useAskQuestionStore((state) => (
@@ -219,7 +258,7 @@ export function QuestionCard({
     screen
     && (!_attention || _attention.kind === "input"),
   );
-  const model = useMemo(() => questionModel(brief, events), [brief, events]);
+  const model = useMemo(() => questionModel(brief, events, _attention), [brief, events, _attention]);
   const key = brief ? targetKey(brief) : null;
   const inFlight = useInterventionFeedbackStore((state) => (key ? state.inFlightByTarget[key] ?? false : false));
   const result = useInterventionFeedbackStore((state) => (key ? state.resultByTarget[key] : undefined));
@@ -235,15 +274,20 @@ export function QuestionCard({
       screen={screen}
       targetLabel={targetLabel}
       compact={compact}
+      recordedPrompt={brief?.pendingPrompt}
       onChooseOption={onChooseOption}
+      onTerminal={onTerminal}
     />;
   }
 
+  const initialReadFailure = isInitialQuestionReadFailure(askSession);
+  // Beside a TerminalAnswerRow this card is for what it can take itself, and for an answer that stopped.
+  if (besideTerminalRow && (askSession?.stopReason && !initialReadFailure
+    ? !waitsForAnswer(brief, _attention) : initialReadFailure || !model?.canSend)) return null;
+
   if (resolvedSessionId && askSession?.stopReason) {
-    const initialReadFailure = isInitialQuestionReadFailure(askSession);
     if (initialReadFailure && !model) {
-      const pending = brief?.pendingInputKind || _attention?.kind === "input" || _attention?.kind === "approval";
-      if (!pending || preparingConversation || terminalActionShown) return null;
+      if (!waitsForAnswer(brief, _attention) || preparingConversation) return null;
     }
     return <section
       id={!compact ? `dashboard-question-${resolvedSessionId}` : undefined}
@@ -251,9 +295,11 @@ export function QuestionCard({
       data-ask-question-session={resolvedSessionId}
       className={`cmux-dashboard-qcard${compact ? " is-compact" : ""}`}
     >
+      {/* The conversation leaves an open question to this card, so a stopped answer must not take the question with it. */}
+      {!initialReadFailure && !compact && model ? <div className="cmux-dashboard-qcard-prompt">{model.prompt}</div> : null}
       {initialReadFailure ? <div role="status">
         {model ? <div className="cmux-dashboard-qcard-prompt">{model.prompt}</div> : null}
-        {!terminalActionShown ? <div className="cmux-dashboard-qcard-result">{dashboardStrings.askQuestionUseTerminal}</div> : null}
+        <div className="cmux-dashboard-qcard-result">{dashboardStrings.askQuestionUseTerminal}</div>
       </div> : <div className="cmux-dashboard-qcard-result is-error" role="status" aria-label="回答の送信が止まった理由">
         <DashboardStatusMark state="error" label={dashboardStrings.askQuestionStopReason(askSession.stopReason)} />
       </div>}
@@ -299,13 +345,15 @@ export function QuestionCard({
       </button>)}
     </div> : null}
     {compact ? null : <div className="cmux-dashboard-qcard-footer">
-      <DashboardIconButton icon={MessageSquareReply} label={dashboardStrings.otherFreeText}
+      {model.canSend ? <DashboardIconButton icon={MessageSquareReply} label={dashboardStrings.otherFreeText}
         disabled={inFlight}
         className="cmux-dashboard-qcard-other"
         style={{ opacity: inFlight ? 0.55 : 1 }}
         onMouseDown={keepComposerFocus}
         onClick={(event) => { stop(event); onFocusComposer(brief); }}
-      />
+      /> : onTerminal ? <button type="button" className="cmux-dashboard-qcard-option is-elsewhere"
+        onClick={(event) => { stop(event); onTerminal(); }}>{dashboardStrings.answerInTerminal}</button>
+        : <span>{dashboardStrings.askQuestionUseTerminal}</span>}
       {model.options.length && model.options.length <= NUMBER_KEY_LIMIT
         ? <DashboardGlyph icon={Info} label={dashboardStrings.numberKeyHint} className="cmux-dashboard-qcard-hint" />
         : null}

@@ -2,6 +2,7 @@
 // TerminalPane / WebPaneStatusBar 側のハンドラは非 ASCII を持たず、文言はここに集約する
 // (委譲先の文字化け防止・terminalPaneStrings と同じ方針)。
 export const webPaneStrings = {
+  linkBlocked: "このリンクは開けません。別のリンクを選んでください。",
   shortcutWaiting: "AI の応答待ちのため、この Web タブでは mycmux のショートカットを使えません。",
   operatorFocus: {
     timeout: "移動先のウィンドウから応答がありませんでした。もう一度押してください。",

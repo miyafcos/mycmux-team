@@ -1,5 +1,6 @@
 import { uncertainName } from "./helpers/autoNameRetainedContract";
-import { afterAll, expect, it } from "vitest";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { beforeAll, afterAll, expect, it } from "vitest";
 import { buildAutoNameEvidence, namingBinding } from "../../src/lib/autoNameMaterial";
 import { deriveAutoName, nameGraphemes, namePrefix, resolveNameSiblings, shortAutomaticName, UNKNOWN_AUTO_NAME } from "../../src/lib/autoNamePolicy";
 import { aggregateWorkspaceName } from "../../src/lib/autoWorkspaceNaming";
@@ -7,6 +8,12 @@ import { getTabDisplayLabel } from "../../src/lib/tabDisplayLabel";
 import { actions, endings, envelope, makeTab, makeWorkspace, materialFor, matrix, nextFamilies, policyHarness, product, punctuation, targets, tasks, user, write, writeMatrixReport } from "./helpers/autoNamingInvariants";
 import type { NamingProject } from "../../src/lib/autoNamePolicy";
 import type { AutoNameEvidence } from "../../src/lib/autoNameMaterial";
+
+// These cases score the rule-derived names across all tabs.
+beforeAll(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
+
+// The placeholder is saved but never shown, so these naming checks read the saved value for it.
+const shortName = (tab: Parameters<typeof getTabDisplayLabel>[0]) => tab.displayName?.startsWith(UNKNOWN_AUTO_NAME) ? tab.displayName : getTabDisplayLabel(tab);
 
 const input = (text: string, cwd = ""): AutoNameEvidence => ({ id: "t", workspaceId: "w", binding: "b", contentKey: text,
   instructions: text ? [text] : [], activity: [], files: [], taskTitle: "", cwd, evidenceRefs: ["u"] });
@@ -146,8 +153,8 @@ it("NINV7: unknown counters honor protected reservations and survive sibling add
     const resolve = () => {
       const resolved = resolveNameSiblings([...protectedRows, ...rows]);
       for (const row of rows) { row.tab.displayName = resolved.get(row.id); row.tab.displayNameSource = "auto"; }
-      const visible = [...names, ...rows.map(row => getTabDisplayLabel(row.tab))];
-      expect(rows.every(row => getTabDisplayLabel(row.tab) === UNKNOWN_AUTO_NAME)).toBe(true);
+      const visible = [...names, ...rows.map(row => shortName(row.tab))];
+      expect(rows.every(row => shortName(row.tab) === UNKNOWN_AUTO_NAME)).toBe(true);
       expect(rows.every(row => new RegExp("^" + UNKNOWN_AUTO_NAME + "(?:・[1-9]\\d*)?$").test(row.tab.displayName ?? ""))).toBe(true);
       return new Map(rows.map(row => [row.id, row.tab.displayName]));
     };

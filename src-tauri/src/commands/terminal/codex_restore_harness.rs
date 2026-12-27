@@ -48,7 +48,7 @@ fn launch(app: &AppHandle, pty: &str, command: &str, args: Vec<String>, env: Has
     let attachment_window = crate::tearout::attachment_epoch::e2e_window_proof();
     let context_window = attachment_window.clone();
     create_session_blocking(app.clone(), app.state(), pty.into(), command.into(), args, 80, 24,
-        channel, Some(std::env::var("HOME").unwrap()), Some(env), true, "restore-regression".into(), true, None,
+        channel, Some(std::env::var("HOME").unwrap()), Some(env), true, "restore-regression".into(), true, None, false, None,
         |existing| crate::tearout::attachment_epoch::issue_e2e_context(pty, &context_window, existing),
         attachment_window, None).unwrap();
 }
@@ -89,7 +89,7 @@ fn check_case(app: &AppHandle, home: &Path, command: &str, interpreter: bool, la
         let launch_timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 8 });
         let report_timeout = Duration::from_secs(8);
         wait_for(launch_timeout, || !records(&log).is_empty());
-        if mode == "report-fault" { wait_for(report_timeout, || String::from_utf8_lossy(&output.lock().unwrap()).contains("Codex restore outcome could not be recorded")); }
+        if mode == "report-fault" { wait_for(report_timeout, || String::from_utf8_lossy(&output.lock().unwrap()).contains("Codex の会話を開き直した結果を記録できませんでした")); }
         else { wait_for(report_timeout, || report.is_file()); }
         // Allow any erroneous replay and report delivery to happen before assertions.
         std::thread::sleep(Duration::from_millis(350));
@@ -110,7 +110,7 @@ fn check_case(app: &AppHandle, home: &Path, command: &str, interpreter: bool, la
         assert_eq!(actual, expected, "R10-2: actual caller must preserve exact A or fresh interpreter prefix");
         assert_eq!(calls[0]["report_keys"], serde_json::json!([]), "helper must remove report values before invoking CLI");
         let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-        let notices = text.matches("Previous conversation could not be restored").count() + text.matches("Codex restore outcome could not be recorded").count();
+        let notices = text.matches("前の会話を開けませんでした").count() + text.matches("Codex の会話を開き直した結果を記録できませんでした").count();
         assert_eq!(notices, usize::from(matches!(mode, "missing" | "report-fault")), "one explanation for downgrade/report failure");
         if mode != "report-fault" {
             let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();

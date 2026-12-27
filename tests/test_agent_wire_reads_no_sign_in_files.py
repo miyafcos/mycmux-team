@@ -351,10 +351,12 @@ ALLOWED_TAKEN_IN = {
     "#[path]": {"core.rs": 14, "lifecycle_tests.rs": 3, "codex_schema.rs": 2, "rpc.rs": 1,
                 "acp_port.rs": 1},
     "concat": {"claude_startup.rs": 1},
+    # Writes a fixed sentence to diag.log; it takes no value of a conversation or an account.
+    "crate::diag_warn": {"close.rs": 1},
     "env": {"codex_schema.rs": 1, "claude_loopback.rs": 1},
     "include": {file: len(paths) for file, paths in TEST_INCLUDES.items()},
     "include_str": {
-        "acp_port.rs": 8, "lifecycle_tests.rs": 3, "direct.rs": 3, "direct/approval_cases/recordings.rs": 1,
+        "acp_port.rs": 8, "lifecycle.rs": 1, "lifecycle_tests.rs": 3, "direct.rs": 3, "direct/approval_cases/recordings.rs": 1,
         "acp_port/approval.rs": 1, "claude_control_tests.rs": 1, "claude_permission.rs": 2, "claude_port.rs": 3,
         "claude_tests.rs": 1, "direct/claude_tests.rs": 2,
     },
@@ -362,12 +364,13 @@ ALLOWED_TAKEN_IN = {
     "tokio::join": {
         "direct/acp_tests.rs": 1, "direct/approval_cases/early_flush.rs": 3, "direct/empty_tests.rs": 1,
         "direct/acp_delivery_tests.rs": 2, "direct/delivery_tests.rs": 5,
-        "direct/login_tests.rs": 2, "direct.rs": 4, "rpc.rs": 1,
+        "direct/login_tests.rs": 2, "direct.rs": 5, "rpc.rs": 1,
         "claude_control_tests.rs": 10, "claude_loopback.rs": 1, "claude_resume.rs": 1, "claude_tests.rs": 6,
         "claude_wire.rs": 3, "direct/claude_tests.rs": 13,
     },
     "tokio::select": {
         "claude_control_tests.rs": 1, "claude_loopback.rs": 1, "claude_wire.rs": 1, "direct/claude_tests.rs": 2,
+        "direct/empty_tests.rs": 1,
     },
 }
 

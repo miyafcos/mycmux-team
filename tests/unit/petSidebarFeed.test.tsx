@@ -12,6 +12,7 @@ import { useStallStore } from "../../src/stores/stallStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import type { Workspace } from "../../src/types";
 import { PET_TEST_NOW, publishPetFeed } from "../fixtures/petFeed";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 // Keep the real sidebar, stores and sprite. Only unrelated live-tail demand and
 // bitmap pre-scaling are replaced; jsdom cannot paint an atlas.
@@ -105,13 +106,14 @@ describe("real sidebar pet from a background session feed", () => {
     expect(row()).toBe(0);
   });
 
-  it("R8 regression: background output expires even if the last observed screen stays active", () => {
+  it("R8: output age on the screen no longer ends work; the backend's next answer does", () => {
     usePaneMetadataStore.getState().setMetadata("a", { outputActive: true });
     publishPetFeed("a", { lastOutputAt: PET_TEST_NOW, activity: "streaming" });
     render();
     expect(row()).toBe(7);
-    advance(30_000);
+    advance(33_000);
     expect(row()).toBe(7);
+    act(() => publishPetFeed("a", { activity: "idle" }));
     advance(3_000);
     expect(row()).toBe(0);
   });
@@ -152,20 +154,20 @@ describe("real sidebar pet from a background session feed", () => {
     expect(row()).toBe(7);
   });
 
-  it("R6: a background stall rests while queued input calls", () => {
+  it("R6: a stall found on the screen does not move the pet off what the backend says", () => {
     publishPetFeed("b", { activity: "running_silent" });
     useStallStore.getState().replaceEntries({ b: { sessionId: "b", reason: "silent", since: PET_TEST_NOW - 300_000 } });
     render();
-    expect(row()).toBe(0);
+    expect(row()).toBe(7);
     act(() => useStallStore.getState().replaceEntries({ b: { sessionId: "b", reason: "queued_input", since: PET_TEST_NOW } }));
-    expect(row()).toBe(6);
+    expect(row()).toBe(7);
   });
 
-  it("S6 / R5: unread done shows review and reading it rests immediately", () => {
+  it("S6 / R5: unread done shows review and rests once the backend calls it opened", () => {
     publishPetFeed("b", { kind: "done", activity: "streaming", lastOutputAt: PET_TEST_NOW - 1_000 });
     render();
     expect(row()).toBe(8);
-    act(() => useSessionAttentionStore.getState().markSeen("b-tab", useSessionAttentionStore.getState().attentionBySession.b.attentionId!));
+    act(() => publishPetFeed("b", { kind: "done", seat: sampleSeat("ended") }));
     expect(row()).toBe(0);
   });
 

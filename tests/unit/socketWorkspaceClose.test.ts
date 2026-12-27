@@ -12,8 +12,10 @@ const ipc = vi.hoisted(() => ({
   removeWorkspaceScrollback: vi.fn<(...args: unknown[]) => Promise<void>>(),
 }));
 const cache = vi.hoisted(() => ({ evictTerminalCache: vi.fn() }));
-vi.mock("../../src/lib/ipc", () => ipc);
-vi.mock("../../src/components/terminal/XTermWrapper", () => cache);
+vi.mock("../../src/lib/ipc", async original => ({
+  ...await original<typeof import("../../src/lib/ipc")>(), ...ipc,
+}));
+vi.mock("../../src/components/terminal/XTermWrapper", () => ({ ...cache, hasTerminalBuffer: () => false }));
 
 function workspace(id: string): Workspace {
   const tab: PaneTab = {
@@ -77,10 +79,39 @@ describe("workspace.close", () => {
     expect(ipc.killSession.mock.calls).toEqual(ids.map((id) => [id]));
     expect(cache.evictTerminalCache.mock.calls).toEqual(ids.map((id) => [id]));
     expect(usePaneMetadataStore.getState().metadata["background-session"]).toBeUndefined();
-    expect(ipc.removeWorkspaceScrollback).toHaveBeenCalledExactlyOnceWith("background", ids);
+    expect(ipc.removeWorkspaceScrollback).toHaveBeenCalledExactlyOnceWith(
+      "background", ids, undefined, ids, expect.objectContaining({ id: "background" }),
+    );
     expect(result).toEqual({
       workspaceId: "background", name: "background", closedPanes: 2, closedTabs: 3,
       killedSessions: 3, undoRecorded: 3, activeWorkspaceId: "foreground", foregroundChanged: false,
+    });
+  });
+
+  it("captures all five AI tabs and the Web split before workspace.close evicts live metadata", async () => {
+    const background = workspace("background");
+    const left = background.panes[0];
+    left.tabs = Array.from({ length: 5 }, (_, i) => ({
+      id: "tab-" + i, sessionId: "session-" + i, agentId: "shell-starter", type: "terminal",
+    }));
+    left.activeTabId = left.tabs[0].id;
+    left.sessionId = left.tabs[0].sessionId;
+    for (const tab of left.tabs) {
+      usePaneMetadataStore.getState().setMetadata(tab.sessionId, { agentKind: "codex", agentSessionId: "saved-" + tab.id });
+    }
+    const right = workspace("web").panes[0];
+    right.tabs[0] = { ...right.tabs[0], type: "web", presetId: "sample" };
+    background.panes.push(right);
+    background.splitColumns = [[left.id], [right.id]];
+    useWorkspaceListStore.setState({ workspaces: [workspace("foreground"), background] });
+    expect(await close()).toMatchObject({ killedSessions: 5 });
+    const snapshot = ipc.removeWorkspaceScrollback.mock.calls[0][4];
+    expect(snapshot).toMatchObject({
+      id: "background", split_columns: [[0], [1]],
+      panes: [
+        { tabs: left.tabs.map(tab => ({ tab_id: tab.id, agent_kind: "codex", agent_session_id: "saved-" + tab.id })) },
+        { tabs: [{ type: "web", preset_id: "sample" }] },
+      ],
     });
   });
 
@@ -88,10 +119,11 @@ describe("workspace.close", () => {
     const { useComposerStore } = await import("../../src/stores/composerStore");
     const background = workspace("background");
     background.panes[0].tabs.push(
-      { id: "web", sessionId: "web-id", agentId: "shell", type: "web" },
+      { id: "web", sessionId: "web-id", agentId: "web", type: "web", presetId: "browser" },
       { id: "new", sessionId: "declared-id", agentId: "shell", type: "terminal", lifecycle: "declared" },
     );
     useWorkspaceListStore.setState({ workspaces: [workspace("foreground"), background] });
+    usePaneMetadataStore.getState().setVolatileMetadata("web-id", { browserTitle: "資料" });
     const images = [new File(["data"], "draft.png", { type: "image/png" })];
     const keep = { "foreground-session": images };
     const before = useComposerStore.getState().dashboardImagesBySession;
@@ -101,6 +133,7 @@ describe("workspace.close", () => {
       } });
       expect(await close()).toMatchObject({ closedTabs: 3 });
       expect(useComposerStore.getState().dashboardImagesBySession).toEqual(keep);
+      expect(usePaneMetadataStore.getState().volatileMetadata["web-id"]).toBeUndefined();
     } finally {
       useComposerStore.setState({ dashboardImagesBySession: before });
     }
@@ -170,7 +203,9 @@ describe("workspace.close", () => {
     expect(await close()).toMatchObject({ closedPanes: 1, closedTabs: 1, killedSessions: 0, undoRecorded: 0 });
     expect(ipc.killSession).not.toHaveBeenCalled();
     expect(cache.evictTerminalCache).not.toHaveBeenCalled();
-    expect(ipc.removeWorkspaceScrollback).toHaveBeenCalledExactlyOnceWith("background", []);
+    expect(ipc.removeWorkspaceScrollback).toHaveBeenCalledExactlyOnceWith(
+      "background", [], undefined, [], expect.objectContaining({ id: "background" }),
+    );
     expect(useWorkspaceListStore.getState().getWorkspace("background")).toBeUndefined();
   });
 

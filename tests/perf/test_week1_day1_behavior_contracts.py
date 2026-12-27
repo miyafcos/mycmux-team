@@ -57,7 +57,7 @@ EXPECTED_LAUNCHER_COMMANDS = [
     "claude --allow-dangerously-skip-permissions --permission-mode auto --resume",
     "codex resume --no-alt-screen",
     "claude-codex --resume",
-    "grok --no-alt-screen --resume",
+    "__grok_picker__",
     "__custom__",
     "__dir_dev__",
     "__dir_anken__",
@@ -190,7 +190,12 @@ def test_ctrl_p_history_palette_route_remains_wired() -> None:
     assert_contains(palette, "let cachedCrsmSessions", "src/components/CommandPalette/CrsmPalette.tsx")
     assert_contains(palette, "requestIdleCallback", "src/components/CommandPalette/CrsmPalette.tsx")
     assert_contains(palette, "autoRefreshCrsmSessions", "src/components/CommandPalette/CrsmPalette.tsx")
-    assert_contains(palette, "crsmListSessions(undefined, limit, refresh)", "src/components/CommandPalette/CrsmPalette.tsx")
+    for snippet in (
+        "crsmListSessions(undefined, SESSION_FETCH_LIMIT_INITIAL, refresh)",
+        'crsmListSessions(undefined, SESSION_FETCH_LIMIT_DEEP, "auto", "deep")',
+        "setHistory(null)",
+    ):
+        assert_contains(palette, snippet, "src/components/CommandPalette/CrsmPalette.tsx")
     assert_contains(palette, "const ITEM_HEIGHT", "src/components/CommandPalette/CrsmPalette.tsx")
     assert_contains(palette, "virtualSessions.map", "src/components/CommandPalette/CrsmPalette.tsx")
 
@@ -285,18 +290,29 @@ def test_resume_and_handoff_environment_contract_remains_wired() -> None:
     ]:
         assert_contains(launch_env, snippet, "src/lib/terminalPaneLaunchEnv.ts")
 
+    # A list selection must pass the exact record check before it can launch.
+    history = read_repo_text("src/components/workspace/launcherModel.ts")
+    for snippet in [
+        "focusHistoryOwner(row, current)",
+        "SESSION_VALIDATE_TIMEOUT_MS",
+        "sessionOpenCheck({ ...row, cwd })",
+        'result.status !== "ready"',
+        "result.kind !== row.kind",
+        "result.id !== row.id",
+        "result.account_id !== null",
+        "result.cwd !== cwd",
+    ]:
+        assert_contains(history, snippet, "src/components/workspace/launcherModel.ts")
     for snippet in [
         "crsmCreateHandoff",
-        "SESSION_VALIDATE_LIMIT",
-        "SESSION_VALIDATE_TIMEOUT_MS",
-        "resolveDirectResumeSession",
-        "crsmListSessions(selected.id, SESSION_VALIDATE_LIMIT, false)",
-        "exact = exactCrsmSessionMatch(refreshed, selected);",
-        "cachedCrsmSessionsError = error instanceof Error ? error.message : String(error);",
-        "return selected;",
+        "checkedHistoryFolder(sessionToOpen, current)",
+        'launchEnv.MYCMUX_LAUNCH_KIND = "list-resume"',
         "launchEnv.MYCMUX_RESUME = targetKind",
+        "launchEnv.MYCMUX_SESSION_ID = sessionToOpen.id",
     ]:
         assert_contains(palette, snippet, "src/components/CommandPalette/CrsmPalette.tsx")
+    assert palette.index("await checkedHistoryFolder(") < palette.index("addPaneToWorkspaceWithOptions(workspace.id")
+    assert "canFastDirectResume(" not in palette
 
     before_builder, builder_and_rest = palette.split("export function buildCrsmHandoffLaunchEnv(", 1)
     builder, after_builder = builder_and_rest.split("\n}", 1)

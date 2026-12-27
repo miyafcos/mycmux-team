@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { GridTemplateId } from "../../types";
+import { captureInputFocusReturn } from "../../lib/focusController";
 import { getGridTemplate } from "../../lib/gridTemplates";
 import { normalizeCwd, workspaceNameFromCwd } from "../../lib/workspaceBootstrap";
 import type { PaneLaunchSpec } from "../../lib/agentCatalog";
@@ -31,7 +32,7 @@ interface WorkspaceSetupProps {
 const mono = "var(--cmux-font-mono)";
 
 const fieldLabelStyle: CSSProperties = {
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   color: "var(--cmux-text-secondary)",
   marginBottom: 6,
   fontFamily: mono,
@@ -45,7 +46,7 @@ const inputStyle: CSSProperties = {
   border: "1px solid var(--cmux-border)",
   borderRadius: 4,
   padding: "6px 10px",
-  fontSize: 13,
+  fontSize: "var(--cmux-text-13)",
   fontFamily: mono,
   outline: "none",
   boxSizing: "border-box",
@@ -57,7 +58,7 @@ const buttonStyle: CSSProperties = {
   borderRadius: 4,
   color: "var(--cmux-text-secondary)",
   padding: "6px 16px",
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   fontFamily: mono,
   cursor: "pointer",
 };
@@ -68,6 +69,24 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
   const [cwd, setCwd] = useState(defaultCwd ?? "");
   const [paneSpecs, setPaneSpecs] = useState<Record<number, PaneLaunchSpec>>({});
   const setupRef = useRef<HTMLDivElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const returnFocus = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => {
+    if (!visible) {
+      returnFocus.current = null;
+      return;
+    }
+    if (covered || returnFocus.current) return;
+    returnFocus.current = captureInputFocusReturn();
+    nameRef.current?.focus();
+  }, [visible, covered]);
+
+  const handleCancel = () => {
+    const restore = returnFocus.current;
+    onCancel();
+    restore?.();
+  };
 
   const template = getGridTemplate(gridId);
   // The folder names the workspace unless the user types over it, so choosing a
@@ -94,12 +113,17 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
     );
   };
 
+  const launchOnEnter = (event: React.KeyboardEvent) => {
+    // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+    if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) handleLaunch();
+  };
+
   const handleBrowse = useCallback(async () => {
     try {
       const picked = await openDialog({
         directory: true,
         multiple: false,
-        title: "Working folder for this workspace",
+        title: setupStrings.folderLabel,
         ...(cwd ? { defaultPath: cwd } : {}),
       });
       // null = cancelled: keep whatever was already in the field.
@@ -112,6 +136,13 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
   return (
     <div
       ref={setupRef}
+      onKeyDown={event => {
+        if (!visible || covered || event.key !== "Escape" || event.defaultPrevented
+          || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        handleCancel();
+      }}
       style={{
         width: "100%",
         height: "100%",
@@ -138,7 +169,7 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
       >
         <div
           style={{
-            fontSize: 14,
+            fontSize: "var(--cmux-text-14)",
             color: "var(--cmux-text)",
             fontFamily: mono,
             fontWeight: 600,
@@ -150,10 +181,11 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
         <div>
           <div style={fieldLabelStyle}>{setupStrings.nameLabel}</div>
           <input
+            ref={nameRef}
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={derivedName}
-            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleLaunch(); }}
+            onKeyDown={launchOnEnter}
             style={inputStyle}
           />
         </div>
@@ -166,7 +198,7 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
               onChange={(e) => setCwd(e.target.value)}
               placeholder={setupStrings.folderPlaceholder}
               spellCheck={false}
-              onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) handleLaunch(); }}
+              onKeyDown={launchOnEnter}
               style={{ ...inputStyle, flex: 1, minWidth: 0 }}
             />
             <button type="button" onClick={handleBrowse} style={buttonStyle}>
@@ -193,7 +225,7 @@ export default function WorkspaceSetup({ defaultCwd, visible = true, covered = f
 
         {accountCheck.error && <div role="alert" style={{ color: "var(--cmux-red)", fontSize: "var(--cmux-font-size-xs)" }}>{accountCheck.error}</div>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <button onClick={onCancel} style={buttonStyle}>
+          <button onClick={handleCancel} style={buttonStyle}>
             {setupStrings.cancel}
           </button>
           <button

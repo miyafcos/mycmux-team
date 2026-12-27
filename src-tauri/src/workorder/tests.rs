@@ -508,6 +508,23 @@ fn ensure_initialized_is_idempotent_for_the_same_path() {
 }
 
 #[test]
+fn a_saved_attention_cards_off_is_forgotten_on_the_next_start() {
+    let directory = test_directory("attention-cards-off");
+    let path = directory.join("workorders.db");
+    let conn = Connection::open(&path).unwrap();
+    schema::init(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO autonomy_settings(key, value, updated_at) VALUES ('attention_cards', 'off', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let conn = writer(&path).unwrap();
+    assert!(autonomy_settings(&conn).unwrap().attention_cards);
+}
+
+#[test]
 fn reader_rejects_inserts_with_query_only_enabled() {
     let directory = test_directory("reader-query-only");
     let path = directory.join("workorders.db");

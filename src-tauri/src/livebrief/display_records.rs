@@ -1,4 +1,4 @@
-//! Read-only access for profile previews. Never participate in detection or restore.
+//! Read-only access for profile previews. A profile never detects a session here.
 mod lookup;
 mod policy;
 
@@ -17,7 +17,17 @@ pub(crate) fn init_display_records() {
     ));
 }
 
-pub(super) fn enabled() -> bool {
+// Like the profile itself, kept to the thread of the test that asks for it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LIVE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if LIVE_FOR_TEST.get() {
+        return true;
+    }
     ENABLED.get().copied().unwrap_or(false)
 }
 
@@ -43,9 +53,10 @@ pub(super) fn authorize(
 }
 
 fn linked(path: &Path) -> bool {
-    let Ok(meta) = path.symlink_metadata() else {
-        return true;
-    };
+    path.symlink_metadata().map_or(true, |meta| is_link(&meta))
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -55,12 +66,46 @@ fn linked(path: &Path) -> bool {
     meta.file_type().is_symlink()
 }
 
-pub(super) fn allowed_path(path: &Path) -> bool {
+fn unlinked_path(path: &Path) -> bool {
     crate::agent_home_roots::record_path_allowed(path)
         && path
             .ancestors()
             .filter(|p| !p.as_os_str().is_empty())
             .all(|p| !linked(p))
+}
+
+fn linked_codex_path(root: &Path, path: &Path) -> bool {
+    if !path.starts_with(root) || !unlinked_path(root) {
+        return false;
+    }
+    if archive::codex_day_target(root, path).is_some() {
+        return true;
+    }
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+        name.starts_with("rollout-") && name.ends_with(".jsonl")
+    }) && archive::allowed_record(root, path, "codex")
+}
+
+// Previously opened cursors carry only the path. Recheck the global store
+// instead of treating any parent with a calendar name as a trusted root.
+pub(super) fn allowed_path(path: &Path) -> bool {
+    unlinked_path(path)
+        || crate::agent_home_roots::globals(crate::cli_accounts::CliProvider::Codex)
+            .iter()
+            .any(|root| linked_codex_path(&root.path, path))
+}
+
+pub(super) fn display_archive_root(kind: &str, path: &Path) -> Result<PathBuf, String> {
+    let parent = path.parent().ok_or("recordMissing")?;
+    if kind == "codex" && linked(parent) {
+        // Keep the logical day in the path so the reader rechecks it on every use.
+        let root = parent.ancestors().nth(3).ok_or("recordMissing")?;
+        if !linked_codex_path(root, path) {
+            return Err("recordMissing".into());
+        }
+        return Ok(root.to_owned());
+    }
+    Ok(parent.to_owned())
 }
 
 // Called only after authorize, including on rediscovery. Do not share the
@@ -128,10 +173,14 @@ fn find_record(
             preferred,
             Instant::now(),
             &format!("{id}.jsonl"),
-            allowed_path,
+            unlinked_path,
         );
     }
-    let path = index.search(roots, preferred, Instant::now(), allowed_path, |name| {
+    let allowed = |path: &Path| {
+        unlinked_path(path)
+            || kind == "codex" && roots.iter().any(|root| linked_codex_path(root, path))
+    };
+    let path = index.search(roots, preferred, Instant::now(), allowed, |name| {
         policy::matches_name(kind, id, name)
     })?;
     if kind == "codex" {
@@ -282,6 +331,36 @@ mod tests {
         };
         assert_eq!(search().unwrap(), alternate);
         std::fs::write(&direct, "{}").unwrap();
+        assert_eq!(search().unwrap_err(), "ambiguousSource");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_codex_checks_identity_and_duplicates_across_linked_days() {
+        use std::{fs, os::unix::fs::symlink};
+        let home = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = real_path(&home).join("sessions");
+        let month = root.join("2026/09");
+        fs::create_dir_all(&month).unwrap();
+        let day = month.join("12");
+        let name = "rollout-time-example.jsonl";
+        let search = || find_record(&mut lookup::Lookup::default(), std::slice::from_ref(&root), None, "codex", "example");
+        let file = storage.path().join(name);
+        fs::write(&file, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"other\"}}\n").unwrap();
+        symlink(storage.path(), month.join("31")).unwrap();
+        symlink(storage.path(), root.join("2026/10")).unwrap();
+        assert_eq!(search().unwrap_err(), "recordMissing");
+        symlink(storage.path(), &day).unwrap();
+        assert_eq!(search().unwrap_err(), "identityMismatch");
+        fs::write(&file, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"example\"}}\n").unwrap();
+        fs::create_dir(day.join("nested")).unwrap();
+        fs::copy(&file, day.join("nested").join(name)).unwrap();
+        symlink(&file, day.join("rollout-link-example.jsonl")).unwrap();
+        symlink(&root, day.join("cycle")).unwrap();
+        assert_eq!(search().unwrap(), day.join(name));
+        assert_eq!(display_archive_root("codex", &day.join(name)).unwrap(), root);
+        fs::copy(&file, root.join(name)).unwrap();
         assert_eq!(search().unwrap_err(), "ambiguousSource");
     }
 

@@ -13,6 +13,7 @@
 //! - `e2e.menu_key`  press a menu shortcut such as Cmd+Q (macOS)
 //! - `e2e.terminate` what the app menu's Quit item does (macOS)
 //! - `e2e.dialog`    list or answer the native sheet a confirm() opened (macOS)
+//! - `e2e.renderer`  freeze for duration_ms (Windows), crash or reload a test view
 //! - `e2e.snapshot`  write a PNG of one webview's page (macOS)
 //!
 //! Compiled only with `--features e2e`, and answered only under `--profile`,
@@ -302,7 +303,7 @@ fn perform_later(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 async fn from_main<T: Send + 'static>(rx: oneshot::Receiver<T>) -> Result<T, String> {
     match tokio::time::timeout(MAX_WAIT, rx).await {
         Ok(Ok(value)) => Ok(value),
@@ -659,9 +660,56 @@ async fn renderer_action(app: &AppHandle, args: &Value) -> Result<Value, String>
     from_main(rx).await?
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, test))]
+fn freeze_script(args: &Value) -> Result<String, String> {
+    let ms = args.get("duration_ms").and_then(Value::as_u64)
+        .filter(|ms| (1..=180_000).contains(ms))
+        .ok_or_else(|| "duration_ms must be between 1 and 180000".to_string())?;
+    // Let the original page resume even if the navigation never starts.
+    Ok(format!("(() => {{ const end = performance.now() + {ms}; while (performance.now() < end) {{}} }})()"))
+}
+
+#[cfg(windows)]
+async fn renderer_action(app: &AppHandle, args: &Value) -> Result<Value, String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_webview2::core::HSTRING;
+
+    let label = required_str(args, "label")?;
+    let action = required_str(args, "action")?;
+    if label != "main" && !crate::commands::window::is_valid_child_window_label(label) {
+        return Err("renderer probe requires an app window".into());
+    }
+    let webview = app.get_webview(label).ok_or_else(|| format!("no webview {label}"))?;
+    if webview.window().label() != label {
+        return Err("renderer probe cannot target a web pane".into());
+    }
+    match action {
+        "freeze" => webview.eval(freeze_script(args)?).map_err(|error| error.to_string())?,
+        "reload" => webview.reload().map_err(|error| error.to_string())?,
+        "crash" => {
+            let (tx, rx) = oneshot::channel();
+            webview.with_webview(move |platform| {
+                if tx.is_closed() { return; }
+                // A crashed target cannot acknowledge the command. Report only dispatch.
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let sent = unsafe {
+                    platform.controller().CoreWebView2().and_then(|core| {
+                        core.CallDevToolsProtocolMethod(&HSTRING::from("Page.crash"),
+                            &HSTRING::from("{}"), &handler)
+                    })
+                };
+                let _ = tx.send(sent.map_err(|error| error.to_string()));
+            }).map_err(|error| error.to_string())?;
+            from_main(rx).await??;
+        }
+        _ => return Err("renderer action must be freeze, crash or reload".into()),
+    }
+    Ok(json!({"label": label, "action": action}))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn renderer_action(_app: &AppHandle, _args: &Value) -> Result<Value, String> {
-    Err("renderer process injection is Mac-only".into())
+    Err("renderer probe requires Windows or macOS".into())
 }
 
 
@@ -730,6 +778,19 @@ mod tests {
         assert!(script.contains("const __e2eId = 42;"));
         assert!(script.contains("return document.title;"));
         assert!(script.contains("\"socket_response\""));
+    }
+
+    #[test]
+    fn renderer_freeze_accepts_only_a_bounded_number_of_milliseconds() {
+        for value in [json!(0), json!(180_001), json!(-1), json!("20"), json!(null)] {
+            assert!(freeze_script(&json!({"duration_ms": value})).is_err());
+        }
+        assert!(freeze_script(&json!({})).is_err());
+        for duration in [1, 20_000, 180_000] {
+            let script = freeze_script(&json!({"duration_ms": duration})).unwrap();
+            assert!(script.contains(&format!("performance.now() + {duration}")));
+            assert!(script.contains("while (performance.now() < end)"));
+        }
     }
 
     #[test]

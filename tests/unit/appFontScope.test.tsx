@@ -9,7 +9,9 @@ const mocks = vi.hoisted(() => ({
   crash: false,
   loaded: Promise.resolve() as Promise<void>,
   detachedWorkspace: { id: "fixture" },
+  heartbeat: vi.fn(async (_readyDocument?: unknown) => {}),
   getTerminalConfig: vi.fn(async () => ({})),
+  onDragDropEvent: vi.fn(async (_receive: (event: unknown) => Promise<void>) => () => {}),
 }));
 vi.mock("../../src/components/layout/SocketListener", () => ({
   useWorkspacePersist: () => {},
@@ -23,16 +25,38 @@ vi.mock("../../src/components/layout/DetachedPaneShell", () => ({ default: () =>
 vi.mock("../../src/components/layout/NativePaneShell", () => ({ default: () => <section data-cmux-themed-root="true" data-fixture-shell="native" />, TearoutSourceGap: () => null }));
 vi.mock("../../src/lib/windowContext", () => ({ isMainWindow: () => mocks.mode === "main", windowLabel: () => mocks.mode === "main" ? "main" : "mycmux-w1", useWindowRole: () => false }));
 vi.mock("../../src/lib/detachedPane", async (original) => ({ ...await original<object>(), detachedWorkspaceForWindow: () => mocks.mode === "detached" ? mocks.detachedWorkspace : null }));
-vi.mock("../../src/lib/tearout/runtime", () => ({ isTearoutChild: () => mocks.mode === "native", markTearoutChildReady: vi.fn(async () => {}) }));
+vi.mock("../../src/lib/tearout/runtime", () => ({
+  isTearoutChild: () => mocks.mode === "native" || mocks.mode === "mac-spare",
+  markTearoutChildReady: vi.fn(async () => {}),
+}));
+vi.mock("../../src/lib/keybindings", async original => {
+  const keys = await original<typeof import("../../src/lib/keybindings")>();
+  return { ...keys, get IS_MAC() { return mocks.mode === "mac-spare" || keys.IS_MAC; } };
+});
 vi.mock("../../src/lib/multiWindowDev", () => ({ installChildWindowDevHook: () => {} }));
 vi.mock("../../src/lib/agents", async (original) => ({ ...await original<object>(), initDefaultShell: vi.fn(async () => {}) }));
 vi.mock("../../src/hooks/useAgentDormancy", () => ({ useAgentDormancy: () => {} }));
 vi.mock("../../src/lib/liveAgentMetadata", async (original) => ({ ...await original<object>(), connectLiveAgentHydration: () => () => {} }));
 vi.mock("../../src/stores/sessionAttentionStore", async (original) => ({ ...await original<object>(), connectSessionAttentionStore: vi.fn(async () => () => {}) }));
 vi.mock("../../src/stores/stallStore", async (original) => ({ ...await original<object>(), connectStallStore: () => () => {} }));
+vi.mock("@tauri-apps/api/core", async original => {
+  const api = await original<typeof import("@tauri-apps/api/core")>();
+  return { ...api, invoke: (...args: Parameters<typeof api.invoke>) => {
+    const heartbeat = (args[1] as { heartbeat?: { readyDocument?: unknown } } | undefined)?.heartbeat;
+    if (args[0] === "report_renderer_heartbeat" && heartbeat) return mocks.heartbeat(heartbeat.readyDocument);
+    return api.invoke(...args);
+  } };
+});
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: vi.fn(async () => () => {}) }) }));
-vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "mycmux-w1", show: vi.fn(async () => {}), setFocus: vi.fn(async () => {}) }) }));
+vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: mocks.onDragDropEvent }) }));
+vi.mock("@tauri-apps/api/window", () => {
+  const getCurrentWindow = () => ({
+    label: mocks.mode === "main" ? "main" : "mycmux-w1",
+    show: vi.fn(async () => {}),
+    setFocus: vi.fn(async () => {}),
+  });
+  return { getCurrentWindow, getAllWindows: async () => [getCurrentWindow()] };
+});
 vi.mock("../../src/lib/ipc", async (original) => ({
   ...await original<object>(),
   preloadTerminalConfig: () => {},
@@ -46,6 +70,10 @@ vi.mock("../../src/lib/ipc", async (original) => ({
 }));
 
 import App from "../../src/App";
+import * as ipc from "../../src/lib/ipc";
+import { initializeRendererHeartbeat } from "../../src/lib/perfDiagnostics";
+import { holdDockedScreen } from "../../src/lib/settingsDock";
+import { REPLY_IMAGE_DROP } from "../../src/components/dashboard/replyImages";
 import { AppFontScope } from "../../src/components/common/ErrorBoundary";
 import { useThemeStore } from "../../src/stores/themeStore";
 import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
@@ -89,6 +117,32 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("ignores native webview drops until the appearance panel closes", async () => {
+  mocks.onDragDropEvent.mockClear();
+  await act(async () => root.render(<App />));
+  const receive = mocks.onDragDropEvent.mock.calls[0][0];
+  const event = { payload: { type: "drop", paths: ["D:/note.txt"], position: { x: 300, y: 80 } } };
+  const dropped = vi.fn();
+  host.dataset.dashboardImageDrop = "true";
+  host.addEventListener(REPLY_IMAGE_DROP, dropped);
+  const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => host });
+  try {
+    const release = holdDockedScreen(document.createElement("div"));
+    try {
+      await receive(event);
+      expect(dropped).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
+    await receive(event);
+    expect(dropped).toHaveBeenCalledOnce();
+  } finally {
+    if (original) Object.defineProperty(document, "elementFromPoint", original);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
 describe("F4: real confirmation placement after shell failure", () => {
   it("uses App's surviving font scope for the title, body, and both buttons", async () => {
     mocks.crash = true;
@@ -128,7 +182,74 @@ describe("F4: real confirmation placement after shell failure", () => {
   });
 });
 
+it.each(["main", "detached", "native", "mac-spare"])("reports the %s document only after the startup mask is gone", async mode => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  mocks.mode = mode;
+  const hidden = mode === "mac-spare";
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue(hidden ? "hidden" : "visible");
+  vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+  const publisher = mode === "main" ? undefined : "publisher";
+  vi.stubGlobal("__MYCMUX_LAYOUT_PUBLICATION_ID__", publisher);
+  vi.spyOn(ipc, "readWindowCloseIntentDocument").mockResolvedValue(7);
+  mocks.heartbeat.mockClear();
+  const reports = () => mocks.heartbeat.mock.calls.map(([document]) => document);
+  let finishLayout!: () => void;
+  mocks.loaded = new Promise<void>(resolve => { finishLayout = resolve; });
+  const stop = initializeRendererHeartbeat();
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  try {
+    await act(async () => root.render(<App />));
+    await advance(30_000);
+    expect(reports()).toEqual([undefined]);
+    await act(async () => finishLayout());
+    if (!hidden) {
+      await advance(249);
+      expect(reports()).toEqual([undefined]);
+    }
+    await advance(hidden ? 0 : 1);
+    const ready = [publisher ?? "", 7];
+    expect(reports()).toEqual([undefined, ready]);
+    await advance(30_000);
+    expect(reports()).toEqual([undefined, ready, ready]);
+  } finally {
+    stop();
+    vi.useRealTimers();
+  }
+});
+
 describe("R1: app surfaces outside the shell", () => {
+  it("gives the recovery notice eight seconds after a slow layout and window reveal", async () => {
+    vi.useFakeTimers();
+    try {
+      const message = "画面が応答しなくなったため、読み直しました";
+      const load = vi.spyOn(ipc, "loadReloadDrafts").mockResolvedValue({ nextSeq: 1, entries: [], recoveryMessage: message });
+      let finishLayout!: () => void;
+      let reveal!: () => void;
+      mocks.loaded = new Promise<void>(resolve => { finishLayout = resolve; });
+      vi.spyOn(ipc, "revealMainWindow").mockReturnValueOnce(new Promise<void>(resolve => { reveal = resolve; }));
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+      await act(async () => root.render(<App />));
+      expect(load).toHaveBeenCalledOnce();
+      await advance(9_000);
+      await act(async () => finishLayout());
+      await advance(9_000);
+      expect(ipc.revealMainWindow).toHaveBeenCalled();
+      expect(host.textContent).not.toContain(message);
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      await act(async () => reveal());
+      await advance(9_000);
+      expect(host.textContent).not.toContain(message);
+      hidden.mockReturnValue(false);
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(host.textContent).toContain(message);
+      await advance(7_999);
+      expect(host.textContent).toContain(message);
+      await advance(1);
+      expect(host.textContent).not.toContain(message);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(["main", "detached", "native"])("themes actual App/ToastHost siblings in the %s window", async (mode) => {
     mocks.mode = mode;
     useThemeStore.setState({ fontFamily: '"Fixture Font", monospace' });

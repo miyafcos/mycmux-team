@@ -172,7 +172,7 @@ export default function HtmlReviewDraftBar({ tabId, sourcePath, previewPath, rel
       <div className="html-review-draft__search">
         <input aria-label={s.query} value={query} maxLength={200} disabled={busy}
           placeholder={s.query} onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy) search(); }} />
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !busy) search(); }} />
         <button type="button" disabled={busy} onClick={search}>{s.search}</button>
       </div>
       <div className="html-review-draft__methods">

@@ -1,6 +1,6 @@
 import { createContext, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { emitTo, listen } from "@tauri-apps/api/event";
-import { getAllWindows } from "@tauri-apps/api/window";
+import { liveWindowLabels } from "./liveWindows";
 import {
   focusWindow, getCliLaunchTokens, getWindowTabIndex, listCliAccountHomes, listCliAccounts, OPEN_DASHBOARD_EVENT,
   type CliAccountHomeStatus, type CliLaunchTokenStatus, type CliProvider, type SwitchableCliProvider, type WindowAccountManagementSubscription,
@@ -77,7 +77,7 @@ function deliverAccountManagement(
   });
 }
 
-const readLiveWindowLabels = async () => new Set((await readWindowList(getAllWindows)).map(window => window.label));
+const readLiveWindowLabels = async () => new Set(await readWindowList(liveWindowLabels));
 
 export async function openAccountManagement(provider: SwitchableCliProvider): Promise<void> {
   const source = windowLabel();

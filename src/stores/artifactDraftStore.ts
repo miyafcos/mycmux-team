@@ -14,6 +14,7 @@ export interface ArtifactDraft {
   sourcePath: string;
   sourceMtimeMs: number | null;
   sourceRevision?: number;
+  sourceIdentity?: string;
   content: string;
   dirty: boolean;
   revision: number;
@@ -62,7 +63,7 @@ export function beginArtifactEdit(key: string, owner: string, source: EditableAr
   const raw = source.sourceKind === "markdown" ? source.rawContent ?? "" : undefined;
   putArtifactDraft(key, {
     owner, sourcePath: source.sourcePath, sourceMtimeMs: source.sourceMtimeMs ?? null,
-    sourceRevision: source.sourceRevision,
+    sourceRevision: source.sourceRevision, sourceIdentity: source.sourceIdentity,
     content: raw === undefined ? source.content : raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"),
     markdownFormat: raw === undefined ? undefined : { crlf: raw.includes("\r\n"), bom: raw.startsWith("\uFEFF") },
     dirty: false, revision: 0,
@@ -94,6 +95,10 @@ function needsApproval(draft: ArtifactDraft, owners?: readonly string[], approve
 
 export function hasDirtyArtifactDrafts(owners?: readonly string[], approved?: ArtifactDiscardConsent) {
   return [...useDrafts.getState().values()].some(draft => needsApproval(draft, owners, approved));
+}
+
+export function onArtifactDraftsChanged(listener: () => void) {
+  return useDrafts.subscribe(listener);
 }
 
 export function pendingArtifactDiscard(owners?: readonly string[], approved?: ArtifactDiscardConsent) {

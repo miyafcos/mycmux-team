@@ -20,16 +20,15 @@ def test_delegation_watch_screen_copy_is_centralized() -> None:
 
     for snippet in (
         "export const delegationWatchStrings",
-        'heading: "委譲の見守り"',
         "kindLabels:",
         "queueContinuing",
-        "dormancyTitle",
+        'notice: "右下のお知らせ"',
     ):
         assert snippet in strings
-    assert "delegationWatchStrings" in automation
+    assert "featuresStrings" in automation
     assert "delegationWatchStrings" in watchdog
     assert "dashboardStrings.watchDueIn" in watch_row
-    for visual_literal in ("委譲の見守り", "見守りを有効にする", "確認の間隔", "たった今"):
+    for visual_literal in ("右下のお知らせ", "調べる間隔", "委譲の見守り", "たった今"):
         assert visual_literal not in automation
         assert visual_literal not in watch_row
 

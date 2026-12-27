@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 //
-// The session list has no Grok or agy records, so "続きから" offers each CLI's own
-// "continue the last conversation" and says why they are not listed.
+// Both last-conversation shortcuts survive the addition of individual Grok rows.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -93,8 +92,8 @@ describe("launcher 続きから rows for CLIs the list cannot read", () => {
       "Grok" + S.continuePreview,
       "agy" + S.continuePreview,
     ]);
-    expect(host.textContent).toContain(S.listScopeContinueRows(["grok", "agy"]));
-    expect(host.textContent).toContain(S.listScopeCodexAccount);
+    expect(host.textContent).toContain(S.listScopeContinueRows(["agy"]));
+    expect(host.textContent).toContain(S.listScopeAccount);
 
     await act(async () => continueButtons()[0].click());
     expect(mocks.layout.addTabToPaneWithOptions).toHaveBeenLastCalledWith("ws", "pane", expect.objectContaining({
@@ -116,8 +115,17 @@ describe("launcher 続きから rows for CLIs the list cannot read", () => {
   it("leaves out the account-tab line when no Codex account is registered", async () => {
     useCliAccountStore.setState({ profiles: [] });
     await mountLauncher();
-    expect(host.textContent).toContain(S.listScopeContinueRows(["grok", "agy"]));
-    expect(host.textContent).not.toContain(S.listScopeCodexAccount);
+    expect(host.textContent).toContain(S.listScopeContinueRows(["agy"]));
+    expect(host.textContent).not.toContain(S.listScopeAccount);
+  });
+
+  it.each([false, true])("shows one account notice for Grok with or without Codex (both = %s)", async (both) => {
+    useCliAccountStore.setState({
+      profiles: (both ? ["grok", "codex"] : ["grok"]).map((provider) => ({ id: provider, provider } as never)),
+    });
+    await mountLauncher();
+    expect(host.textContent?.split("アカウントを指定したタブの会話は出ません")).toHaveLength(2);
+    expect(host.textContent).not.toContain("Grok の会話は一覧に出ません");
   });
 
   it("follows the service visibility switches", async () => {
@@ -125,6 +133,6 @@ describe("launcher 続きから rows for CLIs the list cannot read", () => {
     await mountLauncher();
     expect(continueButtons()).toHaveLength(1);
     expect(host.textContent).toContain(S.listScopeContinueRows(["agy"]));
-    expect(host.textContent).not.toContain(S.listScopeCodexAccount);
+    expect(host.textContent).not.toContain(S.listScopeAccount);
   });
 });

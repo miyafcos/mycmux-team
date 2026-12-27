@@ -69,6 +69,7 @@ import {
   groupingChangedWorkspaceIds,
   TabGroupingPanel,
 } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import { groupingBoundary } from "../../src/components/layout/groupingBoundary";
 import { __resetGroupingPrecomputeForTests } from "../../src/lib/groupingPrecompute";
 import { defaultLayoutForTabs, type GroupingPlan } from "../../src/components/layout/tabGrouping";
@@ -276,7 +277,6 @@ function resetStores(items: Workspace[] = []): void {
     attentionBySession: {},
     statusSignalsBySession: {},
     seenAttentionByTab: new Map(),
-    doneMarkByTab: new Map(),
     nextOccurrenceOrder: 1,
     serverEpoch: null,
     lastSeq: 0,
@@ -372,6 +372,8 @@ beforeEach(() => {
   // Each measurement owns its analysis; cached plans from a prior fixture are stale.
   __resetGroupingPrecomputeForTests();
   liveRenderHarness.counts.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   parentRenderHarness.panel = 0;
   parentRenderHarness.sideBySide = 0;
   resetStores();

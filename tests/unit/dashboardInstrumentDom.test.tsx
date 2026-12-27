@@ -5,7 +5,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/components/dashboard/useTranscriptHistory",()=>({useArchiveDescriptor:()=>null}));
-vi.mock("../../src/components/dashboard/ChatTranscript",()=>({ChatTranscript:()=>null}));
+vi.mock("../../src/components/dashboard/ChatTranscript", () => ({
+  ChatTranscript: ({ linkContext }: { linkContext?: { cwd?: string } }) =>
+    <span data-transcript-cwd={linkContext?.cwd} />,
+}));
 const receiverMock=vi.hoisted(()=>({fragments:vi.fn()}));
 vi.mock("../../src/lib/ipc",async original=>({...await original<typeof import("../../src/lib/ipc")>(),getWindowFragments:receiverMock.fragments}));
 import { usePeerWindowTabsStore } from "../../src/components/dashboard/peerWindowTabsStore";
@@ -85,7 +88,6 @@ function card(): DashboardCardModel {
     lastLogAtBySession: { "s-1": now },
     attentionBySession: {},
     seenAttentionByTab: new Map(),
-    doneMarkByTab: new Map(),
     stallsBySession: {},
     briefsBySession: { "s-1": brief() },
     now,
@@ -135,6 +137,28 @@ describe("dashboard instrument DOM", () => {
     expect(instrument?.querySelector("[data-instrument-slot='sid']")).toBeNull();
     expect(instrument?.getAttribute("title")).not.toContain("≈$1.23");
     expect(instrument?.getAttribute("title")).not.toContain("sid a1b2c3d4");
+  });
+
+  it("passes the peer tab's current working directory to transcript links", async () => {
+    const peer = { ...card(), windowLabel: "mycmux-w2" };
+    usePeerWindowTabsStore.getState().acceptIndex(peerIndex(peer.windowLabel));
+    receiverMock.fragments.mockResolvedValue([{ window_label: peer.windowLabel }]);
+    const renderPeer = (cwd: string) => act(async () => {
+      root.render(
+        <ChatColumn
+          card={{ ...peer, tab: { ...peer.tab, cwd } }}
+          events={[]} now={now} active pinned={false} dragging={false} dropPreview={false}
+          motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null}
+          onActivate={() => {}} onTogglePin={() => {}} onClose={() => {}}
+          onFocusComposer={() => {}} onJump={() => {}} onReorderKeyDown={() => {}}
+        />,
+      );
+    });
+    const linkCwd = () => host.querySelector<HTMLElement>("[data-transcript-cwd]")?.dataset.transcriptCwd;
+    await renderPeer("/Volumes/team");
+    expect(linkCwd()).toBe("/Volumes/team");
+    await renderPeer("/Volumes/team/docs");
+    expect(linkCwd()).toBe("/Volumes/team/docs");
   });
 
   it("disables the jump of a retained peer card when its receiver closes",async()=>{

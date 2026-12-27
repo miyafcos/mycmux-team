@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import { applyInputToDraft, EMPTY_DRAFT, type InputLineDraft } from "../../lib/inputLineDraft";
+import { noteCliExitCommand } from "../../stores/paneMetadataStore";
 import type { TurnMarkPersistSnapshot } from "../../types";
 import { scanVtInput, type VtInputScanState } from "../../lib/vtInputScan";
 import {
@@ -24,6 +25,11 @@ export const TURN_MARK_PERSIST_MAX = 100;
 export const TURN_MARK_PERSIST_LABEL_MAX = 80;
 
 export type { TurnMarkPersistSnapshot };
+
+/** Replaying scrollback can add a boundary even before the first message. */
+export function hasSentTurn(marks: readonly TurnMarkPersistSnapshot[] | null | undefined): boolean {
+  return !!marks?.some((mark) => mark.label !== RESTORE_BOUNDARY_LABEL);
+}
 
 const turnDrafts = new Map<string, InputLineDraft>();
 
@@ -474,7 +480,11 @@ export function noteTurnInput(sessionId: string, data: string, scrollbackOffset?
   if (sanitized !== null) {
     const { segments, count } = splitSubmits(sanitized);
     if (count > 0) {
-      noteTurnSubmit(sessionId, `${draft.text}${segments[0] ?? ""}`, Date.now(), scrollbackOffset);
+      const first = draft.text + (segments[0] ?? "");
+      if (draft.clean && !draft.pending && !draft.inPaste && count === 1 && sanitized.endsWith("\r")) {
+        noteCliExitCommand(sessionId, first);
+      }
+      noteTurnSubmit(sessionId, first, Date.now(), scrollbackOffset);
       for (let index = 1; index < segments.length; index += 1) {
         noteTurnSubmit(sessionId, segments[index] ?? "", Date.now(), scrollbackOffset);
       }

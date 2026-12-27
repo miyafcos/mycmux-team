@@ -291,6 +291,9 @@ async fn switch_cli_account_inner(app: AppHandle, provider: CliProvider, profile
             crate::usage::log_oauth_failure(&app, "switch_cli_account", error);
         }
     }
+    if let Ok(change) = &result {
+        crate::resume_state::usage::switched(app.state::<crate::AppState>().session_state_store.clone(), change);
+    }
     if let Some(trial_switch) = trial_switch {
         return trial_switch.finish_switch(result, |agent, uncertain| {
             let _ = app.emit("mycmux://agent-wire-notice", serde_json::json!({ "accountChanged": { "agent": agent, "uncertain": uncertain } }));
@@ -334,13 +337,21 @@ fn gemini_refused_in_test_profile() -> Result<(), String> {
     Ok(())
 }
 
+// agy signs in through a normal terminal and replaces the machine-wide login.
+#[tauri::command]
+pub fn check_gemini_login() -> Result<(), String> {
+    gemini_refused_in_test_profile()
+}
+
 #[tauri::command(async)]
 pub async fn list_gemini_accounts(app: AppHandle) -> Result<cli_accounts::gemini::GeminiAccounts, String> {
     let base = app_data_dir(&app)?;
     if crate::test_profile::blocks_real_gemini() {
-        return Ok(cli_accounts::gemini::unsupported());
+        return Ok(cli_accounts::gemini::unsupported(cli_accounts::gemini::ERR_GEMINI_TRIAL));
     }
-    let Some(store) = gemini_store() else { return Ok(cli_accounts::gemini::unsupported()) };
+    let Some(store) = gemini_store() else {
+        return Ok(cli_accounts::gemini::unsupported(cli_accounts::gemini::ERR_GEMINI_UNSUPPORTED));
+    };
     run_blocking("gemini account list", move || cli_accounts::gemini::list(&base, store.as_ref())).await
 }
 

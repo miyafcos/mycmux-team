@@ -1,3 +1,5 @@
+import type { IBuffer } from "@xterm/xterm";
+
 // Shared bounds for reading logical lines out of an xterm buffer.
 //
 // Two call sites depend on these producing identical results:
@@ -14,3 +16,15 @@ export const TERMINAL_SNAPSHOT_SCAN_MULTIPLIER = 4;
 
 /** Cap on rows joined back into a single wrapped logical line. */
 export const TERMINAL_SNAPSHOT_MAX_WRAPPED_LINES = 256;
+
+export function terminalSnapshotBounds(buffer: IBuffer, maxLines: number, replayBoundary = 0) {
+  const end = buffer.length - 1;
+  const top = Math.max(buffer.baseY, replayBoundary);
+  let bottom = end;
+  while (bottom >= top && !buffer.getLine(bottom)?.translateToString(true).trim()) bottom--;
+
+  // Empty screen padding should not consume the scan budget or extend it into old history on a clear.
+  const anchor = bottom < top ? end : bottom;
+  const minLineIndex = Math.max(replayBoundary, anchor - maxLines * TERMINAL_SNAPSHOT_SCAN_MULTIPLIER);
+  return { bottom, minLineIndex };
+}

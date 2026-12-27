@@ -13,6 +13,8 @@ struct Registration { base: PathBuf, manager: Weak<SessionManager> }
 static REGISTRATION: OnceLock<Registration> = OnceLock::new();
 
 pub fn is_registered() -> bool { REGISTRATION.get().is_some() }
+/// The app's data directory, where the registered accounts are listed.
+pub fn base() -> Option<&'static Path> { REGISTRATION.get().map(|r| r.base.as_path()) }
 pub fn register(base: PathBuf, manager: &Arc<SessionManager>) {
     let _ = REGISTRATION.set(Registration { base, manager: Arc::downgrade(manager) });
 }
@@ -137,13 +139,20 @@ pub fn find_unique(roots: &[RecordRoot], provider: CliProvider, id: &str) -> Res
 /// selection rule (first traversal match unless it supplies a preference).
 pub(crate) fn find_unique_with_global(roots: &[RecordRoot], provider: CliProvider, id: &str,
     mut global_files: impl FnMut(&Path) -> Vec<PathBuf>,
+    prefer: impl FnMut(&Path, &Path) -> bool) -> Result<Option<(RecordRoot, PathBuf)>, String> {
+    try_find_unique_with_global(roots, provider, id, |root| Ok(global_files(root)), prefer)
+}
+
+/// A failed archive scan must not silently select another origin.
+pub(crate) fn try_find_unique_with_global(roots: &[RecordRoot], provider: CliProvider, id: &str,
+    mut global_files: impl FnMut(&Path) -> Result<Vec<PathBuf>, String>,
     mut prefer: impl FnMut(&Path, &Path) -> bool) -> Result<Option<(RecordRoot, PathBuf)>, String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) { return Ok(None); }
     let mut found: Option<(RecordRoot, PathBuf)> = None;
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         let files = match &root.origin {
-            Origin::Global => global_files(&root.path),
+            Origin::Global => global_files(&root.path)?,
             Origin::AccountHome {..} => {
                 let mut files = Vec::new();
                 collect_files(&root.path, &mut files, (provider == CliProvider::Grok).then_some("updates.jsonl"));
@@ -179,7 +188,6 @@ pub fn origin_for_root(kind: &str, root: &Path) -> Origin {
     parsed.unwrap_or(Origin::Global)
 }
 /// Recognize live and mirrored account records without probing credentials or the filesystem.
-#[cfg(all(test, unix))]
 pub fn account_record_path(path: &Path) -> bool { account_record_boundary(path).is_some() }
 fn account_record_boundary(path: &Path) -> Option<&Path> {
     path.ancestors().find_map(|root| {

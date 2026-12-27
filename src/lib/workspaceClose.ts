@@ -1,9 +1,11 @@
 import {
   confirmArtifactDiscard, discardArtifactDrafts, hasDirtyArtifactDrafts, unsavedArtifactDraftError, type ArtifactDiscardConsent,
 } from "../stores/artifactDraftStore";
+import { closeContext, type CloseContext } from "../stores/closedPaneStore";
 import { useComposerStore } from "../stores/composerStore";
 import { useToastStore } from "../stores/toastStore";
 import type { PaneTab } from "../types";
+import { paneTabKind } from "./paneKindCapabilities";
 import {
   agentWireTrialBoot, cancelTrialClose, confirmFreshTrialClose, finalizeTrialClose,
   captureTrialCloseOwners, prepareTrialClose, requireCompleteTrialClose, stoppedTrialCloseOwners, wireTabs,
@@ -40,6 +42,8 @@ export async function closeWorkspaceAfterConfirmation(
   prepared?: TrialCloseResult,
   approvedDrafts: ArtifactDiscardConsent | "cli" = new Set(),
 ): Promise<WorkspaceCloseResult> {
+  // Read before any await, while the caller's mark is still up.
+  const closed = closeContext([workspaceId], approvedDrafts === "cli" ? "command" : "button");
   const stores = await import("../stores/workspaceStore");
   const owners = stores.useWorkspaceListStore.getState().getWorkspace(workspaceId)?.panes.flatMap(pane => pane.tabs.map(tab => tab.id)) ?? [];
   if (approvedDrafts === "cli") {
@@ -47,12 +51,13 @@ export async function closeWorkspaceAfterConfirmation(
   } else if (hasDirtyArtifactDrafts(owners, approvedDrafts) && !await confirmArtifactDiscard(owners, approvedDrafts)) {
     return { closed: false, name: null, paneCount: 0, tabCount: 0, killedSessionIds: [], undoRecorded: 0 };
   }
-  if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared, approvedDrafts);
-  const [{ pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }] = await Promise.all([
+  if (agentWireTrialBoot()) return closeTrialWorkspace(workspaceId, prepared, approvedDrafts, closed);
+  const [{ pushClosedWorkspace }, { evictTerminalCache }, ipc, { tabHasPty }, { toConfig }] = await Promise.all([
     import("../stores/closedPaneStore"),
     import("../components/terminal/XTermWrapper"),
     import("./ipc"),
     import("./tabLifecycle"),
+    import("../components/layout/SocketListener"),
   ]);
   const { useWorkspaceListStore, useUiStore, usePaneMetadataStore } = stores;
   const { killSession, removeWorkspaceScrollback } = ipc;
@@ -71,10 +76,12 @@ export async function closeWorkspaceAfterConfirmation(
   const focusedSessionId = listState.activeWorkspaceId === workspaceId
     ? useUiStore.getState().activePaneId
     : listState.lastActivePaneByWorkspace[workspaceId] ?? null;
-  const undoRecorded = pushClosedWorkspace(ws, focusedSessionId);
+  const snapshot = toConfig(ws);
+  const undoRecorded = pushClosedWorkspace(ws, focusedSessionId, closed);
   const killedSessionIds: string[] = [];
   for (const pane of ws.panes) {
     for (const tab of pane.tabs) {
+      if (tab.type === "web" && tab.presetId === "browser") usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
       if (!tabHasPty(tab)) continue;
       evictTerminalCache(tab.sessionId);
       killSession(tab.sessionId).catch((err) =>
@@ -89,7 +96,7 @@ export async function closeWorkspaceAfterConfirmation(
   useWorkspaceListStore.getState().removeWorkspace(workspaceId);
   for (const pane of ws.panes) releaseClosedTabImages(pane.tabs);
   discardArtifactDrafts(currentOwners);
-  await removeWorkspaceScrollback(workspaceId, killedSessionIds).catch((err) =>
+  await removeWorkspaceScrollback(workspaceId, killedSessionIds, undefined, killedSessionIds, snapshot).catch((err) =>
     console.warn("[mycmux] removeWorkspaceScrollback failed", workspaceId, err),
   );
   return {
@@ -104,11 +111,12 @@ export async function closeWorkspaceAfterConfirmation(
 
 
 export async function prepareTrialWorkspaceClose(workspaceId: string, automatic = false): Promise<TrialCloseResult> {
+  const { from } = closeContext([workspaceId], automatic ? "command" : "button");
   const { useWorkspaceListStore } = await import("../stores/workspaceStore");
   const state = useWorkspaceListStore.getState();
   if (automatic && state.activeWorkspaceId === workspaceId) throw new Error("workspace.close refuses the active workspace");
   const scope = { kind: "workspace", workspaceId } as const;
-  const plan = await prepareTrialClose(scope, wireTabs(state.workspaces, scope), automatic);
+  const plan = await prepareTrialClose(scope, wireTabs(state.workspaces, scope), automatic, undefined, from);
   // Recheck after each automatic preparation, including a retry after a stale placement.
   if (automatic && useWorkspaceListStore.getState().activeWorkspaceId === workspaceId) {
     await cancelTrialClose(plan.operation);
@@ -119,12 +127,14 @@ export async function prepareTrialWorkspaceClose(workspaceId: string, automatic 
 
 async function closeTrialWorkspace(
   workspaceId: string, prepared: TrialCloseResult | undefined, approvedDrafts: ArtifactDiscardConsent | "cli",
+  closed: CloseContext,
 ): Promise<WorkspaceCloseResult> {
-  const [stores, { pushClosedWorkspace, withClosedPaneOrder }, { evictTerminalCache }, ipc] = await Promise.all([
+  const [stores, { pushClosedWorkspace, withClosedPaneOrder }, { evictTerminalCache }, ipc, { toConfig }] = await Promise.all([
     import("../stores/workspaceStore"),
     import("../stores/closedPaneStore"),
     import("../components/terminal/terminalCache"),
     import("./ipc"),
+    import("../components/layout/SocketListener"),
   ]);
   const { useWorkspaceListStore, usePaneMetadataStore, useWorkspaceLayoutStore, useUiStore } = stores;
   const before = useWorkspaceListStore.getState();
@@ -185,18 +195,23 @@ async function closeTrialWorkspace(
     requireCompleteTrialClose(receipt);
     throw new Error("trial_close_targets_changed");
   }
-  const undoRecorded = withClosedPaneOrder(receipt.normalCloseOrder, () => pushClosedWorkspace(live, useUiStore.getState().activePaneId));
+  const snapshot = toConfig(live);
+  const undoRecorded = withClosedPaneOrder(receipt.normalCloseOrder, () => pushClosedWorkspace(live, useUiStore.getState().activePaneId, closed));
   for (const { tab, epoch } of stopped) {
+    if (tab.type === "web" && tab.presetId === "browser") usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
     if (epoch === null) continue;
     evictTerminalCache(tab.sessionId);
     usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
     killedSessionIds.push(tab.sessionId);
   }
+  // Dormant and unopened terminals have a layout entry but no running session.
+  const layoutSessionIds = live.panes.flatMap(pane =>
+    pane.tabs.filter(tab => paneTabKind(tab) === "terminal").map(tab => tab.sessionId));
   useWorkspaceListStore.getState().removeWorkspace(workspaceId);
+  const cleanup = ipc.removeWorkspaceScrollback(workspaceId, killedSessionIds, receipt.trialTabs, layoutSessionIds, snapshot);
   for (const pane of live.panes) releaseClosedTabImages(pane.tabs);
   discardArtifactDrafts(tabIds);
-  await finalizeTrialClose(plan.operation);
-  await ipc.removeWorkspaceScrollback(workspaceId, killedSessionIds).catch(() => {});
+  await Promise.all([finalizeTrialClose(plan.operation), cleanup.catch(() => {})]);
   return {
     closed: true, name: workspace.name, paneCount: live.panes.length,
     tabCount: stopped.length + receipt.trialTabs.length, killedSessionIds, undoRecorded,

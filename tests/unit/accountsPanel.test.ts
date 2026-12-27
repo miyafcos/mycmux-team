@@ -9,11 +9,13 @@ import { AccountsPanel } from "../../src/components/layout/AccountsPanel";
 import {
   SHARED_RESET_TITLE,
   formatResetShort,
+  formatUpdatedAt,
 } from "../../src/lib/accountRows";
 import type { ProfileUsage, WindowStat } from "../../src/lib/ipc";
 import type { ResetTickets } from "../../src/lib/resetTickets";
 import { useResetTicketStore } from "../../src/stores/resetTicketStore";
 import { useUiStore } from "../../src/stores/uiStore";
+import { useUsageStore } from "../../src/stores/usageStore";
 
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: vi.fn() }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn() }));
@@ -149,8 +151,11 @@ describe("panel layout", () => {
 
 describe("CliAccountsPanel editing contracts", () => {
   it("does not submit or cancel a rename while the IME is composing", () => {
-    expect(cliPanelSource).toContain('event.key === "Enter" && !event.nativeEvent.isComposing');
-    expect(cliPanelSource).toContain('event.key === "Escape" && !event.nativeEvent.isComposing');
+    const keys = cliPanelSource.slice(cliPanelSource.indexOf("function LabelEditor"));
+    const composing = keys.indexOf("if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;");
+    expect(composing).toBeGreaterThan(0);
+    expect(keys.indexOf('if (event.key === "Enter") onSave();')).toBeGreaterThan(composing);
+    expect(keys.indexOf('if (event.key === "Escape") {')).toBeGreaterThan(composing);
   });
 });
 
@@ -200,13 +205,13 @@ describe("add account entry points", () => {
     expect(cliPanelSource).toContain("+ アカウントを追加");
     expect(cliPanelSource).toContain("aria-label={addAccountLabel(provider)}");
     expect(cliPanelSource).toContain('startLogin(provider, "new")');
-    expect(cliPanelSource).toContain('label="再ログイン"');
+    expect(cliPanelSource).toContain('label="ログインし直す"');
     expect(cliPanelSource).toContain('startLogin(profile.provider, "reauth", profile.id)');
     // A profile kept for re-login must still be removable from the same row.
     expect(cliPanelSource).toContain('label="削除"');
-    // The old CLI-first instructions stay, demoted to a note.
+    // The add menu also imports the current login.
     expect(cliPanelSource).toContain("現在のログインを登録/更新");
-    expect(cliPanelSource).toContain("codex login");
+    expect(cliPanelSource).toContain("void capture(provider)");
   });
 });
 
@@ -246,6 +251,29 @@ function renderPanel(row: ProfileUsage): string {
     }),
   );
 }
+
+it("keeps the list time visible in Japanese until the list timestamp arrives", async () => {
+  const previous = useUsageStore.getState().generatedAt;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const generatedAt = "2026-08-22T02:30:00Z";
+  try {
+    useUsageStore.setState({ generatedAt: null });
+    await act(async () => {
+      root.render(createElement(AccountsPanel, {
+        rows: [usageRow()], onClose: () => {}, onOpenUsageSettings: () => {},
+      }));
+    });
+    const header = container.querySelector("header")!;
+    expect(header.textContent).toContain("一覧取得時刻：不明");
+    expect(header.textContent).not.toContain("unknown");
+    await act(async () => { useUsageStore.setState({ generatedAt }); });
+    expect(header.textContent).toContain("一覧取得時刻：" + formatUpdatedAt(generatedAt));
+  } finally {
+    await act(async () => { root.unmount(); });
+    useUsageStore.setState({ generatedAt: previous });
+  }
+});
 
 describe("reset ticket chip (render)", () => {
   const tickets: ResetTickets = {

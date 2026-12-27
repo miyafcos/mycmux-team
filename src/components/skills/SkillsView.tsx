@@ -73,6 +73,8 @@ function ManagedSkillsView({ initialSkillId = null, onClose, api = skillsApi, in
   const launch = (kind: "claude" | "codex") => { if (!visible(kind)) return; if (readOnly) { setNotice(s.readOnly); return; } if (!row) return; try { startSkill(row, kind); onClose(); } catch (error) { setNotice(s.error(String(error))); } };
   const goShelf = (id: string) => { setShelf(id); setExpanded(false); setQuery(""); };
   const keyboard = (event: React.KeyboardEvent) => {
+    // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     const editing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement;
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!escape()) onClose(); }
     else if (event.key === "/" && !editing) { event.preventDefault(); search.current?.focus(); }

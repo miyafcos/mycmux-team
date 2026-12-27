@@ -5,6 +5,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import TerminalPane from "../../src/components/workspace/TerminalPane";
+import { terminalPaneStrings } from "../../src/components/workspace/terminalPaneStrings";
+import { markSeatsOpened } from "../../src/lib/ipc";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { useSettingsStore } from "../../src/stores/settingsStore";
 import { selectTrialTab, useTrialConversationStore } from "../../src/stores/trialConversationStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
@@ -26,7 +31,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", async original => ({ ...await original<object>(), listen: vi.fn(async () => () => {}) }));
 vi.mock("../../src/lib/ipc", async original => ({ ...await original<object>(),
   onSavepointPublishProgress: vi.fn().mockResolvedValue(() => {}),
+  markSeatsOpened: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock("../../src/lib/userPresence", () => ({ isUserPresent: () => true }));
 vi.mock("../../src/stores/liveBriefStore", async original => ({ ...await original<object>(),
   connectLiveBriefStore: () => () => {}, syncDashboardEvents: vi.fn(), stopEventPolling: vi.fn(),
 }));
@@ -80,6 +87,8 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+  useSessionAttentionStore.getState().resetForTests();
 });
 
 // Splits a selector list at the commas that are not inside parentheses (:is(h1, h2) is one selector).
@@ -146,3 +155,40 @@ it("moves a conversation tab's dot with the conversation's own state, not with t
   })));
   expect(seen()).toEqual([null, "0.45"]);
 });
+
+it("requires a fresh second of terminal text after a trial conversation covers it", async () => {
+  vi.useFakeTimers();
+  const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const terminal = host.querySelector<HTMLElement>("[data-agent-tab-content]")!;
+  await act(async () => {
+    selectTrialTab(place);
+    useSessionAttentionStore.setState({ seatBySession: {
+      "ordinary-session": sampleSeat("ended", { unread: true, turn_ended_at: 1_000 }),
+    } });
+  });
+  expect(terminal.style.display).not.toBe("none");
+  await pass(750);
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-trial-tab="trial-tab"]')!.click());
+  expect(terminal.style.display).toBe("none");
+  await pass(1_500);
+  expect(markSeatsOpened).not.toHaveBeenCalled();
+
+  await act(async () => selectTrialTab(place));
+  expect(terminal.style.display).not.toBe("none");
+  await pass(750);
+  expect(markSeatsOpened).not.toHaveBeenCalled();
+  await pass(500);
+  expect(markSeatsOpened).toHaveBeenCalledOnce();
+});
+
+it("offers no view switch while a trial conversation tab is selected", async () => {
+  await act(async () => {
+    useSettingsStore.setState({ agentTabContent: "conversation" });
+    useWorkspaceListStore.setState({ workspaces: [{ ...workspace, panes: [{ ...workspace.panes[0]!,
+      tabs: [{ ...workspace.panes[0]!.tabs[0]!, agentKind: "claude" }] }] }] });
+  });
+  expect(host.querySelector(".pane-agent-content-switch")).toBeNull();
+  await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${terminalPaneStrings.paneActions}"]`)!.click());
+  expect(document.querySelector('[data-pane-action="agent-tab-content"]')).toBeNull();
+});
+

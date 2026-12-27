@@ -4,7 +4,14 @@ import type { PaneLeftoverProcess } from "../../src/lib/paneLeftovers";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), openSweep: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@tauri-apps/api/core")>(), invoke: mocks.invoke, isTauri: () => true,
+  ...await importOriginal<typeof import("@tauri-apps/api/core")>(), isTauri: () => true,
+  // Saving the closed tab list is not what these tests count.
+  invoke: (command: string, ...args: unknown[]) => command.startsWith("closed_tabs_")
+    ? Promise.resolve(command === "closed_tabs_list" ? { revision: 0, entries: [] } : [])
+    : mocks.invoke(command, ...args),
+}));
+vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@tauri-apps/api/event")>(), listen: async () => () => {},
 }));
 vi.mock("../../src/components/layout/tabSweep", () => ({ openTabSweepInDashboard: mocks.openSweep }));
 
@@ -95,24 +102,24 @@ describe("closed-pane leftover notifications", () => {
     expect(groupPaneLeftovers([process("background")], [], getClosedPaneEntries())[0].title).toBe("閉じたタブ「監視 background」から残っているもの");
   });
 
-  it("checks every closed workspace terminal even beyond the five-entry undo cap", async () => {
-    const tabs = Array.from({ length: 9 }, (_, index) => tab(`tab-${index}`));
+  it("checks every closed workspace terminal even beyond the undo cap of one workspace close", async () => {
+    const tabs = Array.from({ length: 35 }, (_, index) => tab(`tab-${index}`));
     const workspace: Workspace = { id: "workspace", name: "Workspace", gridTemplateId: "1x1", panes: [pane(tabs)], status: "running", createdAt: 1 };
-    mocks.invoke.mockResolvedValue([process("tab-8")]);
-    expect(pushClosedWorkspace(workspace)).toBe(5);
-    expect(getClosedPaneCount()).toBe(5);
+    mocks.invoke.mockResolvedValue([process("tab-34")]);
+    expect(pushClosedWorkspace(workspace)).toBe(30);
+    expect(getClosedPaneCount()).toBe(30);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(useToastStore.getState().toasts[0].message).toContain("監視 tab-8");
-    expect(getClosedPaneEntries().some((entry) => entry.paneSessionId === "tab-8")).toBe(false);
-    expect(groupPaneLeftovers([process("tab-8")], [], getClosedPaneEntries())[0].title).toBe("閉じたタブ「監視 tab-8」から残っているもの");
+    expect(useToastStore.getState().toasts[0].message).toContain("監視 tab-34");
+    expect(getClosedPaneEntries().some((entry) => entry.paneSessionId === "tab-34")).toBe(false);
+    expect(groupPaneLeftovers([process("tab-34")], [], getClosedPaneEntries())[0].title).toBe("閉じたタブ「監視 tab-34」から残っているもの");
   });
 
   it("keeps a closed pane name after its undo entry is evicted", async () => {
-    for (let index = 0; index < 11; index += 1) {
+    for (let index = 0; index < 61; index += 1) {
       const current = tab(`tab-${index}`);
       pushClosedTab(pane([current]), current);
     }
-    expect(getClosedPaneCount()).toBe(10);
+    expect(getClosedPaneCount()).toBe(60);
     expect(getClosedPaneEntries().some((entry) => entry.paneSessionId === "tab-0")).toBe(false);
     mocks.invoke.mockResolvedValue([process("tab-0")]);
     await vi.advanceTimersByTimeAsync(10_000);

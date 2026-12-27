@@ -4,6 +4,8 @@ pub(crate) mod attachment_epoch;
 pub mod log;
 #[cfg(target_os = "windows")]
 mod native;
+#[cfg(target_os = "windows")]
+pub(crate) use native::watch_normal_insets;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod native;
@@ -23,7 +25,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
-const SPARE_IDLE_MS: u64 = 3000;
+const SPARE_BACKGROUND_MS: u64 = 5_000;
+const SPARE_IDLE_MS: u64 = if cfg!(windows) { SPARE_BACKGROUND_MS } else { 3000 };
 const STALE_OPERATION_MS: u64 = 300000;
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -37,9 +40,14 @@ pub struct TearoutState {
     spare: Mutex<Option<(String, bool)>>,
     warming: AtomicBool,
     last_activity_ms: AtomicU64,
+    #[cfg(any(windows, test))]
+    composing: Mutex<std::collections::HashSet<String>>,
+    #[cfg(any(windows, test))]
+    background_since: Mutex<Option<std::time::Instant>>,
     spare_generation: AtomicU64,
     moves: Mutex<HashMap<String, Arc<MoveState>>>,
     transfers: Mutex<HashMap<String, transfer::Transfer>>,
+    waiting_receivers: Mutex<HashMap<String, String>>,
     releases: Mutex<HashMap<String, Arc<ReleaseEscrow>>>,
     #[cfg(target_os = "windows")]
     restored_windows: Mutex<HashMap<String, bool>>,
@@ -48,6 +56,53 @@ pub struct TearoutState {
 }
 
 impl TearoutState {
+    pub(crate) fn wait_for_receiver(&self, label: &str, id: &str) {
+        self.waiting_receivers.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(label.to_owned(), id.to_owned());
+    }
+
+    pub(crate) fn forget_receiver(&self, label: &str) {
+        self.waiting_receivers.lock().unwrap_or_else(|e| e.into_inner()).remove(label);
+    }
+
+    fn end_receiver_wait(&self, label: &str, id: &str) -> bool {
+        let mut waiting = self.waiting_receivers.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.get(label).map(String::as_str) != Some(id) { return false; }
+        waiting.remove(label);
+        true
+    }
+
+    // A slow WebView build can outlast the boot query even when build() succeeds.
+    fn retire_receiver(
+        &self, registry: &crate::window_registry::WindowRegistry, label: &str, id: &str,
+        source: &str, exists: bool, notify: impl FnOnce(&str),
+    ) -> bool {
+        if !registry.matches_workspace_window(label, id, source) { return false; }
+        let unanswered = self.end_receiver_wait(label, id);
+        if !exists { registry.cancel_workspace_window(label, id, source); }
+        if unanswered || !exists {
+            notify("新しいウィンドウの準備が間に合いませんでした。もう一度お試しください。");
+        }
+        exists
+    }
+
+    pub(crate) fn blocks_renderer_reload(&self, label: &str) -> bool {
+        // The watchdog must not wait on a stalled drag or treat a busy lock as safe.
+        if self.releases.try_lock().map_or(true, |all| all.values().any(|release| {
+            let frame = &release.frame;
+            (frame.label == label || frame.source == label || frame.receiver == label)
+                && release.pending_for(&frame.label)
+        })) { return true; }
+        if self.transfers.try_lock().map_or(true, |all| all.values().any(|transfer| {
+            transfer.reserved() && (transfer.source == label || transfer.receiver == label || transfer.finalizer == label)
+        })) { return true; }
+        self.moves.try_lock().map_or(true, |all| all.values().any(|movement| {
+            !movement.closed.load(Ordering::Acquire)
+                && [&movement.source_label, &movement.moving_label, &movement.receiver].iter()
+                    .any(|owner| owner.try_lock().map_or(true, |v| v.as_deref() == Some(label)))
+        }))
+    }
+
     fn activity(&self) { self.last_activity_ms.store(unix_ms(), Ordering::Release); }
 
     #[cfg(target_os = "windows")]
@@ -73,13 +128,43 @@ impl TearoutState {
         if followers.get(label).is_some_and(|current| Arc::ptr_eq(current, stop)) { followers.remove(label); }
     }
 
-    // Called on the async side, before warming or reserving a spare label.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
-    fn check_idle_warm(&self, idle_only: Option<bool>, now: u64, left_held: bool) -> Result<(), String> {
-        if idle_only != Some(true) { return Ok(()); }
-        if left_held || now.saturating_sub(self.last_activity_ms.load(Ordering::Acquire)) < SPARE_IDLE_MS {
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_composing(&self, label: &str, active: bool) {
+        let mut composing = self.composing.lock().unwrap_or_else(|e| e.into_inner());
+        if active {
+            composing.insert(label.to_owned());
+        } else if composing.remove(label) {
+            self.activity();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn background_ready(&self, away: bool, now: std::time::Instant) -> bool {
+        let mut since = self.background_since.lock().unwrap_or_else(|e| e.into_inner());
+        if !away {
+            *since = None;
+            return false;
+        }
+        now.saturating_duration_since(*since.get_or_insert(now))
+            >= std::time::Duration::from_millis(SPARE_BACKGROUND_MS)
+    }
+
+    fn check_idle_input(&self, now: u64, input_active: bool) -> Result<(), String> {
+        #[cfg(any(windows, test))]
+        if !self.composing.lock().map_err(|e| e.to_string())?.is_empty() {
             return Err("tearout_warm_deferred".into());
         }
+        if input_active || now.saturating_sub(self.last_activity_ms.load(Ordering::Acquire)) < SPARE_IDLE_MS {
+            return Err("tearout_warm_deferred".into());
+        }
+        Ok(())
+    }
+
+    // Called on the async side, before warming or reserving a spare label.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    fn check_idle_warm(&self, idle_only: Option<bool>, now: u64, input_active: bool) -> Result<(), String> {
+        if idle_only != Some(true) { return Ok(()); }
+        self.check_idle_input(now, input_active)?;
         // Release this separate lock before taking transfers -> moves.
         if !self.releases.lock().map_err(|e| e.to_string())?.is_empty() {
             return Err("tearout_warm_deferred".into());
@@ -101,14 +186,18 @@ impl TearoutState {
         &self,
         idle_only: Option<bool>,
         now: u64,
-        left_held: impl FnOnce() -> bool,
+        input_active: impl FnOnce() -> bool,
         reserve: impl FnOnce() -> Result<R, String>,
         label_of: impl FnOnce(&R) -> String,
     ) -> Result<Option<WarmPreparation<R>>, String> {
-        if let Some((label, _)) = self.spare.lock().map_err(|e| e.to_string())?.as_ref() {
+        if let Some((label, ready)) = self.spare.lock().map_err(|e| e.to_string())?.as_ref() {
+            // A queued automatic build may still be deferred on the UI thread.
+            if cfg!(any(windows, test)) && idle_only != Some(true) && !ready && self.warming.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             return Ok(Some(WarmPreparation::Existing(label.clone())));
         }
-        self.check_idle_warm(idle_only, now, idle_only == Some(true) && left_held())?;
+        self.check_idle_warm(idle_only, now, idle_only == Some(true) && input_active())?;
         if self.warming.swap(true, Ordering::AcqRel) {
             return Ok(None);
         }
@@ -133,14 +222,50 @@ pub(crate) fn idle_spare_label(app: &AppHandle) -> Option<String> {
     spare.as_ref().map(|(label, _)| label.clone())
 }
 
+fn release_unshown_spares(app: &AppHandle, source: &str) {
+    let app_state = app.state::<crate::AppState>();
+    let registry = &app_state.window_registry;
+    for (label, token) in registry.unshown_spares_from(source) {
+        let Some(window) = app.get_window(&label) else { continue };
+        // The source removes its tabs only after reveal. Crash rescue may already
+        // have handed work to the spare before this callback.
+        let retire = match window.is_visible() {
+            Ok(true) => continue,
+            Ok(false) => !registry.spare_has_work(&label)
+                && registry.mark_tearout_rollback(&label, source, &token),
+            Err(_) => false,
+        };
+        if !retire || window.destroy().is_err() {
+            if retire { registry.set_close_intent(&label, false); }
+            #[cfg(windows)]
+            let shown = native::quiet_show(&window, false).is_ok() || window.show().is_ok();
+            #[cfg(not(windows))]
+            let shown = window.show().is_ok();
+            if shown { registry.mark_spare_shown(&label); }
+        }
+        // A prepare may still hold the transfer lock while waiting on a session.
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<TearoutState>();
+            let mut transfers = state.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            transfers.retain(|_, entry| !(entry.phase == transfer::Phase::Prepared
+                && entry.receiver == label && entry.delivery_token == token));
+        });
+    }
+}
+
 /// An idle spare must not keep the app alive or receive crash-rescued work.
 pub fn release_idle_after_destroy(app: &AppHandle, dying: &str) {
     expire_releases_for_window(app, dying);
     let state = app.state::<TearoutState>();
+    state.forget_receiver(dying);
     #[cfg(target_os = "windows")]
     state.stop_follower(dying);
+    #[cfg(windows)]
+    state.set_composing(dying, false);
     #[cfg(target_os = "windows")]
     if let Ok(mut restored) = state.restored_windows.lock() { restored.remove(dying); }
+    release_unshown_spares(app, dying);
     let label = state
         .spare
         .lock()
@@ -156,9 +281,8 @@ pub fn release_idle_after_destroy(app: &AppHandle, dying: &str) {
         }
         return;
     }
-    if app
-        .windows()
-        .keys()
+    if crate::commands::window::all_window_labels(app)
+        .iter()
         .any(|candidate| candidate != dying && candidate != &label)
     {
         return;
@@ -507,6 +631,12 @@ pub async fn tearout_prepare(
     finalizer: Option<String>,
     receiver_creation_id: Option<String>,
 ) -> Result<Option<NativeStartRefusal>, String> {
+    // The source asks to prepare only after this receiver answered its boot query.
+    if let Some(id) = receiver_creation_id.as_deref() {
+        if app.state::<crate::AppState>().window_registry.matches_workspace_window(&receiver, id, window.label()) {
+            state.end_receiver_wait(&receiver, id);
+        }
+    }
     if app.get_window(&receiver).is_none()
         || app
             .state::<crate::AppState>()
@@ -524,11 +654,13 @@ pub async fn tearout_prepare(
     }
     let source_proof = attachment_epoch::window_proof(&window);
     let receiver_proof = attachment_epoch::window_proof(&app.get_window(&receiver).ok_or("tearout_receiver_unavailable")?);
-    let _ = state;
     crate::util::task::run_blocking("tearout_prepare", move || {
         let state = app.state::<TearoutState>();
         let app_state = app.state::<crate::AppState>();
         let mut transfers = state.transfers.lock().map_err(|e| e.to_string())?;
+        if !source_proof.live() || !receiver_proof.live() || app_state.window_registry.is_closing(&receiver) {
+            return Err("tearout_receiver_unavailable".into());
+        }
         if transfers.contains_key(&id) || transfers.values().any(|entry| entry.delivery_token == delivery_token) {
             return Err("tearout_transfer_duplicate".into());
         }
@@ -689,6 +821,77 @@ pub async fn on_ui<T: Send + 'static>(
     receive.await.map_err(|e| e.to_string())?
 }
 
+/// Builds a window that stays hidden until its page is ready. WebView2 takes the input for it
+/// before `build` returns, and refusing that makes wry give the whole window up, so the input is
+/// handed back afterwards. Main thread only.
+pub(crate) fn build_hidden_window(
+    app: &AppHandle,
+    builder: tauri::WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
+) -> Result<tauri::WebviewWindow, String> {
+    #[cfg(target_os = "windows")]
+    let input = native::input_before_build(app);
+    let window = builder.build().map_err(|e| e.to_string())?;
+    crate::commands::window::require_native_window(&window.as_ref().window())?;
+    #[cfg(target_os = "windows")]
+    if input.is_some() || idle_spare_label(app).as_deref() == Some(window.label()) {
+        // A spare prepared in the background can take focus after the user comes back.
+        native::hand_back_input(app, &window, input);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+    Ok(window)
+}
+
+#[cfg(any(windows, test))]
+fn allow_settle_focus(foreground: usize, windows: &[usize]) -> bool {
+    foreground != 0 && windows.contains(&foreground)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default)]
+struct BuildInput {
+    owner: usize,
+    receiver: usize,
+}
+
+#[cfg(any(windows, test))]
+impl BuildInput {
+    fn observe(&mut self, losing: (usize, usize), gaining: (usize, usize)) {
+        // Changes between children of the hidden window must not replace the previous receiver.
+        self.receiver = if gaining.1 == self.owner { gaining.0 }
+            else if losing.1 == self.owner { losing.0 }
+            else { return };
+    }
+
+    fn follow_late_focus(
+        mut self, spare: usize, foreground: usize, (view, root): (usize, usize),
+        visible_window: impl FnOnce(usize) -> bool,
+    ) -> Self {
+        let owner = if foreground == spare { root } else { foreground };
+        if owner != 0 && owner != spare && owner != self.owner {
+            // The user may come back from another app to the window they left.
+            if !visible_window(owner) { return self; }
+            self.owner = owner;
+            // The new window may be in front before its view gets focus.
+            self.receiver = 0;
+        }
+        if root == self.owner { self.receiver = view; }
+        self
+    }
+}
+
+#[cfg(any(windows, test))]
+fn spare_took_input(owner: usize, spare: usize, foreground: usize, focused_root: usize) -> bool {
+    owner != 0 && spare != 0 && owner != spare && focused_root == spare
+        && (foreground == owner || foreground == spare)
+}
+
+#[cfg(any(windows, test))]
+fn recent_input(now: u32, last_input: Option<u32>) -> bool {
+    // Both Windows counters wrap after about 49 days.
+    last_input.is_none_or(|last| now.wrapping_sub(last) < 60_000)
+}
+
 #[tauri::command]
 pub async fn tearout_warm(
     app: AppHandle,
@@ -703,11 +906,11 @@ pub async fn tearout_warm(
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         #[cfg(target_os = "windows")]
-        let left_held = native::left_button_down;
+        let input_active = || native::input_active(&state);
         #[cfg(not(target_os = "windows"))]
-        let left_held = || false;
+        let input_active = || false;
         let (reservation, label, generation) = match state.prepare_warm(
-            idle_only, unix_ms(), left_held,
+            idle_only, unix_ms(), input_active,
             || match crate::commands::window::resolve_child_window_label(&app, None) {
                 Ok(crate::commands::window::ResolvedChildWindow::New(reservation)) => Ok(reservation),
                 other => Err(format!("Fresh tear-out reservation failed: {other:?}")),
@@ -726,6 +929,12 @@ pub async fn tearout_warm(
                 != generation
             {
                 return Ok(());
+            }
+            // A key may arrive while the UI task is queued.
+            #[cfg(windows)]
+            if idle_only == Some(true) {
+                let state = app.state::<TearoutState>();
+                state.check_idle_input(unix_ms(), native::input_active(&state))?;
             }
             #[cfg(target_os = "macos")]
             native::capture_mouse_down(true);
@@ -747,18 +956,16 @@ pub async fn tearout_warm(
             .initialization_script("window.__MYCMUX_TEAROUT_WINDOW__ = true;")
             .initialization_script(format!("window.__MYCMUX_LAYOUT_PUBLICATION_ID__ = {publication_id:?};"));
             // Windows must not retain tao's MARKER_DONT_FOCUS after first reveal.
-            // Quiet first show is handled natively while the window is hidden.
             #[cfg(target_os = "windows")]
             let builder = builder.focused(true);
             #[cfg(target_os = "macos")]
             let builder = builder.focused(false);
-            let window = builder.build()
-            .map_err(|e| {
+            let window = build_hidden_window(&app, builder).map_err(|e| {
                 registry.unregister_fragment_publisher(reservation.label());
                 registry.set_close_intent(reservation.label(), false);
-                e.to_string()
+                crate::diag_warn!("window", "failed to prepare the spare window {}: {e}", reservation.label());
+                e
             })?;
-            // Initial focus can precede observer registration during build().
             crate::watchdog::NATIVE_FOCUS.spare_created();
             crate::watchdog::register_process_failed(window.as_ref());
             window
@@ -824,12 +1031,56 @@ pub async fn tearout_warm(
     }
 }
 
+fn reveal_in_foreground(
+    foreground: impl Fn() -> bool,
+    quiet_show: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let before = foreground();
+    quiet_show()?;
+    Ok(before && foreground())
+}
+
+pub(crate) async fn reveal_ordinary_child(window: tauri::Window, focus: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    on_ui(&app, move |app| {
+        if !crate::commands::window::is_valid_child_window_label(window.label())
+            || idle_spare_label(&app).as_deref() == Some(window.label())
+            || window.is_visible().map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        native::reveal_ordinary_child(&window, focus)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(target_os = "windows")]
+            let can_focus = reveal_in_foreground(
+                || focus && native::may_focus_after_settle(&app),
+                || native::quiet_show(&window, false),
+            )?;
+            #[cfg(not(target_os = "windows"))]
+            let can_focus = reveal_in_foreground(
+                || focus && app.windows().values().any(|w| w.is_focused().unwrap_or(false)),
+                || window.show().map_err(|e| e.to_string()),
+            )?;
+            if can_focus {
+                window.set_focus().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }).await
+}
+
 #[tauri::command]
 pub async fn tearout_child_ready(
     app: AppHandle,
     window: tauri::Window,
     state: State<'_, TearoutState>,
+    ordinary: Option<bool>,
 ) -> Result<(), String> {
+    if ordinary == Some(true) {
+        return reveal_ordinary_child(window, true).await;
+    }
     #[cfg(target_os = "windows")]
     {
         let maximized = state.restored_windows.lock().map_err(|e| e.to_string())?.remove(window.label());
@@ -864,10 +1115,13 @@ pub async fn tearout_take_spare(
         .window_registry
         .claim_tearout_spare(label, window.label(), &rollback_token)?;
     state.activity();
-    Ok(spare.take().map(|(label, _)| {
-        crate::watchdog::NATIVE_FOCUS.spare_adopted();
-        label
-    }))
+    let taken = spare.take().map(|(label, _)| label);
+    drop(spare);
+    crate::watchdog::NATIVE_FOCUS.spare_adopted();
+    // Only the source schedules the next refill, even after a drag from a child.
+    #[cfg(windows)]
+    let _ = app.emit("mycmux://tearout-spare-taken", window.label());
+    Ok(taken)
 }
 
 #[tauri::command]
@@ -936,18 +1190,20 @@ pub async fn tearout_show(
         let _ = (app, label, offset_x, offset_y, logical_width, logical_height);
         Err("Native pane tear-out is Windows-only".into())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        on_ui(&app, move |app| {
-            native::reveal(&app, &label, offset_x, offset_y,
-                logical_width.unwrap_or(720.0), logical_height.unwrap_or(520.0))
-        }).await
-    }
-    #[cfg(target_os = "macos")]
-    {
+        #[cfg(target_os = "macos")]
         let _ = (logical_width, logical_height);
         on_ui(&app, move |app| {
-            native::reveal(&app, &label, offset_x, offset_y)
+            let state = app.state::<crate::AppState>();
+            if state.window_registry.is_closing(&label) { return Err("tearout_receiver_unavailable".into()); }
+            #[cfg(windows)]
+            let reveal = native::reveal(&app, &label, offset_x, offset_y,
+                logical_width.unwrap_or(720.0), logical_height.unwrap_or(520.0))?;
+            #[cfg(target_os = "macos")]
+            let reveal = native::reveal(&app, &label, offset_x, offset_y)?;
+            state.window_registry.mark_spare_shown(&label);
+            Ok(reveal)
         }).await
     }
 }
@@ -1412,13 +1668,15 @@ pub async fn tearout_retire(
         if let Some(id) = creation_id.as_deref() {
             let app_state = app.state::<crate::AppState>();
             let registry = &app_state.window_registry;
-            if !registry.matches_workspace_window(&label, id, &caller) {
-                return Ok(());
-            }
-            if app.get_window(&label).is_none() {
-                registry.cancel_workspace_window(&label, id, &caller);
-                return Ok(());
-            }
+            let exists = app.get_window(&label).is_some();
+            let retire = state.retire_receiver(registry, &label, id, &caller, exists, |reason| {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                if registry.is_closing(&caller) || crate::commands::quit::is_quitting(&app) { return; }
+                crate::diag_warn!("window", "workspace receiver did not answer before retirement: {label}");
+                app.dialog().message(reason.to_owned()).title("mycmux")
+                    .kind(MessageDialogKind::Warning).parent(&window).show_with_result(|_| {});
+            });
+            if !retire { return Ok(()); }
             #[cfg(target_os = "windows")]
             state.stop_follower(&label);
         }
@@ -1490,7 +1748,13 @@ pub async fn tearout_settle(app: AppHandle, label: String) -> Result<(), String>
             if let Some(window) = app.get_window(&label) {
                 native::set_alpha(&window, 255)?;
                 #[cfg(target_os = "windows")]
+                if !native::may_focus_after_settle(&app) {
+                    return Ok(());
+                }
+                #[cfg(target_os = "windows")]
                 window.set_focus().map_err(|e| e.to_string())?;
+                #[cfg(target_os = "windows")]
+                native::focus_content_if_needed(&window);
                 #[cfg(target_os = "macos")]
                 window.set_focusable(true).map_err(|e| e.to_string())?;
             }
@@ -1595,6 +1859,172 @@ pub async fn tearout_restore_geometry(
 mod native_start_refusal_tests {
     use super::*;
 
+    #[test]
+    fn a_slow_workspace_window_reports_only_the_unanswered_opening() {
+        let state = TearoutState::default();
+        let registry = crate::window_registry::WindowRegistry::new();
+        let label = "mycmux-w2";
+        registry.track_workspace_window(label, "slow".into(), "main".into());
+        state.wait_for_receiver(label, "slow");
+        // Native construction finished after the source already stopped waiting.
+        let mut notices = Vec::new();
+        let mut retire = |id: &str, source: &str, exists| {
+            state.retire_receiver(&registry, label, id, source, exists, |reason| notices.push(reason.to_owned()))
+        };
+        assert!(!retire("slow", "other", true));
+        assert!(!retire("old", "main", true));
+        assert!(retire("slow", "main", true));
+        assert!(retire("slow", "main", true));
+
+        // A refusal or rollback after the handshake is not a second boot failure.
+        registry.track_workspace_window(label, "next".into(), "main".into());
+        state.wait_for_receiver(label, "next");
+        assert!(!retire("slow", "main", true));
+        assert!(state.end_receiver_wait(label, "next"));
+        assert!(retire("next", "main", true));
+        assert_eq!(notices, ["新しいウィンドウの準備が間に合いませんでした。もう一度お試しください。"]);
+    }
+
+    #[test]
+    fn renderer_reload_waits_for_both_sides_of_moves_and_unfinished_transfers() {
+        let state = TearoutState::default();
+        let movement = Arc::new(MoveState::default());
+        *movement.source_label.lock().unwrap() = Some("main".into());
+        *movement.moving_label.lock().unwrap() = Some("child".into());
+        state.moves.lock().unwrap().insert("drag".into(), movement.clone());
+        assert!(state.blocks_renderer_reload("main"));
+        assert!(state.blocks_renderer_reload("child"));
+        assert!(!state.blocks_renderer_reload("other"));
+        movement.closed.store(true, Ordering::Release);
+        assert!(!state.blocks_renderer_reload("main"));
+        let transfer = transfer::Transfer::new("main".into(), "child".into(), vec![], "receipt".into(), None);
+        state.transfers.lock().unwrap().insert("drag".into(), transfer);
+        assert!(state.blocks_renderer_reload("main"));
+        assert!(state.blocks_renderer_reload("child"));
+        assert!(!state.blocks_renderer_reload("other"));
+        state.transfers.lock().unwrap().get_mut("drag").unwrap().finalized = true;
+        assert!(!state.blocks_renderer_reload("child"));
+    }
+
+    #[test]
+    fn hidden_windows_are_built_in_one_place_that_notices_a_failed_creation() {
+        // wry fails the creation when a hook refuses the focus WebView2 asks for, and the runtime
+        // then still reports success: the app could no longer tear tabs out, nor exit.
+        let native = include_str!("native.rs");
+        let observer = native.split_once("fn observe_build_focus(").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(observer.contains("HCBT_SETFOCUS"));
+        assert!(!observer.contains("return") && !observer.contains("LRESULT("));
+        assert!(observer.trim_end().ends_with("unsafe { CallNextHookEx(None, code, target, data) }"));
+        let here = include_str!("mod.rs").split_once("mod native_start_refusal_tests").unwrap().0;
+        let windows = include_str!("../commands/window.rs").split_once("mod tests {").unwrap().0;
+        assert_eq!(here.matches("builder.build()").count() + windows.matches("builder.build()").count(), 1);
+        assert_eq!(here.matches("build_hidden_window(&app, builder)").count(), 1);
+        assert_eq!(windows.matches("build_hidden_window(&app_handle, builder)").count(), 1);
+        let build = here.split_once("fn build_hidden_window(").unwrap().1;
+        assert!(build.find("builder.build()").unwrap() < build.find("require_native_window(").unwrap());
+        assert!(build.find("require_native_window(").unwrap() < build.find("hand_back_input(").unwrap());
+    }
+
+    #[test]
+    fn building_a_spare_follows_the_web_pane_chosen_meanwhile() {
+        let (owner, hidden) = (1, 2);
+        let (a, b) = (10, 11);
+        let initial = BuildInput { owner, receiver: a };
+        let mut selected = initial;
+        selected.observe((a, owner), (b, owner));
+        assert_eq!(selected.receiver, b);
+        // The transfer to WebView2 can also be the first observed event.
+        let mut taken = initial;
+        taken.observe((b, owner), (20, hidden));
+        taken.observe((20, hidden), (21, hidden));
+        assert_eq!(taken.receiver, b);
+    }
+
+    #[test]
+    fn late_spare_focus_tracks_the_selected_window_and_waits_while_another_app_is_in_front() {
+        let visible = |window| [1, 2].contains(&window);
+        let initial = BuildInput { owner: 1, receiver: 11 };
+        let moved = initial.follow_late_focus(3, 2, (22, 2), visible);
+        let taken = moved.follow_late_focus(3, 3, (33, 3), visible);
+        assert!(spare_took_input(taken.owner, 3, 3, 3));
+        assert_eq!((taken.owner, taken.receiver), (2, 22));
+        // Our thread may still report its last focused view after another app takes over.
+        for focused in [(22, 2), (33, 3), (0, 0)] {
+            let away = moved.follow_late_focus(3, 4, focused, visible);
+            assert_eq!((away.owner, away.receiver), (2, 22));
+            assert!(!spare_took_input(away.owner, 3, 4, focused.1), "the other app keeps its input");
+            let back = away.follow_late_focus(3, 2, (33, 3), visible);
+            assert!(spare_took_input(back.owner, 3, 2, 3));
+            assert_eq!((back.owner, back.receiver), (2, 22));
+        }
+    }
+
+    #[test]
+    fn late_spare_focus_outlives_a_blocked_ui_and_follows_a_return_from_another_app() {
+        let native = include_str!("native.rs");
+        let watch = native.split_once("fn hand_back_input(").unwrap().1.split_once("\n}").unwrap().0;
+        // A blocked UI must not spend the observation budget or expire the focus event.
+        assert!(!watch.contains("Instant::now()"));
+        assert!(watch.contains("on_ui(") && watch.contains("add_GotFocus"));
+        let first = BuildInput { owner: 0, receiver: 0 };
+        let returned = first.follow_late_focus(3, 2, (22, 2), |owner| owner == 2);
+        let taken = returned.follow_late_focus(3, 3, (33, 3), |_| false);
+        assert_eq!((taken.owner, taken.receiver), (2, 22));
+        assert!(spare_took_input(taken.owner, 3, 3, 3));
+        assert!(!spare_took_input(taken.owner, 3, 4, 3));
+    }
+
+    #[test]
+    fn warm_restores_input_only_if_the_new_spare_took_it() {
+        let windows = [1, 2];
+        let restore = |before, foreground, focused_root| {
+            allow_settle_focus(before, &windows)
+                && spare_took_input(before, 3, foreground, focused_root)
+        };
+        for owner in windows {
+            assert!(restore(owner, owner, 3));
+            assert!(restore(owner, 3, 3));
+            assert!(!restore(owner, owner, owner));
+            assert!(!restore(owner, 3, 0));
+            assert!(!restore(owner, 0, 3));
+            assert!(!restore(owner, 4, 3));
+        }
+        assert!(!restore(1, 2, 3));
+        assert!(!restore(1, 3, 2));
+        assert!(!restore(4, 3, 3));
+        assert!(!restore(0, 3, 3));
+    }
+
+    #[test]
+    fn ordinary_child_only_takes_input_if_mycmux_keeps_foreground_through_reveal() {
+        use std::cell::Cell;
+        let windows = [1, 2];
+        for (before, after, expected) in [(1, 1, true), (1, 2, true), (1, 3, false),
+            (3, 3, false), (3, 1, false), (0, 0, false)] {
+            let current = Cell::new(before);
+            let shown = Cell::new(false);
+            let focus = reveal_in_foreground(
+                || allow_settle_focus(current.get(), &windows),
+                || {
+                    shown.set(true);
+                    current.set(after);
+                    Ok(())
+                },
+            ).unwrap();
+            assert!(shown.get());
+            assert_eq!(focus, expected);
+        }
+    }
+
+    #[test]
+    fn focus_after_settle_leaves_another_app_or_unknown_foreground_alone() {
+        let windows = [1, 2];
+        assert!(!allow_settle_focus(0, &windows));
+        assert!(!allow_settle_focus(3, &windows));
+        assert!(allow_settle_focus(1, &windows));
+        assert!(allow_settle_focus(2, &windows));
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn follower_state_replacement_and_stop_preserve_other_labels_and_generations() {
@@ -1641,12 +2071,58 @@ mod native_start_refusal_tests {
     }
 
     #[test]
+    fn idle_warm_waits_for_input_and_composition_in_another_window() {
+        let state = TearoutState::default();
+        let now = unix_ms();
+        let check = |tick, last| state.check_idle_warm(Some(true), now, recent_input(tick, last));
+        assert_eq!(check(4000, Some(1000)).unwrap_err(), "tearout_warm_deferred");
+        assert!(check(61_000, Some(1001)).is_err());
+        assert!(check(61_000, Some(1000)).is_ok());
+        assert!(check(100, Some(u32::MAX - 100)).is_err());
+        assert!(check(100, Some(u32::MAX - 59_899)).is_ok());
+        assert!(check(61_000, None).is_err());
+        state.set_composing("mycmux-w1", true);
+        state.set_composing("main", false);
+        assert!(check(61_000, Some(1000)).is_err());
+        assert!(state.check_idle_warm(None, now, true).is_ok());
+        state.set_composing("mycmux-w1", false);
+        let end = state.last_activity_ms.load(Ordering::Acquire);
+        assert!(end > 0);
+        assert!(state.check_idle_warm(Some(true), end + SPARE_IDLE_MS - 1, false).is_err());
+        assert!(state.check_idle_warm(Some(true), end + SPARE_IDLE_MS, false).is_ok());
+    }
+
+    #[test]
+    fn background_warm_needs_five_continuous_seconds_and_rechecks_before_building() {
+        use std::time::{Duration, Instant};
+        let state = TearoutState::default();
+        let start = Instant::now();
+        let check = |away, ms| {
+            let in_use = !state.background_ready(away, start + Duration::from_millis(ms))
+                && recent_input(61_000, Some(60_999));
+            state.check_idle_input(100_000 + ms, in_use)
+        };
+        assert!(check(true, 0).is_err());
+        assert!(check(true, 4999).is_err());
+        // Briefly returning to any of our windows between two refill requests resets the wait.
+        assert!(check(false, 4999).is_err());
+        assert!(check(true, 5000).is_err());
+        assert!(check(true, 9999).is_err());
+        assert!(check(true, 10_000).is_ok());
+        assert!(check(false, 10_001).is_err());
+        assert!(check(true, 10_002).is_err());
+        state.set_composing("other", true);
+        assert!(check(true, 15_002).is_err());
+        assert!(state.check_idle_warm(None, 110_002, true).is_ok());
+    }
+
+    #[test]
     fn idle_warm_gate_preserves_demand_warm_and_does_not_reserve_on_deferral() {
         let state = TearoutState::default();
         let now = 400000;
         state.spare_generation.store(7, Ordering::Release);
         let reservations = std::cell::Cell::new(0);
-        state.last_activity_ms.store(now - 2999, Ordering::Release);
+        state.last_activity_ms.store(now - SPARE_IDLE_MS + 1, Ordering::Release);
         let movement = Arc::new(MoveState::default());
         movement.requested_at_ms.store(now - 4000, Ordering::Release);
         state.moves.lock().unwrap().insert("moving".into(), movement.clone());
@@ -1667,7 +2143,7 @@ mod native_start_refusal_tests {
             assert_eq!(state.spare_generation.load(Ordering::Acquire), 7);
         };
         deferred(); // Recent activity.
-        state.last_activity_ms.store(now - 3000, Ordering::Release);
+        state.last_activity_ms.store(now - SPARE_IDLE_MS, Ordering::Release);
         deferred(); // Open move.
         movement.closed.store(true, Ordering::Release);
         assert!(state.check_idle_warm(Some(true), now, false).is_ok());
@@ -1722,6 +2198,19 @@ mod native_start_refusal_tests {
             assert_eq!(*state.spare.lock().unwrap(), Some(("new-spare".into(), false)));
             assert!(state.warming.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn demand_waits_out_a_deferred_background_reservation_then_builds_without_an_idle_check() {
+        let state = TearoutState::default();
+        let demand = || state.prepare_warm(None, 400_000, || panic!("manual tear-out"),
+            || Ok("manual".to_owned()), Clone::clone).unwrap();
+        *state.spare.lock().unwrap() = Some(("queued".into(), false));
+        state.warming.store(true, Ordering::Release);
+        assert!(demand().is_none());
+        *state.spare.lock().unwrap() = None;
+        state.warming.store(false, Ordering::Release);
+        assert!(matches!(demand(), Some(WarmPreparation::Reserved { label, .. }) if label == "manual"));
     }
 
     #[test]

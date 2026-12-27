@@ -40,7 +40,7 @@ pub struct ProviderHookStatus {
     pub enabled: bool,
     #[serde(flatten)]
     pub state: HookInstallState,
-    /// The settings file the user has to fix before anything can be written.
+    /// An unreadable file skipped even when another file was successfully changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
@@ -73,7 +73,8 @@ pub const OWNERSHIP_MARKER: &str = "mycmux_managed";
 const GROK_BLOCK_START: &str = "# mycmux-managed-hooks:start";
 const GROK_BLOCK_END: &str = "# mycmux-managed-hooks:end";
 const HELPER_BYTES: &[u8] = include_bytes!("../../hooks/mycmux_hook.py");
-// The helper's separate 0.5 s deadline excludes Python process startup.
+// The helper's own deadlines (0.5 s, or 3 s in all for a question, an approval or the
+// end of a reply) exclude Python process startup.
 const HOOK_TIMEOUT_SECONDS: u64 = 5;
 // Codex 0.165.0 clamps SessionEnd hook timeouts to 3 s and, when the configured value
 // is larger, emits a startup warning every time a session opens. Write the cap itself.
@@ -279,7 +280,7 @@ pub fn set_provider(
 ) -> Result<AgentHooksStatus, String> {
     let (original, mut flags) = read_enabled(&paths.state)?;
     // Validate and update the selected provider before remembering the preference.
-    // Unsupported settings must not change either the preference or helper.
+    // If no file is safe to update, leave both preference and helper untouched.
     update_provider(paths, provider, enabled)?;
     flags.insert(provider, enabled);
     let bytes = enabled_bytes(&flags)?;
@@ -294,15 +295,20 @@ fn update_provider(
     provider: Provider,
     enabled: bool,
 ) -> Result<(), String> {
-    // Preflight all of the settings, including unrelated events, before any write.
-    let files = hook_files(paths, provider);
-    for path in &files {
-        read_groups(path, provider).map_err(|reason| {
-            format!(
-                "{} hooks: {reason:?}; settings were not changed",
-                provider.as_str()
-            )
-        })?;
+    // Claude and its wrapper share a preference, but each owns a separate file.
+    let mut files = Vec::new();
+    let mut failure = None;
+    for path in hook_files(paths, provider) {
+        match read_groups(path, provider) {
+            Ok(_) => files.push(path),
+            Err(reason) => failure = Some(reason),
+        }
+    }
+    if let Some(reason) = failure.filter(|_| files.is_empty()) {
+        return Err(format!(
+            "{} hooks: {reason:?}; settings were not changed",
+            provider.as_str()
+        ));
     }
     if enabled {
         write_if_changed(&paths.helper, HELPER_BYTES, || Ok(()))?;
@@ -394,48 +400,48 @@ fn status_with_flags(
         version: 2,
         providers: PROVIDERS
             .into_iter()
-            .map(|provider| ProviderHookStatus {
-                provider,
-                enabled: flags[&provider],
-                state: inspect_provider(paths, provider, flags[&provider]),
-                file: flags[&provider].then(|| unreadable_file(paths, provider)).flatten(),
-            })
+            .map(|provider| provider_status(paths, provider, flags[&provider]))
             .collect(),
     }
 }
 
-fn inspect_provider(
+fn provider_status(
     paths: &HookInstallPaths,
     provider: Provider,
     enabled: bool,
-) -> HookInstallState {
-    if !enabled {
-        return HookInstallState::Disabled;
+) -> ProviderHookStatus {
+    use HookInstallState::*;
+    let mut readable = None;
+    let mut unreadable = None;
+    let mut file = None;
+    // Disabling Claude can leave hooks in a file we could not inspect.
+    if enabled || provider == Provider::Claude {
+        for path in hook_files(paths, provider) {
+            let state = inspect_file(paths, path, provider);
+            if matches!(
+                state,
+                Unavailable | NeedsRepair { reason: RepairReason::UnknownShape }
+            ) {
+                if file.is_none() {
+                    file = Some(path.display().to_string());
+                    unreadable = Some(state);
+                }
+            } else if readable.is_none() || readable == Some(Installed) {
+                // A missing or outdated hook in any readable file still needs repair.
+                readable = Some(state);
+            }
+        }
     }
-    use HookInstallState::Installed;
-    let states: Vec<_> = hook_files(paths, provider)
-        .into_iter()
-        .map(|path| inspect_file(paths, path, provider))
-        .collect();
-    // Every file must be in order. One that cannot be read blocks the repair of
-    // the others, so it is the one to name.
-    states
-        .iter()
-        .find(|state| is_unreadable(state))
-        .or_else(|| states.iter().find(|state| **state != Installed))
-        .cloned()
-        .unwrap_or(Installed)
-}
-
-fn is_unreadable(state: &HookInstallState) -> bool {
-    matches!(state, HookInstallState::Unavailable | HookInstallState::NeedsRepair { reason: RepairReason::UnknownShape })
-}
-
-fn unreadable_file(paths: &HookInstallPaths, provider: Provider) -> Option<String> {
-    hook_files(paths, provider)
-        .into_iter()
-        .find(|path| is_unreadable(&inspect_file(paths, path, provider)))
-        .map(|path| path.display().to_string())
+    ProviderHookStatus {
+        provider,
+        enabled,
+        state: if enabled {
+            readable.or(unreadable).unwrap_or(Unavailable)
+        } else {
+            Disabled
+        },
+        file,
+    }
 }
 
 fn inspect_file(paths: &HookInstallPaths, path: &Path, provider: Provider) -> HookInstallState {
@@ -928,6 +934,15 @@ fn required_json_text<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&
 }
 
 #[cfg(test)]
+fn inspect_provider(
+    paths: &HookInstallPaths,
+    provider: Provider,
+    enabled: bool,
+) -> HookInstallState {
+    provider_status(paths, provider, enabled).state
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1072,15 +1087,84 @@ mod tests {
         set_provider(&paths, Provider::Claude, false).unwrap();
         assert_eq!(read(wrapper), original);
         assert_eq!(read(&paths.claude_settings), json!({"hooks": {}}));
+    }
 
-        // An unreadable file leaves both as they were.
-        fs::write(wrapper, b"{ broken").unwrap();
-        let before = fs::read(&paths.claude_settings).unwrap();
-        assert!(set_provider(&paths, Provider::Claude, true).is_err());
-        assert_eq!(fs::read(&paths.claude_settings).unwrap(), before);
-        assert_eq!(fs::read(wrapper).unwrap(), b"{ broken");
-        assert_eq!(inspect_provider(&paths, Provider::Claude, true), repair(RepairReason::UnknownShape));
-        assert_eq!(unreadable_file(&paths, Provider::Claude), Some(wrapper.display().to_string()));
+    #[test]
+    fn claude_hook_changes_skip_only_the_broken_settings_file() {
+        for broken_wrapper in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = temp_paths(dir.path());
+            let (broken, healthy) = if broken_wrapper {
+                (&paths.claude_codex_settings, &paths.claude_settings)
+            } else {
+                (&paths.claude_settings, &paths.claude_codex_settings)
+            };
+            let bad = if broken_wrapper {
+                "{ broken"
+            } else {
+                r#"{"hooks":[]}"#
+            };
+            let owner = json!({"model": "keep", "hooks": {}});
+            fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            fs::create_dir_all(healthy.parent().unwrap()).unwrap();
+            fs::write(broken, bad).unwrap();
+            fs::write(healthy, serde_json::to_vec(&owner).unwrap()).unwrap();
+
+            for enabled in [true, false] {
+                let updated = set_provider(&paths, Provider::Claude, enabled).unwrap();
+                let expected = if enabled {
+                    HookInstallState::Installed
+                } else {
+                    HookInstallState::Disabled
+                };
+                if enabled {
+                    assert_eq!(inspect_file(&paths, healthy, Provider::Claude), expected);
+                } else {
+                    let bytes = fs::read(healthy).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), owner);
+                }
+                let outcome = reconcile(&paths, None).unwrap();
+                for snapshot in [updated, status(&paths).unwrap()] {
+                    let entry = snapshot
+                        .providers
+                        .iter()
+                        .find(|p| p.provider == Provider::Claude)
+                        .unwrap();
+                    assert_eq!(entry.enabled, enabled);
+                    assert_eq!(entry.state, expected);
+                    assert_eq!(entry.file, Some(broken.display().to_string()));
+                    assert_eq!(
+                        snapshot.modes()[&Provider::Claude],
+                        outcome.modes[&Provider::Claude]
+                    );
+                }
+                assert_eq!(fs::read_to_string(broken).unwrap(), bad);
+            }
+            fs::write(broken, b"{}").unwrap();
+            let updated = set_provider(&paths, Provider::Claude, true).unwrap();
+            assert!(updated.providers.iter().all(|p| p.file.is_none()));
+            assert_eq!(
+                inspect_file(&paths, broken, Provider::Claude),
+                HookInstallState::Installed
+            );
+        }
+    }
+
+    #[test]
+    fn claude_hook_changes_fail_when_neither_file_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        for path in [&paths.claude_settings, &paths.claude_codex_settings] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"{ broken").unwrap();
+        }
+        for enabled in [true, false] {
+            assert!(set_provider(&paths, Provider::Claude, enabled).is_err());
+            assert!(!paths.state.exists());
+            assert!(!paths.helper.exists());
+            assert_eq!(fs::read(&paths.claude_settings).unwrap(), b"{ broken");
+            assert_eq!(fs::read(&paths.claude_codex_settings).unwrap(), b"{ broken");
+        }
     }
 
     #[test]

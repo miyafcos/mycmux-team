@@ -80,7 +80,7 @@ impl SourceConfig {
         let (full_text, claude_fallback) = settings.unwrap_or_default();
         let root = |setting: Option<String>| setting
             .and_then(|value| (!value.trim().is_empty()).then(|| PathBuf::from(value.trim())));
-        Self::configured(root(full_text), root(claude_fallback))
+        Self::configured(crate::ailog::mirror::full_text_root(full_text), root(claude_fallback))
     }
     pub fn configured(full_text: Option<PathBuf>, claude_fallback: Option<PathBuf>) -> Self {
         let mut roots: Vec<_> = [

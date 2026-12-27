@@ -17,6 +17,9 @@ vi.mock("../../src/components/dashboard/dashboardModel", async original => {
   mocks.buildCards.mockImplementation(actual.buildDashboardCards);
   return { ...actual, buildDashboardCards: mocks.buildCards };
 });
+import { sampleSeat } from "../helpers/sampleSeat";
+import { IS_MAC } from "../../src/lib/keybindings";
+import * as humanSent from "../../src/lib/humanSent";
 import { AgentTabConversation } from "../../src/components/terminal/AgentTabConversation";
 import { TerminalTranscriptPanel } from "../../src/components/terminal/TerminalTranscriptPanel";
 import { useSettingsStore } from "../../src/stores/settingsStore";
@@ -30,6 +33,8 @@ import { useAgentTabViewStore, AGENT_TAB_VIEW_KEY } from "../../src/stores/agent
 import { useAskQuestionStore, ingestAskQuestionLines } from "../../src/stores/askQuestionStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { agentTabStrings } from "../../src/components/terminal/agentTabStrings";
+import { QUESTION_CARD_WAIT_MS } from "../../src/components/dashboard/questionCardWait";
+import * as routing from "../../src/components/dashboard/askQuestionRouting";
 import type { LiveSessionBrief, SemanticEventEnvelope, TranscriptPage, ArchiveItem } from "../../src/lib/livebrief";
 import { TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
 import type { Workspace } from "../../src/types";
@@ -52,6 +57,8 @@ const workspace: Workspace = { id: "w", name: "Fixture", gridTemplateId: "1x1", 
 let host: HTMLDivElement, root: Root;
 let input = createRef<HTMLTextAreaElement>();
 const onTerminal = vi.fn(), onEscape = vi.fn(), onVisible = vi.fn();
+const offered = () => host.querySelector<HTMLElement>(".cmux-conversation-ask .cmux-terminal-answer");
+const untilOffered = () => act(async () => new Promise(resolve => setTimeout(resolve, QUESTION_CARD_WAIT_MS + 50)));
 async function render(options: { visible?: boolean; active?: boolean; kind?: string } = {}) {
   await act(async () => root.render(<div data-agent-tab-surface="true"><AgentTabConversation sessionId={sessionId} tabId={tabId}
     agentKind={options.kind ?? "grok"} visible={options.visible ?? true} active={options.active ?? true} inputRef={input}
@@ -90,7 +97,10 @@ async function key(target: Element, value: string, options: KeyboardEventInit = 
   await act(async () => target.dispatchEvent(event));
   return event;
 }
+const find = (target: Element, options: KeyboardEventInit = {}) =>
+  key(target, "f", { ctrlKey: !IS_MAC, metaKey: IS_MAC, ...options });
 beforeEach(() => {
+  vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {}).mockClear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(document, "hidden", "get").mockReturnValue(false);
   mocks.invoke.mockReset(); mocks.invoke.mockResolvedValue(null);
@@ -104,7 +114,10 @@ beforeEach(() => {
   useLiveBriefStore.getState().reset();
   useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief() }, eventsBySession: { [sessionId]: events() }, eventsFetchedAtBySession: { [sessionId]: Date.now() } });
   useDashboardViewStore.setState({ open: false, userTurnRequests: {}, userTurnRequestSeq: 0 });
-  useComposerStore.setState({ draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, questionGuardBySession: {}, dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {} });
+  useComposerStore.setState({
+    draftBySession: {}, mentionTokensBySession: {}, commandKindBySession: {}, questionGuardBySession: {},
+    dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {}, pendingBySession: {},
+  });
   useAgentTabViewStore.setState({ views: {} });
   useUiStore.setState({ activePaneId: sessionId });
   input = createRef<HTMLTextAreaElement>();
@@ -174,28 +187,51 @@ describe("full-tab conversation", () => {
     await vi.waitFor(() => expect(mocks.send).toHaveBeenCalled());
     expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sessionId]?.[0].text).toBe(path);
   });
-  it("renders formatted history, a reply field and a terminal button without a close button", async () => {
+  it("renders formatted conversation and a focused reply field without duplicating the tab controls", async () => {
     await render();
     expect(panel()).not.toBeNull();
     expect(host.querySelector("strong")?.textContent).toBe("formatted response");
     expect(input.current).not.toBeNull(); expect(document.activeElement).toBe(input.current);
     expect(host.querySelector(".terminal-transcript-panel__close")).toBeNull();
-    expect(host.querySelector(`button[aria-label="${agentTabStrings.toTerminal}"]`)).not.toBeNull();
+    expect(panel().querySelector(`button[aria-label="${agentTabStrings.toTerminal}"]`)).toBeNull();
+    expect(panel().querySelector(".pane-agent-content-switch")).toBeNull();
+    expect(panel().querySelector(".terminal-transcript-panel__head")).toBeNull();
+    expect(panel().querySelector(".cmux-dashboard-msg-who")).toBeNull();
+    expect(panel().querySelector(".cmux-own .is-user[role=group]")?.getAttribute("aria-label")).toBe("私");
+    expect(panel().querySelector(".is-agent[role=group]")?.getAttribute("aria-label")).toBe("エージェント");
     expect(host.querySelector(".cmux-dashboard-next-actions")).toBeNull();
     expect(host.querySelector("[data-transcript-search-input]")).toBeNull(); // Grok has the existing recent-event reader only.
+  });
+  it("opens the conversation search with Ctrl+F or Cmd+F from inside the view, never while converting or from outside", async () => {
+    await render({ kind: "claude" });
+    const search = () => host.querySelector<HTMLInputElement>("[data-transcript-search-input]");
+    expect((await find(input.current!, { isComposing: true })).defaultPrevented).toBe(false);
+    expect((await find(input.current!, { keyCode: 229 })).defaultPrevented).toBe(false);
+    expect((await find(input.current!, { altKey: true })).defaultPrevented).toBe(false);
+    expect((await find(document.body)).defaultPrevented).toBe(false);
+    expect(search()).toBeNull();
+    expect((await find(input.current!)).defaultPrevented).toBe(true);
+    expect(search()).not.toBeNull();
+    expect(document.activeElement).toBe(search());
+  });
+  it("leaves Ctrl+F or Cmd+F alone where there is no conversation search", async () => {
+    await render();
+    expect((await find(input.current!)).defaultPrevented).toBe(false);
+    expect(host.querySelector("[data-transcript-search-input]")).toBeNull();
   });
   it("focuses a newly selected tab, keeps editor/search Esc local, and forwards only a non-IME body Esc", async () => {
     await render({ active: false, kind: "claude" });
     expect(document.activeElement).not.toBe(input.current);
     await render({ kind: "claude" }); expect(document.activeElement).toBe(input.current);
     await key(input.current!, "Escape"); expect(onEscape).not.toHaveBeenCalled();
-    panel().focus();
+    await act(async () => panel().focus());
     await key(panel(), "Escape", { isComposing: true }); expect(onEscape).not.toHaveBeenCalled();
     const event = await key(panel(), "Escape"); expect(event.defaultPrevented).toBe(true);
     expect(onEscape).toHaveBeenCalledTimes(1);
-    await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.search}"]`)!.click());
+    expect((await find(panel())).defaultPrevented).toBe(true);
     const search = host.querySelector<HTMLInputElement>("[data-transcript-search-input]")!;
-    search.focus(); await key(search, "Escape"); expect(onEscape).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(search);
+    await key(search, "Escape"); expect(onEscape).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(input.current);
   });
   it("preserves a settings dialog's focus when records become readable", async () => {
@@ -209,7 +245,7 @@ describe("full-tab conversation", () => {
     } finally { dialog.remove(); }
   });
   it("copies selected text without writing and ignores Ctrl+C without a selection", async () => {
-    await render(); panel().focus();
+    await render(); await act(async () => panel().focus());
     expect((await key(panel(), "c", { ctrlKey: true })).defaultPrevented).toBe(true);
     const range = document.createRange(); range.selectNodeContents(host.querySelector("strong")!);
     window.getSelection()!.removeAllRanges(); window.getSelection()!.addRange(range);
@@ -218,14 +254,15 @@ describe("full-tab conversation", () => {
     expect(onEscape).not.toHaveBeenCalled(); expect(mocks.send).not.toHaveBeenCalled();
   });
   it("redirects body text to the draft and leaves app shortcuts untouched", async () => {
-    await render({ kind: "claude" }); panel().focus();
+    await render({ kind: "claude" }); await act(async () => panel().focus());
     await key(panel(), "/");
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(sessionId, "agent-1");
     expect(input.current!.value).toBe("/"); expect(document.activeElement).toBe(input.current);
     const global = vi.fn(); window.addEventListener("keydown", global);
     try {
       const event = await key(panel(), "w", { ctrlKey: true, altKey: true });
       expect(event.defaultPrevented).toBe(false); expect(global).toHaveBeenCalledTimes(1);
-      await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.search}"]`)!.click());
+      expect((await find(panel())).defaultPrevented).toBe(true);
       const search = host.querySelector<HTMLInputElement>("[data-transcript-search-input]")!;
       await key(search, "w", { ctrlKey: true, altKey: true }); expect(global).toHaveBeenCalledTimes(2);
     } finally { window.removeEventListener("keydown", global); }
@@ -233,13 +270,31 @@ describe("full-tab conversation", () => {
   });
   it("uses the dashboard send and confirmation route with optimistic messages and echo collapse", async () => {
     await render();
-    let resolve!: (value: unknown) => void; mocks.send.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    let confirm!: () => void;
+    const receipt = new Promise(resolve => { confirm = () => resolve({ confirmed: true }); });
+    mocks.send.mockReturnValueOnce(receipt);
     await act(async () => useComposerStore.getState().setDraft(sessionId, "send from tab"));
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!.click());
-    expect(mocks.send).toHaveBeenCalledWith("pane.send_text", { sessionId, text: "\x1b[200~send from tab\x1b[201~", enter: true });
-    expect(host.querySelector("[data-delivery-state=sending]")?.textContent).toContain("send from tab");
-    await act(async () => resolve({ confirmed: true }));
-    expect(host.querySelector("[data-delivery-state=sent]")).not.toBeNull();
+    try {
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!.click());
+      expect(useComposerStore.getState().pendingBySession[sessionId]).toBeDefined();
+      const tail = host.querySelector("[role=log] > .cmux-conversation-tail:last-child")!;
+      const sending = tail.querySelector(".cmux-dashboard-optimistic-messages[aria-live=polite] [data-delivery-state=sending]")!;
+      expect(sending.textContent).toBe("send from tab");
+      expect(sending.previousElementSibling?.matches(".cmux-own-time[data-dashboard-status=sending]")).toBe(true);
+      expect(sending.previousElementSibling?.getAttribute("aria-label")).toBe("送信中");
+    } finally {
+      // A failed assertion must not leave this tab waiting for a receipt in later tests.
+      await act(async () => confirm());
+    }
+    expect(useComposerStore.getState().pendingBySession[sessionId]).toBeUndefined();
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith("pane.send_text", {
+      sessionId, text: "\x1b[200~send from tab\x1b[201~", enter: true,
+      expectedAgentKind: "grok", expectedAgentSessionId: "agent-1",
+    });
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(sessionId, "agent-1");
+    const sent = host.querySelector("[data-delivery-state=sent]")!;
+    expect(sent.textContent).toBe("send from tab");
+    expect(sent.previousElementSibling?.getAttribute("aria-label")).toBe("送信済み");
     await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), { ...events()[0], eventId: "echo", occurredAt: Date.now() + 100, kind: { type: "userMessage", kind: "taskStart", text: "send from tab", digest: "echo" } }] } }));
     expect(host.querySelector("[data-dashboard-optimistic-message]")).toBeNull();
     expect(mocks.send).toHaveBeenCalledTimes(1);
@@ -275,7 +330,10 @@ describe("full-tab conversation", () => {
     await act(async () => useComposerStore.getState().setDraft(sessionId, "uncertain delivery"));
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!.click());
     expect(mocks.send).toHaveBeenCalledTimes(1);
-    expect(host.querySelector("[data-delivery-state=sent]")?.textContent).toContain("uncertain delivery");
+    const unconfirmed = host.querySelector(".cmux-conversation-tail [data-delivery-state=sent]")!;
+    expect(unconfirmed.textContent).toBe("uncertain delivery");
+    expect(unconfirmed.previousElementSibling?.matches(".cmux-own-time[data-dashboard-status=unknown]")).toBe(true);
+    expect(unconfirmed.previousElementSibling?.getAttribute("aria-label")).toBe("届いたか未確認（自動再送なし）");
     expect(host.querySelector(".cmux-dashboard-optimistic-retry")).toBeNull();
     expect(host.textContent).toContain("delivery unknown");
     await render();
@@ -286,25 +344,27 @@ describe("full-tab conversation", () => {
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: pending } }); mocks.invoke.mockResolvedValue({ type: "confirmed" });
     await render();
     expect(host.querySelector("[data-dashboard-question]")).not.toBeNull();
-    expect(host.querySelector(".agent-tab-terminal-required")).toBeNull();
+    expect(offered()).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-option")!.click());
     expect(mocks.invoke).toHaveBeenCalledWith("send_intervention", expect.objectContaining({ action: { type: "choose", optionId: "yes" } }));
     await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ pendingInputKind: "choice" }) } }));
-    const terminal = host.querySelector<HTMLButtonElement>(".agent-tab-terminal-required")!;
-    expect(terminal.textContent).toBe(agentTabStrings.terminalRequired);
-    await act(async () => terminal.click()); expect(onTerminal).toHaveBeenCalledTimes(1);
+    await untilOffered();
+    expect(offered()!.textContent).toBe("質問が出ています端末で答える");
+    await act(async () => offered()!.querySelector("button")!.click()); expect(onTerminal).toHaveBeenCalledTimes(1);
   });
   it("offers just one terminal action after a passive first read failure with a pending question", async () => {
     const pending = brief({ operationalState: "needsHuman", pendingPrompt: "Allow operation?", pendingInputKind: "permission", pendingOptions: [{ id: "yes", label: "Allow" }], promptEventId: "question", promptHash: "hash" });
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: pending } });
     useAskQuestionStore.getState().clearScreen(sessionId, "read_failure");
     await render();
-    const area = host.querySelector(".agent-tab-conversation-question")!;
+    const area = host.querySelector(".cmux-conversation-ask")!;
+    expect(area.textContent).toBe("");
+    await untilOffered();
     expect(area.textContent).toContain("Allow operation?");
     expect(area.textContent).not.toContain("端末の準備");
     expect(area.querySelector(".cmux-dashboard-qcard-result")).toBeNull();
     expect(area.querySelectorAll("button")).toHaveLength(1);
-    await act(async () => area.querySelector<HTMLButtonElement>(".agent-tab-terminal-required")!.click());
+    await act(async () => offered()!.querySelector("button")!.click());
     expect(onTerminal).toHaveBeenCalledTimes(1);
     expect(mocks.send).not.toHaveBeenCalled();
     expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
@@ -322,12 +382,14 @@ describe("full-tab conversation", () => {
     expect(mocks.send).toHaveBeenCalledTimes(1);
     expect(mocks.send).toHaveBeenCalledWith("pane.send_text", expect.objectContaining({
       sessionId, text: expect.stringContaining("task B"), enter: true,
+      expectedAgentKind: "grok", expectedAgentSessionId: "B",
     }));
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(sessionId, "B");
     expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
   });
   it.each(["choice", "terminal"])("resumes ordinary input once after Other is resolved by %s", async source => {
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ operationalState: "needsHuman",
-      pendingInputKind: "choice", pendingPrompt: "Which?", pendingOptions: [{ id: "a", label: "A" }],
+      pendingInputKind: "yesNo", pendingPrompt: "Which?", pendingOptions: [{ id: "a", label: "A" }],
       promptEventId: "choice", promptHash: "hash" }) } });
     mocks.invoke.mockResolvedValue({ type: "confirmed" });
     await render();
@@ -386,7 +448,7 @@ describe("full-tab conversation", () => {
   });
 
   it.each(["new answer", "other", "Tab"])("sends the tab answer on Enter after %s", async origin => {
-    const pending = brief({ operationalState: "needsHuman", pendingInputKind: origin === "other" ? "choice" : "freeText",
+    const pending = brief({ operationalState: "needsHuman", pendingInputKind: origin === "other" ? "yesNo" : "freeText",
       pendingPrompt: "Reply here", promptEventId: "question", promptHash: "hash", pendingOptions: [{ id: "a", label: "A" }] });
     mocks.invoke.mockResolvedValue({ type: "confirmed" });
     await render();
@@ -437,14 +499,92 @@ describe("full-tab conversation", () => {
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ telemetryHealth: "ended", pendingPrompt: "Old approval", pendingInputKind: "permission", promptEventId: "old", promptHash: "old" }) } });
     await render();
     expect(panel()).not.toBeNull(); expect(host.querySelector("[data-dashboard-question]")).toBeNull();
-    expect(host.querySelector(".agent-tab-terminal-required")).toBeNull();
+    expect(offered()).toBeNull();
   });
-  it("renders the canonical screen question card without a terminal-only notice", async () => {
+  function showScreenQuestion() {
     const fixture = JSON.parse(readFileSync(resolve(import.meta.dirname, "../fixtures/askQuestionScreens.json"), "utf8")).single;
     ingestAskQuestionLines(sessionId, fixture);
+  }
+  it("reads a question from the terminal it covers and shows its choices", async () => {
+    const fixture = JSON.parse(readFileSync(resolve(import.meta.dirname, "../fixtures/askQuestionScreens.json"), "utf8")).single;
+    const choices = () => host.querySelectorAll(".cmux-conversation-ask [data-ask-question-option]").length;
+    const live = (kind: "input" | "none") => act(async () => useSessionAttentionStore.setState({ attentionBySession: { [sessionId]: { kind } as never } }));
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude" }) } });
+    mocks.tail.mockResolvedValue(fixture);
+    await render({ kind: "claude" });
+    // Nothing asks yet, so the output of the covered terminal is not loaded.
+    expect(mocks.tail).not.toHaveBeenCalled();
+    // Nothing draws the terminal here: the question reaches the conversation through this read alone.
+    await live("input");
+    await vi.waitFor(() => expect(choices()).toBe(3), { timeout: 1_400 });
+    expect(mocks.tail).toHaveBeenCalledWith(sessionId, expect.any(Number), true);
+    // One read that fails takes nothing away.
+    mocks.tail.mockRejectedValue(new Error("no terminal buffer for session"));
+    const failing = mocks.tail.mock.calls.length;
+    await vi.waitFor(() => expect(mocks.tail.mock.calls.length).toBeGreaterThan(failing), { timeout: 5_000 });
+    await act(async () => {});
+    expect(choices()).toBe(3);
+    expect(host.querySelector(".cmux-dashboard-qcard-result")).toBeNull();
+    expect(offered()).toBeNull();
+    // Answered somewhere else: the card and what it blocks go once the screen says so.
+    await live("none");
+    expect(useAskQuestionStore.getState().bySession[sessionId]?.screen).toBeTruthy();
+    mocks.tail.mockResolvedValue(["ready"]);
+    await vi.waitFor(() => expect(useAskQuestionStore.getState().bySession[sessionId]?.screen).toBeFalsy(), { timeout: 5_000 });
+    const settled = mocks.tail.mock.calls.length;
+    await act(async () => new Promise(resolve => setTimeout(resolve, 2_200)));
+    expect(mocks.tail.mock.calls.length).toBe(settled);
+  }, 20_000);
+  it("chooses with a digit on the card, and types it in the input", async () => {
+    const choose = vi.spyOn(routing, "submitAskQuestionChoice").mockResolvedValue({ ok: true, stopReason: null, keysSent: [] });
+    showScreenQuestion();
     await render();
-    expect(host.querySelector("[data-ask-question-session]")).not.toBeNull();
-    expect(host.querySelector(".agent-tab-terminal-required")).toBeNull();
+    const card = host.querySelector<HTMLElement>(".cmux-conversation-ask [data-ask-question-session]")!;
+    for (const held of [{ repeat: true }, { isComposing: true }]) expect((await key(card, "2", held)).defaultPrevented).toBe(true);
+    expect((await key(card, "2", { ctrlKey: true })).defaultPrevented).toBe(false);
+    expect((await key(input.current!, "2")).defaultPrevented).toBe(false);
+    expect(choose).not.toHaveBeenCalled();
+    await key(card.querySelector("button")!, "2");
+    expect(choose.mock.calls.map(([id, digit]) => [id, digit])).toEqual([[sessionId, 2]]);
+    expect(input.current!.value).toBe("");
+    // A digit that names no choice is not one to type either.
+    await key(card, "9");
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(input.current!.value).toBe("");
+    choose.mockRestore();
+  });
+  it("renders the canonical screen question card without a terminal-only notice", async () => {
+    showScreenQuestion();
+    await render();
+    expect(host.querySelector(".cmux-conversation-ask [data-ask-question-session]")).not.toBeNull();
+    expect(offered()).toBeNull();
+    expect(input.current!.placeholder).toBe("上の質問に答えてください");
+    const note = () => host.querySelector(".cmux-dashboard-composer-note[role=status]")!;
+    expect(note().textContent).toBe("質問カードで回答してください");
+    expect(note().classList.contains("cmux-dashboard-sr-only")).toBe(true);
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "work in progress"));
+    expect(note().textContent).toBe("質問カードで回答してください");
+    expect(note().classList.contains("cmux-dashboard-sr-only")).toBe(false);
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')?.disabled).toBe(true);
+  });
+  it("directs a live terminal question to the terminal when a read failure hides the card", async () => {
+    showScreenQuestion();
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ telemetryHealth: "ended", telemetryDetail: "readFailed" }) } });
+    useSessionAttentionStore.setState({ attentionBySession: { [sessionId]: {
+      sessionId, sessionEpoch: 1, sessionRevision: 1, attentionId: "terminal-question",
+      kind: "input", detail: null, uiState: "waiting", stateSince: Date.now(), occurrenceOrder: 1,
+    } } });
+    await render();
+    expect(host.querySelector("[data-ask-question-session]")).toBeNull();
+    expect(input.current!.placeholder).toBe("端末で答えてください");
+    const note = () => host.querySelector(".cmux-dashboard-composer-note[role=status]")!;
+    expect(note().textContent).toBe("端末で回答してください。");
+    expect(note().classList.contains("cmux-dashboard-sr-only")).toBe(true);
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "unfinished draft"));
+    expect(note().classList.contains("cmux-dashboard-sr-only")).toBe(false);
+    expect((await key(input.current!, "Enter")).defaultPrevented).toBe(true);
+    expect(input.current!.value).toBe("unfinished draft");
+    expect(mocks.send).not.toHaveBeenCalled();
   });
   it("falls back without changing the remembered choice and restores after readable evidence arrives", async () => {
     useAgentTabViewStore.getState().setView(tabId, "conversation");
@@ -459,6 +599,12 @@ describe("full-tab conversation", () => {
   });
   it("leaves the terminal unobstructed until the first conversation record arrives", async () => {
     vi.useFakeTimers(); setupArchive();
+    const readable = mocks.invoke.getMockImplementation()!;
+    let written = false;
+    mocks.invoke.mockImplementation(async (command, ...rest) => {
+      if (command === "open_transcript_history" && !written) throw new Error("recordMissing");
+      return readable(command, ...rest);
+    });
     useAgentTabViewStore.getState().setView(tabId, "conversation");
     const stored = localStorage.getItem(AGENT_TAB_VIEW_KEY);
     useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude", telemetryHealth: "unavailable", telemetryDetail: "recordNotFound" }) }, eventsBySession: { [sessionId]: [] } });
@@ -468,6 +614,11 @@ describe("full-tab conversation", () => {
     expect(host.querySelector(".agent-tab-conversation-fallback")).toBeNull();
     expect(panel()).toBeNull();
     expect(onVisible).toHaveBeenLastCalledWith(false, false);
+    // The archive opens the new record while the brief still reports it missing.
+    written = true;
+    await act(async () => vi.advanceTimersByTimeAsync(3100));
+    expect(panel()).not.toBeNull();
+    expect(host.textContent).toContain("archive response");
     await act(async () => useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ agentKind: "claude" }) }, eventsBySession: { [sessionId]: events() } }));
     await act(async () => vi.advanceTimersByTimeAsync(20));
     expect(panel()).not.toBeNull();
@@ -527,6 +678,26 @@ describe("full-tab conversation", () => {
     await act(async () => root.render(draw(false)));
     expect(mocks.release).toHaveBeenCalledTimes(9);
     expect(host.querySelectorAll(".terminal-transcript-panel--tab")).toHaveLength(0);
+  });
+  it("shows one reason above the terminal when a resumed Codex archive is missing", async () => {
+    vi.useFakeTimers();
+    const launchEnv = { MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: "agent-1" };
+    const resumed: Workspace = { ...workspace, panes: [{ ...workspace.panes[0], agentId: "codex",
+      tabs: [{ id: tabId, sessionId, type: "terminal", agentId: "codex", agentKind: "codex", agentSessionId: "agent-1", launchEnv }] }] };
+    useWorkspaceListStore.setState({ workspaces: [resumed] });
+    useSettingsStore.setState({ conversationHistoryMode: "manual" });
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({
+      agentKind: "codex", telemetryHealth: "unavailable", telemetryDetail: "recordNotFound",
+    }) }, eventsBySession: { [sessionId]: [] } });
+    mocks.mappings.mockResolvedValue({ [sessionId]: { agent_kind: "codex", session_id: "agent-1" } });
+    mocks.invoke.mockImplementation(async command => {
+      if (command === "open_transcript_history") throw new Error("recordMissing");
+      return null;
+    });
+    await render({ kind: "codex" });
+    await act(async () => vi.advanceTimersByTimeAsync(20));
+    expect(host.querySelectorAll(".agent-tab-conversation-fallback")).toHaveLength(1);
+    expect(host.querySelector("[data-agent-tab-fallback=missing]")?.textContent).toBe(agentTabStrings.fallback.missing);
   });
   it("opens an archive only for visible content and recovers a missing record automatically", async () => {
     vi.useFakeTimers();
@@ -664,7 +835,8 @@ describe("full-tab conversation", () => {
       await act(async () => reader().freeze("sourceChanged"));
     }
     const lines: string[] = JSON.parse(readFileSync(resolve(import.meta.dirname, "../fixtures/askQuestionScreens.json"), "utf8")).single;
-    mocks.tail.mockResolvedValueOnce(lines).mockResolvedValue([]);
+    // The question stays on the screen until an answer reaches it.
+    mocks.tail.mockImplementation(async () => mocks.send.mock.calls.length ? [] : lines);
     const previous = mocks.invoke.getMockImplementation()!;
     mocks.invoke.mockImplementation(async (command, ...args) => command === "get_session_input_revision" ? 7
       : command === "agent_prompt_try_answer" ? true : previous(command, ...args));
@@ -713,6 +885,11 @@ describe("full-tab conversation", () => {
     });
     const send = () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!;
     const retry = () => host.querySelector<HTMLButtonElement>(".cmux-dashboard-optimistic-retry button")!;
+    const failure = host.querySelector("[role=log] > .cmux-conversation-tail [data-delivery-state=failed]")!;
+    expect(failure.querySelector(".cmux-dashboard-msg-plain")?.textContent).toBe("earlier failure");
+    expect(failure.querySelector(".cmux-dashboard-optimistic-retry span")?.textContent).toBe("not delivered");
+    expect(failure.previousElementSibling).toBeNull();
+    expect(host.textContent!.match(/not delivered/g)).toHaveLength(1);
     expect(send().disabled).toBe(false);
     expect(retry().disabled).toBe(false);
     setupArchive(archivePage({ readerId: "next-reader", items: [archiveItem("assistant", 0, "replacement response")] }));
@@ -807,43 +984,52 @@ describe("full-tab conversation", () => {
   });
   it("provides explicit wrapping rules for 181, 360 and 720px without changing overlay mode classes", async () => {
     const css = readFileSync(resolve(import.meta.dirname, "../../src/components/terminal/AgentTabConversation.css"), "utf8");
-    expect(css).toContain("container: agent-conversation / inline-size");
-    expect(css).toContain("@container agent-conversation (max-width: 360px)");
+    const conversation = readFileSync(resolve(import.meta.dirname, "../../src/components/dashboard/Conversation.css"), "utf8");
+    expect(css).toContain("container: agent-conversation conversation / inline-size");
     expect(css).toContain("@container agent-conversation (max-width: 220px)");
-    expect(css).toContain("overflow-wrap: anywhere"); expect(css).toContain("overflow-x: auto"); expect(css).toContain("overflow-x: hidden");
+    expect(css).toContain("overflow-x: hidden");
+    expect(css).toMatch(/\.terminal-transcript-search--inline\s*\{[^}]*overflow-x: auto/);
+    expect(conversation).toMatch(/\.cmux-conversation \.cmux-dashboard-msg\s*\{[^}]*overflow-wrap: anywhere/);
+    expect(conversation).toMatch(/\.cmux-conversation \.cmux-dashboard-markdown-code\s*\{[^}]*overflow-x: auto/);
+    expect(conversation).toContain("max-width: min(44em, 84%)");
+    expect(conversation).toMatch(/@container conversation \(max-width: 440px\)\s*\{\s*\.cmux-conversation \.cmux-dashboard-msg\.is-user\s*\{\s*max-width: 90%/);
+    expect(conversation).toMatch(/@container conversation \(max-width: 260px\)[\s\S]*?\.cmux-conversation \.cmux-dashboard-msg\.is-user\s*\{\s*max-width: 100%/);
     await render();
     for (const width of [181, 360, 720]) {
-      host.style.width = `${width}px`; expect(panel().classList.contains("terminal-transcript-panel--tab")).toBe(true);
+      host.style.width = `${width}px`;
+      expect(panel().matches(".terminal-transcript-panel--tab.cmux-conversation")).toBe(true);
     }
   });
 });
 
-describe("reading-view toolbar and attention", () => {
-  it("keeps the view switch, navigation and optional search in one header", async () => {
+describe("conversation search and attention", () => {
+  it("shows the header only during search and returns focus after Escape or close", async () => {
     await render({ kind: "claude" });
-    const head = host.querySelector(".terminal-transcript-panel__head")!;
-    const switches = head.querySelectorAll(".agent-tab-view-switch button");
-    expect([...switches].map(button => button.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+    const head = () => panel().querySelector(".terminal-transcript-panel__head");
+    expect(head()).toBeNull();
     expect(host.querySelector("[data-transcript-search-input]")).toBeNull();
-    expect(head.querySelector(".cmux-dashboard-user-turn-nav")).not.toBeNull();
-    await act(async () => head.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.search}"]`)!.click());
-    const search = head.querySelector<HTMLInputElement>("[data-transcript-search-input]")!;
+    expect((await find(input.current!)).defaultPrevented).toBe(true);
+    expect(head()?.getAttribute("data-tab-search-open")).toBe("true");
+    expect(head()!.querySelector(".pane-agent-content-switch, .cmux-dashboard-user-turn-nav")).toBeNull();
+    const search = head()!.querySelector<HTMLInputElement>("[data-transcript-search-input]")!;
     expect(document.activeElement).toBe(search);
-    expect(head.querySelector(".terminal-transcript-search__controls")).toBeNull();
-    expect(head.querySelector("[data-transcript-search-status]")).toBeNull();
+    expect(head()!.querySelector(".terminal-transcript-search__controls")).toBeNull();
+    expect(head()!.querySelector("[data-transcript-search-status]")).toBeNull();
     await key(search, "Escape");
-    expect(head.querySelector("[data-transcript-search-input]")).toBeNull();
+    expect(head()).toBeNull();
+    expect(host.querySelector("[data-transcript-search-input]")).toBeNull();
     expect(document.activeElement).toBe(input.current);
     expect(onEscape).not.toHaveBeenCalled();
-    await act(async () => head.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.search}"]`)!.click());
-    await act(async () => head.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.closeSearch}"]`)!.click());
-    expect(head.querySelector("[data-transcript-search-input]")).toBeNull();
+    await find(input.current!);
+    await act(async () => head()!.querySelector<HTMLButtonElement>(`button[aria-label="${agentTabStrings.closeSearch}"]`)!.click());
+    expect(head()).toBeNull();
+    expect(host.querySelector("[data-transcript-search-input]")).toBeNull();
     expect(document.activeElement).toBe(input.current);
   });
   it("shows search navigation and counts only after a query is typed", async () => {
     vi.useFakeTimers(); setupArchive();
     await renderReadableArchive();
-    await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.search}"]`)!.click());
+    expect((await find(panel())).defaultPrevented).toBe(true);
     const search = host.querySelector<HTMLInputElement>("[data-transcript-search-input]")!;
     expect(host.querySelector(".terminal-transcript-search__controls")).toBeNull();
     await act(async () => {
@@ -856,19 +1042,53 @@ describe("reading-view toolbar and attention", () => {
     await key(search, "Escape");
     expect(document.activeElement).toBe(input.current);
   });
-  it.each(["pendingInputKind", "pendingPrompt", "input", "approval"])("uses the same %s question condition for its answer-waiting strip", async condition => {
+  it.each(["pendingInputKind", "pendingPrompt", "input", "approval"])("routes a pending %s to the question area without duplicating it in the transcript", async condition => {
     if (condition === "pendingInputKind") useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ pendingInputKind: "permission" }) } });
     else if (condition === "pendingPrompt") useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ pendingPrompt: "Unique question text" }) } });
     else useSessionAttentionStore.setState({ attentionBySession: { [sessionId]: { kind: condition } as never } });
     await render();
-    expect(host.querySelector(".agent-tab-live-strip")!.textContent).toBe(agentTabStrings.liveAnswerWaiting);
-    expect(host.querySelector(".agent-tab-live-strip")!.textContent).not.toContain("Unique question text");
-  });
-  it("keeps old questions and their strip out of an ended conversation", async () => {
-    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ telemetryHealth: "ended", pendingPrompt: "Old question" }) } });
-    await render();
+    const area = host.querySelector(".cmux-conversation-ask")!;
+    if (condition !== "approval") { expect(offered()).toBeNull(); await untilOffered(); }
+    expect(area.querySelector(".cmux-terminal-answer")?.textContent).toBe({
+      approval: "許可の確認が出ています端末で答える", pendingPrompt: "Unique question text端末で答える",
+    }[condition] ?? "質問が出ています端末で答える");
+    expect(area.childElementCount).toBe(1);
+    expect(host.querySelector("[role=log]")!.textContent).not.toContain("Unique question text");
     expect(host.querySelector(".agent-tab-live-strip")).toBeNull();
   });
+  it("clears the question and waiting line when a conversation ends despite a stale seat", async () => {
+    useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("needs_answer") } });
+    useLiveBriefStore.setState({ briefsBySession: { [sessionId]: brief({ pendingPrompt: "Old question" }) } });
+    await render();
+    const waiting = () => host.querySelector("[role=log] > .cmux-conversation-tail .cmux-dashboard-thinking[role=status][data-tone=asking]");
+    expect(waiting()?.textContent).toBe("要回答");
+    await untilOffered();
+    expect(host.querySelector(".cmux-conversation-ask")!.textContent).toContain("Old question");
+    await act(async () => useLiveBriefStore.setState({
+      briefsBySession: { [sessionId]: brief({ telemetryHealth: "ended", pendingPrompt: "Old question" }) },
+    }));
+    expect(panel()).not.toBeNull();
+    expect(waiting()).toBeNull();
+    expect(host.textContent).not.toContain("Old question");
+    expect(host.querySelector(".agent-tab-live-strip")).toBeNull();
+  });
+
+  function expectJumps(state: "following" | "reading" | "unread") {
+    const jumps = host.querySelector(".cmux-dashboard-chat-latest")!;
+    const buttons = [...jumps.querySelectorAll("button")];
+    expect(jumps.getAttribute("data-following")).toBe(String(state === "following"));
+    expect(buttons.map(button => button.getAttribute("aria-label"))).toEqual(
+      state === "following" ? [] : ["前の指示へ", "次の指示へ", "最新へ"],
+    );
+    expect(jumps.querySelector("[role=status]")?.textContent).toBe(state === "unread" ? "新しい返答" : "");
+    if (state !== "following") {
+      expect(buttons[2].disabled).toBe(false);
+      expect(buttons[2].querySelector("strong")?.textContent).toBe(state === "unread" ? "新しい返答" : undefined);
+      expect(buttons[2].textContent).toContain("最新へ");
+    }
+  }
+  const jumpToLatest = () => act(async () => host.querySelector<HTMLButtonElement>('.cmux-dashboard-chat-latest button[aria-label="最新へ"]')!.click());
+
   it("offers new records when an upward input precedes the legacy tab's native scroll", async () => {
     await render();
     const log = host.querySelector<HTMLElement>("[role=log]")!;
@@ -885,15 +1105,16 @@ describe("reading-view toolbar and attention", () => {
       await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...slice] as never } }));
     };
     await act(async () => log.dispatchEvent(new WheelEvent("wheel", { deltaY: -6, bubbles: true })));
+    expectJumps("reading");
     await append("arrives before scroll");
     expect(log.scrollTop).toBe(1500);
-    const latest = host.querySelector<HTMLButtonElement>(".agent-tab-new-records");
-    expect(latest).not.toBeNull();
-    await act(async () => latest!.click());
+    expectJumps("unread");
+    await jumpToLatest();
+    expectJumps("following");
     expect(log.scrollTop).toBe(1580);
     await append("after returning");
     expect(log.scrollTop).toBe(1660);
-    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+    expectJumps("following");
   });
 
   it("offers new records when the last reply grows under the same ID while reading above it", async () => {
@@ -906,27 +1127,34 @@ describe("reading-view toolbar and attention", () => {
     Object.defineProperties(log, { scrollHeight: { configurable: true, value: 2000 }, clientHeight: { configurable: true, value: 500 } });
     await act(async () => { log.scrollTop = 100; log.dispatchEvent(new Event("scroll", { bubbles: false })); });
     await show("はじめ", 1_000);
-    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+    expectJumps("reading");
     await show("はじめ、続き", 1_200);
-    expect(host.querySelector(".agent-tab-new-records")).not.toBeNull();
+    expect(log.scrollTop).toBe(100);
+    expect(log.textContent).toContain("はじめ、続き");
+    expectJumps("unread");
   });
 
-  it("marks new replies briefly at the bottom and offers new records while reading above it", async () => {
-    vi.useFakeTimers();
+  it("announces new replies only while reading above the bottom and ignores hidden tool work", async () => {
     await render();
     const log = host.querySelector<HTMLElement>("[role=log]")!;
     const reply = (id: string) => ({ ...events()[1], eventId: id, kind: { type: "agentMessage", text: id } });
     await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), reply("new reply")] as never } }));
-    expect(host.querySelector('[data-agent-tab-arrival="true"]')).not.toBeNull();
-    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(log.textContent).toContain("new reply");
+    expectJumps("following");
     expect(host.querySelector('[data-agent-tab-arrival="true"]')).toBeNull();
     Object.defineProperties(log, { scrollHeight: { configurable: true, value: 2000 }, clientHeight: { configurable: true, value: 500 } });
     await act(async () => { log.scrollTop = 100; log.dispatchEvent(new Event("scroll", { bubbles: false })); });
-    await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), reply("new reply"), reply("while reading")] as never } }));
+    // Work draws no row, so it is not a new record to go to.
+    const work = { ...events()[1], eventId: "failed work", kind: { type: "toolEnd", call_id: "c", tool: "Bash", target: "t", ok: false, failed: true, summary: null } };
+    await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), reply("new reply"), work] as never } }));
+    expect(log.querySelector(".cmux-dashboard-toolfold")).toBeNull();
+    expectJumps("reading");
+    await act(async () => useLiveBriefStore.setState({ eventsBySession: { [sessionId]: [...events(), reply("new reply"), work, reply("while reading")] as never } }));
     expect(log.scrollTop).toBe(100);
     expect(host.querySelector('[data-agent-tab-arrival="true"]')).toBeNull();
-    expect(host.querySelector(".agent-tab-new-records")!.textContent).toContain(agentTabStrings.newRecords);
-    await act(async () => host.querySelector<HTMLButtonElement>(".agent-tab-new-records")!.click());
-    expect(host.querySelector(".agent-tab-new-records")).toBeNull();
+    expect(log.textContent).toContain("while reading");
+    expectJumps("unread");
+    await jumpToLatest();
+    expectJumps("following");
   });
 });

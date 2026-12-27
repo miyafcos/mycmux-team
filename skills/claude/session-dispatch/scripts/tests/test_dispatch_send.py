@@ -189,6 +189,115 @@ class MockPty:
         return {"sessionId": "pty-tab-1", "queuedBytes": len(self.text.encode("utf-8")), "unverified": True}
 
 
+@pytest.mark.parametrize("mode", ["late", "no_receipt", "enter_slow", "entered", "changed", "done", "slow_reads", "queued"])
+def test_guard_send_shares_ten_seconds_from_validation_through_enter(tmp_path, monkeypatch, mode):
+    import guard_actions
+    from guard_classify import Observation, Verdict
+
+    current = [100.0]
+    def advance(seconds):
+        current[0] += seconds
+
+    monkeypatch.setattr(guard_actions, "time", SimpleNamespace(
+        monotonic=lambda: current[0], time=lambda: current[0], sleep=advance))
+    pty = MockPty()
+    slow_reads = []
+    def request(cmd, args):
+        if pty.text and not pty.submitted and cmd != "pane.send_text":
+            assert actions.deadline == min(110, current[0] + 2.5)
+            if mode == "slow_reads" and cmd == "pane.read" and len(slow_reads) < 2:
+                slow_reads.append(actions.deadline)
+                current[0] = actions.deadline
+                raise TimeoutError("screen read timed out")
+        else:
+            assert actions.deadline == 110
+        if not pty.calls:
+            advance(1)
+        result = pty(cmd, args)
+        if cmd == "pane.send_text":
+            assert current[0] < actions.deadline
+            assert args["guardDeadlineMs"] == 110_000
+            if args.get("text") and mode == "no_receipt":
+                raise TimeoutError("reply lost")
+            if args.get("key") and mode == "enter_slow":
+                current[0] = actions.deadline - 0.1
+            if args.get("key") and mode == "queued":
+                return {"queued": True, "enterWritten": True, "confirmed": False, "ok": False}
+        if cmd == "pane.read" and pty.text:
+            if mode == "late" or (not pty.submitted and current[0] < 108):
+                result["lines"] = ["PS>"]
+            elif mode == "enter_slow" and pty.submitted:
+                result["lines"] = ["PS> " + pty.text]
+        if mode == "changed" and pty.text and cmd == "session.state_view":
+            result["sessions"][0]["view"]["attention"]["kind"] = "input"
+        if mode == "done" and pty.text and cmd == "session.state_view":
+            result["sessions"][0]["view"]["attention"] = {"kind": "done", "attention_id": "done-1"}
+        return result
+
+    bridge = dispatch_send.load_bridge().Bridge(request)
+    actions = guard_actions.Actions(bridge, root=tmp_path)
+    actions.cycle_deadline = 129
+    obs = Observation(screen_lines=["PS> "], state_view=dict(pty.entry["view"], input_revision=5))
+    result = actions.execute("pty-tab-1", Verdict("idle", "nudge", ""), obs)
+    assert result["enter_sent"] is (mode in {"entered", "enter_slow", "slow_reads", "queued"})
+    if mode == "queued":
+        assert result["result"] == "queued"
+        assert not guard_actions.pending_by_session(tmp_path)
+    if mode == "slow_reads":
+        assert len(slow_reads) == 2
+    if mode == "done":
+        assert result["guard_pending"] is True
+        assert guard_actions.pending_by_session(tmp_path)["pty-tab-1"]["input_revision_after"] == 6
+    assert result["text_written"] == ("unknown" if mode == "no_receipt" else True)
+    assert len(pty.writes) == (2 if result["enter_sent"] else 1)
+    assert current[0] <= 110 and actions.deadline == 129
+    if mode in {"late", "enter_slow"}:
+        assert current[0] == pytest.approx(110)
+    if mode in {"no_receipt", "changed"}:
+        assert not guard_actions.pending_by_session(tmp_path)
+    assert pty.text not in (tmp_path / "guard.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_guard_pending_enter_spends_only_the_remaining_time_on_confirmation(tmp_path, monkeypatch, queued):
+    import guard_actions
+    from guard_classify import Observation, Verdict
+
+    current = [0.0]
+    def advance(seconds):
+        current[0] += seconds
+
+    monkeypatch.setattr(guard_actions, "time", SimpleNamespace(
+        monotonic=lambda: current[0], time=lambda: current[0], sleep=advance))
+    pty = MockPty()
+    pty.text = "draft"
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "pane.send_text":
+            advance(8)
+            if queued:
+                return {"queued": True, "enterWritten": True, "confirmed": False, "ok": False}
+        if cmd == "pane.read":
+            result["lines"] = ["PS> draft"]
+        return result
+
+    bridge = dispatch_send.load_bridge().Bridge(request)
+    pending = guard_actions.register_pending("pty-tab-1", pty.text, root=tmp_path, input_revision_after=5)
+    obs = Observation(screen_lines=["PS> draft"], state_view=dict(pty.entry["view"], input_revision=5),
+                      pending_send=pending)
+    actions = guard_actions.Actions(bridge, root=tmp_path)
+    verdict = Verdict("stuck", "deliver_pending", "", params={"corrupted": False})
+    result = actions.execute("pty-tab-1", verdict, obs)
+    assert not result["delivered_confirmed"]
+    assert current[0] == pytest.approx(8 if queued else 10)
+    if queued:
+        assert result["write"]["queued"] is True
+        assert not guard_actions.pending_by_session(tmp_path)
+    assert len(pty.writes) == 1 and pty.writes[0]["key"] == "enter"
+    assert pty.writes[0]["guardDeadlineMs"] == 10_000
+    assert sum(cmd == "pane.list_all" for cmd, _ in pty.calls) <= 4
+
+
 @pytest.fixture()
 def install_transport(monkeypatch):
     original_confirm = dispatch_send.confirm_delivery
@@ -198,8 +307,11 @@ def install_transport(monkeypatch):
     monkeypatch.setattr(dispatch_send, "handoff_pending", lambda *a, **kw: {})
     module = dispatch_send.load_bridge()
     bridge_class = module.Bridge
+    current = [0.0]
+    def sleep(seconds):
+        current[0] += seconds
     monkeypatch.setattr(module, "Bridge", lambda request: bridge_class(
-        request, sleep=lambda _seconds: None, observations=2, poll_seconds=0,
+        request, sleep=sleep, clock=lambda: current[0], observations=2,
     ))
     def install(transport):
         monkeypatch.setattr(dispatch_send, "load_agent_cli", lambda: SimpleNamespace(send_request=transport))
@@ -214,11 +326,206 @@ def test_main_delivers_body_then_exactly_one_enter(install_transport, capsys, ex
     result = json.loads(capsys.readouterr().out)
     assert result["result"] == "observed_delivered"
     assert result["ok"] is True and result["confirmed"] is True
+    assert result["text_written"] is True
     assert result["enter_sent"] is True
     assert "warning" not in result
     assert [write.get("key") for write in transport.writes] == [None, "enter"]
     assert [write["expectedInputRevision"] for write in transport.writes] == [5, 6]
     assert all(write["expectedAttentionId"] is None and write["enter"] is False for write in transport.writes)
+
+
+@pytest.mark.parametrize("mode", [[], ["--enter"], ["--dry-run"]])
+def test_dispatch_file_reads_once_and_uses_the_same_guarded_request(
+    tmp_path, install_transport, monkeypatch, capsys, mode,
+):
+    pty = install_transport(MockPty())
+    path = tmp_path / "指示 書.txt"
+    body = '続けて\t"引用"\n次の行'
+    reads = []
+    cli = dispatch_send.load_agent_cli()
+
+    def read_file(source):
+        reads.append(source)
+        return body
+
+    cli.read_send_text_file = read_file
+    monkeypatch.setattr(dispatch_send, "load_agent_cli", lambda: cli)
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text-file", str(path), *mode]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert reads == [path]
+    if mode == ["--dry-run"]:
+        assert result["request"]["text"] == body and result["submit_after_stable_draft"] is True
+        assert not pty.writes and result["text_written"] is False and result["enter_sent"] is False
+    else:
+        assert result["text_written"] is True and result["enter_sent"] is True
+        assert [w["expectedInputRevision"] for w in pty.writes] == [5, 6]
+        assert [w.get("key") for w in pty.writes] == [None, "enter"]
+        assert pty.writes[0]["text"] == body
+
+
+@pytest.mark.parametrize("size", [20_000, 20_001, 100_000])
+def test_dispatch_file_checks_the_skill_limit_before_writing(install_transport, monkeypatch, capsys, size):
+    pty = install_transport(MockPty())
+    body = "🌙" * size
+    cli = dispatch_send.load_agent_cli()
+    cli.read_send_text_file = lambda path: body
+    monkeypatch.setattr(dispatch_send, "load_agent_cli", lambda: cli)
+    if size > 20_000:
+        monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: pytest.fail("no pending write"))
+    code = dispatch_send.main(["--session", "pty-tab-1", "--text-file", "input.txt"])
+    result = json.loads(capsys.readouterr().out)
+    if size == 20_000:
+        assert code == 0 and result["text_written"] is True and result["enter_sent"] is True
+        assert [w.get("key") for w in pty.writes] == [None, "enter"]
+        assert pty.writes[0]["text"] == body and pty.writes[0]["enter"] is False
+    else:
+        assert code == 1 and not pty.writes
+        assert result["text_written"] is False and result["enter_sent"] is False
+        assert result["write_reason"] == "text_too_long" and result["maxChars"] == 20_000
+        assert "20,000" in result["detail"] and "ファイルの場所を伝えてください" in result["detail"]
+
+
+@pytest.mark.parametrize("old_cli", [False, True])
+def test_dispatch_file_failure_never_becomes_enter_only(
+    tmp_path, install_transport, monkeypatch, capsys, old_cli,
+):
+    pty = install_transport(MockPty())
+    cli = dispatch_send.load_agent_cli()
+
+    def unreadable(path):
+        raise RuntimeError("--text-file requires UTF-8")
+
+    if not old_cli:
+        cli.read_send_text_file = unreadable
+    monkeypatch.setattr(dispatch_send, "load_agent_cli", lambda: cli)
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text-file", str(tmp_path / "file"), "--enter"]) != 0
+    result = json.loads(capsys.readouterr().out)
+    assert not pty.calls and not result["text_written"] and not result["enter_sent"]
+    assert "--text-file" in result["detail"] and ("CLI" if old_cli else "UTF-8") in result["detail"]
+
+
+def test_dispatch_refuses_both_text_sources_even_with_empty_text(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        dispatch_send.parse_args(["--session", "s", "--text", "", "--text-file", str(tmp_path / "x")])
+    assert exc.value.code == 2 and "not allowed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["--show", "--dry-run", "--enter"])
+def test_dispatch_binds_the_preview_and_enter_only_to_the_requested_conversation(install_transport, capsys, mode):
+    pty = install_transport(MockPty())
+    assert dispatch_send.main(["--session", "pty-tab-1", "--expect-conversation", "child", mode]) == 0
+    result = json.loads(capsys.readouterr().out)
+    if mode == "--show":
+        assert not pty.writes and result["expect_conversation"] == "child"
+        argv = dispatch_send.build_send_argv("pty-tab-1", "", enter=True, expectations=result)
+        assert argv[argv.index("--expect-conversation") + 1] == "child"
+    elif mode == "--dry-run":
+        assert not pty.writes and result["request"]["expectedAgentSessionId"] == "child"
+        assert result["expectations"]["expectedAgentSessionId"] == "child"
+    else:
+        assert len(pty.writes) == 1 and pty.writes[0]["key"] == "enter"
+        assert pty.writes[0]["expectedAgentSessionId"] == "child"
+
+
+@pytest.mark.parametrize("step, reason", [
+    ("text", "target_changed"), ("enter", "target_changed"),
+    ("text", "send_in_progress"),
+])
+def test_dispatch_refused_conversation_or_draft_never_retries_or_hands_off(
+        install_transport, monkeypatch, capsys, step, reason):
+    pty = MockPty()
+    requests = []
+
+    def request(cmd, args):
+        if cmd == "pane.send_text":
+            assert args["expectedAgentSessionId"] == "child"
+            requests.append(args.get("key"))
+            if step == "text" or args.get("key") == "enter":
+                return {"sent": False, "reason": reason, "textWritten": False, "enterWritten": False}
+        return pty(cmd, args)
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: pytest.fail("cannot retry a refused write"))
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello",
+                               "--expect-conversation", "child"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["write_reason"] == reason
+    assert result["text_written"] is (step == "enter") and result["enter_sent"] is False
+    assert not result.get("guard_pending") and "recovery" not in result
+    assert requests == ([None, "enter"] if step == "enter" else [None])
+    assert not pty.submitted and pty.text == ("hello" if step == "enter" else "")
+
+
+@pytest.mark.parametrize("sender", ["dispatch", "guard"])
+@pytest.mark.parametrize("reason, conversation", [
+    ("target_changed", None), ("still_pasting", None), ("still_pasting", "child"),
+])
+def test_refused_enter_keeps_the_written_draft_for_the_guard(
+        monkeypatch, capsys, tmp_path, sender, reason, conversation):
+    import guard_actions
+    from guard_classify import Observation, Verdict
+
+    pty = MockPty()
+    sid = "pty-tab-1"
+    requests = []
+
+    def request(cmd, args):
+        if cmd == "pane.send_text":
+            requests.append(args)
+            if args.get("key") == "enter" and len(requests) == 2:
+                return {"sent": False, "reason": reason, "textWritten": False, "enterWritten": False}
+        return pty(cmd, args)
+
+    actions = guard_actions.Actions(dispatch_send.load_bridge().Bridge(request), root=tmp_path)
+    if sender == "dispatch":
+        monkeypatch.setattr(dispatch_send, "load_agent_cli", lambda: SimpleNamespace(send_request=request))
+        monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: {"alive": True})
+        monkeypatch.setattr(dispatch_send, "handoff_pending",
+                            lambda *a, **kw: guard_actions.register_pending(*a, root=tmp_path, **kw))
+        extra = [] if conversation is None else ["--expect-conversation", conversation]
+        assert dispatch_send.main(["--session", sid, "--text", "hello", *extra]) == 1
+        result = json.loads(capsys.readouterr().out)
+    else:
+        result = actions.send_text(sid, "hello", expected_conversation=conversation)
+
+    assert result["result"] == "write_failed" and result["write_reason"] == reason
+    assert result["text_written"] is True and result["enter_sent"] is False and result["guard_pending"]
+    assert len(requests) == 2 and pty.text == "hello" and not pty.submitted
+    pending = guard_actions.pending_by_session(tmp_path)[sid]
+    assert pending["input_revision_after"] == pty.entry["input_revision"] == 6
+    assert pending["session_epoch"] == pty.entry["view"]["session_epoch"]
+    obs = Observation(agent_kind="claude", screen_lines=["PS> hello"], pending_send=pending,
+                      state_view=dict(pty.entry["view"], input_revision=6))
+    verdict = Verdict("draft_unsent", "deliver_pending", "", params={"corrupted": False})
+    assert actions.execute(sid, verdict, obs)["delivered_confirmed"]
+    assert [write.get("key") for write in requests] == [None, "enter", "enter"]
+    assert [write.get("text") for write in requests] == ["hello", "", ""]
+    assert [write["expectedInputRevision"] for write in requests] == [5, 6, 6]
+    if conversation is None:
+        assert "expected_conversation" not in pending
+        assert all("expectedAgentSessionId" not in write for write in requests)
+    else:
+        assert pending["expected_conversation"] == conversation
+        assert all(write["expectedAgentSessionId"] == conversation for write in requests)
+    assert not guard_actions.pending_by_session(tmp_path)
+
+
+def test_dispatch_reports_the_app_limit_without_enter_or_handoff(install_transport, monkeypatch, capsys):
+    pty = MockPty()
+
+    def request(cmd, args):
+        if cmd == "pane.send_text":
+            assert args["text"] == "一二三四" and not args.get("key")
+            pty.writes.append(args)
+            return {"sent": False, "reason": "text_too_long", "maxChars": 3, "message": "private"}
+        return pty(cmd, args)
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: pytest.fail("no pending write"))
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "一二三四"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["text_written"] and not result["enter_sent"] and len(pty.writes) == 1
+    assert result["maxChars"] == 3 and "3 字" in result["detail"] and "private" not in result["detail"]
 
 
 @pytest.mark.parametrize("interference", ["after_text", "before_enter", "last_gap"])
@@ -257,6 +564,7 @@ def test_preview_preserves_state_expectations_and_never_sends(install_transport,
     result = json.loads(capsys.readouterr().out)
     assert result["enter_sent"] is False
     assert not any(cmd == "pane.send_text" for cmd, _ in transport.calls)
+    assert result["text_written"] is False
     if mode == "--dry-run":
         assert result["state"]["input_revision"] == 5
         assert result["request"]["text"] == "hello"
@@ -273,7 +581,9 @@ def test_preview_preserves_state_expectations_and_never_sends(install_transport,
 def test_explicit_empty_enter_is_one_guarded_key(install_transport, capsys):
     transport = install_transport(MockPty())
     assert dispatch_send.main(["--session", "pty-tab-1", "--text", "", "--enter"]) == 0
-    assert json.loads(capsys.readouterr().out)["result"] == "observed_delivered"
+    result = json.loads(capsys.readouterr().out)
+    assert result["result"] == "observed_delivered"
+    assert result["text_written"] is False
     assert len(transport.writes) == 1
     assert transport.writes[0]["key"] == "enter"
     assert transport.writes[0]["expectedInputRevision"] == 5
@@ -324,6 +634,7 @@ def test_main_reports_delivery_despite_transcript_echo(install_transport, capsys
     assert result["result"] == "observed_delivered"
     assert result["enter_sent"] is True
     assert result["ok"] is True and result["confirmed"] is True
+    assert result["text_written"] is True
     assert "warning" not in result
     assert [write.get("key") for write in pty.writes] == [None, "enter"]
 
@@ -372,6 +683,7 @@ def test_main_draft_not_observed_is_nonzero_and_enter_not_sent(install_transport
     assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["result"] == "draft_not_observed"
+    assert result["text_written"] is True
     assert result["enter_sent"] is False
     assert [write.get("key") for write in pty.writes] == [None]
 
@@ -389,7 +701,149 @@ def test_main_refusal_has_json_enter_not_sent(install_transport, capsys, mode):
     assert result["enter_sent"] is False
     assert result["ok"] is False and result["confirmed"] is False
     assert "SEND-REFUSED:" in captured.err
+    assert result["text_written"] is False
     assert pty.writes == []
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ({"sent": False, "reason": "stale_expectations"}, False),
+    ({"sent": False, "enterWritten": None, "textWritten": False}, "unknown"),
+    ({"ok": False, "writeMayHaveOccurred": True}, "unknown"),
+    ({"sent": False, "reason": "send_deadline", "textWritten": True}, True),
+    (None, "unknown"),
+    (TimeoutError("no reply"), "unknown"),
+])
+def test_dispatch_preserves_write_uncertainty_without_retry(install_transport, monkeypatch, capsys, reply, expected):
+    pty = MockPty()
+
+    def transport(cmd, args):
+        response = pty(cmd, args)
+        if cmd == "pane.send_text":
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+        return response
+
+    install_transport(transport)
+    monkeypatch.setattr(dispatch_send, "handoff_pending", lambda *a, **kw: pytest.fail("unowned draft"))
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["text_written"] == expected
+    assert not result["enter_sent"] and len(pty.writes) == 1
+
+
+@pytest.mark.parametrize("change", ["question", "epoch", "finished_in_new_epoch", "exited"])
+def test_dispatch_never_hands_a_changed_target_to_the_guard(install_transport, monkeypatch, capsys, change):
+    pty = MockPty()
+
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "session.state_view" and pty.text:
+            view = result["sessions"][0]["view"]
+            if change == "question":
+                view["attention"] = {"kind": "input", "attention_id": "question"}
+            elif change == "exited":
+                view["lifecycle"] = "exited"
+            else:
+                view["session_epoch"] += 1
+                if change == "finished_in_new_epoch":
+                    view["attention"] = {"kind": "done", "attention_id": "done-2"}
+        return result
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "handoff_pending", lambda *a, **kw: pytest.fail("target changed"))
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["result"] == "stale_target" and output["text_written"] is True
+    assert not output["enter_sent"] and len(pty.writes) == 1
+
+
+@pytest.mark.parametrize("conversation", [None, "child"])
+def test_dispatch_hands_a_finished_turn_to_the_guard_for_one_enter(
+        install_transport, monkeypatch, capsys, tmp_path, conversation):
+    import guard_actions
+    from guard_classify import Observation, Verdict
+
+    pty = MockPty()
+    sid = "pty-tab-1"
+    pty.entry["view"]["activity"] = "streaming"
+
+    def request(cmd, args):
+        if cmd == "session.state_view" and pty.text and not pty.submitted:
+            pty.entry["view"].update(activity="idle", attention={"kind": "done", "attention_id": "done-1"})
+        return pty(cmd, args)
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "handoff_pending",
+                        lambda *a, **kw: guard_actions.register_pending(*a, root=tmp_path, **kw))
+    extra = [] if conversation is None else ["--expect-conversation", conversation]
+    assert dispatch_send.main(["--session", sid, "--text", "hello", *extra]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["text_written"] is True and not result["enter_sent"]
+    assert result["guard_pending"] is True and result["warning"]
+    pending = guard_actions.pending_by_session(tmp_path)[sid]
+    assert pending["input_revision_after"] == pty.entry["input_revision"] == 6
+    assert len(pty.writes) == 1
+
+    obs = Observation(agent_kind="claude", screen_lines=["PS> hello"], pending_send=pending,
+                      state_view=dict(pty.entry["view"], input_revision=6))
+    actions = guard_actions.Actions(dispatch_send.load_bridge().Bridge(pty), root=tmp_path)
+    verdict = Verdict("stuck", "deliver_pending", "", params={"corrupted": False})
+    assert actions.execute(sid, verdict, obs)["delivered_confirmed"]
+    assert [w.get("key") for w in pty.writes] == [None, "enter"]
+    assert pty.writes[-1]["expectedAttentionId"] == "done-1"
+    if conversation is None:
+        assert "expected_conversation" not in pending
+        assert all("expectedAgentSessionId" not in write for write in pty.writes)
+    else:
+        assert pending["expected_conversation"] == conversation
+        assert all(write["expectedAgentSessionId"] == conversation for write in pty.writes)
+    assert not guard_actions.pending_by_session(tmp_path)
+
+
+@pytest.mark.parametrize("attention", ["none", "done", None])
+def test_dispatch_retries_a_degraded_state_before_enter(install_transport, capsys, attention):
+    pty = MockPty()
+
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "session.state_view" and pty.states_after_text == 1:
+            view = result["sessions"][0]["view"]
+            view["health"] = "degraded"
+            if attention == "done":
+                view["attention"] = {"kind": "done", "attention_id": "old-turn"}
+            elif attention is None:
+                view.pop("attention")
+        return result
+
+    install_transport(request)
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["result"] == "observed_delivered"
+    assert [w.get("key") for w in pty.writes] == [None, "enter"]
+
+
+def test_dispatch_does_not_recover_after_draft_timeout(install_transport, monkeypatch, capsys):
+    pty = MockPty()
+    guard_checked = False
+
+    def transport(cmd, args):
+        reply = pty(cmd, args)
+        if cmd == "pane.read" and not guard_checked:
+            reply["lines"] = ["PS>"]
+        return reply
+
+    def missing_guard():
+        nonlocal guard_checked
+        guard_checked = True
+        return {"alive": False}
+
+    install_transport(transport)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", missing_guard)
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["text_written"] is True and not result["enter_sent"]
+    assert len(pty.writes) == 1
 
 
 def test_unconfirmed_send_records_owned_revision_and_added_fields(install_transport, monkeypatch, capsys):
@@ -430,15 +884,51 @@ def test_text_to_a_finished_child_expects_its_current_done_id(install_transport,
     assert all(write["expectedAttentionId"] == "pty-tab-1:done:7" for write in transport.writes)
 
 
-@pytest.mark.parametrize("kind", ["approval", "input", "error", "rate_limited"])
-def test_text_is_not_sent_into_another_prompt(install_transport, capsys, kind):
+def test_finished_child_accepts_one_draft_split_across_three_markers(install_transport, capsys):
+    pty = MockPty()
+    pty.entry["view"]["attention"] = {"kind": "done", "attention_id": "turn-1"}
+    pty.entry["seat"] = {"kind": "ended"}
+
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "pane.read" and not pty.submitted:
+            body = ["❯ [Pasted text #7 +92 lines][Pasted text #8 +92 lines]",
+                    "  [Pasted text #9 +21 lines]"] if pty.text else ["❯"]
+            result["lines"] = ["────", *body, "────", "-- INSERT --"]
+        return result
+
+    install_transport(request)
+    text = "sample\n" * 205 + "end"
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", text]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == "observed_delivered"
+    assert [(w["text"], w.get("key")) for w in pty.writes] == [(text, None), ("", "enter")]
+
+
+@pytest.mark.parametrize("seat, reason", [("error", "エラー"), ("limit", "利用上限")])
+def test_text_is_not_sent_to_a_blocked_done_seat(install_transport, capsys, seat, reason):
+    transport = MockPty()
+    transport.entry["view"]["attention"] = {"kind": "done", "attention_id": "turn-1"}
+    transport.entry["seat"] = {"kind": seat}
+    install_transport(transport)
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 3
+    result = json.loads(capsys.readouterr().out)
+    assert reason in result["detail"] and "ください" in result["detail"]
+    assert not result["text_written"] and not result["enter_sent"] and not transport.writes
+    assert dispatch_send.main(["--session", "pty-tab-1", "--show"]) == 0
+    assert json.loads(capsys.readouterr().out)["expect_attention_id"] == "turn-1"
+
+
+@pytest.mark.parametrize("kind, reason", [
+    ("approval", "許可"), ("input", "質問"), ("error", "エラー"), ("rate_limited", "利用上限"),
+])
+def test_text_is_not_sent_into_another_prompt(install_transport, capsys, kind, reason):
     transport = MockPty()
     transport.entry["view"]["attention"] = {"kind": kind, "attention_id": "prompt-1"}
     install_transport(transport)
     assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 3
     captured = capsys.readouterr()
     assert json.loads(captured.out)["enter_sent"] is False
-    assert f"target attention is {kind}" in captured.err
+    assert reason in captured.err and "ください" in captured.err
     assert not any(cmd == "pane.send_text" for cmd, _ in transport.calls)
 
 
@@ -466,7 +956,7 @@ class RecoveryPty(MockPty):
         if cmd == "pane.send_text":
             if args.get("key") == "enter" and self.mode == "unknown_enter":
                 raise OSError("reply lost after Enter")
-            if args.get("key") == "enter" and self.mode in {"stale", "stale_retry", "claude_hint", "legacy", "not_empty", "clear_race", "unknown_combined", "unknown_clear"} and not self.refused:
+            if args.get("key") == "enter" and self.mode in {"stale", "stale_retry", "claude_hint", "legacy", "not_empty", "clear_race", "unknown_combined", "unknown_clear", "refused_clear"} and not self.refused:
                 self.refused = True
                 self.entry["input_revision"] += 1
                 return {"sent": False, "reason": "session_revision" if self.mode == "legacy" else "stale_staged_draft",
@@ -475,6 +965,8 @@ class RecoveryPty(MockPty):
                 self.clear_count += 1
                 if self.mode == "unknown_clear":
                     raise OSError("clear outcome unknown")
+                if self.mode == "refused_clear":
+                    return {"sent": False, "enterWritten": False}
                 assert args["expectedInputRevision"] == self.entry["input_revision"]
                 self.writes.append(deepcopy(args))
                 self.entry["input_revision"] += 2 if self.mode == "clear_race" else 1
@@ -499,6 +991,57 @@ class RecoveryPty(MockPty):
         return response
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_dispatch_returns_a_queued_send_without_confirming_or_retrying(install_transport, monkeypatch, capsys, recover):
+    pty = RecoveryPty("stale") if recover else MockPty()
+
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "pane.send_text" and pty.submitted:
+            return {"ok": False, "confirmed": False, "queued": True, "enterWritten": True,
+                    "reason": "submit_unconfirmed", **({"textWritten": True} if recover else {})}
+        return result
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: {"alive": not recover})
+    monkeypatch.setattr(dispatch_send, "confirm_delivery", lambda *a, **kw: pytest.fail("already queued"))
+    monkeypatch.setattr(dispatch_send, "handoff_pending", lambda *a, **kw: pytest.fail("do not retry"))
+    assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["result"] == "queued" and result["queued"] is True
+    assert result["warning"] == "順番待ちに入りました。今の返事が終わると送られます。"
+    assert result["ok"] is False and result["confirmed"] is False and result["delivered_confirmed"] is False
+    assert result["enter_sent"] is True and result["text_written"] is True
+    assert [w.get("key") for w in pty.writes] == ([None, "ctrl-c", None] if recover else [None, "enter"])
+
+
+@pytest.mark.parametrize("changed_at", ["ctrl-c", "combined", None])
+def test_dead_guard_keeps_the_original_conversation_through_recovery(
+        install_transport, monkeypatch, capsys, changed_at):
+    pty = RecoveryPty("stale")
+    requests = []
+
+    def request(cmd, args):
+        if cmd == "pane.send_text":
+            assert args["expectedAgentSessionId"] == "child"
+            step = "combined" if args.get("enter") else args.get("key") or "text"
+            requests.append(step)
+            if step == changed_at:
+                return {"sent": False, "reason": "target_changed", "textWritten": False, "enterWritten": False}
+        return pty(cmd, args)
+
+    install_transport(request)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: {"alive": False})
+    status = dispatch_send.main(["--session", "pty-tab-1", "--text", "hello", "--expect-conversation", "child"])
+    result = json.loads(capsys.readouterr().out)
+    assert requests == ["text", "enter", "ctrl-c"] + ([] if changed_at == "ctrl-c" else ["combined"])
+    assert result["guard_pending"] is False and result["text_written"] is (changed_at != "combined")
+    if changed_at:
+        assert status == 1 and result["write_reason"] == "target_changed" and not pty.submitted
+    else:
+        assert status == 0 and pty.submitted and result["recovery"] == "combined"
+
+
 @pytest.mark.parametrize("mode", ["enter_only", "stale", "stale_retry", "claude_hint"])
 def test_dead_guard_finishes_in_the_request(install_transport, monkeypatch, capsys, mode):
     pty = install_transport(RecoveryPty(mode))
@@ -514,10 +1057,15 @@ def test_dead_guard_finishes_in_the_request(install_transport, monkeypatch, caps
     assert result["guard_pending"] is False
     assert len([p for p in pty.writes if p.get("text")]) == (1 if mode == "enter_only" else 2)
     assert pty.clear_count == (0 if mode == "enter_only" else 1)
-    assert result["recovery"] == ("enter_only" if mode == "enter_only" else "combined")
+    assert result["text_written"] is True
+    if mode == "enter_only":
+        # The draft appears after two reads, still within the normal wait.
+        assert "recovery" not in result
+    else:
+        assert result["recovery"] == "combined"
 
 
-@pytest.mark.parametrize("mode", ["foreign", "duplicate", "legacy", "not_empty", "clear_race", "unknown_clear", "unknown_text"])
+@pytest.mark.parametrize("mode", ["foreign", "duplicate", "legacy", "not_empty", "clear_race", "unknown_clear", "refused_clear", "unknown_text"])
 def test_dead_guard_refuses_foreign_input_and_legacy_refusals(install_transport, monkeypatch, capsys, mode):
     pty = install_transport(RecoveryPty(mode))
     monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: {"alive": False})
@@ -528,6 +1076,12 @@ def test_dead_guard_refuses_foreign_input_and_legacy_refusals(install_transport,
     assert len([p for p in pty.writes if p.get("text")]) == 1
     assert "guard owns" not in result["warning"]
     assert result["recovery"] == "stopped"
+    if mode in {"not_empty", "clear_race"}:
+        assert result["text_written"] is False
+    elif mode == "unknown_clear":
+        assert result["text_written"] == "unknown"
+    elif mode == "refused_clear":
+        assert result["text_written"] is True and pty.text == "hello"
 
 
 @pytest.mark.parametrize("mode", ["unknown_enter", "unknown_combined"])
@@ -537,10 +1091,38 @@ def test_dead_guard_never_repeats_an_unknown_submit(install_transport, monkeypat
     assert dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["enter_sent"] is True
+    assert result["text_written"] == ("unknown" if mode == "unknown_combined" else True)
     assert pty.clear_count <= 1
     assert len([p for p in pty.writes if p.get("text")]) == 1
     assert result["confirmed"] is False
 
+
+@pytest.mark.parametrize("reply, expected", [
+    ({"sent": False, "textWritten": False, "enterWritten": False}, False),
+    ({"sent": False, "reason": "input_revision", "enterWritten": False}, False),
+    ({"sent": False, "textWritten": False, "enterWritten": None}, "unknown"),
+    ({"ok": False, "textWritten": False, "writeMayHaveOccurred": True}, "unknown"),
+    ({"ok": False, "textWritten": True, "enterWritten": None}, True),
+    (None, "unknown"),
+])
+def test_dead_guard_reports_combined_text_receipt(install_transport, monkeypatch, capsys, reply, expected):
+    pty = RecoveryPty("stale")
+    combined = []
+
+    def transport(cmd, args):
+        if cmd == "pane.send_text" and args.get("enter") is True:
+            assert pty.text == ""
+            combined.append(args["text"])
+            return reply
+        return pty(cmd, args)
+
+    install_transport(transport)
+    monkeypatch.setattr(dispatch_send, "ensure_guard", lambda: {"alive": False})
+    dispatch_send.main(["--session", "pty-tab-1", "--text", "hello"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["text_written"] == expected
+    assert pty.clear_count == 1 and combined == ["hello"]
+    assert result["guard_pending"] is False
 
 
 RECOVERY_BODY = "Read the sample specification and preserve every completed artifact. " * 4

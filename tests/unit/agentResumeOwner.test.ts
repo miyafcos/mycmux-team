@@ -2,8 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { ownerWindowInFragments, ownerLocationInFragments, agentResumeOwnerLocation, agentResumeOwnerWindow, openAgentResumeOwner, openSessionInWindow, connectAgentResumeOwnerNavigation } from "../../src/lib/agentResumeOwner";
 import type { WindowFragment } from "../../src/lib/ipc";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
+import { useAgentTabViewStore } from "../../src/stores/agentTabViewStore";
+// Loaded on first use, which can outlast the waits below on a busy machine.
+import "../../src/stores/dispatchWatchdogStore";
 
-const mocks = vi.hoisted(() => ({ fragments: vi.fn(), emitTo: vi.fn(), focus: vi.fn(), listen: vi.fn().mockResolvedValue(vi.fn()) }));
+const mocks = vi.hoisted(() => ({ fragments: vi.fn(), emitTo: vi.fn(), focus: vi.fn(), listen: vi.fn().mockResolvedValue(vi.fn()), openTab: vi.fn() }));
+vi.mock("../../src/stores/dispatchWatchdogStore", async original => ({ ...await original<typeof import("../../src/stores/dispatchWatchdogStore")>(), openWatchdogSession: mocks.openTab }));
 vi.mock("../../src/lib/ipc", async original => ({ ...await original<typeof import("../../src/lib/ipc")>(), getWindowFragments: mocks.fragments, focusWindow: mocks.focus }));
 vi.mock("@tauri-apps/api/event", () => ({ emitTo: mocks.emitTo, listen: mocks.listen }));
 vi.mock("../../src/lib/windowContext", () => ({ windowLabel: () => "main" }));
@@ -18,6 +22,32 @@ describe("SI owner navigation", () => {
     mocks.focus.mockRejectedValueOnce(new Error("cannot focus"));
     await expect(openSessionInWindow("mycmux-w2", "pending-session")).rejects.toThrow("cannot focus");
     mocks.emitTo.mockClear(); mocks.focus.mockClear();
+  });
+  it("opens the terminal there when that is what it is for", async () => {
+    mocks.emitTo.mockClear(); mocks.listen.mockClear();
+    await openSessionInWindow("mycmux-w2", "asking", true);
+    expect(mocks.emitTo).toHaveBeenCalledWith("mycmux-w2", "mycmux://agent-resume-open-owner", { sessionId: "asking", inTerminal: true });
+
+    const stop = connectAgentResumeOwnerNavigation();
+    await vi.waitFor(() => expect(mocks.listen).toHaveBeenCalled(), { timeout: 3000 });
+    const opened = mocks.listen.mock.calls[0][1] as (event: { payload: unknown }) => void;
+    const tab = { id: "asking-tab", sessionId: "asking", agentId: "claude", agentKind: "claude" as const, type: "terminal" as const };
+    useWorkspaceListStore.getState()._replaceWorkspaces([{ id: "w", name: "Research", gridTemplateId: "1x1", status: "running", createdAt: 1,
+      panes: [{ id: "p", sessionId: "asking", agentId: "claude", activeTabId: tab.id, tabs: [tab] }] }]);
+    useAgentTabViewStore.setState({ views: {}, visits: {} });
+    opened({ payload: { sessionId: "asking" } });
+    opened({ payload: { sessionId: "someone-else", inTerminal: true } });
+    await vi.waitFor(() => expect(mocks.openTab).toHaveBeenCalledWith("asking"), { timeout: 3000 });
+    expect(useAgentTabViewStore.getState().visits).toEqual({});
+    opened({ payload: { sessionId: "asking", inTerminal: true } });
+    await vi.waitFor(() => expect(useAgentTabViewStore.getState().visits).toHaveProperty("asking-tab"), { timeout: 3000 });
+    expect(mocks.openTab.mock.calls.every(([id]) => id === "asking")).toBe(true);
+    useAgentTabViewStore.setState({ views: {}, visits: {} });
+    opened({ payload: { sessionId: "asking", inTerminal: true } });
+    stop();
+    await new Promise(done => setTimeout(done, 20));
+    expect(useAgentTabViewStore.getState().visits).toEqual({});
+    useWorkspaceListStore.getState()._replaceWorkspaces([]);
   });
   it("distinguishes a hidden PTY from an owner in a peer window", async () => {
     expect(ownerWindowInFragments([peer], "owner")).toBe("peer");

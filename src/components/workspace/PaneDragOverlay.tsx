@@ -182,7 +182,7 @@ export function TearOutBanner({ label }: { label: string }) {
         border: "1px solid var(--cmux-accent)",
         boxShadow: "var(--cmux-shadow-popover)",
         color: "var(--cmux-text)",
-        fontSize: 12,
+        fontSize: "var(--cmux-text-12)",
         fontFamily: "var(--cmux-font-ui)",
         pointerEvents: "none",
         whiteSpace: "nowrap",

@@ -28,7 +28,8 @@ const EXCEPTION_COUNTERS = {
 } as const;
 const COUNT_KEYS = new Set<string>([
   ...Object.values(EVENT_COUNTERS), "count_dispose_failed", "count_budget_protected",
-  "count_window_evicted", "count_tool_disclosure_evicted", ...Object.values(EXCEPTION_COUNTERS),
+  "count_window_evicted", "count_tool_disclosure_evicted", "count_headless_prompt_mismatch",
+  ...Object.values(EXCEPTION_COUNTERS),
   ...REASONS.flatMap(reason => outcomes.map(event => `count_${reason}_${event}`)),
 ]);
 const MAX_WINDOW_DETAILS = 16;
@@ -36,10 +37,11 @@ const MAX_DIAGNOSTIC_WINDOWS = 64;
 const MAX_PENDING_DIAGNOSTICS = MAX_DIAGNOSTIC_WINDOWS;
 export type RendererKind = "auto" | "webgl" | "dom" | "unknown";
 const METRICS = new Set(["term", "visible", "focused", "budget", "victim", "requester", "attempt", "dom_ready", "dispose_ok",
-  "budget_protected", "generation", "received_end", "parsed_end", "reused", "observed_at_ms", "coalesced"]);
+  "budget_protected", "generation", "received_end", "parsed_end", "reused", "observed_at_ms", "coalesced",
+  "resync_failures", "resync_pending", "suppressed_ms", "no_new_output"]);
 const EVENTS = new Set(Object.keys(EVENT_COUNTERS));
 const RENDERERS = new Set<RendererKind>(["auto", "webgl", "dom", "unknown"]);
-export type DiagnosticLabels = { requested?: RendererKind; actual?: RendererKind; reason?: RecoveryReason; exception?: "none" | "error" | "type-error" | "range-error" | "unknown" };
+export type DiagnosticLabels = { requested?: RendererKind; actual?: RendererKind; reason?: RecoveryReason; stall?: "channel" | "write"; exception?: "none" | "error" | "type-error" | "range-error" | "unknown" };
 const ids = new WeakMap<object, number>();
 export const TERMINAL_DIAGNOSTIC_WINDOW_MS = 120_000;
 type DiagnosticWindow = {
@@ -81,6 +83,7 @@ export function terminalDiagnosticPayload(kind: DiagnosticKind, event: Diagnosti
     requested: labels.requested && RENDERERS.has(labels.requested) ? labels.requested : "unknown",
     actual: labels.actual && RENDERERS.has(labels.actual) ? labels.actual : "unknown",
     reason: labels.reason && REASONS.includes(labels.reason) ? labels.reason : undefined,
+    stall: labels.stall === "channel" || labels.stall === "write" ? labels.stall : undefined,
     exception: ["none", "error", "type-error", "range-error", "unknown"].includes(labels.exception ?? "") ? labels.exception : "none",
   };
 }
@@ -126,6 +129,31 @@ function flushDiagnosticWindow(sessionId: string, evicted = false): void {
   }
 }
 
+function diagnosticWindow(sessionId: string): DiagnosticWindow {
+  const now = Date.now();
+  let window = windows.get(sessionId);
+  if (window && (now - window.started >= TERMINAL_DIAGNOSTIC_WINDOW_MS || now < window.started)) {
+    flushDiagnosticWindow(sessionId);
+    window = undefined;
+  }
+  if (!window) {
+    if (windows.size >= MAX_DIAGNOSTIC_WINDOWS) flushDiagnosticWindow(windows.keys().next().value!, true);
+    window = {
+      started: now, emitted: new Set(), counts: {}, coalesced: 0,
+      timer: setTimeout(() => flushDiagnosticWindow(sessionId), TERMINAL_DIAGNOSTIC_WINDOW_MS),
+    };
+    windows.set(sessionId, window);
+  }
+  return window;
+}
+
+export function reportHeadlessPromptMismatch(): void {
+  // All hidden panes share a count-only window with no session identity.
+  const window = diagnosticWindow("");
+  window.counts.count_headless_prompt_mismatch = (window.counts.count_headless_prompt_mismatch ?? 0) + 1;
+  window.coalesced++;
+}
+
 export function reportToolDisclosureEvictions(count: number): void {
   sendDiagnostic(terminalDiagnosticPayload("renderer", "coalesced", "", { count_tool_disclosure_evicted: count }));
 }
@@ -160,20 +188,7 @@ export function reportTerminalDiagnostic(kind: DiagnosticKind, event: Diagnostic
     sendDiagnostic(terminalDiagnosticPayload(kind, event, sessionId, { ...numbers, term: terminalDiagnosticId(term) }, labels), counter);
     return;
   }
-  const now = Date.now();
-  let window = windows.get(sessionId);
-  if (window && (now - window.started >= TERMINAL_DIAGNOSTIC_WINDOW_MS || now < window.started)) {
-    flushDiagnosticWindow(sessionId);
-    window = undefined;
-  }
-  if (!window) {
-    if (windows.size >= MAX_DIAGNOSTIC_WINDOWS) flushDiagnosticWindow(windows.keys().next().value!, true);
-    window = {
-      started: now, emitted: new Set(), counts: {}, coalesced: 0,
-      timer: setTimeout(() => flushDiagnosticWindow(sessionId), TERMINAL_DIAGNOSTIC_WINDOW_MS),
-    };
-    windows.set(sessionId, window);
-  }
+  const window = diagnosticWindow(sessionId);
 
   const exception = labels.exception;
   const detailKey = kind === "renderer" && exception && exception !== "none" ? `${counter}:${exception}` : counter;

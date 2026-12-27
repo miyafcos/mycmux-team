@@ -528,12 +528,16 @@ impl Coordinator {
         let removed = state.direct.acp.remove(&slot);
         // The conversations that were on this child go with it (their records stay, for the next step to reopen).
         state.direct.forget_acp_conversations(slot);
-        let forgotten = state.store.as_mut().ok_or("trial_store_unavailable").and_then(|store| store.edit(|data| {
-            if data.children.get(&slot).is_some_and(|record| record.operation == operation) {
-                data.set_child(slot, None);
-            }
-            Ok(())
-        }));
+        let exiting = state.lifecycle.is_some() && state.switching.is_none();
+        let forgotten = state.store.as_mut().ok_or("trial_store_unavailable").and_then(|store| {
+            if exiting { return store.record_stopped(slot, operation); }
+            store.edit(|data| {
+                if data.children.get(&slot).is_some_and(|record| record.operation == operation) {
+                    data.set_child(slot, None);
+                }
+                Ok(())
+            })
+        });
         drop(state);
         give_back(removed.and_then(|mut connection| connection.reservation.take()));
         forgotten

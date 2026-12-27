@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const invoke = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke }));
 import { makeSessionId } from "../../src/lib/constants";
-import { reportTerminalDiagnostic, terminalDiagnosticPayload, TERMINAL_DIAGNOSTIC_WINDOW_MS } from "../../src/lib/terminalDiagnostics";
+import { reportHeadlessPromptMismatch, reportTerminalDiagnostic, terminalDiagnosticPayload, TERMINAL_DIAGNOSTIC_WINDOW_MS } from "../../src/lib/terminalDiagnostics";
 import { watchTerminalQueue } from "../../src/lib/terminalRecoveryDiagnostics";
 
 afterEach(() => { vi.useRealTimers(); invoke.mockClear(); });
@@ -24,6 +24,24 @@ it("diagnostics_twoCausesInOneWindowStayAttributable", () => {
   } });
 });
 
+it("sends one anonymous count for hidden prompt mismatches per diagnostic window", () => {
+  vi.useFakeTimers();
+  reportHeadlessPromptMismatch();
+  vi.advanceTimersByTime(TERMINAL_DIAGNOSTIC_WINDOW_MS - 1);
+  reportHeadlessPromptMismatch();
+  expect(invoke).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(invoke.mock.calls).toEqual([["report_renderer_heartbeat", { diagnostic: {
+    kind: "renderer", event: "coalesced", session: "unknown",
+    numbers: { coalesced: 2, count_headless_prompt_mismatch: 2 },
+    requested: "unknown", actual: "unknown", reason: undefined, exception: "none",
+  } }]]);
+  reportHeadlessPromptMismatch();
+  vi.advanceTimersByTime(TERMINAL_DIAGNOSTIC_WINDOW_MS);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(invoke.mock.lastCall?.[1].diagnostic.numbers).toEqual({ coalesced: 1, count_headless_prompt_mismatch: 1 });
+});
+
 it("diagnostic lines only accept bounded numbers, fixed enums and short IDs", () => {
   const sample = "synthetic title /example/private OSC-value";
   const row = terminalDiagnosticPayload("progress", "stall", sample, { attempt: 2, budget: NaN, [sample]: 42 },
@@ -38,6 +56,22 @@ it("diagnostic lines only accept bounded numbers, fixed enums and short IDs", ()
   expect(key(tabB)).toMatch(/^[a-f0-9]{8}$/);
   expect(key(tabA)).not.toBe(key(tabB));
   expect(key("pty-/private/file/00000001-8888-4999-8aaa-bbbbbbbbbbbb")).toBe("unknown");
+});
+
+it("keeps the channel series and allows only fixed stall labels and numeric recovery details", () => {
+  const privateText = "example input and /private/folder";
+  for (const stall of ["channel", "write"] as const) {
+    const numbers = { resync_pending: 1, resync_failures: 6, suppressed_ms: 59999 };
+    const row = terminalDiagnosticPayload("progress", "stall", privateText,
+      { ...numbers, [privateText]: 42 }, { reason: "channel", stall });
+    expect(row).toMatchObject({ reason: "channel", stall, numbers });
+    expect(JSON.stringify(row)).not.toContain(privateText);
+  }
+  const row = terminalDiagnosticPayload("progress", "stall", privateText,
+    { resync_failures: -1, suppressed_ms: Infinity }, { stall: privateText as "channel" });
+  expect(row.numbers).toEqual({});
+  expect(JSON.stringify(row)).not.toContain(privateText);
+  expect(terminalDiagnosticPayload("recovery", "end", "", { no_new_output: 1 }).numbers).toEqual({ no_new_output: 1 });
 });
 
 it("samples the terminal queue at recovery and requests heap observations after 10 and 30 seconds", async () => {
@@ -165,6 +199,33 @@ it("bounds unanswered diagnostic IPC across 65 tabs and reports the overflow onc
         coalesced: 586, count_retry: 586, count_window_evicted: 586,
       },
     })]);
+  } finally {
+    invoke.mockResolvedValue(undefined);
+    release();
+    await vi.advanceTimersByTimeAsync(TERMINAL_DIAGNOSTIC_WINDOW_MS);
+  }
+});
+
+it("retains hidden prompt counts while diagnostic IPC is full", async () => {
+  vi.useFakeTimers();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  invoke.mockReturnValue(pending);
+  try {
+    for (let i = 0; i < 64; i++) {
+      reportTerminalDiagnostic("recovery", "end", "abcd1234", {}, {}, { reason: "manual" });
+    }
+    reportHeadlessPromptMismatch();
+    reportHeadlessPromptMismatch();
+    vi.advanceTimersByTime(TERMINAL_DIAGNOSTIC_WINDOW_MS);
+    expect(invoke).toHaveBeenCalledTimes(64);
+    invoke.mockResolvedValue(undefined);
+    release();
+    await Promise.resolve();
+    expect(invoke).toHaveBeenCalledTimes(65);
+    expect(invoke.mock.lastCall?.[1].diagnostic).toMatchObject({
+      session: "unknown", event: "coalesced", numbers: { count_headless_prompt_mismatch: 2 },
+    });
   } finally {
     invoke.mockResolvedValue(undefined);
     release();

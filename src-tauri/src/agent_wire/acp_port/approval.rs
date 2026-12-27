@@ -21,6 +21,8 @@ const ENDINGS: &str = "改行だけの変更は画面に出せないため、許
 const MAX_LINES: usize = 16 * 1024;
 /// The latest tool calls kept for the approval that follows, and the most one of them holds.
 const MAX_CALLS: usize = 64;
+// Only operation IDs that could be mistaken for a question need to outlive the details.
+const MAX_OPERATION_IDS: usize = 4096;
 const MAX_CALL_BYTES: usize = 256 * 1024;
 
 fn only(value: &Value, keys: &[&str]) -> bool {
@@ -44,24 +46,46 @@ fn diffs(call: &Value) -> Vec<&Value> {
     call["content"].as_array().into_iter().flatten().filter(|entry| entry["type"] == "diff").collect()
 }
 
-/// Whether a call has content that is not text, such as a terminal or a diff.
-fn beyond_text(call: &Value) -> bool {
-    call["content"].as_array().is_some_and(|entries| entries.iter()
-        .any(|entry| entry["type"] != "content" || entry["content"]["type"] != "text"))
+fn empty_field(call: &Value, key: &str) -> bool {
+    vacant(&call[key]) || (key == "locations" && call[key].as_array().is_some_and(Vec::is_empty))
 }
 
-/// Whether a call says it does something: a question has no kind of its own, no tool name, no input and
-/// nothing but text. A call that was too large to keep (`true`) counts as one.
+fn plain_text(entry: &Value) -> Option<&str> {
+    let block = &entry["content"];
+    if entry["type"] != "content" || !only(entry, &["type", "content", "_meta"]) || !vacant(&entry["_meta"])
+        || !only(block, &["type", "text", "_meta"]) || !vacant(&block["_meta"]) || block["type"] != "text"
+    {
+        return None;
+    }
+    block["text"].as_str()
+}
+
+pub(super) fn question_body(call: &Value) -> Option<String> {
+    let lines: Vec<_> = call["content"].as_array()?.iter().filter_map(plain_text).collect();
+    let body = lines.join("\n");
+    (!body.trim().is_empty()).then_some(body)
+}
+
+/// An unknown tool or unreadable content cannot be approved by answering a question.
+/// A notification can name the question before its text arrives, or omit the text on a status update.
 pub(super) fn operates(call: &Value) -> bool {
-    !call.is_object() || !(call["kind"].is_null() || call["kind"] == "other")
-        || !vacant(&call["name"]) || beyond_text(call)
-        || ["rawInput", "args", "locations"].iter().any(|key| !vacant(&call[*key]))
+    if !call.is_object() || !(call["kind"].is_null() || call["kind"] == "other")
+        || ["rawInput", "args", "locations"].iter().any(|key| !empty_field(call, key))
+    {
+        return true;
+    }
+    let content = &call["content"];
+    if !content.is_null() && !content.as_array().is_some_and(|entries| entries.iter().all(|entry| plain_text(entry).is_some())) {
+        return true;
+    }
+    !vacant(&call["name"]) && !(call["name"] == super::QUESTION_TOOL
+        && only(call, &["toolCallId", "kind", "name", "status", "sessionUpdate", "title", "content", "locations", "rawInput", "args"]))
 }
 
 /// Whether what the agent says of a call is no longer what `shown` showed. A field it leaves out says
 /// nothing. `after`: said after the approval was asked, when dropping a diff is a change too.
 pub(super) fn moved(shown: &Value, said: &Value, after: bool) -> bool {
-    let other = |key: &str| !vacant(&said[key]) && said[key] != shown[key];
+    let other = |key: &str| !empty_field(said, key) && said[key] != shown[key];
     // A card with neither an input nor a diff was made from the title.
     let titled = vacant(&shown["rawInput"]) && diffs(shown).is_empty();
     other("kind") || other("rawInput") || other("args") || other("locations") || (titled && other("title"))
@@ -70,35 +94,54 @@ pub(super) fn moved(shown: &Value, said: &Value, after: bool) -> bool {
 
 /// What the agent announced of its latest tool calls, to compare with the approval that follows.
 #[derive(Default)]
-pub(crate) struct Announced(VecDeque<(String, Value)>);
+pub(crate) struct Announced {
+    recent: VecDeque<(String, Value)>,
+    operations: BTreeSet<String>,
+}
 
 impl Announced {
     pub(crate) fn note(&mut self, update: &Value) {
-        let Some(id) = update["toolCallId"].as_str() else { return; };
-        let at = self.0.iter().position(|(known, _)| known == id);
-        let mut call = at.and_then(|at| self.0.remove(at)).map_or_else(|| Value::Object(Map::new()), |(_, call)| call);
+        let Some(id) = update["toolCallId"].as_str().filter(|id| id.len() <= super::MAX_ID) else { return; };
+        let at = self.recent.iter().position(|(known, _)| known == id);
+        let mut call = at.and_then(|at| self.recent.remove(at)).map_or_else(|| Value::Object(Map::new()), |(_, call)| call);
         // `true` stands for a call that was too large to keep: nothing can be compared with it.
         if call.is_object() {
             for key in ["kind", "name", "title", "rawInput", "args", "locations"] {
-                if !vacant(&update[key]) {
+                if !empty_field(update, key) {
                     call[key] = update[key].clone();
                 }
             }
-            if beyond_text(update) {
+            if !update["content"].is_null() && update["content"].as_array().is_none_or(|entries| {
+                entries.iter().any(|entry| plain_text(entry).is_none())
+                    || (id.starts_with(super::QUESTION_PREFIX) && !entries.is_empty())
+            }) {
                 call["content"] = update["content"].clone();
             }
             if serde_json::to_vec(&call).map_or(true, |body| body.len() > MAX_CALL_BYTES) {
                 call = Value::Bool(true);
             }
         }
-        if self.0.len() >= MAX_CALLS {
-            self.0.pop_front();
+        if id.starts_with(super::QUESTION_PREFIX) && self.operations.len() < MAX_OPERATION_IDS
+            && (operates(update) || operates(&call))
+        {
+            self.operations.insert(id.to_owned());
         }
-        self.0.push_back((id.to_owned(), call));
+        if self.recent.len() >= MAX_CALLS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((id.to_owned(), call));
     }
 
     pub(crate) fn of(&self, id: &str) -> Option<&Value> {
-        self.0.iter().find(|(known, _)| known == id).map(|(_, call)| call)
+        let details = self.recent.iter().find(|(known, _)| known == id).map(|(_, call)| call);
+        // A later "other" or eviction cannot undo an operation. At the limit fail closed for ambiguous IDs.
+        if id.starts_with(super::QUESTION_PREFIX) && !details.is_some_and(operates)
+            && (self.operations.contains(id) || self.operations.len() >= MAX_OPERATION_IDS)
+        {
+            static UNREAD: Value = Value::Bool(true);
+            return Some(&UNREAD);
+        }
+        details
     }
 }
 
@@ -130,7 +173,7 @@ pub(super) fn check(agent: Agent, params: &Value, announced: Option<&Value>) -> 
         if moved(call, said, false) {
             // What the request leaves out is not on the card, but nothing says it changed.
             let mut asked = fields.clone();
-            asked.retain(|key, _| !matches!(key.as_str(), "rawInput" | "args" | "locations") || !vacant(&call[key]));
+            asked.retain(|key, _| !matches!(key.as_str(), "rawInput" | "args" | "locations") || !empty_field(call, key));
             return Err(if moved(call, &Value::Object(asked), false) { MOVED } else { UNKNOWN });
         }
     }
@@ -247,15 +290,7 @@ fn content<'a>(value: &'a Value, with_diffs: bool, lines: &mut Vec<String>) -> R
                 paths.push(path);
             }
             Some("content") => {
-                let block = &entry["content"];
-                if !only(entry, &["type", "content", "_meta"])
-                    || !only(block, &["type", "text", "_meta"])
-                    || !vacant(&block["_meta"])
-                    || block["type"] != "text"
-                {
-                    return Err(UNKNOWN);
-                }
-                lines.push(format!("エージェントの説明: {}", block["text"].as_str().ok_or(UNKNOWN)?));
+                lines.push(format!("エージェントの説明: {}", plain_text(entry).ok_or(UNKNOWN)?));
             }
             _ => return Err(UNKNOWN),
         }
@@ -474,6 +509,37 @@ mod tests {
         assert!(can_accept);
         assert!(reason.contains("改行の種類 (CRLF / LF) も変わります: a.ts"), "{reason}");
         assert!(reason.contains("末尾の改行の有無も変わります: a.ts"), "{reason}");
+    }
+
+    #[test]
+    fn a_full_operation_history_cannot_expose_an_unchecked_question() {
+        let mut notes = Announced::default();
+        for n in 0..=MAX_OPERATION_IDS {
+            notes.note(&json!({"toolCallId": format!("interaction_{n}"), "kind": "execute"}));
+        }
+        assert_eq!(notes.operations.len(), MAX_OPERATION_IDS);
+        let last = format!("interaction_{MAX_OPERATION_IDS}");
+        notes.note(&json!({"toolCallId": last, "kind": "other"}));
+        assert!(notes.of(&last).is_some_and(operates));
+        assert!(notes.of("interaction_0").is_some_and(operates));
+        assert!(notes.of("call_0").is_none());
+    }
+
+    #[test]
+    fn empty_locations_do_not_withdraw_a_command_or_hide_a_location() {
+        let params = recorded();
+        let id = params["toolCall"]["toolCallId"].as_str().unwrap();
+        let empty = json!({"toolCallId": id, "locations": []});
+        let mut announced = Announced::default();
+        announced.note(&empty);
+        let (mut request, allowed, _) = held(Agent::Gemini, &params, announced.of(id));
+        assert!(allowed);
+        assert!(!withdraw_if_moved(&mut request, &empty));
+        let place = json!({"toolCallId": id, "locations": [{"path": "file"}]});
+        assert!(withdraw_if_moved(&mut request, &place));
+        announced.note(&place);
+        announced.note(&empty);
+        assert!(!held(Agent::Gemini, &params, announced.of(id)).1);
     }
 
     #[test]

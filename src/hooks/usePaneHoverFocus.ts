@@ -15,7 +15,7 @@ import { createPaneHoverState, decidePaneHoverFocus, paneHoverSnapshotAllowsFocu
 
 // Resident overlay roots (the grouping flight layers) are always mounted and never modal.
 const BLOCKERS = ".cmux-overlay-backdrop,[data-cmux-overlay-root]:not([data-pane-hover-focus-ignore]),[role='dialog'],[role='alertdialog'],[aria-modal='true'],"
-  + ".cmux-popover-panel,[role='menu'],[data-cmux-native-webview-occluder],[data-pane-hover-focus-blocker]";
+  + ".cmux-popover-panel,[role='menu'],[data-cmux-native-webview-occluder]:not([data-pane-hover-focus-ignore='resume']),[data-pane-hover-focus-blocker]";
 const BLOCKER_ATTRIBUTES = new Set(["class", "role", "aria-modal", "data-cmux-overlay-root",
   "data-pane-hover-focus-ignore", "data-cmux-native-webview-occluder", "data-pane-hover-focus-blocker"]);
 
@@ -26,7 +26,8 @@ function matchesBlockerAttributes(element: Element, values: Map<string, string |
   return classes.includes("cmux-overlay-backdrop") || classes.includes("cmux-popover-panel")
     || (attr("data-cmux-overlay-root") !== null && attr("data-pane-hover-focus-ignore") === null)
     || role === "dialog" || role === "alertdialog" || role === "menu" || attr("aria-modal") === "true"
-    || attr("data-cmux-native-webview-occluder") !== null || attr("data-pane-hover-focus-blocker") !== null;
+    || (attr("data-cmux-native-webview-occluder") !== null && attr("data-pane-hover-focus-ignore") !== "resume")
+    || attr("data-pane-hover-focus-blocker") !== null;
 }
 
 const VISIBILITY_ATTRIBUTES = new Set(["hidden", "inert", "aria-hidden", "style", "class"]);
@@ -337,7 +338,7 @@ class PaneHoverRuntime {
     const active = this.doc.activeElement;
     const ownInput = ownFocus && registration?.kind === "launcher" && surface?.element.parentElement?.contains(active);
     const protectedFocus = !!surface && !!active && !ownInput && (composerHoldsFocus() || editable(active)
-      || (active.matches("input,textarea,select,iframe,embed,object") && !active.matches(".xterm-helper-textarea")));
+      || (active.matches("input,textarea,select,iframe,embed,object") && !active.matches(".xterm-helper-textarea, [data-pane-hover-focus-ignore='resume'] input[type='checkbox']")));
     const blocked = !!surface && this.readVisibleBlockers().size > 0;
     return { mode: useSettingsStore.getState().paneFocusMode, target: exact ? target : null,
       activePaneId: ui.activePaneId, focusRevision: ui.focusRevision, structureKey: paneHoverStructureKey(list),

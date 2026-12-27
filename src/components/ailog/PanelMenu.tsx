@@ -115,18 +115,6 @@ export function PanelMenu({
               options={SUMMARY_RANGE_PRESETS.map((entry) => ({ value: entry.id, label: entry.label }))}
             />
           </div>
-          <div
-            style={{
-              marginTop: 2,
-              padding: "6px 6px 2px",
-              borderTop: "1px solid var(--cmux-border-hairline)",
-              color: "var(--cmux-text-tertiary)",
-              fontSize: "var(--cmux-font-size-xs)",
-              lineHeight: 1.5,
-            }}
-          >
-            単価設定は 設定 → アカウント・使用量
-          </div>
         </div>
       ) : null}
     </div>

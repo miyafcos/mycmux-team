@@ -57,6 +57,7 @@ describe("agent-design choices (T7)", () => {
     await hide("codex", "hermes");
     expect(host.querySelectorAll(".ad-service")).toHaveLength(0);
     expect(host.textContent).toContain(T.agentDesignNone);
+    expect(host.textContent).toContain("「アカウント・使用量」の「使うサービス」");
     const skills = [...host.querySelectorAll<HTMLButtonElement>(".ad-tabs button")].find(node => node.textContent === agentDesignStrings.skills)!;
     await act(async () => skills.click());
     expect(host.querySelectorAll('.skills-explorer [role="option"]')).toHaveLength(2);

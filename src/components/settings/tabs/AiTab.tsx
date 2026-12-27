@@ -1,338 +1,173 @@
-import { useEffect, useRef, useState } from "react";
-import { AI_PROVIDERS, aiProviderDef, classifyModelForProvider } from "../../../lib/aiModels";
-import { getAppSettings, onAilogMirrorFullTextRootChanged, setAilogMirrorFullTextRoot } from "../../../lib/ipc";
-import { useAiSettingsStore } from "../../../stores/aiSettingsStore";
+// The "AI 連携" card of 作業の補助と自動化: the shared service, model and effort,
+// and one row per feature that can take its own.
+import { useEffect, useState, type ReactNode } from "react";
+import { AI_EFFORTS, aiFeatureSetFrom, aiModelChoices, refreshCodexModels, type AiSet } from "../../../lib/aiFeature";
+import { AI_PROVIDERS, INITIAL_AI_SETS, modelForProviderSwitch, type AiProviderId } from "../../../lib/aiModels";
+import type { ModelChoice } from "../../../lib/agentCatalog";
+import { useAiSettingsStore, type AiFeature } from "../../../stores/aiSettingsStore";
 import { useSettingsStore } from "../../../stores/settingsStore";
-import { useUiStore } from "../../../stores/uiStore";
-import { aiSettingsStrings } from "../settingsStrings";
-import { checkboxLabelStyle, checkboxLabelStyleFor, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
+import { ClaudeAgentIcon, CodexAgentIcon } from "../../icons/AgentIcons";
+import {
+  SettingCard, SettingDetail, SettingHeading, SettingOpener, SettingRow, SettingSegmented, SettingSwitch,
+} from "../SettingControls";
+import { featuresStrings as text, notificationSettingsStrings } from "../settingsStrings";
+import { dialogButtonStyle } from "../tabStyles";
 import { JevSettingsSection } from "./JevSettingsSection";
 
-const CUSTOM_MODEL_VALUE = "__custom__";
-const hintStyle = { marginTop: 4, fontSize: 11, lineHeight: 1.6, color: "var(--cmux-text-dim)" } as const;
-const selectStyle = { width: 300, fontSize: 12, padding: "5px 8px" } as const;
-const badgeStyle = {
-  display: "inline-flex",
-  alignItems: "center",
-  padding: "2px 6px",
-  borderRadius: 999,
-  background: "var(--cmux-surface-raised)",
-  color: "var(--cmux-text-dim)",
-  fontSize: 10,
-  fontWeight: 700,
-  lineHeight: 1.2,
-  whiteSpace: "nowrap",
-} as const;
+const FEATURES: readonly AiFeature[] = [
+  "reply_draft", "presend", "session_summary", "tab_naming", "tab_sweep", "tab_rearrange",
+];
+/** The button for a saved model name that none of the families stands for. */
+const STORED_MODEL = "stored";
 
-interface FeatureRowProps {
-  label: string;
-  badge?: string;
-  disclosure: string;
-  enabled: boolean;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
+const serviceIcon = (provider: AiProviderId) =>
+  provider === "codex" ? <CodexAgentIcon size={13} /> : <ClaudeAgentIcon size={13} />;
+
+/** The families of the set's service, and the one that stands for the set. */
+function modelsOf(set: AiSet, codexModels: readonly ModelChoice[]) {
+  const choices = aiModelChoices(set.provider, codexModels);
+  const choice = choices.find(({ family, model }) => (set.family ? family === set.family : model === set.model));
+  const stored = !choice && set.provider === "codex"
+    ? codexModels.find(({ value }) => value === set.model)?.efforts : undefined;
+  // A listed family can have no overlap with the five buttons.
+  const efforts = choice?.efforts ?? (stored?.length ? stored : AI_EFFORTS);
+  return { choices, choice, efforts };
 }
 
-function FeatureRow({ label, badge, disclosure, enabled, checked, onChange }: FeatureRowProps) {
-  return (
-    <div style={{ opacity: !enabled ? 0.5 : 1 }} aria-disabled={!enabled || undefined}>
-      <label style={checkboxLabelStyleFor(enabled)}>
-        <input
-          type="checkbox"
-          checked={checked}
-          disabled={!enabled}
-          onChange={(event) => onChange(event.target.checked)}
-        />
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <span>{label}</span>
-          {badge ? <span style={badgeStyle}>{badge}</span> : null}
-        </div>
-      </label>
-      <div style={hintStyle}>{disclosure}</div>
-    </div>
-  );
-}
+function SetPicker({ set, inherited, onChoice, onEffort }: {
+  set: AiSet;
+  /** The row follows the shared set, so nothing here is pressed. */
+  inherited?: boolean;
+  onChoice: (next: AiSet) => void;
+  onEffort: (effort: string) => void;
+}) {
+  const codexModels = useAiSettingsStore((state) => state.codexModels);
+  const { choices, choice, efforts: listed } = modelsOf(set, codexModels);
+  const models: { value: string; label: ReactNode }[] = choices.map(({ family, label, version }) => ({
+    value: family,
+    label: version ? <>{label} <small>{version}</small></> : label,
+  }));
+  if (!choice) models.push({ value: STORED_MODEL, label: set.model });
 
-const FIXED_AI_FEATURES = [
-  {
-    key: "reportInboxSummary",
-    label: aiSettingsStrings.features.reportInboxSummary.label,
-    badge: aiSettingsStrings.automaticBadge,
-    disclosure: aiSettingsStrings.features.reportInboxSummary.disclosure,
-  },
-  {
-    key: "tabSweep",
-    label: aiSettingsStrings.features.tabSweep.label,
-    badge: aiSettingsStrings.manualBadge,
-    disclosure: aiSettingsStrings.features.tabSweep.disclosure,
-  },
-  {
-    key: "ailogSession",
-    label: aiSettingsStrings.features.ailogSession.label,
-    badge: aiSettingsStrings.manualBadge,
-    disclosure: aiSettingsStrings.features.ailogSession.disclosure,
-  },
-  {
-    key: "ailogBatch",
-    label: aiSettingsStrings.features.ailogBatch.label,
-    badge: aiSettingsStrings.manualBadge,
-    disclosure: aiSettingsStrings.features.ailogBatch.disclosure,
-  },
-  {
-    key: "tabRelayout",
-    label: aiSettingsStrings.features.tabRelayout.label,
-    badge: undefined,
-    disclosure: aiSettingsStrings.features.tabRelayout.disclosure,
-  },
-] as const;
-
-function AilogFullTextMirrorSettings() {
-  const [root, setRoot] = useState<string | null>();
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [readError, setReadError] = useState(false);
-  const [saveError, setSaveError] = useState<string>();
-  const readRevision = useRef(0);
-  const latestSave = useRef(0);
-  const confirmedSave = useRef(0);
-  const title = aiSettingsStrings.mirrorTitle;
-
-  useEffect(() => {
-    let mounted = true;
-    let loaded = false;
-    let unlisten: (() => void) | undefined;
-    const refresh = (savedRevision?: number) => {
-      if (!mounted || (savedRevision !== undefined && savedRevision <= latestSave.current)) return;
-      if (savedRevision !== undefined) latestSave.current = savedRevision;
-      const observedSave = latestSave.current;
-      const request = ++readRevision.current;
-      const isCurrent = () => mounted && request === readRevision.current && observedSave >= confirmedSave.current;
-      void getAppSettings().then((settings) => {
-        if (!isCurrent()) return;
-        const saved = settings.ailog_mirror_full_text_root?.trim() || null;
-        confirmedSave.current = observedSave;
-        setRoot(saved);
-        setReadError(false);
-        if (!loaded) {
-          loaded = true;
-          setDraft(saved ?? "");
-        }
-      }, () => {
-        if (isCurrent() && (observedSave === 0 || observedSave > confirmedSave.current)) {
-          setReadError(true);
-        }
-      });
-    };
-    void onAilogMirrorFullTextRootChanged(refresh).then((stop) => {
-      if (!mounted) {
-        stop();
-        return;
-      }
-      unlisten = stop;
-      refresh();
-    }, () => refresh());
-    return () => {
-      mounted = false;
-      unlisten?.();
-    };
-  }, []);
-
-  async function save(next: string | null) {
-    setSaving(true);
-    setSaveError(undefined);
-    try {
-      const { root: saved, revision } = await setAilogMirrorFullTextRoot(next);
-      if (revision >= latestSave.current) {
-        latestSave.current = revision;
-        if (revision > confirmedSave.current) {
-          confirmedSave.current = revision;
-          setRoot(saved);
-          setReadError(false);
-        }
-        setDraft(saved ?? "");
-      }
-    } catch (cause) {
-      setSaveError(cause === "ailog.mirror.root_not_absolute"
-        ? aiSettingsStrings.mirrorNotAbsoluteError
-        : aiSettingsStrings.mirrorSaveError);
-    } finally {
-      setSaving(false);
+  const select = (next: AiSet) => {
+    const { choice: picked, efforts } = modelsOf(next, codexModels);
+    onChoice({
+      ...next,
+      model: picked?.model ?? next.model,
+      effort: efforts.length && !efforts.includes(next.effort) ? efforts[0] : next.effort,
+    });
+  };
+  const selectService = (provider: AiProviderId) => {
+    if (provider === set.provider) return select(set);
+    const model = modelForProviderSwitch(provider, set.model);
+    if (inherited === undefined && !set.family && model === set.model) {
+      // Preserve a custom shared model that can be used with either service.
+      select({ ...set, provider });
+    } else {
+      select({ provider, ...INITIAL_AI_SETS[provider], effort: set.effort });
     }
-  }
-
-  const disabled = root === undefined || saving;
-  const readMessage = readError
-    ? root === undefined ? aiSettingsStrings.mirrorReadInitialError : aiSettingsStrings.mirrorReadRefreshError
-    : undefined;
-  const status = root === undefined ? (readError ? null : aiSettingsStrings.mirrorLoading)
-    : readError ? aiSettingsStrings.mirrorUnconfirmed : root ?? aiSettingsStrings.mirrorDisabled;
-  return (
-    <section aria-label={title}>
-      <div style={{ ...sectionHeadingStyle, marginTop: 24 }}>{title}</div>
-      <div role="status" style={{ ...hintStyle, overflowWrap: "anywhere" }}>
-        {status}
-      </div>
-      <form onSubmit={(event) => {
-        event.preventDefault();
-        if (!disabled && draft.trim()) void save(draft);
-      }} style={{ display: "grid", gap: 8, marginTop: 8 }}>
-        <label style={{ display: "grid", gap: 6 }}>
-          {aiSettingsStrings.mirrorPathLabel}
-          <input
-            type="text"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            disabled={disabled}
-            spellCheck={false}
-          />
-        </label>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="submit" disabled={disabled || !draft.trim()}>{aiSettingsStrings.mirrorSaveButton}</button>
-          <button type="button" disabled={disabled || (!readError && root === null)} onClick={() => void save(null)}>{aiSettingsStrings.mirrorDisabled}</button>
-        </div>
-        {readMessage ? <div role="alert">{readMessage}</div> : null}
-        {saveError ? <div role="alert">{saveError}</div> : null}
-      </form>
-    </section>
-  );
-}
-
-interface AiTabProps {
-  onNavigate?: (tab: "tabsAndInput") => void;
-}
-
-export function AiTab({ onNavigate }: AiTabProps = {}) {
-  const provider = useAiSettingsStore((s) => s.aiProvider);
-  const model = useAiSettingsStore((s) => s.aiModel);
-  const enabled = useAiSettingsStore((s) => s.aiEnabled);
-  const setProvider = useAiSettingsStore((s) => s.setAiProvider);
-  const setModel = useAiSettingsStore((s) => s.setAiModel);
-  const setEnabled = useAiSettingsStore((s) => s.setAiEnabled);
-  const replyDraftSuggestionsEnabled = useSettingsStore((s) => s.replyDraftSuggestionsEnabled);
-  const setReplyDraftSuggestionsEnabled = useSettingsStore((s) => s.setReplyDraftSuggestionsEnabled);
-
-  const def = aiProviderDef(provider);
-  const isPreset = def.presets.some((preset) => preset.id === model);
-  const [customModelMode, setCustomModelMode] = useState(!isPreset);
-  const [draft, setDraft] = useState(model);
-
-  useEffect(() => {
-    setCustomModelMode(!isPreset);
-    setDraft(model);
-  }, [isPreset, model]);
-
-  const classification = classifyModelForProvider(provider, model);
-
-  const openTabsAndInput = () => {
-    if (onNavigate) onNavigate("tabsAndInput");
-    else useUiStore.getState().requestSettingsTab("tabsAndInput");
   };
 
   return (
-    <div>
-      <label style={checkboxLabelStyle}>
-        <input
-          id="cmux-ai-enabled-checkbox"
-          type="checkbox"
-          checked={enabled}
-          onChange={(event) => setEnabled(event.target.checked)}
-        />
-        <span>{aiSettingsStrings.enableLabel}</span>
-      </label>
-      <div style={hintStyle}>{aiSettingsStrings.enableHint}</div>
+    <>
+      <SettingSegmented label={text.service} value={inherited ? null : set.provider}
+        options={AI_PROVIDERS.map(({ id, label }) => ({ value: id, label: <>{serviceIcon(id)}{label}</> }))}
+        onChange={selectService} />
+      <SettingSegmented label={text.model} value={inherited ? null : choice?.family ?? STORED_MODEL} options={models}
+        onChange={(value) => {
+          const picked = choices.find(({ family }) => family === value);
+          if (picked) select({ ...set, family: picked.family, model: picked.model });
+        }} />
+      <SettingSegmented label={text.effort} value={inherited ? null : set.effort}
+        options={AI_EFFORTS.map((effort) => ({
+          value: effort, label: effort, disabled: !listed.includes(effort),
+        }))}
+        onChange={onEffort} />
+    </>
+  );
+}
 
-      <label style={{ display: "grid", gap: 6, marginTop: 24, fontSize: 12, fontWeight: 600 }}>
-        <span>{aiSettingsStrings.providerTitle}</span>
-        <select
-          value={provider}
-          disabled={!enabled}
-          onChange={(event) => setProvider(event.target.value as typeof provider)}
-          style={selectStyle}
-        >
-          {AI_PROVIDERS.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-        </select>
-      </label>
+export function AiTab() {
+  const ai = useAiSettingsStore();
+  const settings = useSettingsStore();
+  const [open, setOpen] = useState<AiFeature | null>(null);
+  // Codex gains models without an app update.
+  useEffect(() => { void refreshCodexModels().catch(() => undefined); }, []);
 
-      <label style={{ display: "grid", gap: 6, marginTop: 16, fontSize: 12, fontWeight: 600 }}>
-        <span>{aiSettingsStrings.modelTitle}</span>
-        <select
-          value={customModelMode ? CUSTOM_MODEL_VALUE : model}
-          disabled={!enabled}
-          onChange={(event) => {
-            if (event.target.value === CUSTOM_MODEL_VALUE) {
-              setCustomModelMode(true);
-              setDraft(model);
-              return;
-            }
-            setCustomModelMode(false);
-            setModel(event.target.value);
-          }}
-          style={selectStyle}
-        >
-          {def.presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.id}</option>)}
-          <option value={CUSTOM_MODEL_VALUE}>{aiSettingsStrings.customModelLabel}</option>
-        </select>
-      </label>
-      {customModelMode ? (
-        <input
-          aria-label={aiSettingsStrings.customModelLabel}
-          type="text"
-          value={draft}
-          disabled={!enabled}
-          spellCheck={false}
-          onChange={(event) => setDraft(event.target.value)}
-          onBlur={() => setModel(draft)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") setModel(draft);
-          }}
-          style={{ ...selectStyle, marginTop: 8 }}
-        />
-      ) : null}
-      {classification === "likely-mismatch" && (
-        <div style={{ ...hintStyle, color: "var(--cmux-usage-warn)" }}>
-          {aiSettingsStrings.modelMismatch(def.label)}
+  // The sets as they would run, so the card stays readable while AI is off.
+  const running = { ...ai, aiEnabled: true };
+  const shared = aiFeatureSetFrom({ ...running, aiFeatureSets: {} }, "reply_draft")!;
+
+  // `null`: nothing saves a switch for the feature.
+  const switches: Record<AiFeature, [boolean, (next: boolean) => void] | null> = {
+    reply_draft: [settings.replyDraftSuggestionsEnabled, settings.setReplyDraftSuggestionsEnabled],
+    presend: [settings.presendReadingEnabled, settings.setPresendReadingEnabled],
+    session_summary: [ai.ailogAutoSummaryEnabled === true, ai.setAilogAutoSummaryEnabled],
+    tab_naming: [ai.tabNamingAiEnabled !== false, ai.setTabNamingAiEnabled],
+    tab_sweep: null,
+    tab_rearrange: null,
+  };
+
+  return (
+    <SettingCard>
+      <SettingRow name={text.ai}>
+        <SettingSwitch id="cmux-ai-enabled-checkbox" label={text.ai} checked={ai.aiEnabled} onChange={ai.setAiEnabled} />
+      </SettingRow>
+      <div className={ai.aiEnabled ? "cmux-set-body" : "cmux-set-body is-off"} inert={!ai.aiEnabled}>
+        <div className="cmux-set-spec">
+          <SetPicker set={shared} onEffort={ai.setAiEffort}
+            onChoice={({ provider, model, family, effort }) => useAiSettingsStore.setState({
+              aiProvider: provider, aiModel: model, aiModelFamily: family, aiEffort: effort,
+            })} />
         </div>
-      )}
-      {customModelMode && classification === "custom" ? <div style={hintStyle}>{aiSettingsStrings.modelCustom}</div> : null}
-
-      <div style={{ ...sectionHeadingStyle, marginTop: 24 }}>{aiSettingsStrings.featureTitle}</div>
-      <div style={{ display: "grid", gap: 14 }}>
-        <FeatureRow
-          label={aiSettingsStrings.features.replyDraft.label}
-          badge={aiSettingsStrings.automaticOnReadBadge}
-          disclosure={aiSettingsStrings.features.replyDraft.disclosure}
-          enabled={enabled}
-          checked={replyDraftSuggestionsEnabled}
-          onChange={setReplyDraftSuggestionsEnabled}
-        />
-
-        <div>
-          <div style={{ ...hintStyle, marginTop: 0, marginBottom: 8 }}>{aiSettingsStrings.fixedFeaturesHint}</div>
-          <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 10, fontSize: 12, color: "var(--cmux-text)" }}>
-            {FIXED_AI_FEATURES.map((item) => (
-              <li key={item.key}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span style={{ fontWeight: 600 }}>{item.label}</span>
-                  {item.badge ? <span style={badgeStyle}>{item.badge}</span> : null}
-                </div>
-                <div style={hintStyle}>{item.disclosure}</div>
-              </li>
-            ))}
-          </ul>
-        </div>
+        <SettingHeading>{text.extra}</SettingHeading>
+        {FEATURES.map((feature) => {
+          const { name, note, sent } = text.functions[feature];
+          const own = ai.aiFeatureSets[feature] !== undefined;
+          const set = aiFeatureSetFrom(running, feature)!;
+          const toggle = switches[feature];
+          const isOpen = open === feature;
+          const detailId = `cmux-ai-feature-${feature}`;
+          const change = (patch: Partial<AiSet>) => ai.setAiFeatureSet(feature, { ...set, ...patch });
+          return (
+            <div key={feature} data-ai-feature={feature}>
+              <SettingRow name={name} note={note}>
+                {feature === "presend" && settings.presendReadingEnabled && !settings.paneComposerEnabled ? (
+                  <button type="button" style={dialogButtonStyle} onClick={() => settings.setPaneComposerEnabled(true)}>
+                    {text.composerOn}
+                  </button>
+                ) : null}
+                <span className={toggle && !toggle[0] ? "cmux-set-idle" : undefined}>
+                  <SettingOpener label={text.pick(name)} open={isOpen} controls={detailId}
+                    onToggle={() => setOpen(isOpen ? null : feature)}>
+                    {own
+                      ? <>{serviceIcon(set.provider)}{modelsOf(set, ai.codexModels).choice?.label ?? set.model} <small>{set.effort}</small></>
+                      : text.same}
+                  </SettingOpener>
+                </span>
+                {toggle ? <SettingSwitch label={name} checked={toggle[0]} onChange={toggle[1]} /> : null}
+              </SettingRow>
+              {isOpen ? (
+                <SettingDetail id={detailId}>
+                  <div className="cmux-set-spec">
+                    <SettingSegmented label={text.same} value={own ? null : "same"}
+                      options={[{ value: "same", label: text.same }]}
+                      onChange={() => ai.setAiFeatureSet(feature, null)} />
+                    <SetPicker set={set} inherited={!own}
+                      onChoice={change}
+                      onEffort={(effort) => change({ effort })} />
+                  </div>
+                  <div className="cmux-set-info">{text.sent(sent)}</div>
+                  {feature === "presend" && set.provider === "codex"
+                    ? <div className="cmux-set-info">{notificationSettingsStrings.presendReadingCodexHint}</div>
+                    : null}
+                  {feature === "tab_rearrange" ? <JevSettingsSection aiEnabled={ai.aiEnabled} /> : null}
+                </SettingDetail>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
-
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{aiSettingsStrings.presendReadingLinkTitle}</div>
-      <div style={{ ...hintStyle, marginTop: 0, marginBottom: 10 }}>
-        {aiSettingsStrings.presendReadingLinkHint}
-      </div>
-      <button type="button" style={dialogButtonStyle} onClick={openTabsAndInput}>
-        {aiSettingsStrings.presendReadingLinkAction}
-      </button>
-
-      <AilogFullTextMirrorSettings />
-      <JevSettingsSection aiEnabled={enabled} />
-    </div>
+    </SettingCard>
   );
 }

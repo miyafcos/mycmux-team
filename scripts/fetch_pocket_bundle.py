@@ -6,6 +6,7 @@ Layout written (all of it is git-ignored; only README.txt is tracked):
     src-tauri/resources/pocket/
         BUNDLE.json     what was fetched (server commit, tree hash, python version, target)
         server/         the Pocket server (public repo pocket-mycmux-oss, pinned commit)
+        bridge/         this checkout's scripts with which the server reads and answers Claude's questions
         python/         a private Python on Windows (python.org embeddable zip)
         python-arm64/   a private Python on a Mac with Apple silicon
         python-x64/     a private Python on an Intel Mac (a universal app carries both;
@@ -55,10 +56,10 @@ BUNDLE_ROOT = REPO_ROOT / "src-tauri" / "resources" / "pocket"
 SERVER_REPO = "miyafcos/pocket-mycmux-oss"
 # A commit of the public mirror's main. A new one must be published there first:
 # the build downloads it from GitHub.
-SERVER_COMMIT = "fa25a3907306eccbec298e61f54b3754c24b890a"
+SERVER_COMMIT = "c7b8ca6a9814d62a6c15452f9eb5fcd83c2e5e15"
 # SHA-256 over the files that end up in server/ (see tree_hash). A zip's own
 # bytes are not stable (GitHub may re-compress), the files in it are.
-SERVER_TREE_SHA256 = "9674c0a7a12dcd418931f44fd8fe2fd123b6907bbdadc149904d559e1ee59781"
+SERVER_TREE_SHA256 = "e99d324c1de3cc7177ddfc23d5bb031edee04179d43a95fa5f78d87c780ed5b9"
 SERVER_ZIP_URL = f"https://github.com/{SERVER_REPO}/archive/{SERVER_COMMIT}.zip"
 # Not shipped: tests need dev tools, the rest is repo housekeeping.
 SERVER_EXCLUDE_PREFIXES = ("tests/", ".git", "pytest.ini")
@@ -98,10 +99,32 @@ PYTHON_URL = {
 }
 
 TARGETS = tuple(PYTHON_SHA256)
+
+# The "install_only" archives leave out the licences of the parts built into
+# them (OpenSSL and others), so this copy goes next to each Mac Python. Take it
+# again from the "full" archive when PBS_RELEASE changes.
+MACOS_LICENSES = Path(__file__).with_name("python_macos_licenses.txt")
+
+# Left out of the Mac Pythons, because every Mac update carries both of them:
+# IDLE, Tk and pip, the C headers, and the shared library that bin/python3 does
+# not use. The server loads none of it.
+MACOS_UNUSED = (
+    "include", "share", "lib/pkgconfig", "lib/libpython*", "lib/*tcl*", "lib/tk*", "lib/thread*",
+    "lib/python3.*/config-*", "lib/python3.*/ensurepip", "lib/python3.*/idlelib", "lib/python3.*/site-packages/*",
+    "lib/python3.*/tkinter", "lib/python3.*/turtledemo", "lib/python3.*/lib-dynload/_tkinter.*",
+)
+
 # Where each target's Python is placed (the app looks for these names).
 PYTHON_DIR = {"windows-x64": "python", "macos-arm64": "python-arm64", "macos-x64": "python-x64"}
+# Without these the phone can neither answer a question nor switch the model or
+# the effort. They live in this repository: the server's own has another licence.
+BRIDGE_FILES = (
+    "skills/claude/mycmux-bridge/scripts/mycmux_bridge.py",
+    "skills/claude/mycmux-bridge/scripts/mycmux_bridge_support.py",
+    "scripts/mycmux_agent_cli.py",
+)
 # Everything this script places under the bundle folder (README.txt is not ours).
-PLACED = ("server", "BUNDLE.json", *PYTHON_DIR.values())
+PLACED = ("server", "bridge", "BUNDLE.json", *PYTHON_DIR.values())
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -194,6 +217,26 @@ def patch_pth(python_dir: Path) -> list[str]:
     return changed
 
 
+def trim_macos_python(python_dir: Path) -> None:
+    """Drop MACOS_UNUSED and leave the interpreter in bin/ once, as a file.
+
+    Tauri copies what a symbolic link points to, so each other name for the
+    interpreter would add another 12 MB to the app.
+    """
+    for pattern in MACOS_UNUSED:
+        for path in list(python_dir.glob(pattern)):
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+    folder = python_dir / "bin"
+    python3 = folder / "python3"
+    python3.resolve().replace(python3)
+    for path in folder.iterdir():
+        if path != python3:
+            path.unlink()
+
+
 def unpack_python(archive: bytes, name: str, target: str, destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
@@ -225,8 +268,10 @@ def unpack_python(archive: bytes, name: str, target: str, destination: Path) -> 
             raise SystemExit("the Python archive has no python/bin/python3")
         if not os.access(python3, os.X_OK):
             raise SystemExit("python/bin/python3 is not executable in the archive")
+        trim_macos_python(inner)
         shutil.rmtree(destination)
         shutil.copytree(inner, destination, symlinks=True)
+    shutil.copyfile(MACOS_LICENSES, destination / "LICENSE.parts.txt")
 
 
 def clean(out: Path) -> list[str]:
@@ -302,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     write_files(args.out / "server", files)
     manifest["serverTreeSha256"] = actual_tree
     print(f"server: {len(files)} files, tree {actual_tree[:12]}")
+    write_files(args.out / "bridge", {Path(name).name: (REPO_ROOT / name).read_bytes() for name in BRIDGE_FILES})
 
     if not args.skip_python:
         if not python_url and not args.python_file:

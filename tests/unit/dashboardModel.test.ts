@@ -4,8 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   applyDashboardFilters,
   buildDashboardCards,
+  cardWords,
   groupDashboardCard,
-  isManualDoneMarkValid,
   matchesDashboardStateFilter,
   needsHumanCards,
   orderDashboardCards,
@@ -16,6 +16,8 @@ import {
 import { groupCardsByAttentionSection } from "../../src/components/dashboard/dashboardAttentionOrder";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { dashboardSeatCases } from "../helpers/scenarioJudgement";
 
 const now = 1_000_000;
 
@@ -77,7 +79,6 @@ function cards(input: Partial<Parameters<typeof buildDashboardCards>[1]> = {}) {
     lastLogAtBySession: {},
     attentionBySession: {},
     seenAttentionByTab: new Map(),
-    doneMarkByTab: new Map(),
     stallsBySession: {},
     now,
     hasTerminalBuffer: () => true,
@@ -187,6 +188,51 @@ describe("dashboard model", () => {
     expect(resolveDisplayState({ ...built, group: "working" })).toBe("idle");
   });
 
+  it("labels an unknown seat as not started only before the first observation", () => {
+    const seatBySession = { "s-1": sampleSeat("unknown") };
+    const [unopened] = cards({ hasTerminalBuffer: () => false, seatBySession });
+    expect(cardWords(unopened, now)).toMatchObject({ mark: "notStarted", label: "未起動", section: "idle" });
+    expect(resolveDisplayState(unopened)).toBe("idle");
+    const [observed] = cards({ seatBySession });
+    expect(cardWords(observed, now)?.section).toBe("unknown");
+    expect(resolveDisplayState(observed)).toBe("unknown");
+  });
+
+  it("does not call the state of a document or a Web page unknown", () => {
+    const [card] = cards();
+    const later = Date.now() + 60_000;
+    const shown = (type: (typeof card.tab)["type"]) => ({ ...card, neverStarted: false, seat: undefined, tab: { ...card.tab, type } });
+    expect(cardWords(shown("terminal"), later)?.section).toBe("unknown");
+    for (const type of ["browser", "web", "online"] as const) {
+      expect(cardWords(shown(type), later)?.section).toBe("idle");
+      expect(resolveDisplayState(shown(type))).toBe("idle");
+    }
+  });
+
+  it("shows the backend state even without a terminal observation", () => {
+    const unopened = (seat: ReturnType<typeof sampleSeat>) => cards({
+      hasTerminalBuffer: () => false,
+      seatBySession: { "s-1": seat },
+    })[0];
+    expect(cardWords(unopened(sampleSeat("unknown", { dormant: true })), now)?.section).toBe("dormant");
+    expect(cardWords(unopened(sampleSeat("unknown", { done_marked: true })), now)?.section).toBe("done");
+    const waiting = unopened(sampleSeat("unknown", { needs_you: true }));
+    expect(cardWords(waiting, now)?.section).toBe("needsAnswer");
+    expect(needsHumanCards([waiting])).toEqual([waiting]);
+  });
+
+  it("counts a cut before its terminal opens and shows when it stopped", () => {
+    const [cut] = cards({
+      hasTerminalBuffer: () => false,
+      seatBySession: { "s-1": sampleSeat("cut", { since: now - 12 * 60_000 }) },
+    });
+    expect(cut.neverStarted).toBe(true);
+    expect(cardWords(cut, now)).toMatchObject({
+      mark: "error", section: "needsAnswer", label: "途中で停止 · 12分前",
+    });
+    expect(needsHumanCards([cut])).toEqual([cut]);
+  });
+
   it("searches the brief instruction as well", () => {
     const [built] = cards({ briefsBySession: { "s-1": brief({ latestInstruction: "章立ての整理" }) } });
     const filters = { query: "章立て", workspaceId: null, needsHumanOnly: false, agentKind: null };
@@ -194,198 +240,45 @@ describe("dashboard model", () => {
   });
 
   describe("resolveDisplayState", () => {
-    it("keeps a manual done mark until later activity and then restores the source state", () => {
-      const markedAt = now - 600_000;
-      const [marked] = cards({ doneMarkByTab: new Map([["tab-1", markedAt]]) });
-      expect(marked.manualDoneAt).toBe(markedAt);
-      expect(resolveDisplayState(marked)).toBe("acknowledged");
+    it.each([
+      ...dashboardSeatCases.map(([seat, state]) => [seat, state] as const),
+      [sampleSeat("background"), "running"],
+      [sampleSeat("ended", { review: false }), "acknowledged"],
+      [undefined, "unknown"],
+    ] as const)("keeps the backend seat %j despite conflicting legacy information", (seat, expected) => {
+      const [built] = cards({ seatBySession: { "s-1": seat } });
+      expect(resolveDisplayState(built)).toBe(expected);
+      expect(resolveDisplayState({
+        ...built, telemetryHealth: "live", operationalState: "needsHuman", attentionCategory: "done",
+        brief: brief({ autonomy: { turnState: "active", openToolCount: 1, armedBackgroundCount: 0 } }),
+        group: "working", noUpdateMinutes: 1,
+      })).toBe(expected);
+      expect(resolveDisplayState({
+        ...built, telemetryHealth: "ended", attentionCategory: "error", group: "stalled",
+        stall: { sessionId: "s-1", reason: "pty_dead", since: 0 },
+      })).toBe(expected);
+    });
 
-      const errorAttention = {
-        sessionId: "s-1",
-        attentionId: "attention-error",
-        kind: "error",
-        detail: null,
-        sessionRevision: 1,
-        uiState: "waiting",
-        stateSince: markedAt + 1,
-        occurrenceOrder: 1,
-      } as const;
-      const [error] = cards({
-        doneMarkByTab: new Map([["tab-1", markedAt]]),
-        attentionBySession: { "s-1": errorAttention },
+    it.each([4, 5, 90])("keeps work and questions separate after %i quiet minutes", noUpdateMinutes => {
+      const quiet = card({
+        telemetryHealth: "unlinked", operationalState: "running", attentionCategory: "waiting",
+        stall: { sessionId: "s-1", reason: "no_output", since: 0 }, noUpdateMinutes,
       });
-      expect(error.manualDoneAt).toBeUndefined();
-      expect(resolveDisplayState(error)).toBe("error");
-
-      const [noUpdate] = cards({
-        doneMarkByTab: new Map([["tab-1", markedAt]]),
-        lastLogAtBySession: { "s-1": markedAt + 1 },
-      });
-      expect(noUpdate.manualDoneAt).toBeUndefined();
-      expect(resolveDisplayState(noUpdate)).toBe("noUpdate");
-
-      const [needsHuman] = cards({
-        doneMarkByTab: new Map([["tab-1", markedAt]]),
-        attentionBySession: {
-          "s-1": { ...errorAttention, attentionId: "attention-input", kind: "input", stateSince: markedAt + 1 },
-        },
-      });
-      expect(needsHuman.manualDoneAt).toBeUndefined();
-      expect(resolveDisplayState(needsHuman)).toBe("needsHuman");
-    });
-
-    it("keeps a valid manual done card out of needsReview and restores it after newer activity", () => {
-      const markedAt = now - 600_000;
-      const [marked] = cards({ doneMarkByTab: new Map([["tab-1", markedAt]]) });
-      const markedSections = groupCardsByAttentionSection([marked]);
-      expect(markedSections.needsReview).toEqual([]);
-      expect(markedSections.other).toEqual([marked]);
-
-      const updatedAttention = {
-        sessionId: "s-1",
-        attentionId: "attention-error",
-        kind: "error",
-        detail: null,
-        sessionRevision: 1,
-        uiState: "waiting",
-        stateSince: markedAt + 1,
-        occurrenceOrder: 1,
-      } as const;
-      const [updated] = cards({
-        doneMarkByTab: new Map([["tab-1", markedAt]]),
-        attentionBySession: { "s-1": updatedAttention },
-      });
-      const updatedSections = groupCardsByAttentionSection([updated]);
-      expect(updated.manualDoneAt).toBeUndefined();
-      expect(updatedSections.needsReview).toEqual([updated]);
-    });
-
-    it("invalidates a manual done mark when a livebrief timestamp is newer", () => {
-      const markedAt = now - 600_000;
-      const [updated] = cards({
-        doneMarkByTab: new Map([["tab-1", markedAt]]),
-        briefsBySession: { "s-1": brief({ updatedAt: markedAt + 1, lastEventAt: markedAt - 1, lastSuccessfulReadAt: markedAt - 1 }) },
-      });
-      expect(updated.manualDoneAt).toBeUndefined();
-      expect(isManualDoneMarkValid({ ...updated, brief: undefined }, markedAt)).toBe(true);
-    });
-
-    it("lets a live livebrief win over the attention feed", () => {
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "needsHuman",
-        attentionCategory: "done",
-        group: "done",
-        noUpdateMinutes: 0,
-      }))).toBe("needsHuman");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        attentionCategory: null,
-        noUpdateMinutes: 1,
-      }))).toBe("running");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "ready",
-        attentionCategory: null,
-        noUpdateMinutes: 0,
-      }))).toBe("idle");
-    });
-
-    it("still reports an error while the livebrief is live", () => {
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        attentionCategory: "error",
-        noUpdateMinutes: 0,
-      }))).toBe("error");
-    });
-
-    it("retains the legacy no-boundary no-output fact without a canonical feed", () => {
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        noUpdateMinutes: 4,
-      }))).toBe("running");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        noUpdateMinutes: 5,
-      }))).toBe("noUpdate");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "needsHuman",
-        noUpdateMinutes: 90,
-      }))).toBe("needsHuman");
-    });
-
-    it("keeps a live autonomous turn working past the five minute threshold", () => {
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        noUpdateMinutes: 4,
-      }))).toBe("running");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "running",
-        brief: brief({ autonomy: { turnState: "active", openToolCount: 0, armedBackgroundCount: 0 } }),
-        noUpdateMinutes: 5,
-      }))).toBe("running");
-      // 人間待ちは古くても要対応のまま (先に人間の手が要る)。
-      expect(resolveDisplayState(card({
-        telemetryHealth: "live",
-        operationalState: "needsHuman",
-        noUpdateMinutes: 90,
-      }))).toBe("needsHuman");
-    });
-
-    it("falls back to the attention/stall/metadata judgement when telemetry is not live", () => {
-      // livebrief が needsHuman でも live でなければ採らない。
-      expect(resolveDisplayState(card({
-        telemetryHealth: "unlinked",
-        operationalState: "needsHuman",
-        attentionCategory: null,
-        group: "working",
-        lastActivityAt: now - 1,
-      }))).toBe("running");
-      expect(resolveDisplayState(card({
-        telemetryHealth: "unavailable",
-        attentionCategory: "waiting",
-        group: "waiting",
-      }))).toBe("needsHuman");
-      expect(resolveDisplayState(card({
-        attentionCategory: "error",
-        group: "waiting",
-      }))).toBe("error");
-      expect(resolveDisplayState(card({
-        stall: { sessionId: "s", reason: "no_output", since: 0 },
-        group: "stalled",
-      }))).toBe("noUpdate");
-      expect(resolveDisplayState(card({ attentionCategory: "done", group: "done" }))).toBe("done");
-      expect(resolveDisplayState(card({ group: "idle", lastActivityAt: now - 600_000 }))).toBe("noUpdate");
-      // 一度も動いていないペインを「更新なし」と言い切らない。
-      expect(resolveDisplayState(card({ group: "idle", lastActivityAt: 0 }))).toBe("idle");
-    });
-
-    it("reports a process exit as stopped unless attention evidence has priority", () => {
-      expect(resolveDisplayState(card({ telemetryHealth: "ended", attentionCategory: null }))).toBe("stopped");
-      expect(resolveDisplayState(card({
-        stall: { sessionId: "s", reason: "pty_dead", since: 0 },
-        attentionCategory: null,
-      }))).toBe("stopped");
-      expect(resolveDisplayState(card({ telemetryHealth: "ended", attentionCategory: "done" }))).toBe("done");
+      expect(resolveDisplayState({ ...quiet, seat: sampleSeat("working", { turn_active: true }) })).toBe("running");
+      expect(resolveDisplayState({ ...quiet, seat: sampleSeat("needs_answer") })).toBe("needsHuman");
+      expect(resolveDisplayState(quiet)).toBe("unknown");
     });
   });
 
   it("orders every session into the single needsHuman > error > running > noUpdate > idle > done > acknowledged > stopped list", () => {
-    const done = distinct({ attentionCategory: "done", group: "done" }, "t-done");
-    const acknowledged = distinct({ manualDoneAt: now - 1 }, "t-acknowledged");
-    const idle = distinct({ group: "idle", lastActivityAt: 0 }, "t-idle");
-    const noUpdate = distinct({ group: "idle", lastActivityAt: now - 600_000, noUpdateMinutes: 10 }, "t-noupdate");
-    const running = distinct({ group: "working", lastActivityAt: now - 1 }, "t-running");
-    const error = distinct({ attentionCategory: "error", group: "waiting" }, "t-error");
-    const needsHuman = distinct({ attentionCategory: "waiting", group: "waiting" }, "t-needs");
-    const stopped = distinct({ telemetryHealth: "ended", attentionCategory: null }, "t-stopped");
+    const done = distinct({ seat: sampleSeat("ended", { review: true }), attentionCategory: "done", group: "done" }, "t-done");
+    const acknowledged = distinct({ seat: sampleSeat("ended", { done_marked: true }) }, "t-acknowledged");
+    const idle = distinct({ seat: sampleSeat("idle"), group: "idle", lastActivityAt: 0 }, "t-idle");
+    const noUpdate = distinct({ seat: sampleSeat("working", { turn_active: true }), group: "idle", lastActivityAt: now - 600_000, noUpdateMinutes: 10 }, "t-noupdate");
+    const running = distinct({ seat: sampleSeat("working", { turn_active: true }), group: "working", lastActivityAt: now - 1 }, "t-running");
+    const error = distinct({ seat: sampleSeat("error"), attentionCategory: "error", group: "waiting" }, "t-error");
+    const needsHuman = distinct({ seat: sampleSeat("needs_answer"), attentionCategory: "waiting", group: "waiting" }, "t-needs");
+    const stopped = distinct({ seat: sampleSeat("stopped"), telemetryHealth: "ended", attentionCategory: null }, "t-stopped");
     const ordered = orderDashboardCards([stopped, acknowledged, done, idle, noUpdate, running, error, needsHuman], "attention");
     expect(ordered.map((item) => item.tab.id)).toEqual([
       "t-needs", "t-error", "t-running", "t-noupdate", "t-idle", "t-done", "t-acknowledged", "t-stopped",
@@ -394,6 +287,7 @@ describe("dashboard model", () => {
 
   it("puts the oldest waiting session first inside the needsHuman section", () => {
     const items = [5, 4, 3, 2, 1].map((occurrenceOrder) => distinct({
+      seat: sampleSeat("needs_answer"),
       attentionCategory: "waiting",
       group: "waiting",
       attention: { occurrenceOrder } as DashboardCardModel["attention"],
@@ -401,12 +295,12 @@ describe("dashboard model", () => {
     expect(needsHumanCards([])).toEqual([]);
     expect(needsHumanCards(items).map((item) => item.attention?.occurrenceOrder)).toEqual([1, 2, 3, 4, 5]);
     // Completed work stays in the review section, outside urgent navigation.
-    expect(needsHumanCards([distinct({ attentionCategory: "done", group: "done" }, "t-done")])).toEqual([]);
+    expect(needsHumanCards([distinct({ seat: sampleSeat("ended", { review: true }), attentionCategory: "done", group: "done" }, "t-done")])).toEqual([]);
   });
 
   it("keeps each workspace together when sorting by workspace", () => {
-    const first = { ...distinct({ attentionCategory: "done", group: "done" }, "t-a"), workspaceIndex: 0 };
-    const second = { ...distinct({ attentionCategory: "waiting", group: "waiting" }, "t-b"), workspaceIndex: 1 };
+    const first = { ...distinct({ seat: sampleSeat("ended", { review: true }), attentionCategory: "done", group: "done" }, "t-a"), workspaceIndex: 0 };
+    const second = { ...distinct({ seat: sampleSeat("needs_answer"), attentionCategory: "waiting", group: "waiting" }, "t-b"), workspaceIndex: 1 };
     expect(orderDashboardCards([second, first], "workspace").map((item) => item.tab.id)).toEqual(["t-a", "t-b"]);
     expect(orderDashboardCards([second, first], "attention").map((item) => item.tab.id)).toEqual(["t-b", "t-a"]);
   });
@@ -415,13 +309,14 @@ describe("dashboard model", () => {
     const selected = card({
       workspaceId: "ws-1",
       workspace: { ...workspace(), name: "Match" },
+      seat: sampleSeat("needs_answer"),
       attentionCategory: "waiting",
       group: "waiting",
       agentKind: "codex",
       label: "Needle",
       metadata: { cwd: "C:/needle" },
     });
-    const excluded = card({ workspaceId: "ws-2", attentionCategory: "waiting", group: "waiting", agentKind: "codex" });
+    const excluded = card({ seat: sampleSeat("needs_answer"), workspaceId: "ws-2", attentionCategory: "waiting", group: "waiting", agentKind: "codex" });
     expect(applyDashboardFilters([selected, excluded], {
       query: "needle",
       workspaceId: "ws-1",
@@ -431,18 +326,18 @@ describe("dashboard model", () => {
   });
 
   it("drops everything but needsHuman and error under the needsHumanOnly filter", () => {
-    const waiting = distinct({ attentionCategory: "waiting", group: "waiting" }, "t-1");
-    const errored = distinct({ attentionCategory: "error", group: "waiting" }, "t-2");
-    const running = distinct({ group: "working", lastActivityAt: now - 1 }, "t-3");
+    const waiting = distinct({ seat: sampleSeat("needs_answer"), attentionCategory: "waiting", group: "waiting" }, "t-1");
+    const errored = distinct({ seat: sampleSeat("error"), attentionCategory: "error", group: "waiting" }, "t-2");
+    const running = distinct({ seat: sampleSeat("working", { turn_active: true }), group: "working", lastActivityAt: now - 1 }, "t-3");
     const filters = { query: "", workspaceId: null, needsHumanOnly: true, agentKind: null };
     expect(applyDashboardFilters([waiting, errored, running], filters).map((item) => item.tab.id))
       .toEqual(["t-1", "t-2"]);
   });
 
   it("treats the 要対応 count filter as needsHuman plus error", () => {
-    const waiting = distinct({ attentionCategory: "waiting", group: "waiting" }, "t-waiting");
-    const errored = distinct({ attentionCategory: "error", group: "waiting" }, "t-error");
-    const running = distinct({ group: "working", lastActivityAt: now - 1 }, "t-running");
+    const waiting = distinct({ seat: sampleSeat("needs_answer"), attentionCategory: "waiting", group: "waiting" }, "t-waiting");
+    const errored = distinct({ seat: sampleSeat("error"), attentionCategory: "error", group: "waiting" }, "t-error");
+    const running = distinct({ seat: sampleSeat("working", { turn_active: true }), group: "working", lastActivityAt: now - 1 }, "t-running");
     expect(applyDashboardFilters([waiting, errored, running], {
       query: "",
       workspaceId: null,
@@ -454,16 +349,16 @@ describe("dashboard model", () => {
   });
 
   it("includes manually acknowledged cards in the done filter", () => {
-    const acknowledged = distinct({ manualDoneAt: now - 1 }, "t-acknowledged");
+    const acknowledged = distinct({ seat: sampleSeat("ended", { done_marked: true }) }, "t-acknowledged");
     expect(resolveDisplayState(acknowledged)).toBe("acknowledged");
     expect(matchesDashboardStateFilter(acknowledged, "done")).toBe(true);
   });
 
   it("partitions completed, idle, and never-started cards behind the disclosure", () => {
-    const waiting = distinct({ attentionCategory: "waiting", group: "waiting" }, "t-waiting");
-    const running = distinct({ group: "working", lastActivityAt: now - 1 }, "t-running");
-    const done = distinct({ attentionCategory: "done", group: "done" }, "t-done");
-    const idle = distinct({ group: "idle", lastActivityAt: 0 }, "t-idle");
+    const waiting = distinct({ seat: sampleSeat("needs_answer"), attentionCategory: "waiting", group: "waiting" }, "t-waiting");
+    const running = distinct({ seat: sampleSeat("working", { turn_active: true }), group: "working", lastActivityAt: now - 1 }, "t-running");
+    const done = distinct({ seat: sampleSeat("ended", { review: true }), attentionCategory: "done", group: "done" }, "t-done");
+    const idle = distinct({ seat: sampleSeat("idle"), group: "idle", lastActivityAt: 0 }, "t-idle");
     const neverStarted = distinct({ neverStarted: true, group: "working", lastActivityAt: now - 1 }, "t-never");
     const result = partitionDashboardCards([waiting, running, done, idle, neverStarted]);
     expect(result.needsHuman.map((item) => item.tab.id)).toEqual(["t-waiting"]);

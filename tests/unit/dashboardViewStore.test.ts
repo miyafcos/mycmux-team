@@ -614,9 +614,88 @@ describe("dashboard preview column", () => {
     expect(JSON.parse(window.localStorage.getItem(DASHBOARD_CHAT_COLUMN_PINS_STORAGE_KEY) ?? "[]")).toEqual([]);
   });
 
+  it("does not replace a preview after a newer column change or a later edit", async () => {
+    const { DASHBOARD_PREVIEW_COLUMN_ID, useDashboardViewStore } = await loadStore();
+    const { artifactDraftKey, putArtifactDraft, discardArtifactDraft, getArtifactDraft } = await import("../../src/stores/artifactDraftStore");
+    const ask = vi.spyOn(await import("../../src/lib/appConfirmation"), "confirm").mockResolvedValue(true);
+    const store = useDashboardViewStore.getState();
+    const sourcePath = "C:/tmp/a.html";
+    const key = artifactDraftKey(DASHBOARD_PREVIEW_COLUMN_ID, sourcePath);
+    const replacement = { previewPath: "C:/tmp/b.html" };
+    store.openOrReloadPreviewColumn({ previewPath: sourcePath });
+    store.setPreviewDirty(true);
+    store.openOrReloadPreviewColumn(replacement);
+    store.openOrReloadPreviewColumn(replacement);
+    expect(ask).toHaveBeenCalledTimes(1);
+    store.addChatColumn("tab-a");
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState()).toMatchObject({
+      chatColumnTabIds: [DASHBOARD_PREVIEW_COLUMN_ID, "tab-a"],
+      previewColumn: { sourcePath, isDirty: true },
+    });
+
+    store.openOrReloadPreviewColumn(replacement);
+    putArtifactDraft(key, { owner: DASHBOARD_PREVIEW_COLUMN_ID, sourcePath, sourceMtimeMs: null,
+      dirty: true, revision: 1, content: "newer notes" });
+    await Promise.resolve();
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(getArtifactDraft(key)?.content).toBe("newer notes");
+    expect(useDashboardViewStore.getState().previewColumn?.sourcePath).toBe(sourcePath);
+    discardArtifactDraft(key);
+    ask.mockRestore();
+  });
+
+  it("allows the same focus to return when opening the dashboard, but ignores a vanished target", async () => {
+    const { DASHBOARD_PREVIEW_COLUMN_ID, useDashboardViewStore } = await loadStore();
+    const ask = vi.spyOn(await import("../../src/lib/appConfirmation"), "confirm").mockResolvedValue(true);
+    const store = useDashboardViewStore.getState();
+    store.setChatColumnLimit(1);
+    store.openOrReloadPreviewColumn({ previewPath: "C:/tmp/a.html" });
+    store.setPreviewDirty(true);
+    let available = true;
+    store.setChatColumnIdFilter(() => available);
+    store.focusChatColumn("tab-a");
+    available = false;
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([DASHBOARD_PREVIEW_COLUMN_ID]);
+
+    available = true;
+    store.focusChatColumn("tab-a");
+    store.openView();
+    store.setActiveChatColumn(0);
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState()).toMatchObject({ open: true, chatColumnTabIds: ["tab-a"] });
+    ask.mockRestore();
+  });
+
+  it("keeps pins on cancellation and queues a requested turn only after accepting eviction", async () => {
+    const { DASHBOARD_PREVIEW_COLUMN_ID, DASHBOARD_CHAT_COLUMN_PINS_STORAGE_KEY, useDashboardViewStore } = await loadStore();
+    const ask = vi.spyOn(await import("../../src/lib/appConfirmation"), "confirm").mockResolvedValue(false);
+    const store = useDashboardViewStore.getState();
+    store.setChatColumnLimit(1);
+    store.openOrReloadPreviewColumn({ previewPath: "C:/tmp/a.html" });
+    store.toggleChatColumnPin(DASHBOARD_PREVIEW_COLUMN_ID);
+    store.setPreviewDirty(true);
+    store.removeChatColumn(0);
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState().chatColumnTabIds).toEqual([DASHBOARD_PREVIEW_COLUMN_ID]);
+    expect(window.localStorage.getItem(DASHBOARD_CHAT_COLUMN_PINS_STORAGE_KEY)).toBe(JSON.stringify([DASHBOARD_PREVIEW_COLUMN_ID]));
+
+    store.toggleChatColumnPin(DASHBOARD_PREVIEW_COLUMN_ID);
+    ask.mockResolvedValue(true);
+    expect(store.openTranscriptTurnRequest("tab-a", { kind: "latest" })).toBe(false);
+    expect(useDashboardViewStore.getState().userTurnRequests).toEqual({});
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState()).toMatchObject({
+      previewColumn: { isDirty: false }, chatColumnTabIds: ["tab-a"], open: true,
+      userTurnRequests: { "tab-a": { kind: "latest", seq: 1 } },
+    });
+    ask.mockRestore();
+  });
+
   it("reloads the same file by bumping reloadKey and asks before discarding dirty edits", async () => {
     const { DASHBOARD_PREVIEW_COLUMN_ID, useDashboardViewStore } = await loadStore();
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const confirm = vi.spyOn(await import("../../src/lib/appConfirmation"), "confirm").mockResolvedValue(false);
     const store = useDashboardViewStore.getState();
     store.openOrReloadPreviewColumn({
       previewPath: "C:/tmp/a.html",
@@ -635,12 +714,15 @@ describe("dashboard preview column", () => {
       isDirty: true,
     });
 
-    confirm.mockReturnValue(true);
+    await Promise.resolve();
+    expect(useDashboardViewStore.getState().previewColumn?.isDirty).toBe(true);
+    confirm.mockResolvedValue(true);
     store.openOrReloadPreviewColumn({
       previewPath: "C:/tmp/a.html",
       sourcePath: "C:/tmp/a.html",
       sourceKind: "html",
     });
+    await Promise.resolve();
     expect(useDashboardViewStore.getState().previewColumn).toMatchObject({
       sourcePath: "C:/tmp/a.html",
       reloadKey: 1,
@@ -691,6 +773,15 @@ describe("dashboard transcript user-turn request", () => {
     expect(useDashboardViewStore.getState().userTurnRequests["tab-a"]).toMatchObject({ seq: 2 });
     expect(useDashboardViewStore.getState().claimUserTurnRequest("tab-a", 2)).toMatchObject({ seq: 2 });
     expect(useDashboardViewStore.getState().userTurnRequests["tab-a"]).toBeUndefined();
+  });
+
+  it("keeps first and image requests distinct from the latest turn", async () => {
+    const { useDashboardViewStore } = await loadStore();
+    const store = useDashboardViewStore.getState();
+    store.requestConversationFirst("tab-a");
+    expect(store.claimUserTurnRequest("tab-a", 1)).toEqual({ tabId: "tab-a", seq: 1, kind: "first" });
+    store.requestConversationImages("tab-a");
+    expect(store.claimUserTurnRequest("tab-a", 2)).toEqual({ tabId: "tab-a", seq: 2, kind: "images" });
   });
 
   it("stores requests per tab instead of overwriting a single slot", async () => {

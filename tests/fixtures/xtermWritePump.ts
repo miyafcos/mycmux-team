@@ -38,11 +38,13 @@ function construct(bindings: any, sessionId: string, term: any) {
     terminalWriteByteLength, startTerminalFlowWrite, finishTerminalFlowWrite,
     terminalProgressDiagnostics, LightDarkColorAdaptController, SgrLightRewriter,
     TerminalStreamHealth, shouldAdaptLightColorsForPane, sliceBatchAfterScrollbackOffset,
-    rememberTerminalRawTail, terminalScrollbackResyncNeeded, bumpTerminalWriteCounter,
+    rememberTerminalRawTail, terminalRawTailBySession, resetTerminalOutputDecoder,
+    terminalScrollbackResyncNeeded, bumpTerminalWriteCounter, recheckPrompt, scheduleBackgroundScan,
     bumpPaintStat, ackFrontendData, writeTerminalChunk, stripTerminalMouseModeControlSequencesForSession } = bindings;
-  let disposed = false, termDisposed = false, writingBatch = false, visible = true;
+  let disposed = false, termDisposed = false, writingBatch = false, frontendVisible = true;
   let replayActive = false, scrollbackSyncInFlight = null, currentPendingBatch = null;
   let pumpGeneration = 1, lastSynchronizedScrollbackEnd = 0;
+  let unconfirmedEnd: number | undefined;
   const pendingBatches: any[] = [], timers = new Map<number, () => void>();
   const window = { setTimeout(callback: () => void, ms: number) {
     const timer = globalThis.setTimeout(callback, ms); timers.set(Number(timer), callback); return timer;
@@ -52,13 +54,16 @@ function construct(bindings: any, sessionId: string, term: any) {
   const sgrLightRewriters = new WeakMap(); sgrLightRewriters.set(term, new SgrLightRewriter());
   const launchParamsRef = { current: { command: "synthetic" } }, processTitleRef = { current: "" };
   const colorAdaptCommandsRef = { current: [] }, isLightThemeRef = { current: false };
-  const diagStats = { writes: 0, bytes: 0 }, outputDecoder = new TextDecoder();
+  const diagStats = { writes: 0, bytes: 0 };
+  let outputDecoder = new TextDecoder();
   const frontendChannelReady = true;
   const invalidateContainerVisibilityMemo = () => {};
-  const isContainerWritable = () => visible;
+  const isContainerWritable = () => frontendVisible;
   const isParkedByWindowOnly = () => false;
   const syncDroppedBatchScrollbackIfNeeded = async () => {};
   const scheduleScrollbackRetry = () => {}, schedulePendingWriteDrain = () => {};
+  // This driver never reconnects a channel, so there is no recovery to end.
+  const finishChannelRecovery = () => {};
   const clearPendingDrainTimer = () => {}, settleStartupSession = () => {};
   const hasTerminalLiveOutput = () => true, markTerminalHasLiveOutput = () => {};
   const ackPendingBatch = (pending: any) => {
@@ -81,7 +86,7 @@ function construct(bindings: any, sessionId: string, term: any) {
         window.clearTimeout(timer); callback();
       }
     },
-    visible(value: boolean) { visible = value; },
+    visible(value: boolean) { frontendVisible = value; },
     attach() { registerReadAuthority(term); },
     inspect() { return { writingBatch, pending: pendingBatches.length }; },
     dispose() { disposed = true; termDisposed = true; cancelTerminalBufferWrites?.(term); for (const timer of timers.keys()) window.clearTimeout(timer); }
@@ -96,8 +101,9 @@ const construct = new Function(compiled)() as (bindings: object, sessionId: stri
   inspect(): { writingBatch: boolean; pending: number };
   dispose(): void;
 };
-export function xtermWritePump(sessionId: string, term: Terminal) {
-  return construct({ ...cache, ...generations, ...paint, ...flow, terminalProgressDiagnostics,
+export function xtermWritePump(sessionId: string, term: Terminal,
+  { recheckPrompt = false, scheduleBackgroundScan = () => {} } = {}) {
+  return construct({ ...cache, ...generations, ...paint, ...flow, terminalProgressDiagnostics, recheckPrompt, scheduleBackgroundScan,
     LightDarkColorAdaptController, SgrLightRewriter, TerminalStreamHealth, shouldAdaptLightColorsForPane,
     bumpPaintStat: paint.bump, ackFrontendData, writeTerminalChunk, stripTerminalMouseModeControlSequencesForSession }, sessionId, term);
 }

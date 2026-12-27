@@ -1,6 +1,28 @@
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn dropped_paths_require_a_single_shell_chain_ending_in_cmd() {
+        let pid = Pid::from_u32;
+        let names = |id| match id {
+            i if i == pid(1) => Some("CMD.EXE"),
+            i if i == pid(2) => Some("bash.exe"),
+            i if i == pid(3) => Some("conhost.exe"),
+            i if i == pid(4) => Some("cmd.exe"),
+            _ => None,
+        };
+        let mut children = HashMap::from([(pid(1), vec![pid(3)])]);
+        assert!(cmd_at_prompt(pid(1), &children, names));
+        children.insert(pid(1), vec![pid(3), pid(2)]);
+        assert!(!cmd_at_prompt(pid(1), &children, names));
+        children.insert(pid(2), vec![pid(4)]);
+        assert!(cmd_at_prompt(pid(1), &children, names));
+        children.insert(pid(1), vec![pid(2), pid(4)]);
+        assert!(!cmd_at_prompt(pid(1), &children, names));
+        children.insert(pid(1), vec![pid(5)]);
+        assert!(!cmd_at_prompt(pid(1), &children, names));
+    }
+
     fn write_jsonl(path: &std::path::Path, lines: &[serde_json::Value]) {
         let contents = lines
             .iter()
@@ -45,32 +67,64 @@
     }
 
     #[test]
+    fn a_replacement_codex_cannot_inherit_the_launch_between_monitor_passes() {
+        let manager = SessionManager::new();
+        manager.install_fixture_owner("pane", 0, Duration::ZERO, new_metadata_store());
+        manager.remember_requested_conversation("pane", "codex", "old");
+        let session_epoch = manager.session_observation("pane").unwrap().0;
+        let observe = |pid, started_at, argument: Option<&str>| {
+            let snapshot = manager.agent_identity_snapshot("pane").unwrap();
+            let identity = launched_conversation(
+                &manager, "pane", DetectedAgentKind::Codex, (pid, started_at),
+                argument.map(str::to_string), |_| false,
+            ).map(|(kind, session_id)| crate::pty::manager::TrustedAgentIdentity {
+                kind, session_id, session_epoch, agent_pid: pid, agent_started_at: started_at, from_hook: false,
+            });
+            let mut metadata = PtyMetadata::unobserved("pane".into());
+            metadata.session_epoch = session_epoch;
+            metadata.agent_pid = Some(pid);
+            metadata.agent_started_at = Some(started_at * 1_000);
+            metadata.live_agent_kind = Some("codex".into());
+            metadata.agent_kind = Some("codex".into());
+            // The previous display ID can linger until the new CLI writes its first record.
+            metadata.agent_session_id = Some("old".into());
+            assert!(manager.publish_agent_observation(&snapshot, identity, metadata, |_| {}));
+            manager.trusted_agent_identity("pane").map(|owner| owner.session_id)
+        };
+        assert_eq!(observe(7, 10, Some("old")).as_deref(), Some("old"));
+        assert_eq!(observe(7, 10, None).as_deref(), Some("old"));
+        assert_eq!(observe(8, 10, None), None);
+        assert_eq!(observe(8, 10, None), None);
+        assert_eq!(observe(7, 11, None), None);
+        assert_eq!(observe(7, 11, Some("old")).as_deref(), Some("old"));
+    }
+
+    #[test]
     fn a_left_conversation_is_no_longer_the_saved_identity_of_its_process() {
         let manager = crate::pty::manager::SessionManager::new();
         manager.install_fixture_owner("pane", 0, Duration::ZERO, new_metadata_store());
         manager.remember_requested_conversation("pane", "codex", "old");
         let mut history = ConversationOwnershipHistory::default();
-        history.observe_process("pane", Pid::from_u32(7));
-        let saved = |history: &ConversationOwnershipHistory, argument: Option<&str>| {
+        let saved = |history: &mut ConversationOwnershipHistory, pid, argument: Option<&str>| {
+            history.observe_process("pane", Pid::from_u32(pid));
             launched_conversation(
                 &manager,
                 "pane",
                 DetectedAgentKind::Codex,
+                (pid, 1),
                 argument.map(str::to_string),
                 |id| history.abandoned("pane", id),
             )
             .map(|(_, id)| id)
         };
-        assert_eq!(saved(&history, None).as_deref(), Some("old"));
+        assert_eq!(saved(&mut history, 7, None).as_deref(), Some("old"));
         history.abandon("pane", "old");
         manager.leave_requested_conversation("pane", "old");
-        history.observe_process("pane", Pid::from_u32(7));
-        assert_eq!(saved(&history, Some("old")), None);
-        assert_eq!(saved(&history, None), None);
+        assert_eq!(saved(&mut history, 7, Some("old")), None);
+        assert_eq!(saved(&mut history, 7, None), None);
         // A new process is back on it only if its arguments resume it.
-        history.observe_process("pane", Pid::from_u32(8));
-        assert_eq!(saved(&history, None), None);
-        assert_eq!(saved(&history, Some("old")).as_deref(), Some("old"));
+        assert_eq!(saved(&mut history, 8, None), None);
+        assert_eq!(saved(&mut history, 8, Some("old")).as_deref(), Some("old"));
     }
 
     #[test]
@@ -89,7 +143,7 @@
             // /new: the process ends later, and a new one starts without an ID in its arguments.
             assert_eq!(hooked_identity(&manager, "pane", hook("b")).session_id, "b");
             assert_eq!(resumed(&manager), None);
-            assert_eq!(launched_conversation(&manager, "pane", kind, None, |_| false), None);
+            assert_eq!(launched_conversation(&manager, "pane", kind, (8, 2), None, |_| false), None);
         }
     }
 

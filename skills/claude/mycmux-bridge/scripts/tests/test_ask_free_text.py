@@ -383,8 +383,9 @@ def test_free_text_keeps_spaces_inside_a_display_row(fragments, delivered):
 def test_a_long_text_that_wraps_on_screen_is_matched_by_its_letters():
     text = LONG_DRAFT
     # Room for 8 rows of answer: nine conversation rows above the question frame.
-    roomy = ["● 会話の行"] * 9 + list(SINGLE)
-    screens = {"single": roomy, "focused": SINGLE_FOCUSED, "typed": REAL["single_long_free_text_typed"]}
+    above = ["● 会話の行"] * 9
+    screens = {"single": above + list(SINGLE), "focused": above + list(SINGLE_FOCUSED),
+               "typed": REAL["single_long_free_text_typed"]}
     flow = {("single", "3"): "focused", ("focused", text): "typed", ("typed", "enter"): "prompt"}
     seat = Seat(screens, "single", flow)
     assert run(seat, {TS: {"text": text}}) == ("observed_delivered", "")
@@ -525,6 +526,33 @@ def test_the_estimate_is_made_on_the_screen_as_it_stands_not_on_a_guess():
     tight = SINGLE[4:]
     assert support.free_text_fits(tight, 3, text) is False
     assert support.free_text_fits(SINGLE, 3, text) is True
+
+
+def test_a_pane_made_shorter_after_focus_takes_no_text_on_the_first_attempt():
+    text = OVERFLOW_TEXT[:250]
+    seat = Seat({"single": SINGLE, "shorter": SINGLE_FOCUSED[4:]},
+                "single", {("single", "3"): "shorter"})
+    assert run(seat, {TS: {"text": text}}) == ("prompt_changed", support.FREE_TEXT_TOO_LONG)
+    assert seat.sent == ["3"]
+
+
+def test_a_pane_made_shorter_before_a_refused_text_is_tried_again_takes_no_text():
+    text = OVERFLOW_TEXT[:250]
+    seat = Seat({"single": SINGLE, "focused": SINGLE_FOCUSED, "shorter": SINGLE_FOCUSED[4:]},
+                "single", {("single", "3"): "focused"})
+    real, refused = seat.request, []
+
+    def request(command, args):
+        if command == "pane.send_text" and args.get("text") == text:
+            refused.append(text)
+            seat.name = "shorter"
+            return {"sent": False, "reason": "session_revision", "current": None}
+        return real(command, args)
+
+    seat.request = request
+    assert run(seat, {TS: {"text": text}}) == ("prompt_changed", support.FREE_TEXT_TOO_LONG)
+    assert refused == [text]
+    assert seat.sent == ["3"]
 
 
 def test_display_width_counts_wide_and_full_width_as_two():

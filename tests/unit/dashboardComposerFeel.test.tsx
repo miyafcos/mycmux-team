@@ -1,4 +1,3 @@
-import { dashboardText } from "../helpers/dashboardA11y";
 // @vitest-environment jsdom
 
 import { act, createRef } from "react";
@@ -14,11 +13,16 @@ vi.mock("../../src/components/layout/socketCommands", () => ({
 vi.mock("@tauri-apps/api/core",async(original)=>({...await original<typeof import("@tauri-apps/api/core")>(),invoke:mocks.invoke}));
 vi.mock("../../src/lib/ipc",async(original)=>({...await original<typeof import("../../src/lib/ipc")>(),readAgentSessionMappings:mocks.mappings}));
 
+import { holdDockedScreen } from "../../src/lib/settingsDock";
 import * as ipc from "../../src/lib/ipc";
 import * as confirmation from "../../src/lib/appConfirmation";
 import { PANE_CLOSE_TIMEOUT_MS } from "../../src/lib/paneCloseOperation";
 import { useSettingsStore } from "../../src/stores/settingsStore";
+import { installReloadDraftPersistence } from "../../src/lib/reloadDrafts";
+import { useThemeStore } from "../../src/stores/themeStore";
 import { ChatColumn } from "../../src/components/dashboard/ChatColumn";
+import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
+import { ConversationTail, useSentEchoes } from "../../src/components/dashboard/ConversationTail";
 import { routeReplyImageDrop } from "../../src/components/dashboard/replyImages";
 import { ReplyComposer } from "../../src/components/dashboard/ReplyComposer";
 import type { DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
@@ -30,9 +34,11 @@ import { usePaneDragStore } from "../../src/stores/paneDragStore";
 import { DASHBOARD_INBOX_COLUMN_ID } from "../../src/stores/dashboardViewStore";
 import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
-import { AgentTabOptimisticMessages } from "../../src/components/terminal/AgentTabConversationControls";
 import { handleTerminalPathDrop } from "../../src/components/terminal/terminalPathDrop";
 import { __resetReportInboxStoreForTests, useReportInboxStore } from "../../src/stores/reportInboxStore";
+import { publishSeat } from "../helpers/followSeats";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 
 const NOW = Date.parse("2026-08-16T00:00:00.000Z");
 
@@ -101,7 +107,11 @@ const target = card();
 let archiveEvents:readonly SemanticEventEnvelope[]=[];
 const inputRef = createRef<HTMLTextAreaElement>();
 
-function FeelHarness({ events = [], override }: { events?: readonly SemanticEventEnvelope[]; override?: DashboardCardModel }) {
+function FeelHarness({ events = [], override, showsSentBubbles = false }: {
+  events?: readonly SemanticEventEnvelope[];
+  override?: DashboardCardModel;
+  showsSentBubbles?: boolean;
+}) {
   const current = override ?? target;
   return <>
     <ChatColumn
@@ -123,7 +133,7 @@ function FeelHarness({ events = [], override }: { events?: readonly SemanticEven
       onJump={vi.fn()}
       onReorderKeyDown={vi.fn()}
     />
-    <ReplyComposer card={current} inputRef={inputRef} mentionTargets={[current]} />
+    <ReplyComposer card={current} inputRef={inputRef} mentionTargets={[current]} showsSentBubbles={showsSentBubbles} />
   </>;
 }
 
@@ -131,6 +141,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 function resetComposerStore(): void {
+  useSessionAttentionStore.setState({ seatBySession: {} });
   useComposerStore.setState({
     pendingBySession: {},
     draftRevisionBySession: {},
@@ -205,6 +216,16 @@ async function send(textarea: HTMLTextAreaElement): Promise<void> {
   });
 }
 
+function expectDeliveryLabel(message: HTMLElement, label: string) {
+  const messages = message.closest(".cmux-dashboard-optimistic-messages");
+  expect(messages?.getAttribute("aria-live")).toBe("polite");
+  const mark = message.previousElementSibling;
+  expect(mark?.matches('.cmux-own > .cmux-own-time[role="img"]')).toBe(true);
+  expect(mark?.getAttribute("aria-label")).toBe(label);
+  expect(mark?.textContent).toBe(label);
+  expect(message.textContent).not.toContain(label);
+}
+
 describe("dashboard optimistic composer feedback", () => {
   it.each(["agent-wheel", "legacy"] as const)("uses position instead of visible speaker labels (%s)", async (mode) => {
     useSettingsStore.setState({ conversationHistoryMode: mode });
@@ -212,9 +233,9 @@ describe("dashboard optimistic composer feedback", () => {
     const bubble = container.querySelector(".cmux-dashboard-msg.is-user");
     expect(bubble?.querySelector(".cmux-dashboard-msg-who")).toBeNull();
     expect(bubble?.getAttribute("aria-label")).toBe("私");
-    expect(container.querySelector(".cmux-dashboard-composer-send")?.textContent).toBe("↵");
+    expect(container.querySelector(".cmux-dashboard-composer-send")?.textContent).toBe("送る");
     expect(container.querySelector(".cmux-dashboard-composer-send")?.getAttribute("aria-label")).toBe("送信");
-    expect(container.querySelector("textarea")?.placeholder).toBe("メッセージを入力");
+    expect(container.querySelector("textarea")?.placeholder).toBe("続きを書く");
     expect(container.querySelector(".cmux-dashboard-chat-header details")).toBeNull();
     const controls = [...container.querySelectorAll<HTMLButtonElement>(".cmux-dashboard-chat-header .cmux-dashboard-chat-navigation button")];
     expect(controls.map(button => button.title)).toEqual(["最初へ", "前の指示へ", "次の指示へ"]);
@@ -324,6 +345,34 @@ describe("dashboard optimistic composer feedback", () => {
     expect(textarea.getAttribute("aria-description")).toBe("送信先：Target");
   });
 
+  it("refits an unchanged draft when only the conversation text size changes", async () => {
+    const { chatFontSize, dragPreview } = useThemeStore.getState();
+    useThemeStore.setState({ chatFontSize: 14, dragPreview: null });
+    try {
+      const textarea = await renderFeel();
+      textarea.style.width = "300px";
+      textarea.style.maxHeight = "120px";
+      textarea.style.border = "0px";
+      let contentHeight = 96;
+      Object.defineProperty(textarea, "scrollHeight", { configurable: true, get: () => contentHeight });
+      const draft = "first\nsecond\nthird\nfourth";
+      await input(textarea, draft);
+      expect([textarea.style.height, textarea.style.overflowY]).toEqual(["96px", "hidden"]);
+
+      contentHeight = 144;
+      await act(async () => { useThemeStore.setState({ chatFontSize: 20 }); });
+      expect([textarea.style.height, textarea.style.overflowY]).toEqual(["120px", "auto"]);
+
+      contentHeight = 104;
+      await act(async () => { useThemeStore.setState({ dragPreview: { chatFontSize: 15 } }); });
+      expect([textarea.style.height, textarea.style.overflowY]).toEqual(["104px", "hidden"]);
+      expect(textarea.value).toBe(draft);
+      expect(textarea.style.width).toBe("300px");
+    } finally {
+      await act(async () => { useThemeStore.setState({ chatFontSize, dragPreview }); });
+    }
+  });
+
   it("refits when the column width changes and releases the observer", async () => {
     const observers: { callback: () => void; disconnect: ReturnType<typeof vi.fn>; target?: Element }[] = [];
     vi.stubGlobal("ResizeObserver", class {
@@ -373,16 +422,16 @@ describe("dashboard optimistic composer feedback", () => {
   it("clears the editor and immediately shows a sending message in its chat column", async () => {
     const pending = deferred<{ confirmed: boolean }>();
     mocks.handleSocketCommand.mockReturnValueOnce(pending.promise);
-    const textarea = await renderFeel();
+    const textarea = await renderFeel([transcript("前の指示")]);
 
     await input(textarea, "今すぐ見せる");
     await send(textarea);
 
-    const message = container.querySelector<HTMLElement>("[data-dashboard-optimistic-message]");
+    const message = container.querySelector<HTMLElement>('[role="log"] > .cmux-conversation-tail:last-child [data-dashboard-optimistic-message]')!;
     expect(textarea.value).toBe("");
-    expect(message?.dataset.deliveryState).toBe("sending");
-    expect(message?.textContent).toContain("今すぐ見せる");
-    expect(dashboardText(message)).toContain("送信中");
+    expect(message.dataset.deliveryState).toBe("sending");
+    expect(message.textContent).toBe("今すぐ見せる");
+    expectDeliveryLabel(message, "送信中");
   });
 
   it.each(["agent-wheel","legacy"] as const)("marks a successful send as sent and collapses it when the matching transcript arrives (%s)", async mode => {
@@ -397,7 +446,9 @@ describe("dashboard optimistic composer feedback", () => {
       pending.resolve({ confirmed: true });
       await pending.promise;
     });
-    expect(container.querySelector<HTMLElement>("[data-dashboard-optimistic-message]")?.dataset.deliveryState).toBe("sent");
+    const message = container.querySelector<HTMLElement>("[data-dashboard-optimistic-message]")!;
+    expect(message.dataset.deliveryState).toBe("sent");
+    expectDeliveryLabel(message, "送信済み");
 
     await renderFeel([transcript("エコーを待つ")]);
     if(mode!=="legacy")await act(async()=>{await vi.advanceTimersByTimeAsync(1500);});
@@ -422,12 +473,24 @@ describe("dashboard optimistic composer feedback", () => {
   });
 
   it("keeps a sent thumbnail when a tab's recorded message replaces the sent one", async () => {
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:thumbnail"; }
+      static revokeObjectURL() {}
+    });
     const sid = target.tab.sessionId;
-    useComposerStore.getState().addDashboardOptimisticMessage(sid, "画像を見て", [new File(["x"], "shot.png", { type: "image/png" })]);
+    const file = new File(["x"], "shot.png", { type: "image/png" });
+    useComposerStore.getState().addDashboardOptimisticMessage(sid, "画像を見て", [file]);
     const record = transcript("画像を見て");
-    await act(async () => root.render(<AgentTabOptimisticMessages sessionId={sid} events={[record]} archiveEnabled={false} />));
+    function TabTranscript({ events }: { events: readonly SemanticEventEnvelope[] }) {
+      useSentEchoes(sid, events);
+      return <ChatTranscript compact events={events} sessionId={sid} tail={<ConversationTail sessionId={sid} />} />;
+    }
+    await act(async () => root.render(<TabTranscript events={[]} />));
+    expect(container.querySelectorAll(".cmux-conversation-tail [data-dashboard-optimistic-message] .cmux-image-cell")).toHaveLength(1);
+    await act(async () => root.render(<TabTranscript events={[record]} />));
     expect(container.querySelector("[data-dashboard-optimistic-message]")).toBeNull();
-    expect(useComposerStore.getState().dashboardEchoImages[`${sid}:${record.eventId}`]).toHaveLength(1);
+    expect(useComposerStore.getState().dashboardEchoImages[`${sid}:${record.eventId}`]).toEqual([file]);
+    expect(container.querySelectorAll("[data-dashboard-event].is-user .cmux-image-cell")).toHaveLength(1);
   });
 
   it("ignores a second retry while a retry is reserved or a send is pending", () => {
@@ -453,7 +516,7 @@ describe("dashboard optimistic composer feedback", () => {
   it("locks both retry surfaces while sending and releases them after reopening a column", async () => {
     const sid = target.tab.sessionId;
     const mount = async () => act(async () => root.render(<><FeelHarness />
-      <AgentTabOptimisticMessages sessionId={sid} events={[]} archiveEnabled /></>));
+      <ConversationTail sessionId={sid} /></>));
     const buttons = () => [...container.querySelectorAll<HTMLButtonElement>(".cmux-dashboard-optimistic-retry button")];
     const pending = deferred<{ confirmed: boolean }>();
     const retry = deferred<{ confirmed: boolean }>();
@@ -483,14 +546,20 @@ describe("dashboard optimistic composer feedback", () => {
     mocks.handleSocketCommand
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce({ confirmed: true });
-    const textarea = await renderFeel();
+    await act(async () => root.render(<FeelHarness showsSentBubbles />));
+    const textarea = inputRef.current!;
 
     await input(textarea, "失敗した送信");
     await send(textarea);
     await act(async () => { await Promise.resolve(); });
     const message = container.querySelector<HTMLElement>("[data-dashboard-optimistic-message]");
     expect(message?.dataset.deliveryState).toBe("failed");
-    expect(message?.textContent).toContain("再送");
+    expect(message?.textContent).toContain("失敗した送信");
+    expect(message?.querySelector(".cmux-dashboard-optimistic-retry span")?.textContent)
+      .toBe("送信前にエラーが起きたため、送っていません (offline)");
+    expect(message?.querySelector("button")?.textContent).toBe("再送");
+    expect(message?.closest(".cmux-own")?.querySelector(".cmux-own-time")).toBeNull();
+    expect(container.querySelector(".cmux-dashboard-composer-note")).toBeNull();
 
     await act(async () => {
       message?.querySelector<HTMLButtonElement>("button")?.click();
@@ -636,8 +705,9 @@ describe("review fix 1: post-write refusal", () => {
     await send(textarea);
     const message = container.querySelector<HTMLElement>("[data-dashboard-optimistic-message]")!;
     expect(message.dataset.deliveryState).toBe("sent");
-    expect(dashboardText(message)).toContain("未確認");
-    expect(message.querySelector("button")).toBeNull();
+    expectDeliveryLabel(message, "届いたか未確認（自動再送なし）");
+    expect(message.textContent).toBe("重複させない本文");
+    expect(message.closest(".cmux-dashboard-optimistic-messages")?.querySelector("button")).toBeNull();
     expect(textarea.value).toBe("");
     await act(async () => {
       message.querySelector<HTMLButtonElement>("button")?.click();
@@ -686,6 +756,72 @@ describe("dashboard reply images", () => {
     mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
   });
   afterEach(() => { useWorkspaceListStore.setState({ workspaces: [] }); });
+  const stopped = { sent: false, confirmed: false, textWritten: true, enterWritten: false, restoreDraft: true,
+    reason: "codex_image_failed", message: "画像を付けられませんでした。端末の入力欄を確認してください。" };
+
+  it.each(["codex_image_failed", "input_revision", "codex_draft_remaining", "grok_startup_timeout", "send_in_progress"])(
+    "restores the original column text and three files after %s without a second retry", async reason => {
+      const field = await renderFeel();
+      const files = [png(), jpeg(), png()];
+      const message = reason === "send_in_progress" ? "ほかの文を送っている途中です。送信が終わってから、もう一度送ってください。"
+        : reason === "codex_image_failed" ? stopped.message : "送信を止めました。端末を確認してください。";
+      save.mockResolvedValueOnce("D:/test/a.png").mockResolvedValueOnce("D:/test/b.jpg").mockResolvedValueOnce("D:/test/c.png");
+      mocks.handleSocketCommand.mockResolvedValueOnce({ ...stopped, reason, message,
+        textWritten: reason === "codex_image_failed" || reason === "input_revision" });
+      const text = "見比べてください。\n";
+      await input(field, text);
+      await attach(field, "paste", files);
+      await send(field);
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+      expect(field.value).toBe(text);
+      const restored = useComposerStore.getState().dashboardImagesBySession[target.tab.sessionId];
+      files.forEach((file, index) => expect(restored[index]).toBe(file));
+      expect(container.querySelector(".cmux-dashboard-composer-note[role=alert]")?.textContent).toBe(message);
+      expect(container.querySelector("[data-dashboard-optimistic-message], .cmux-dashboard-optimistic-retry button")).toBeNull();
+    });
+
+  it.each(["button", "timeout", "limit"])("keeps the stopped draft separate from newer text and files (%s)", async mode => {
+    const field = await renderFeel();
+    const id = target.tab.sessionId;
+    const original = png(), newer = jpeg();
+    save.mockResolvedValueOnce("D:/test/a.png");
+    const pending = deferred<typeof stopped>();
+    mocks.handleSocketCommand.mockReturnValueOnce(pending.promise);
+    await input(field, "最初の文");
+    await attach(field, "paste", [original]);
+    await send(field);
+    await act(async () => {
+      useComposerStore.getState().setDraft(id, "次の文");
+      useComposerStore.getState().setDashboardImages(id, [newer]);
+      pending.resolve(stopped);
+    });
+    expect(field.value).toBe("次の文");
+    expect(useComposerStore.getState().dashboardImagesBySession[id][0]).toBe(newer);
+    const action = useToastStore.getState().toasts.at(-1)?.action;
+    expect(action?.label).toBe("入力欄に戻す");
+    if (mode === "timeout") await act(async () => vi.advanceTimersByTimeAsync(20_001));
+    if (mode === "limit") await act(async () => {
+      for (let i = 0; i < 3; i++) useToastStore.getState().pushToast("別の操作", "warning", { label: "戻す", run: vi.fn() });
+    });
+    const button = () => container.querySelector<HTMLButtonElement>(".cmux-composer-recovery button");
+    if (mode !== "button") {
+      expect(button()?.textContent).toBe("入力欄に戻す");
+      expect(button()?.disabled).toBe(true);
+    }
+    await act(async () => {
+      useComposerStore.getState().clearDraft(id);
+      useComposerStore.getState().setDashboardImages(id, []);
+    });
+    await act(async () => {
+      if (mode === "button") action!.run();
+      else button()!.click();
+    });
+    expect(button()).toBeNull();
+    expect(field.value).toBe("最初の文");
+    expect(useComposerStore.getState().dashboardImagesBySession[id][0]).toBe(original);
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+  });
+
   it("releases only the closed tab's unsent images after termination succeeds", async () => {
     const sibling = card("tab-sibling", "session-sibling");
     const pane = { ...target.pane, tabs: [target.tab, sibling.tab] };
@@ -763,7 +899,7 @@ describe("dashboard reply images", () => {
     const inbox = DASHBOARD_INBOX_COLUMN_ID;
     const recipient = (id: string, name: string): DashboardCardModel => {
       const result = card("tab-" + id, id);
-      return { ...result, label: name, brief: {
+      return { ...result, seat: sampleSeat("working", { turn_active: true }), label: name, brief: {
         ptySessionId: id, agentKind: "codex", agentSessionId: "agent-" + id, ptyInstanceId: "instance-" + id,
         ptyGeneration: 1, ptyInputRevision: 1, operationalState: "running", telemetryHealth: "live",
         autonomy: { turnState: "active", openToolCount: 0, armedBackgroundCount: 0 },
@@ -777,6 +913,7 @@ describe("dashboard reply images", () => {
       else if (from === inbox) for (const c of cards) store.addMentionToken(from, {
         kind: "session", sessionId: c.tab.sessionId, logicalSessionId: c.tab.id, labelSnapshot: c.label,
       });
+      useSessionAttentionStore.setState({ seatBySession: Object.fromEntries(cards.flatMap(c => c.seat ? [[c.tab.sessionId, c.seat]] : [])) });
       useLiveBriefStore.setState({ briefsBySession: Object.fromEntries(cards.map(c => [c.tab.sessionId, c.brief])) });
       useWorkspaceListStore.setState({ workspaces: [{ ...a.workspace, panes: [{ ...a.pane, tabs: cards.map(c => c.tab) }] }] });
     }
@@ -785,6 +922,189 @@ describe("dashboard reply images", () => {
         inputRef={inputRef} tabSessionId={tab ? from!.tab.sessionId : undefined} />));
       return inputRef.current!;
     }
+
+    const moved = { sent: false, reason: "target_changed", textWritten: false, enterWritten: false,
+      message: "対象の状態が変わったため送信を止めました。再送せず、対象を確認してください。" };
+
+    it.each(["card", "terminal"])("keeps a draft editable while directing the answer to the %s", async destination => {
+      const terminal = destination === "terminal";
+      const asking: DashboardCardModel = {
+        ...a,
+        brief: terminal ? { ...a.brief!, telemetryHealth: "ended", telemetryDetail: "readFailed" } : a.brief,
+        attention: {
+          sessionId: "a", sessionEpoch: 1, attentionId: "question", kind: "input", detail: null,
+          sessionRevision: 1, stateSince: NOW, uiState: "waiting", occurrenceOrder: 1,
+        },
+      };
+      prepare([asking], "a");
+      const ask = useAskQuestionStore.getState();
+      ask.applyScan("a", { kind: "single", question: "Continue?", multiSelect: false,
+        tabs: [], options: [{ index: 1, current: true, role: "option", label: "Yes" }] }, NOW, 1);
+      try {
+        const field = await render([asking], asking);
+        const note = () => container.querySelector('.cmux-dashboard-composer-note[role="status"]');
+        expect(field.disabled).toBe(false);
+        expect(field.readOnly).toBe(false);
+        expect(note()?.textContent).toBe(terminal ? "端末で回答してください。" : "質問カードで回答してください");
+        expect(note()?.classList.contains("cmux-dashboard-sr-only")).toBe(false);
+        await send(field);
+        expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+        expect(field.value).toBe("見本の依頼");
+        await input(field, "");
+        expect(field.placeholder).toBe(terminal ? "端末で答えてください" : "上の質問に答えてください");
+        expect(note()?.classList.contains("cmux-dashboard-sr-only")).toBe(true);
+        expect(note()?.getAttribute("aria-live")).toBe("polite");
+      } finally {
+        await act(async () => ask.clearSession("a"));
+      }
+    });
+
+    it.each(["/clear", "/new", "/resume earlier"])("lets the next column message follow %s before the ID refreshes", async command => {
+      prepare([a], "a");
+      const field = await render([a], a);
+      mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
+      await input(field, command);
+      await send(field);
+      await input(field, "first message");
+      await send(field);
+      await input(field, "ordinary message");
+      await send(field);
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) => args)).toEqual([
+        { sessionId: "a", text: command, enter: true, expectedAgentKind: "codex", expectedAgentSessionId: "agent-a" },
+        { sessionId: "a", text: "first message", enter: true, expectedAgentKind: "codex" },
+        { sessionId: "a", text: "ordinary message", enter: true, expectedAgentKind: "codex", expectedAgentSessionId: "agent-a" },
+      ]);
+    });
+
+    it("omits the old ID only for the @ recipient that received /clear", async () => {
+      const c = recipient("c", "校正");
+      prepare([a, b, c], "a");
+      const mention = (target: DashboardCardModel) => useComposerStore.getState().addMentionToken("a", {
+        kind: "session", sessionId: target.tab.sessionId, logicalSessionId: target.tab.id, labelSnapshot: target.label,
+      });
+      mention(b);
+      const field = await render([a, b, c], a);
+      mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: false, enterWritten: true })
+        .mockResolvedValue({ confirmed: true });
+      await input(field, "/clear");
+      await send(field);
+      await act(async () => { mention(b); mention(c); });
+      await input(field, "first message");
+      await send(field);
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) => args)).toEqual([
+        { sessionId: "b", text: "/clear", enter: true, expectedAgentKind: "codex", expectedAgentSessionId: "agent-b" },
+        { sessionId: "b", text: "first message", enter: true, expectedAgentKind: "codex" },
+        { sessionId: "c", text: "first message", enter: true, expectedAgentKind: "codex", expectedAgentSessionId: "agent-c" },
+      ]);
+    });
+
+    it.each(["refused", "refreshed", "restarted", "other command"])("keeps the column pinned after a %s switch", async mode => {
+      prepare([a], "a");
+      const field = await render([a], a);
+      mocks.handleSocketCommand.mockResolvedValueOnce(mode === "refused" ? moved : { confirmed: true })
+        .mockResolvedValue({ confirmed: true });
+      await input(field, mode === "other command" ? "/clear-cache" : "/clear");
+      await send(field);
+      const current = { ...a, brief: { ...a.brief!,
+        agentSessionId: mode === "refreshed" ? "replacement" : "agent-a",
+        ptyGeneration: mode === "restarted" ? 2 : 1,
+      } };
+      await act(async () => useLiveBriefStore.setState({ briefsBySession: { a: current.brief } }));
+      const next = await render([current], current);
+      await input(next, "next message");
+      await send(next);
+      expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(2);
+      expect(mocks.handleSocketCommand).toHaveBeenLastCalledWith("pane.send_text", {
+        sessionId: "a", text: "next message", enter: true,
+        expectedAgentKind: "codex", expectedAgentSessionId: current.brief.agentSessionId,
+      });
+    });
+
+    it("pins a column at send time and keeps a refused draft separate from the next edit", async () => {
+      prepare([a], "a");
+      const field = await render([a], a);
+      const pending = deferred<typeof moved>();
+      mocks.handleSocketCommand.mockReturnValueOnce(pending.promise);
+      await send(field);
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", {
+        sessionId: "a", text: "見本の依頼", enter: true, expectedAgentKind: "codex", expectedAgentSessionId: "agent-a",
+      });
+      await input(field, "次の文");
+      await act(async () => {
+        useLiveBriefStore.setState({ briefsBySession: { a: { ...a.brief!, agentSessionId: "replacement" } } });
+        pending.resolve(moved);
+      });
+      expect(field.value).toBe("次の文");
+      const toast = useToastStore.getState().toasts.at(-1);
+      expect(toast?.message).toContain(moved.message);
+      expect(toast?.action?.label).toBe("入力欄に戻す");
+      await act(async () => {
+        useComposerStore.getState().clearDraft("a");
+        toast!.action!.run();
+      });
+      expect(field.value).toBe("見本の依頼");
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+    });
+
+    it("pins every initial mention and restores just the unwritten recipient with the original image", async () => {
+      const c = recipient("c", "確認中");
+      prepare([a, b, c]);
+      const field = await render([a, b, c]);
+      const image = png();
+      save.mockResolvedValueOnce("D:/test/demo.png");
+      await attach(field, "paste", [image]);
+      const pending = deferred<typeof moved>();
+      mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: true }).mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce({ ...moved, writeMayHaveOccurred: true });
+      await send(field);
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) =>
+        [args.sessionId, args.expectedAgentKind, args.expectedAgentSessionId])).toEqual([
+        ["a", "codex", "agent-a"], ["b", "codex", "agent-b"], ["c", "codex", "agent-c"],
+      ]);
+      await act(async () => {
+        useLiveBriefStore.setState({ briefsBySession: { b: { ...b.brief!, agentSessionId: "replacement" } } });
+        pending.resolve(moved);
+      });
+      expect(field.value).toBe("見本の依頼");
+      const state = useComposerStore.getState();
+      expect(state.dashboardImagesBySession[inbox]?.[0]).toBe(image);
+      expect(state.mentionTokensBySession[inbox]).toEqual([
+        { kind: "session", sessionId: "b", logicalSessionId: b.tab.id, labelSnapshot: b.label },
+      ]);
+      expect(container.querySelector(".cmux-dashboard-composer-note[role=alert]")?.textContent).toBe(moved.message);
+      expect(container.querySelector(".cmux-dashboard-dispatch-results button")).toBeNull();
+      expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(["column", "inbox"])("keeps the %s identity if a live read fails during image saving", async mode => {
+      const from = mode === "column" ? "a" : inbox;
+      prepare([a], from);
+      const field = await render([a], mode === "column" ? a : null);
+      const pending = deferred<string>();
+      save.mockReturnValueOnce(pending.promise);
+      await attach(field, "paste", [png()]);
+      await send(field);
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      const after = { ...a, brief: { ...a.brief!, telemetryHealth: "ended", telemetryDetail: "readFailed" } };
+      await act(async () => useLiveBriefStore.setState({ briefsBySession: { a: after.brief } }));
+      await render([after], mode === "column" ? after : null);
+      await act(async () => pending.resolve("D:/test/demo.png"));
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        sessionId: "a", expectedAgentKind: "codex", expectedAgentSessionId: "agent-a", enter: true,
+      }));
+    });
+
+    it.each(["column", "inbox"])("uses only observed identities for an initial %s send", async mode => {
+      const fresh = { ...a, tab: { ...a.tab, agentSessionId: "saved" }, brief: undefined };
+      const observed = { ...b, brief: undefined, volatileMetadata: { liveAgentKind: "grok", liveAgentSessionId: "live-b" } };
+      prepare([fresh, observed], mode === "column" ? "a" : inbox);
+      const field = await render([fresh, observed], mode === "column" ? fresh : null);
+      await send(field);
+      expect(mocks.handleSocketCommand.mock.calls[0][1]).toEqual({ sessionId: "a", text: "見本の依頼", enter: true });
+      if (mode === "inbox") expect(mocks.handleSocketCommand.mock.calls[1][1]).toMatchObject({
+        sessionId: "b", expectedAgentKind: "grok", expectedAgentSessionId: "live-b",
+      });
+    });
 
     it.each(["direct", "inbox"])("unlocks a reopened %s draft after a stalled save and ignores late success", async mode => {
       const from = mode === "direct" ? "a" : inbox;
@@ -860,9 +1180,10 @@ describe("dashboard reply images", () => {
         else field.dispatchEvent(new KeyboardEvent("keydown", { key: "v", altKey: true, bubbles: true, cancelable: true }));
       });
       expect(container.textContent).toContain("画像を読み込んでいます");
-      const asking = { ...a, brief: { ...a.brief!, operationalState: "needsHuman" as const, pendingInputKind: "freeText" as const,
+      const asking = { ...a, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, operationalState: "needsHuman" as const, pendingInputKind: "freeText" as const,
         promptEventId: "new", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
       await act(async () => {
+        publishSeat("a", asking.seat);
         useLiveBriefStore.setState({ briefsBySession: { a: asking.brief } });
         root.render(<ReplyComposer card={asking} inputRef={inputRef} mentionTargets={[asking]} questionActive />);
       });
@@ -879,12 +1200,15 @@ describe("dashboard reply images", () => {
       await act(async () => field.click());
       await act(async () => button.click());
       expect(save).toHaveBeenCalledOnce();
-      expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "send_intervention")).toHaveLength(1);
-      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        text: "D:/saved.png", codexImageAnswer: expect.objectContaining({ promptEventId: "new" }),
+      }));
     });
 
-    it.each(["codex", "claude", "claude-codex"])("sends a guarded %s image answer on one line when the same question is refreshed during saving", async agentKind => {
-      const question = { ...a, brief: { ...a.brief!, agentKind, operationalState: "needsHuman" as const,
+    it("keeps the guarded image answer on the same question during saving", async () => {
+      const agentKind = "codex";
+      const question = { ...a, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, agentKind, operationalState: "needsHuman" as const,
         promptEventId: "q", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
       prepare([question], "a");
       const store = useComposerStore.getState();
@@ -896,21 +1220,22 @@ describe("dashboard reply images", () => {
       await attach(field, "paste", [png()]);
       await send(field);
       expect(save).toHaveBeenCalledOnce();
-      mocks.invoke.mockResolvedValueOnce({ type: "confirmed" });
       await act(async () => {
         useLiveBriefStore.setState({ briefsBySession: { a: { ...question.brief, lastSuccessfulReadAt: NOW + 1000 } } });
         pending.resolve("D:/test/demo.png");
       });
-      expect(mocks.invoke).toHaveBeenCalledWith("send_intervention", expect.objectContaining({
-        expectation: expect.objectContaining({ agentSessionId: "agent-a", promptEventId: "q", ptyInputRevision: 1 }),
-        action: { type: "replyText", text: "見本の依頼 D:/test/demo.png" },
+      const expectation = expect.objectContaining({
+        agentSessionId: "agent-a", promptEventId: "q", promptHash: "prompt", sourceRevision: 1, ptyInputRevision: 1,
+      });
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        sessionId: "a", enter: true, text: "見本の依頼\nD:/test/demo.png", codexImageAnswer: expectation,
       }));
-      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
       expect(field.value).toBe("");
     });
 
-    it("joins the image paths of an answer sent to an @ recipient", async () => {
-      const question = { ...a, brief: { ...a.brief!, operationalState: "needsHuman" as const,
+    it("pins the Codex question and separates the image paths for an @ recipient", async () => {
+      const question = { ...a, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, operationalState: "needsHuman" as const,
         promptEventId: "q", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
       prepare([question]);
       const field = await render([question]);
@@ -918,13 +1243,71 @@ describe("dashboard reply images", () => {
       await attach(field, "paste", [png(), jpeg()]);
       mocks.invoke.mockImplementation(async (name, args) => name === "save_dashboard_attachment" ? save(args) : { type: "confirmed" });
       await send(field);
-      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("send_intervention", expect.objectContaining({
-        action: { type: "replyText", text: "見本の依頼 D:/test/one.png D:/test/two.jpg" },
-      })));
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        text: "見本の依頼\nD:/test/one.png\nD:/test/two.jpg", expectedAgentSessionId: "agent-a",
+        codexImageAnswer: expect.objectContaining({ promptEventId: "q", promptHash: "prompt", ptyInputRevision: 1 }),
+      }));
+      expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
     });
 
-    it.each(["codex", "claude", "claude-codex"])("keeps a %s answer typed on two lines and says why it was not sent", async agentKind => {
-      const question = { ...a, brief: { ...a.brief!, agentKind, operationalState: "needsHuman" as const,
+    it.each(["direct", "next draft", "mention"])("restores a stopped Codex image answer with its original target (%s)", async mode => {
+      const question = { ...a, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, operationalState: "needsHuman" as const,
+        promptEventId: "q", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
+      const direct = mode !== "mention", id = direct ? "a" : inbox;
+      prepare([question], id);
+      const store = useComposerStore.getState();
+      const guard = { agentKind: "codex", agentSessionId: "agent-a", questionId: "q", revision: 1 };
+      if (direct) {
+        store.setCommandKind(id, "answer-forward");
+        store.setQuestionGuard(id, guard);
+      }
+      const field = await render([question], direct ? question : null);
+      const file = png();
+      await attach(field, "paste", [file]);
+      save.mockResolvedValueOnce("D:/test/demo.png");
+      const pending = deferred<typeof stopped>();
+      mocks.handleSocketCommand.mockReturnValueOnce(pending.promise);
+      mocks.invoke.mockImplementation(async (name, args) => name === "save_dashboard_attachment" ? save(args) : { type: "writtenAwaitingEvidence" });
+      await send(field);
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+      await act(async () => {
+        if (mode === "next draft") store.setDraft(id, "次の文");
+        pending.resolve(stopped);
+      });
+      if (mode === "next draft") {
+        expect(field.value).toBe("次の文");
+        const toast = useToastStore.getState().toasts.at(-1);
+        expect(toast?.message).toContain("画像を付けられませんでした");
+        expect(toast?.action?.label).toBe("入力欄に戻す");
+        await act(async () => { store.clearDraft(id); toast!.action!.run(); });
+      } else {
+        expect(container.textContent).toContain("画像を付けられませんでした");
+      }
+      expect(field.value).toBe("見本の依頼");
+      const state = useComposerStore.getState();
+      expect(state.dashboardImagesBySession[id]?.[0]).toBe(file);
+      if (direct) expect(state.questionGuardBySession[id]).toEqual(guard);
+      else expect(state.mentionTokensBySession[id]).toHaveLength(1);
+    });
+
+    // Its choice list ignores text and takes the Enter behind it for the row under the cursor (ADR 0003).
+    it.each(["claude", "claude-codex"])("keeps an answer written for the choice list of %s and says where to answer", async agentKind => {
+      const question = { ...a, tab: { ...a.tab, agentKind: agentKind as "claude" }, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, agentKind,
+        operationalState: "needsHuman" as const, pendingPrompt: "どの並びにしますか？", promptEventId: "q", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
+      prepare([question], "a");
+      useComposerStore.getState().setDraft("a", "3番で");
+      const field = await render([question], question);
+      expect(field.placeholder).toBe("上の質問に答えてください");
+      await send(field);
+      expect(mocks.invoke).not.toHaveBeenCalledWith("send_intervention", expect.anything());
+      expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("送っていません: 選択肢から選ぶ質問です。質問カードか端末で答えてください");
+      expect(field.value).toBe("3番で");
+    });
+
+    it("keeps an answer typed on two lines and says why it was not sent", async () => {
+      const agentKind = "codex";
+      const question = { ...a, seat: sampleSeat("needs_answer"), brief: { ...a.brief!, agentKind, operationalState: "needsHuman" as const,
         promptEventId: "q", promptHash: "prompt", sourceRevision: 1, lastSuccessfulReadAt: NOW } };
       prepare([question], "a");
       const store = useComposerStore.getState();
@@ -942,14 +1325,18 @@ describe("dashboard reply images", () => {
     });
 
     it("keeps working-all membership fixed while saving an image", async () => {
-      const idle = (card: DashboardCardModel) => ({ ...card, brief: { ...card.brief!, autonomy: { ...card.brief!.autonomy!, turnState: "idle" as const } } });
+      const idle = (card: DashboardCardModel) => ({ ...card, seat: sampleSeat("idle"),
+        brief: { ...card.brief!, autonomy: { ...card.brief!.autonomy!, turnState: "idle" as const } } });
       prepare([a, idle(b)], inbox, true);
       const field = await render([a, idle(b)]);
       const pending = deferred<string>();
       save.mockReturnValueOnce(pending.promise);
       await attach(field, "paste", [png()]);
       await send(field);
-      await act(async () => useLiveBriefStore.setState({ briefsBySession: { a: idle(a).brief, b: b.brief! } }));
+      await act(async () => {
+        useSessionAttentionStore.setState({ seatBySession: { a: idle(a).seat, b: b.seat! } });
+        useLiveBriefStore.setState({ briefsBySession: { a: idle(a).brief, b: b.brief! } });
+      });
       await render([idle(a), b]);
       await act(async () => pending.resolve("D:/test/demo.png"));
       expect(mocks.handleSocketCommand.mock.calls.map(([, payload]) => payload.sessionId)).toEqual(["a"]);
@@ -1136,7 +1523,7 @@ describe("dashboard reply images", () => {
         prepare([a], "a");
         const mount = (current: DashboardCardModel) => act(async () => {
           useLiveBriefStore.setState({ briefsBySession: { a: current.brief } });
-          root.render(<><FeelHarness override={current} /><AgentTabOptimisticMessages sessionId="a" events={[]} archiveEnabled /></>);
+          root.render(<><FeelHarness override={current} /><ConversationTail sessionId="a" /></>);
         });
         const buttons = () => container.querySelectorAll<HTMLButtonElement>(".cmux-dashboard-optimistic-retry button");
         await mount(a);
@@ -1211,6 +1598,69 @@ describe("dashboard reply images", () => {
       expect(inputRef.current!.value).toBe("見本の依頼");
       expect(container.querySelector(".cmux-dashboard-optimistic-retry")?.textContent).toContain("再送できません");
       expect(container.querySelector(".cmux-dashboard-optimistic-retry button")).toBeNull();
+      expect(useComposerStore.getState().dashboardOptimisticMessagesBySession.a).toEqual([
+        expect.objectContaining({ state: "failed", returned: true }),
+      ]);
+    });
+
+    describe("what a reload would lose after the bubble's retry", () => {
+      const tooLong = { sent: false, reason: "text_too_long", message: "文が長いため送れません。" };
+      let stop: () => void;
+      let losses: string[][];
+      afterEach(() => stop());
+
+      async function refusedOnce() {
+        losses = [];
+        const base = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (cmd: string, args?: { losses?: { kinds: string[] } }) => {
+          if (cmd === "reload_drafts_load") return { nextSeq: 0, document: 1, entries: [] };
+          if (cmd !== "reload_drafts_put") return base(cmd, args);
+          if (args?.losses) losses.push(args.losses.kinds);
+          return null;
+        });
+        prepare([a], "a");
+        stop = installReloadDraftPersistence();
+        await act(async () => root.render(<><ReplyComposer card={a} mentionTargets={[a]} inputRef={inputRef} />
+          <ConversationTail sessionId="a" /></>));
+        mocks.handleSocketCommand.mockResolvedValueOnce(tooLong);
+        await send(inputRef.current!);
+        expect(inputRef.current!.value).toBe("見本の依頼");
+        return inputRef.current!;
+      }
+      const retry = () => act(async () => container.querySelector<HTMLButtonElement>(".cmux-dashboard-optimistic-retry button")!.click());
+
+      it.each(["edited and put back", "left as it was"])("has nothing left once a shorter message goes out (%s)", async field => {
+        const typed = await refusedOnce();
+        if (field === "edited and put back") {
+          await input(typed, "見本の依頼。");
+          await input(typed, "見本の依頼");
+        }
+        mocks.handleSocketCommand.mockResolvedValueOnce(tooLong).mockResolvedValueOnce({ confirmed: true });
+        await retry();
+        expect(typed.value).toBe("見本の依頼");
+        await input(typed, "短い文");
+        await send(typed);
+        expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(3);
+        expect(typed.value).toBe("");
+        expect(losses.at(-1)).toEqual([]);
+      });
+
+      it("counts the bubble when the field was emptied before the retry", async () => {
+        const field = await refusedOnce();
+        await input(field, "");
+        mocks.handleSocketCommand.mockResolvedValueOnce(tooLong);
+        await retry();
+        expect(field.value).toBe("");
+        expect(losses.at(-1)).toEqual(["unsent"]);
+      });
+
+      it("counts the bubble when the retry took the field's text and then failed", async () => {
+        const field = await refusedOnce();
+        mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+        await retry();
+        expect(field.value).toBe("");
+        expect(losses.at(-1)).toEqual(["unsent"]);
+      });
     });
 
     it("keeps a target_changed batch member in the draft instead of offering a stale retry", async () => {
@@ -1300,7 +1750,6 @@ describe("dashboard reply images", () => {
     });
 
     it.each([1, 2])("rechecks a terminal request from epoch %i after saving an inbox image", async epoch => {
-      const { useSessionAttentionStore } = await import("../../src/stores/sessionAttentionStore");
       const previous = useSessionAttentionStore.getState().attentionBySession;
       const target: DashboardCardModel = { ...b, brief: { ...b.brief!, telemetryHealth: "ended", telemetryDetail: "readFailed" } };
       prepare([target]);
@@ -1340,7 +1789,6 @@ describe("dashboard reply images", () => {
     });
 
     it("rechecks a hidden terminal question before retrying the only unwritten inbox recipient", async () => {
-      const { useSessionAttentionStore } = await import("../../src/stores/sessionAttentionStore");
       const previous = useSessionAttentionStore.getState().attentionBySession;
       const ask = useAskQuestionStore.getState();
       prepare([a, b]);
@@ -1378,6 +1826,27 @@ describe("dashboard reply images", () => {
         await act(async () => ask.clearSession("b"));
         useSessionAttentionStore.setState({ attentionBySession: previous });
       }
+    });
+
+    it.each(["send", "retry"])("restores just the stopped image recipient after a partial inbox %s", async mode => {
+      prepare([a, b]);
+      const field = await render([a, b]);
+      const image = png();
+      save.mockResolvedValue("D:/test/demo.png");
+      mocks.handleSocketCommand.mockResolvedValueOnce({ confirmed: true });
+      if (mode === "retry") mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+      mocks.handleSocketCommand.mockResolvedValueOnce(stopped);
+      await attach(field, "paste", [image]);
+      await send(field);
+      if (mode === "retry") await act(async () => container.querySelector<HTMLButtonElement>(".cmux-dashboard-dispatch-results button")!.click());
+      expect(field.value).toBe("見本の依頼");
+      expect(useComposerStore.getState().dashboardImagesBySession[inbox][0]).toBe(image);
+      expect(useComposerStore.getState().mentionTokensBySession[inbox]?.map(token => token.kind === "session" && token.sessionId)).toEqual(["b"]);
+      expect(container.querySelector(".cmux-dashboard-dispatch-results button")).toBeNull();
+      expect(container.querySelector(".cmux-dashboard-composer-note[role=alert]")?.textContent).toBe(stopped.message);
+      await send(field);
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) => args.sessionId)).toEqual(
+        mode === "retry" ? ["a", "b", "b", "b"] : ["a", "b", "b"]);
     });
 
     it("clears a partly written batch and retries only the unwritten recipient", async () => {
@@ -1724,6 +2193,33 @@ describe("dashboard reply images", () => {
       expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
     } finally {
       directory.mockRestore();
+    }
+  });
+
+  it.each([true, false])("keeps a draft when appearance opens during a native drop (directory=%s)", async directory => {
+    const field = await renderFeel();
+    await input(field, "keep");
+    const pending = deferred<boolean>();
+    const probe = vi.spyOn(ipc, "isDirectory").mockReturnValue(pending.promise);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await act(async () => { routeReplyImageDrop(["D:/item.png"], field); });
+      expect(probe).toHaveBeenCalledExactlyOnceWith("D:/item.png");
+      const release = holdDockedScreen(document.createElement("div"));
+      try {
+        await act(async () => pending.resolve(directory));
+        await act(async () => { routeReplyImageDrop(["D:/memo.txt"], field); });
+        expect(fetch).not.toHaveBeenCalled();
+        expect(field.value).toBe("keep");
+        expect(useComposerStore.getState().draftBySession[target.tab.sessionId]).toBe("keep");
+        expect(container.querySelector("[role=alert]")).toBeNull();
+        expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+      } finally {
+        release();
+      }
+    } finally {
+      probe.mockRestore();
     }
   });
 

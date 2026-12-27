@@ -65,9 +65,31 @@ fn rebuild_days_cancellable(conn: &Connection, days: &[i64], checkpoint: &dyn Fn
     unique.sort_unstable();
     unique.dedup();
     let placeholders = vec!["?"; unique.len()].join(",");
+    let values: Vec<&dyn rusqlite::ToSql> = unique.iter().map(|d| d as &dyn rusqlite::ToSql).collect();
+    replace_rows(
+        conn, &format!("day IN ({placeholders})"),
+        &format!("{} IN ({placeholders})", day_expr("t.ts")), &values, checkpoint,
+    )
+}
+
+// Both tables retain indexed session keys. A price correction never changes
+// the dates, so it can publish just these rows without scanning entire days.
+pub(super) fn rebuild_session(conn: &Connection, kind: &str, id: &str) -> Result<(), String> {
+    replace_rows(conn, "kind=?1 AND session_id=?2", "t.kind=?1 AND t.session_id=?2",
+        params![kind, id], &|_| Ok(()))?;
+    super::heavy_aggregate::mark_session_dirty(conn, kind, id)
+}
+
+fn replace_rows(
+    conn: &Connection,
+    old: &str,
+    source: &str,
+    values: &[&dyn rusqlite::ToSql],
+    checkpoint: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<usize, String> {
     let expression = day_expr("t.ts");
-    let delete_sql = format!("DELETE FROM rollup_turn_session_day WHERE day IN ({placeholders})");
-    conn.execute(&delete_sql, rusqlite::params_from_iter(unique.iter()))
+    let delete_sql = format!("DELETE FROM rollup_turn_session_day WHERE {old}");
+    conn.execute(&delete_sql, values)
         .map_err(|err| format!("clear dirty rollup days: {err}"))?;
 
     let insert_sql = format!(
@@ -93,23 +115,23 @@ fn rebuild_days_cancellable(conn: &Connection, days: &[i64], checkpoint: &dyn Fn
                 MIN(t.ts), MAX(t.ts) \
            FROM turn t \
            JOIN session s ON s.kind = t.kind AND s.session_id = t.session_id \
-          WHERE {expression} IN ({placeholders}) \
+          WHERE {source} \
           GROUP BY {expression}, t.kind, t.session_id, COALESCE(t.model, ''), \
                    COALESCE(t.model_family, ''), COALESCE(t.effort, ''), \
                    COALESCE(s.origin, 'unknown'), COALESCE(s.is_sidechain, 0)"
     );
     checkpoint("repair-rollup-deleted")?;
     let inserted = conn
-        .execute(&insert_sql.replace("WHERE ", "WHERE t.usage_state IN ('canonical','legacy') AND "), rusqlite::params_from_iter(unique.iter()))
+        .execute(&insert_sql.replace("WHERE ", "WHERE t.usage_state IN ('canonical','legacy') AND "), values)
         .map_err(|err| format!("rebuild rollup days: {err}"))?;
     checkpoint("repair-rollup-v1-written")?;
     conn.execute(&delete_sql.replace("rollup_turn_session_day", "rollup_turn_session_day_v2"),
-        rusqlite::params_from_iter(unique.iter())).map_err(|e|e.to_string())?;
+        values).map_err(|e|e.to_string())?;
     let v2_sql = insert_sql
         .replace("rollup_turn_session_day", "rollup_turn_session_day_v2")
         .replace("origin, is_sidechain,", "origin, relationship_type, usage_state,")
         .replace("COALESCE(s.is_sidechain, 0)", "COALESCE(s.relationship_type, 'unknown'), t.usage_state");
-    conn.execute(&v2_sql,rusqlite::params_from_iter(unique.iter()))
+    conn.execute(&v2_sql, values)
         .map_err(|e|format!("rebuild accounting rollup: {e}"))?;
     checkpoint("repair-rollup-v2-written")?;
     Ok(inserted)

@@ -273,8 +273,8 @@ describe("persistent exact-session history entry (P1)", () => {
 
   it("setting UI routes the magnifier immediately and cancels its polling", async () => {
     await render(<><Harness /><TabsAndInputTab /></>);
-    const label = [...container.querySelectorAll("label")].find((node) => node.textContent?.includes(notificationSettingsStrings.terminalHistoryLabel))!;
-    await act(async () => { label.querySelector<HTMLInputElement>("input")!.click(); });
+    const toggle = container.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${notificationSettingsStrings.terminalHistoryLabel}"]`)!;
+    await act(async () => { toggle.click(); });
     expect(useSettingsStore.getState().showTerminalHistoryButton).toBe(false);
     expect(container.querySelector("[data-terminal-magnifier-destination=history]")).toBeNull();
     const reads = mocks.mappings.mock.calls.length;

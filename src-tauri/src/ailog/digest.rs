@@ -208,7 +208,7 @@ fn error_kind(error: &str) -> &'static str {
         "timeout"
     } else if error.contains("start digest AI") {
         "spawn"
-    } else if error.contains("exited") {
+    } else if error.contains("exited") || error == crate::ai::MODEL_UNAVAILABLE {
         "exit"
     } else if error.contains("parse") || error.contains("JSON") {
         "parse"
@@ -414,6 +414,9 @@ fn execute(input: &DigestInput, ai: &crate::ai::AiConfig) -> Result<String, Stri
             let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
             if !status.success() {
+                if crate::ai::model_rejected(&stdout_text, &stderr_text, &prompt) {
+                    return Err(crate::ai::MODEL_UNAVAILABLE.to_string());
+                }
                 return Err(format!(
                     "digest AI exited {status}: {}",
                     stderr_text.trim()

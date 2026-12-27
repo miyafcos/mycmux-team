@@ -75,13 +75,21 @@ export function failTearoutSessionAttachment(sessionId: string, attempt: Session
   if (entry?.attempt === attempt && attempt.current()) entry.reject(error);
 }
 const dormantSessions = new Set<string>();
+/** Those a rearrangement put behind the button, until the button is pressed. */
+const heldSessions = new Set<string>();
+export const isHeldDormantSession = (id: string): boolean => heldSessions.has(id);
 export const isTearoutSessionDormant = (id: string): boolean => dormantSessions.has(id);
 export function rememberTearoutDormantSessions(all: string[], live: string[]): void {
   const running = new Set(live);
-  for (const id of all) { if (running.has(id)) dormantSessions.delete(id); else dormantSessions.add(id); }
+  for (const id of all) { heldSessions.delete(id); if (running.has(id)) dormantSessions.delete(id); else dormantSessions.add(id); }
   changed();
 }
-export function startDormantTearoutSession(id: string): void { if (dormantSessions.delete(id)) changed(); }
+/** Sessions that must wait for the start button instead of starting when shown. */
+export function holdDormantSessions(ids: readonly string[]): void {
+  for (const id of ids) { dormantSessions.add(id); heldSessions.add(id); }
+  if (ids.length) changed();
+}
+export function startDormantTearoutSession(id: string): void { heldSessions.delete(id); if (dormantSessions.delete(id)) changed(); }
 const listeners = new Set<() => void>();
 let revision = 0;
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };

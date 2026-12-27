@@ -81,6 +81,29 @@ describe("groupingMoveLines", () => {
     ]);
   });
 
+  it("ignores replacement pane IDs but detects changes of row, column and tab position", () => {
+    const before = [workspace("w", [
+      pane("a", [tab("same"), tab("back")]), pane("b", [tab("row")]), pane("c", [tab("column")]),
+    ], [["a", "b"], ["c"]])];
+    const after = [workspace("w", [
+      pane("x", [tab("same"), tab("back")]), pane("y", [tab("row")]), pane("z", [tab("column")]),
+    ], [["x", "y"], ["z"]])];
+    expect(groupingMoveDiffs(before, after)).toEqual([]);
+    after[0].splitColumns = [["y", "z"], ["x"]];
+    expect(groupingMoveDiffs(before, after).map((move) => move.tabId)).toEqual(["row", "column", "same", "back"]);
+    after[0].splitColumns = [["x", "y"], ["z"]];
+    after[0].panes[0].tabs.reverse();
+    expect(groupingMoveDiffs(before, after).map((move) => move.tabId)).toEqual(["back", "same"]);
+  });
+
+  it("counts a pinned pane that a plan by kind lays out anew", () => {
+    const panes = ["a", "b", "c", "d"].map(id => pane(id, [tab(id)]));
+    const before = [workspace("w", panes, [["a"], ["b"], ["c"], ["d"]])];
+    const after = [workspace("w", panes, [["a", "b"], ["c", "d"]])];
+    expect(groupingMoveDiffs(before, after)).toEqual([]);
+    expect(groupingMoveDiffs(before, after, true).map((move) => move.tabId)).toEqual(["b", "c", "d"]);
+  });
+
   it("returns no line for a move between panes in one workspace", () => {
     const before = [workspace("ws-a", [pane("a-1", [tab("same-ws")]), pane("a-2", [])])];
     const after = [workspace("ws-a", [pane("a-1", []), pane("a-2", [tab("same-ws")])])];

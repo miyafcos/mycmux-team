@@ -102,7 +102,7 @@ export function AppBackgroundLayer({
   };
 
   return (
-    <div data-cmux-app-background={background.mode} style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none", zIndex: 0 }}>
+    <div data-cmux-app-screen="" data-cmux-app-background={background.mode} style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none", zIndex: 0 }}>
       <div style={{ position: "absolute", inset: 0, background: "var(--cmux-bg-solid)" }} />
       {background.mode === "scene" && (
         <div style={{ position: "absolute", inset: 0, opacity: background.sceneOpacity ?? 1 }}>

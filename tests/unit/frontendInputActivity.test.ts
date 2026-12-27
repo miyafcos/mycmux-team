@@ -18,6 +18,19 @@ beforeEach(() => { clearSessionFrontendActivity(id); native.invoke.mockReset(); 
 afterEach(() => { clearSessionFrontendActivity(id); vi.restoreAllMocks(); });
 
 describe("all frontend PTY input adapters invalidate old screen evidence", () => {
+  it("holds an ordinary agent body across reloads and forwards timed Enter to the PTY", async () => {
+    native.invoke.mockResolvedValue({ sent: true });
+    await writePaneMessage(guard, "first", false);
+    await writePaneMessage(guard, "\r", true, { holdBody: false, guardDeadlineMs: 20000 });
+    await writeToSessionGuarded(id, "\r", null, 1, 1, 2, 20000);
+    expect(native.invoke).toHaveBeenNthCalledWith(1, "write_pane_message",
+      expect.objectContaining({ holdBody: true, data: "first" }));
+    expect(native.invoke).toHaveBeenNthCalledWith(2, "write_pane_message",
+      expect.objectContaining({ holdBody: false, submit: true, guardDeadlineMs: 20000 }));
+    expect(native.invoke).toHaveBeenNthCalledWith(3, "write_to_session_guarded",
+      expect.objectContaining({ expectedInputRevision: 2, guardDeadlineMs: 20000 }));
+  });
+
   it.each(["ordinary", "guarded", "message", "intervention"] as const)("marks activity before invoking %s input", async route => {
     let activityAtInvoke: number | undefined;
     native.invoke.mockImplementation(async () => {

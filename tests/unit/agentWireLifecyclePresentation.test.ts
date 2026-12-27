@@ -94,10 +94,9 @@ it.each([
   // Review F-05: the busy words name the restart and the window close too (were 更新・終了・タブを閉じる).
   ["trial_lifecycle_busy", "会話の表示で、更新・終了・再起動・タブやウィンドウを閉じる処理のどれかが進んでいます。終わってから、もう一度お試しください。"],
   // Review F-04: the same words reach the update and the restart, so "切り替えを" became "操作を".
-  // Review SA-06: the ledger's holds say they last until mycmux starts again (was the first sentence only).
   ["trial_store_unavailable", "会話の表示の記録を読み取れないため、中止しました。mycmux を起動し直すまで、この状態が続きます。"],
   // Review F-06: returned before the switch starts, so a hold (were 処理できませんでした / failed).
-  ["trial_store_unconfirmed", "会話の表示の記録を保存できなかったため、先に進めません。mycmux を終了して起動し直すまで、この状態が続きます。"],
+  ["trial_store_unconfirmed", "会話の表示の記録を保存できたか確認できません。少し待ってから、もう一度お試しください。直らないときは、書きかけの文をほかの場所に写してから、mycmux を終了して起動し直してください。"],
   ["trial_lifecycle_cancelled", "Codex を止めなかったため、中止しました。"],
   ["trial_lifecycle_confirmation_expired", "確認の画面を開いてから時間がたったため、中止しました。もう一度お試しください。"],
   ["trial_lifecycle_changed", "確認の間に会話の表示が変わったため、中止しました。もう一度お試しください。"],
@@ -137,8 +136,7 @@ it("C3g names the agent whose child held the update, and tells the codes apart w
 it.each([
   ["trial_account_switching_claude", "Claude のアカウントを切り替えています。終わるまで待ってください。"],
   ["trial_lifecycle_busy", "会話の表示で、更新・終了・再起動・タブやウィンドウを閉じる処理のどれかが進んでいます。終わってから、もう一度お試しください。"],
-  // Review SA-06: was the first sentence only.
-  ["trial_store_unconfirmed", "会話の表示の記録を保存できなかったため、先に進めません。mycmux を終了して起動し直すまで、この状態が続きます。"],
+  ["trial_store_unconfirmed", "会話の表示の記録を保存できたか確認できません。少し待ってから、もう一度お試しください。直らないときは、書きかけの文をほかの場所に写してから、mycmux を終了して起動し直してください。"],
 ])("C3g review F-04: an update held by %s is told why", async (code, text) => {
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command !== "update_restart_pending") return null;
@@ -151,6 +149,13 @@ it.each([
   await runUpdateCheck();
   expect(await installAvailableUpdate()).toMatchObject({ phase: "error", error: code, updateInstalled: false });
   expect(useUpdateAvailabilityStore.getState().message).toBe(text);
+});
+
+it("lets a failed save be retried in this boot", async () => {
+  const { trialHoldMessage, TRIAL_LASTING_HOLDS, TRIAL_SWITCH_HOLDS } = await import("../../src/lib/agentWireLifecycle");
+  expect(trialHoldMessage("trial_store_save_failed")).toBe("保存できませんでした。もう一度お試しください。");
+  expect(TRIAL_SWITCH_HOLDS.has("trial_store_save_failed")).toBe(true);
+  expect(TRIAL_LASTING_HOLDS.has("trial_store_save_failed")).toBe(false);
 });
 
 it("C3g review F-04: the words of a hold are found by the whole code, and an unknown code has none", async () => {

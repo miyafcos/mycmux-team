@@ -27,7 +27,7 @@ function InboxPanel({ open, closing, onClose }: { open: boolean; closing: boolea
     <header style={{ display: "flex", alignItems: "center", gap: 10, padding: 16, borderBottom: "1px solid var(--cmux-border)" }}>
       <div style={{ flex: 1 }}>
         <strong>{inboxStrings.title}</strong>
-        <div style={{ fontSize: 12, color: "var(--cmux-text-secondary)", marginTop: 4 }}>{inboxStrings.recent}</div>
+        <div style={{ fontSize: "var(--cmux-text-12)", color: "var(--cmux-text-secondary)", marginTop: 4 }}>{inboxStrings.recent}</div>
       </div>
       <button type="button" className="cmux-title-btn inbox-panel-button" disabled={loading || !open} onClick={() => setRefresh((value) => value + 1)}>{inboxStrings.refresh}</button>
       <button type="button" className="cmux-title-btn inbox-panel-button" aria-label={inboxStrings.close} onClick={onClose}><X size={14} /></button>
@@ -39,7 +39,7 @@ function InboxPanel({ open, closing, onClose }: { open: boolean; closing: boolea
           {entries.map((entry) => <li key={entry.path} style={{ borderBottom: "1px solid var(--cmux-border-hairline)", padding: "10px 0", display: "flex", alignItems: "center", gap: 12 }}>
             <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
               <div>{entry.title}</div>
-              <div style={{ color: "var(--cmux-text-secondary)", fontSize: 12, marginTop: 4 }}>
+              <div style={{ color: "var(--cmux-text-secondary)", fontSize: "var(--cmux-text-12)", marginTop: 4 }}>
                 {inboxSenderLabel(entry.from)} · {entry.receivedAt ? new Date(entry.receivedAt).toLocaleString() : ""}
               </div>
             </div>

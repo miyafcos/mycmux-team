@@ -15,9 +15,10 @@ import { getTabDisplayLabel } from "../../src/lib/tabDisplayLabel";
 import type { DashboardModelInput } from "../../src/components/dashboard/dashboardModel";
 import type { PaneTab, Workspace } from "../../src/types";
 import { peerIndex } from "./fixtures/peerWindowTabs";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const input = (): DashboardModelInput => ({ metadataBySession: {}, volatileMetadataBySession: {}, lastLogBySession: {}, lastLogAtBySession: {},
-  attentionBySession: {}, seenAttentionByTab: new Map(), doneMarkByTab: new Map(), stallsBySession: {}, now: 1000, hasTerminalBuffer: () => false });
+  attentionBySession: {}, seenAttentionByTab: new Map(), stallsBySession: {}, now: 1000, hasTerminalBuffer: () => false });
 afterEach(() => { mocks.handlers.clear(); mocks.invoke.mockReset(); useWorkspaceListStore.setState({ workspaces: [] }); });
 describe("peer window display projection", () => {
   it("includes main and another child while excluding the current detached window", () => {
@@ -40,12 +41,12 @@ describe("peer window display projection", () => {
   });
   it("preserves naming, resume identity, source marks and only the launch target without changing IDs", () => {
     const tab = peerIndex()[0].workspaces[0].panes[0].tabs[0];
-    Object.assign(tab, { label: "old", label_source: "ai", display_name: "A readable generated name", display_name_source: "auto",
+    Object.assign(tab, { agent_account_id: "first", label: "old", label_source: "ai", display_name: "A readable generated name", display_name_source: "auto",
       source_kind: "pdf", source_path: "C:/read.pdf", command_argv: ["codex"], launch_env: { MYCMUX_LAUNCH_TARGET: "mac", SECRET: "private" } });
     const mapped = paneTabFromWindowIndex(tab);
-    expect(mapped).toMatchObject({ id: "peer-tab", sessionId: "peer-session", displayNameSource: "auto", agentSessionId: "peer-conversation",
+    expect(mapped).toMatchObject({ id: "peer-tab", sessionId: "peer-session", displayNameSource: "auto", agentSessionId: "peer-conversation", agentAccountId: "first",
       sourceKind: "pdf", sourcePath: "C:/read.pdf", commandArgv: ["codex"], launchEnv: { MYCMUX_LAUNCH_TARGET: "mac" } });
-    const owner: PaneTab = { id: "peer-tab", sessionId: "peer-session", agentId: "codex", label: "old", labelSource: "ai",
+    const owner: PaneTab = { id: "peer-tab", sessionId: "peer-session", agentId: "codex", agentAccountId: "first", label: "old", labelSource: "ai",
       displayName: "A readable generated name", displayNameSource: "auto", agentKind: "codex", agentSessionId: "peer-conversation" };
     expect(getTabDisplayLabel(mapped)).toBe(getTabDisplayLabel(owner));
     expect(mapped.launchEnv).toEqual({ MYCMUX_LAUNCH_TARGET: "mac" });
@@ -70,7 +71,7 @@ describe("peer window display projection", () => {
     expect(state(remote)).toMatchObject({ status: "unobserved", unobserved: true, neverStarted: true,
       display: "idle", composer: { kind: "disabled", reason: "notStarted" } });
     delete index[0].workspaces[0].panes[0].tabs[0].lifecycle;
-    const stopped = buildDashboardCards([], { ...modelInput, statusSignalsBySession: {}, peerWindowTabs: index })[0];
+    const stopped = buildDashboardCards([], { ...modelInput, seatBySession: { "peer-session": sampleSeat("stopped") }, statusSignalsBySession: {}, peerWindowTabs: index })[0];
     expect(stopped).toMatchObject({ unobserved: false, neverStarted: false, volatileMetadata: { ptyAlive: false } });
     expect(resolveDisplayState(stopped)).toBe("stopped");
     expect(resolveComposerRoute(stopped.brief, !stopped.neverStarted)).toEqual({ kind: "paneSendText" });

@@ -8,6 +8,8 @@ use super::agents::{self, AgentsRead, AgentsStatus, Running, Switches};
 use super::slots::AgentKind;
 
 const FLAG: &str = "agent-wire-trial.v1";
+/// The product no longer offers the trial, so only a developer's variable lets the flag turn it on.
+const DEVELOPER_ENV: &str = "MYCMUX_AGENT_WIRE_TRIAL";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +56,8 @@ struct NextSetting {
 }
 
 pub(crate) struct Trial {
+    /// False on a boot without the developer request: its flag file is not to be touched.
+    requested: bool,
     runtime: Option<PathBuf>,
     reason: ReadReason,
     generation: Option<Uuid>,
@@ -63,7 +67,14 @@ pub(crate) struct Trial {
 
 impl Trial {
     pub(crate) fn read_at_startup(runtime: Result<PathBuf, String>) -> Self {
-        Self::read_with(runtime, read_flag)
+        // The crate's own tests drive the trial through this entrance.
+        Self::read_requested(runtime, cfg!(test) || std::env::var_os(DEVELOPER_ENV).is_some())
+    }
+
+    /// Without the request the flag an earlier version left on is neither read nor rewritten.
+    fn read_requested(runtime: Result<PathBuf, String>, requested: bool) -> Self {
+        let read = |flag: &Path| if requested { read_flag(flag) } else { ReadReason::Disabled };
+        Self { requested, ..Self::read_with(runtime, read) }
     }
 
     fn read_with(
@@ -83,6 +94,7 @@ impl Trial {
         let reason = runtime.as_deref().map_or(ReadReason::Unavailable, |dir| read(&dir.join(FLAG)));
         let agents = runtime.as_deref().filter(|_| reason == ReadReason::Enabled).map(read_agents);
         Self {
+            requested: true,
             runtime,
             reason,
             generation: (reason == ReadReason::Enabled).then(Uuid::new_v4),
@@ -121,6 +133,9 @@ impl Trial {
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<TrialStatus, &'static str> {
+        if !self.requested {
+            return Err("disabled");
+        }
         self.set_with(enabled, replace_flag)
     }
 
@@ -449,6 +464,54 @@ mod tests {
             assert_eq!(fs::read(&ledger).unwrap(), bytes, "the ledger is left as it was");
             assert_eq!(fs::read(temp.path().join(FLAG)).unwrap(), b"1\n");
         }
+    }
+
+    #[test]
+    fn a_flag_left_on_starts_off_without_the_developer_request() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(FLAG), b"1\n").unwrap();
+        let mut product = Trial::read_requested(Ok(temp.path().to_owned()), false);
+        assert_eq!((product.reason, product.generation()), (ReadReason::Disabled, None));
+        assert!(!product.status().running_enabled);
+        assert_eq!(product.agent_switches(), None);
+        assert!(crate::agent_wire::Coordinator::boot(&mut product).is_none());
+        assert_eq!(product.set_enabled(false).err(), Some("disabled"));
+        assert_eq!(fs::read(temp.path().join(FLAG)).unwrap(), b"1\n");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1, "no ledger is created");
+
+        let developer = Trial::read_requested(Ok(temp.path().to_owned()), true);
+        assert_eq!(developer.reason, ReadReason::Enabled);
+        assert!(developer.generation().is_some());
+        assert!(developer.agent_switches().is_some());
+        assert_eq!(fs::read(temp.path().join(FLAG)).unwrap(), b"1\n");
+    }
+
+    #[test]
+    fn old_trial_conversations_and_an_on_flag_do_not_intercept_terminal_closes() {
+        use crate::agent_wire::{c2i2_tests, trial_boot_script, Coordinator};
+        use crate::window_registry::{WindowFragment, WindowRegistry};
+
+        let (runtime, prior, _) = c2i2_tests::boot_after_kill();
+        drop(prior);
+        let ledger = runtime.path().join("agent-wire/v1/ledger.json");
+        let before = fs::read(&ledger).unwrap();
+        assert_eq!(fs::read(runtime.path().join(FLAG)).unwrap(), b"1\n");
+        let mut product = Trial::read_requested(Ok(runtime.path().to_owned()), false);
+        let windows = WindowRegistry::new().with_agent_wire(Coordinator::boot(&mut product));
+        assert!(windows.agent_wire().is_none());
+        assert!(trial_boot_script(&product).is_none());
+        for count in [2, 1] {
+            let tabs: Vec<_> = (0..count).map(|id| serde_json::json!({
+                "tab_id": format!("tab-{id}"), "session_id": format!("pty-{id}"), "type": "terminal",
+            })).collect();
+            assert!(windows.publish_live_fragment(WindowFragment {
+                window_label: "main".into(),
+                workspaces: vec![serde_json::json!({
+                    "id": "fixture-workspace", "panes": [{ "pane_id": "fixture-pane", "tabs": tabs }],
+                })], ..Default::default()
+            }, None));
+        }
+        assert_eq!(fs::read(&ledger).unwrap(), before);
     }
 
     #[test]

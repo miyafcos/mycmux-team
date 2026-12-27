@@ -511,14 +511,11 @@ it("C3a step 6 the entry of Gemini and Grok starts through openTrialConversation
 // 3b
 it("C3a step 6 an OFF boot has no Gemini or Grok entry open and no terminal note outside a conversation", () => {
   expect(trialStartEntries(undefined, true).map(entry => entry.disabled)).toEqual([false, true, true, true, true]);
-  // The settings line of an OFF boot is the old one: the change is only in the data-trial-agent-settings field of an ON boot.
-  const setting = read("src/components/settings/tabs/TrialConversationSetting.tsx");
-  expect(setting).toContain("変更は次の起動時に反映します。対象は、会話の表示で始めた Codex の会話です。");
 });
 
 // 3b
 it("C3a step 6 the terminal note lives only in the conversation view, which an OFF boot never mounts", () => {
-  const others = ["src/components/workspace/PaneTabBar.tsx", "src/components/dashboard/DashboardView.tsx", "src/components/settings/tabs/TrialConversationSetting.tsx"];
+  const others = ["src/components/workspace/PaneTabBar.tsx", "src/components/dashboard/DashboardView.tsx"];
   for (const path of others) expect(read(path), path).not.toContain("data-trial-terminal-note");
   expect(read("src/components/terminal/TrialConversation.tsx")).toContain("data-trial-terminal-note");
   expect(read("src/components/workspace/PaneTabBar.tsx")).toContain("trialUiEnabled");

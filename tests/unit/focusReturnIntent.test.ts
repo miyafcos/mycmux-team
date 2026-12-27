@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { capturePaneFocusReturn, captureTemporaryFocusReturn } from "../../src/lib/focusController";
+import { captureInputFocusReturn, capturePaneFocusReturn, captureTemporaryFocusReturn, focusController } from "../../src/lib/focusController";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useUiStore } from "../../src/stores/uiStore";
 
@@ -59,4 +59,30 @@ it("does not renew focus entry into a hidden temporary surface", () => {
   const restore = captureTemporaryFocusReturn(pane, heading, () => temporary);
   outside.focus(); temporary.hidden = true; temporary.focus(); temporary.remove(); restore(temporary);
   expect(document.activeElement).toBe(document.body);
+});
+
+it.each(["field", "terminal", "pointer", "selection", "dashboard"])("returns to the original input after closing a surface (%s)", async mode => {
+  useUiStore.setState({ activePaneId: "selected" });
+  const input = document.createElement("textarea");
+  if (mode === "terminal") input.className = "xterm-helper-textarea";
+  pane.append(input);
+  const unregister = focusController.registerTerminal("selected", {
+    focus: () => input.focus(), containsActiveElement: () => document.activeElement === input, isEligible: () => true,
+  });
+  try {
+    input.focus();
+    const restore = captureInputFocusReturn({ allowReselected: mode === "dashboard" });
+    temporary.focus();
+    if (mode === "dashboard") useUiStore.getState().setActivePaneId(null);
+    temporary.remove();
+    if (mode === "dashboard") useUiStore.getState().setActivePaneId("selected");
+    heading.focus();
+    restore();
+    if (mode === "pointer") outside.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    else if (mode === "selection") useUiStore.getState().bumpFocusRevision();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(mode === "pointer" || mode === "selection" ? heading : input);
+  } finally {
+    unregister();
+  }
 });

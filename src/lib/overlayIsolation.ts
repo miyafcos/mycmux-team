@@ -26,6 +26,15 @@ function restore(saved: SavedAttributes): void {
   }
 }
 
+/** Portaled dialogs follow the app screen in paint order. A fading dialog no longer owns the keys. */
+export function frontDialog(): HTMLElement | null {
+  const dialogs = document.querySelectorAll<HTMLElement>(
+    ".cmux-overlay-panel[role='dialog'], .cmux-popover-panel[role='dialog'], [aria-modal='true']",
+  );
+  const zoomHidden = "[data-cmux-zoom-active='true'] [data-cmux-hide-during-pane-zoom='true']";
+  return [...dialogs].reverse().find((panel) => !panel.closest(`[inert], [hidden], .is-closing, ${zoomHidden}`)) ?? null;
+}
+
 export function overlayPortalTarget(): HTMLElement {
   return document.querySelector<HTMLElement>("[data-cmux-themed-root]")
     ?? document.querySelector<HTMLElement>("[data-cmux-app-font-scope]")

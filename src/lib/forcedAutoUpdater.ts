@@ -38,14 +38,16 @@ interface RestartPending {
   currentVersion: string;
 }
 
-const MIN_AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1_000;
+export const UPDATE_CHECK_TIMEOUT_MS = 30_000;
+export const UPDATE_RETRY_MS = 5 * 60_000;
+const checkTimeout = new Error("Update check timed out");
 let currentStatus: UpdateStatusSnapshot = { phase: "idle", message: "", updatedAt: Date.now() };
 let currentTask: Promise<UpdateCheckResult> | null = null;
 let currentTaskSource: UpdateSource | null = null;
 let installTask: Promise<UpdateCheckResult> | null = null;
 let availableUpdate: Update | null = null;
 let installedUpdate: RestartPending | null = null;
-let lastAutoCheckAt: number | null = null;
+let lastCheck: { at: number; failed: boolean } | null = null;
 const statusListeners = new Set<(status: UpdateStatusSnapshot) => void>();
 
 function setStatus(status: Omit<UpdateStatusSnapshot, "updatedAt">): void {
@@ -60,39 +62,43 @@ function skipped(source: UpdateSource, message: string): UpdateCheckResult {
 
 async function canUseUpdater(): Promise<boolean> {
   if (!hasWindowRole()) return false;
-  try {
-    const profile = await invoke<string | null>("get_test_profile");
-    if (import.meta.env.VITE_E2E === "1" && trialUpdateFixture(profile)) return hasWindowRole();
-    return profile === null && hasWindowRole();
-  } catch {
-    return false;
-  }
+  const profile = await invoke<string | null>("get_test_profile");
+  if (import.meta.env.VITE_E2E === "1" && trialUpdateFixture(profile)) return hasWindowRole();
+  return profile === null && hasWindowRole();
 }
 
 function releaseUpdate(update: Update | null): void {
   if (update) void update.close().catch(() => {});
 }
 
-async function readInstalledUpdate(): Promise<RestartPending | null> {
-  installedUpdate ??= await invoke<RestartPending | null>("update_restart_pending");
+async function readInstalledUpdate(deadline?: Promise<never>): Promise<RestartPending | null> {
+  if (!installedUpdate) {
+    const pending = invoke<RestartPending | null>("update_restart_pending");
+    installedUpdate = await (deadline ? Promise.race([pending, deadline]) : pending);
+  }
   return installedUpdate;
 }
 
-async function executeAvailabilityCheck(source: UpdateSource): Promise<UpdateCheckResult> {
-  const automatic = source !== "manual";
-  if (automatic && import.meta.env.DEV) return skipped(source, updateStrings.developmentSkipped);
-  if (!await canUseUpdater()) return skipped(source, updateStrings.unavailable);
-  const now = Date.now();
-  const throttled = source === "online" || source === "resume";
-  if (throttled && lastAutoCheckAt !== null && now - lastAutoCheckAt < MIN_AUTO_CHECK_INTERVAL_MS) {
-    return skipped(source, updateStrings.recentlyChecked);
-  }
-  const previousAutoCheckAt = lastAutoCheckAt;
-  if (automatic) lastAutoCheckAt = now;
-  setStatus({ phase: "checking", source, message: updateStrings.checking });
+async function executeAvailabilityCheck(source: UpdateSource, budgetMs: number): Promise<UpdateCheckResult> {
+  if (source !== "manual" && import.meta.env.DEV) return skipped(source, updateStrings.developmentSkipped);
 
+  // Bound the IPC calls as well as the network request. A late plugin handle still needs closing.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(checkTimeout);
+    }, budgetMs);
+  });
   try {
-    const pending = await readInstalledUpdate();
+    const throttle = source === "resume" || (source === "online" && !lastCheck?.failed);
+    if (throttle && lastCheck && Date.now() - lastCheck.at <= UPDATE_RETRY_MS) {
+      return skipped(source, updateStrings.recentlyChecked);
+    }
+    if (!await Promise.race([canUseUpdater(), deadline])) return skipped(source, updateStrings.unavailable);
+    setStatus({ phase: "checking", source, message: updateStrings.checking });
+    const pending = await readInstalledUpdate(deadline);
     if (!hasWindowRole()) return skipped(source, updateStrings.unavailable);
     if (pending) {
       const { version, currentVersion } = pending;
@@ -115,13 +121,20 @@ async function executeAvailabilityCheck(source: UpdateSource): Promise<UpdateChe
         return { phase: "available", updateInstalled: false, version: fixtureVersion };
       }
     }
-    const update = await check();
+    const update = await Promise.race([
+      check({ timeout: UPDATE_CHECK_TIMEOUT_MS }).then((handle) => {
+        if (expired) releaseUpdate(handle);
+        return handle;
+      }),
+      deadline,
+    ]);
     if (!hasWindowRole()) {
       releaseUpdate(update);
       return skipped(source, updateStrings.unavailable);
     }
     releaseUpdate(availableUpdate);
     availableUpdate = update;
+    lastCheck = { at: Date.now(), failed: false };
     if (!update) {
       useUpdateAvailabilityStore.setState({ state: "none", version: "", currentVersion: "", message: "" });
       setStatus({ phase: "latest", source, message: updateStrings.latest });
@@ -134,29 +147,53 @@ async function executeAvailabilityCheck(source: UpdateSource): Promise<UpdateChe
     setStatus({ phase: "available", source, version, message: "" });
     return { phase: "available", updateInstalled: false, version };
   } catch (error) {
-    if (automatic) lastAutoCheckAt = previousAutoCheckAt;
+    if (!hasWindowRole()) return skipped(source, updateStrings.unavailable);
+    lastCheck = { at: Date.now(), failed: true };
     console.warn("[updater] Update check failed");
-    // Automatic failures leave display data untouched and retry on schedule.
     setStatus({ phase: "error", source, message: updateStrings.checkError, error });
     return { phase: "error", updateInstalled: false, error };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 export async function checkForUpdateAvailability(options: RunUpdateCheckOptions = {}): Promise<UpdateCheckResult> {
   const source = options.source ?? "manual";
-  if (installTask) return await installTask;
-  if (source === "manual" && currentTask && currentTaskSource !== "manual") {
-    // Manual checks always make their own unthrottled request after automatic work.
+  let budgetMs = UPDATE_CHECK_TIMEOUT_MS;
+  if (!installTask && source === "manual" && currentTask && currentTaskSource !== "manual") {
+    // Waiting for automatic discovery counts towards the same manual deadline.
+    const started = performance.now();
     if (currentStatus.phase === "checking") options.onStatus?.(currentStatus);
-    await currentTask;
-    if (installTask) return await installTask;
+    const result = await currentTask;
+    if (result.error === checkTimeout) {
+      options.onStatus?.(currentStatus);
+      return result;
+    }
+    budgetMs = Math.max(0, budgetMs - (performance.now() - started));
+  }
+  if (installTask) {
+    if (source !== "manual") return installTask;
+    // A manual check can stop waiting without cancelling a separate install or its confirmation.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<UpdateCheckResult>((resolve) => {
+      timer = setTimeout(() => resolve({ phase: "error", updateInstalled: false, error: checkTimeout }), budgetMs);
+    });
+    try {
+      const result = await Promise.race([installTask, timeout]);
+      if (result.error === checkTimeout) {
+        options.onStatus?.({ source, phase: "error", updatedAt: Date.now(), message: updateStrings.checkError });
+      }
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
   }
   const listener = options.onStatus;
   if (listener) statusListeners.add(listener);
   try {
     if (!currentTask) {
       currentTaskSource = source;
-      currentTask = executeAvailabilityCheck(source).finally(() => {
+      currentTask = executeAvailabilityCheck(source, budgetMs).finally(() => {
         currentTask = null;
         currentTaskSource = null;
       });
@@ -177,17 +214,35 @@ export function runUpdateCheck(options: RunUpdateCheckOptions = {}): Promise<Upd
 interface UpdateDraftCheck {
   attempt: number;
   dirty: boolean;
+  heldAt?: number;
 }
 
 // Only the window that owns an edit knows its identity. The leader gets a
 // single answer for this click, never the paths or contents of other windows.
-async function checkUpdateDrafts(approvedAttempt?: number): Promise<UpdateDraftCheck> {
-  const request = approvedAttempt === undefined ? { kind: "checkDrafts" } : { kind: "prepareRestart", approvedAttempt };
+async function checkUpdateDrafts(approvedAttempt?: number | "recovery"): Promise<UpdateDraftCheck> {
+  const request = approvedAttempt === "recovery" ? { kind: "prepareRecoveryRestart" }
+    : approvedAttempt === undefined ? { kind: "checkDrafts" } : { kind: "prepareRestart", approvedAttempt };
   const check = await invoke<UpdateDraftCheck>("update_restart_pending", { request });
   if (!check || !Number.isSafeInteger(check.attempt) || check.attempt <= 0 || typeof check.dirty !== "boolean") {
     throw new Error("update_drafts_unconfirmed");
   }
   return check;
+}
+
+export async function withRestartHold<T>(approvedAttempt: number | "recovery", restart: () => Promise<T>): Promise<T> {
+  const requestedAt = Date.now();
+  const hold = await checkUpdateDrafts(approvedAttempt);
+  try {
+    if (hold.dirty) throw new Error("update_drafts_changed");
+    // The 30s orphan timeout starts after any save dialog. Discard stale IPC replies early.
+    const heldAt = hold.heldAt ?? requestedAt;
+    if (!Number.isSafeInteger(heldAt) || Date.now() - heldAt >= 15_000) throw new Error("update_drafts_unconfirmed");
+    return await restart();
+  } finally {
+    await invoke<void>("update_restart_pending", {
+      request: { kind: "releaseRestart", attempt: hold.attempt },
+    }).catch(() => {});
+  }
 }
 
 async function approveUpdateDrafts(restartOnly: boolean): Promise<number | null> {
@@ -205,7 +260,7 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
   installTask = (async (): Promise<UpdateCheckResult> => {
     // An overlapping discovery must finish before its retained handle is used.
     await currentTask;
-    if (!await canUseUpdater()) return skipped("manual", updateStrings.unavailable);
+    if (!await canUseUpdater().catch(() => false)) return skipped("manual", updateStrings.unavailable);
     let version = useUpdateAvailabilityStore.getState().version;
     try {
       const pending = await readInstalledUpdate();
@@ -240,28 +295,30 @@ export async function installAvailableUpdate(): Promise<UpdateCheckResult> {
       if (!hasWindowRole()) return lostRole();
       // The native install can return without restarting. A retry or a new
       // leader must also obtain a fresh hold before calling the process plugin.
-      const requestedAt = Date.now();
-      const restart = await checkUpdateDrafts(approvedAttempt);
-      try {
+      const { currentVersion } = installedUpdate;
+      return await withRestartHold(approvedAttempt, async (): Promise<UpdateCheckResult> => {
         if (!hasWindowRole()) return lostRole();
-        if (restart.dirty) throw new Error("update_drafts_changed");
-        // Discard a stalled IPC reply before the native orphan timeout (30s).
-        if (Date.now() - requestedAt >= 15_000) throw new Error("update_drafts_unconfirmed");
-        useUpdateAvailabilityStore.setState({ state: "restarting", version,
-          currentVersion: installedUpdate.currentVersion, message: "" });
+        useUpdateAvailabilityStore.setState({ state: "restarting", version, currentVersion, message: "" });
         setStatus({ phase: "ready", source: "manual", version, message: updateStrings.restarting(version) });
         await relaunch();
         return { phase: "ready", updateInstalled: true, version };
-      } finally {
-        await invoke<void>("update_restart_pending", {
-          request: { kind: "releaseRestart", attempt: restart.attempt },
-        }).catch(() => {});
-      }
+      });
     } catch (error) {
       const updateInstalled = installedUpdate !== null;
+      const reason = error instanceof Error ? error.message : error;
+      if (updateInstalled && reason === "update_save_cancelled") {
+        const message = updateStrings.restartPending(version);
+        useUpdateAvailabilityStore.setState({ state: "error", version, message });
+        setStatus({ phase: "ready", source: "manual", version, message });
+        return { phase: "skipped", skipped: true, updateInstalled: true, version };
+      }
+      if (reason === "update_save_cancelled") {
+        useUpdateAvailabilityStore.setState({ state: "available", version, message: "" });
+        setStatus({ phase: "available", source: "manual", version, message: "" });
+        return { phase: "skipped", skipped: true, updateInstalled: false, version };
+      }
       console.warn(updateInstalled ? "[updater] Update restart failed" : "[updater] Update installation failed");
       let message = updateInstalled ? updateStrings.restartPending(version) : updateStrings.installError;
-      const reason = error instanceof Error ? error.message : error;
       if (reason === "update_drafts_unconfirmed" || reason === "update_drafts_changed") {
         const notice = reason === "update_drafts_changed"
           ? updateStrings.draftsChanged(updateInstalled) : updateStrings.draftsUnconfirmed;

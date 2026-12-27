@@ -440,14 +440,14 @@ try {
     # A failure in the bare run means "broken here, now". A failure under C
     # means "broken wherever the locale is not UTF-8".
     Write-Stage "Pytest (この環境のロケール)"
-    Invoke-NativeVisible -FilePath "python" -Arguments @("-m", "pytest", "tests/") -Label "python -m pytest tests/ (inherited locale)"
+    Invoke-NativeVisible -FilePath "python" -Arguments @("-B", "tests/run_release_pytest.py") -Label "python -B tests/run_release_pytest.py (inherited locale)"
     Write-Host "Pytest (この環境のロケール): PASS"
 
     Write-Stage "Pytest (LC_ALL=C)"
     $previousLcAll = $env:LC_ALL
     try {
       $env:LC_ALL = "C"
-      Invoke-NativeVisible -FilePath "python" -Arguments @("-m", "pytest", "tests/") -Label "python -m pytest tests/ (LC_ALL=C)"
+      Invoke-NativeVisible -FilePath "python" -Arguments @("-B", "tests/run_release_pytest.py") -Label "python -B tests/run_release_pytest.py (LC_ALL=C)"
     } finally {
       $env:LC_ALL = $previousLcAll
     }

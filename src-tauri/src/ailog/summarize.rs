@@ -33,7 +33,6 @@ pub const DEFAULT_SCOPE_DAYS: u32 = 7;
 const RETRY_DELAY_MS: i64 = 15 * 60 * 1000;
 const MAX_ATTEMPTS: i64 = 3;
 const INPUT_LIMIT: usize = 12_000;
-const MAX_CONCURRENCY: usize = 2;
 const PROMPT: &str = include_str!("prompts/summarize_v2_ja.txt");
 const MARKER: &str = "[mycmux-ailog-summarizer]";
 
@@ -44,6 +43,7 @@ pub struct SummarizeProgress {
     pub sessions_done: usize,
     pub sessions_total: usize,
     pub sessions_remaining: usize,
+    pub sessions_skipped: usize,
     pub elapsed_ms: u64,
 }
 
@@ -53,6 +53,8 @@ pub struct SummarizeReport {
     pub sessions_total: usize,
     pub sessions_done: usize,
     pub sessions_remaining: usize,
+    pub sessions_skipped: usize,
+    pub stop_reason: Option<String>,
     pub cancelled: bool,
     pub errors: Vec<String>,
     pub input_tokens: i64,
@@ -105,7 +107,6 @@ struct PendingSession {
     session_id: String,
     source_path: Option<String>,
     ai_title: Option<String>,
-    first_prompt: Option<String>,
     turn_count: i64,
     compact_count: i64,
     wall_ms: Option<i64>,
@@ -191,12 +192,78 @@ pub fn estimate_pending(
     Ok((total, 0))
 }
 
+const MIB: u64 = 1024 * 1024;
+const DAILY_LIMIT: i64 = 40;
+const DAILY_LIMIT_MESSAGE: &str = "今日の要約は40件に達しました。続きは明日以降に作成できます。";
+const RECORD_MISSING: &str = "元の記録を読み取れません。記録を確認してから、もう一度お試しください。";
+const MASK_FAILED: &str = "伏せられない情報があるため、この会話は要約できません。";
+const STORAGE_ERROR: &str = "要約の記録を読み書きできません。時間をおいてもう一度お試しください。";
+const BUSY: &str = "この会話は要約中です。終わってから開き直してください。";
+
+// One process at a time, including independent requests from other windows.
+// A single request claims its session before waiting, ahead of queued batches.
+static CLI_SLOT: Mutex<()> = Mutex::new(());
+
+fn cli_bytes(provider: crate::ai::AiProvider) -> u64 {
+    // Observed peak working set, rounded up to a whole MiB.
+    match provider {
+        crate::ai::AiProvider::Codex => 745 * MIB,
+        crate::ai::AiProvider::ClaudeCode => 504 * MIB,
+    }
+}
+
+pub(crate) fn check_memory(
+    provider: crate::ai::AiProvider,
+    automatic: bool,
+    available: u64,
+) -> Result<(), &'static str> {
+    let reserve = if automatic { 512 * MIB } else { 0 };
+    if available < cli_bytes(provider) + reserve {
+        Err("空きメモリが足りません。ほかのアプリを閉じてから、もう一度お試しください。")
+    } else {
+        Ok(())
+    }
+}
+
+fn limit_reached(conn: &Connection, day: chrono::NaiveDate) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_state WHERE key=?1 AND CAST(value AS INTEGER)>=?2)",
+        params![format!("summary_count:{day}"), DAILY_LIMIT],
+        |row| row.get(0),
+    ).map_err(|_| STORAGE_ERROR.into())
+}
+
+// Charge attempts before starting the CLI. A crash must not buy another send.
+fn reserve_summary(conn: &Connection, day: chrono::NaiveDate) -> Result<bool, String> {
+    let tx = super::db::write_transaction(conn).map_err(|_| STORAGE_ERROR)?;
+    let changed = tx.execute(
+        "INSERT INTO index_state(key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1
+         WHERE CAST(value AS INTEGER) < ?2",
+        params![format!("summary_count:{day}"), DAILY_LIMIT],
+    ).map_err(|_| STORAGE_ERROR)?;
+    tx.commit().map_err(|_| STORAGE_ERROR)?;
+    Ok(changed == 1)
+}
+
+fn already_summarized(conn: &Connection, session: &PendingSession) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM summary WHERE kind=?1 AND session_id=?2
+         AND prompt_version>=?3 AND parse_error IS NULL)",
+        params![session.kind, session.session_id, PROMPT_VERSION],
+        |row| row.get(0),
+    ).map_err(|_| STORAGE_ERROR.into())
+}
+
+type Ready = Result<crate::ai::AiConfig, &'static str>;
+type Response = Result<CliReply, Failure>;
+
 pub async fn run_summarize(
     db_path: PathBuf,
     batch_size: u32,
     force: bool,
     range: ResolvedRange,
-    ai: crate::ai::AiConfig,
+    ai_now: impl Fn() -> Ready + Send + 'static,
     cancel: Arc<AtomicBool>,
     children: ChildRegistry,
     active_sessions: SessionSummaryRegistry,
@@ -204,50 +271,80 @@ pub async fn run_summarize(
 ) -> Result<SummarizeReport, String> {
     tokio::task::spawn_blocking(move || {
         run_summarize_blocking(
-            db_path, batch_size, force, range, ai, cancel, children, active_sessions, progress,
+            db_path, batch_size, force, range, ai_now, cancel, children, active_sessions, progress,
+            execute_session,
         )
     })
     .await
-    .map_err(|err| format!("summarizer task: {err}"))?
+    .map_err(|_| STORAGE_ERROR.to_string())?
 }
 
-/// Summarise exactly one session without acquiring the dashboard batch gate.
 pub async fn run_summarize_one(
     db_path: PathBuf,
     kind: String,
     session_id: String,
-    ai: crate::ai::AiConfig,
+    ai_now: impl Fn() -> Ready + Send + 'static,
     active_sessions: SessionSummaryRegistry,
 ) -> Result<(), String> {
-    let Some(lease) = try_claim_session(&active_sessions, &kind, &session_id) else {
-        return Ok(());
-    };
+    let lease = try_claim_session(&active_sessions, &kind, &session_id).ok_or(BUSY)?;
     tokio::task::spawn_blocking(move || {
         let _lease = lease;
-        let mut conn = crate::ailog::open_db(&db_path)?;
-        let session = conn.query_row(
-            "SELECT s.kind, s.session_id, sf.path, s.ai_title, s.first_prompt, s.turn_count, s.compact_count, s.wall_ms, s.cost_usd FROM session s LEFT JOIN source_file sf ON sf.kind=s.kind AND sf.session_id=s.session_id WHERE s.kind=?1 AND s.session_id=?2 ORDER BY sf.last_indexed DESC LIMIT 1",
-            params![kind, session_id], pending_row,
-        ).map_err(|err| format!("session for summary not found: {err}"))?;
-        let input = build_input(&conn, &session)?;
-        let cancel = AtomicBool::new(false);
-        let children: ChildRegistry = Arc::new(Mutex::new(HashMap::new()));
-        let result = execute_session(&input, &ai, &cancel, &children)
-            .and_then(|raw| validate_output(&raw, &input.id));
-        match result {
-            Ok(result) => upsert_result(&mut conn, &session, &result, &ai),
-            Err(error) => {
-                crate::diag_warn!("ailog", "single summary {}/{} failed: {error}", session.kind, session.session_id);
-                save_parse_error(&mut conn, &session, &error)?;
-                Err(error)
-            }
-        }
-    }).await.map_err(|err| format!("single summary worker: {err}"))?
+        let mut conn = crate::ailog::open_db(&db_path).map_err(|_| STORAGE_ERROR)?;
+        summarize_one_blocking(&mut conn, &kind, &session_id, ai_now, execute_session)
+    }).await.map_err(|_| STORAGE_ERROR.to_string())?
 }
 
-enum BatchSessionResult {
-    Completed(Result<ValidResult, String>, SessionSummaryLease),
-    Busy,
+fn summarize_one_blocking(
+    conn: &mut Connection,
+    kind: &str,
+    session_id: &str,
+    ai_now: impl Fn() -> Ready,
+    execute: impl FnOnce(&InputSession, &crate::ai::AiConfig, &AtomicBool, &ChildRegistry) -> Response,
+) -> Result<(), String> {
+    let session = conn.query_row(
+        "SELECT s.kind, s.session_id, sf.path, s.ai_title, s.turn_count, s.compact_count, s.wall_ms, s.cost_usd
+         FROM session s LEFT JOIN source_file sf ON sf.kind=s.kind AND sf.session_id=s.session_id
+         WHERE s.kind=?1 AND s.session_id=?2 ORDER BY sf.last_indexed DESC, sf.path LIMIT 1",
+        params![kind, session_id], pending_row,
+    ).map_err(|_| RECORD_MISSING)?;
+    if already_summarized(conn, &session)? {
+        return Ok(());
+    }
+    let input = build_input(conn, &session).map_err(|error| {
+        if error == RECORD_MISSING || error == MASK_FAILED { error } else { STORAGE_ERROR.into() }
+    })?;
+    let _slot = CLI_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    let ai = ai_now()?;
+    if already_summarized(conn, &session)? {
+        return Ok(());
+    }
+    let reply = execute(&input, &ai, &AtomicBool::new(false), &ChildRegistry::default());
+    let (_, failure) = persist_reply(conn, &session, &ai, reply).map_err(|_| STORAGE_ERROR)?;
+    match failure {
+        None => Ok(()),
+        Some(failure) => Err(failure.message()),
+    }
+}
+
+fn persist_reply(
+    conn: &mut Connection,
+    session: &PendingSession,
+    ai: &crate::ai::AiConfig,
+    reply: Response,
+) -> Result<(TokenUsage, Option<Failure>), String> {
+    let usage = reply.as_ref().map(|r| r.usage).unwrap_or_default();
+    match reply.and_then(|r| validate_output(&r.text, &session.session_id)) {
+        Ok(result) => {
+            upsert_result(conn, session, &result, ai, usage)?;
+            Ok((usage, None))
+        }
+        Err(failure) => {
+            if !matches!(failure, Failure::Model | Failure::Cancelled) {
+                save_parse_error(conn, session, &failure, usage)?;
+            }
+            Ok((usage, Some(failure)))
+        }
+    }
 }
 
 fn run_summarize_blocking(
@@ -255,11 +352,12 @@ fn run_summarize_blocking(
     batch_size: u32,
     force: bool,
     range: ResolvedRange,
-    ai: crate::ai::AiConfig,
+    ai_now: impl Fn() -> Ready,
     cancel: Arc<AtomicBool>,
     children: ChildRegistry,
     active_sessions: SessionSummaryRegistry,
     progress: Option<ProgressSink>,
+    execute: impl Fn(&InputSession, &crate::ai::AiConfig, &AtomicBool, &ChildRegistry) -> Response,
 ) -> Result<SummarizeReport, String> {
     let started = Instant::now();
     let mut conn = crate::ailog::open_db(&db_path)?;
@@ -272,88 +370,90 @@ fn run_summarize_blocking(
     let mut excluded = HashSet::new();
     emit(&progress, "running", &report, started);
 
-    while !cancel.load(Ordering::SeqCst) {
+    'batch: while !cancel.load(Ordering::SeqCst) {
         let batch = fetch_pending(&conn, batch_size as usize, force, range, &excluded)?;
         if batch.is_empty() {
             break;
         }
-        let inputs = batch
-            .into_iter()
-            .map(|session| build_input(&conn, &session).map(|input| (session, input)))
-            .collect::<Result<Vec<_>, _>>()?;
-        for group in inputs.chunks(MAX_CONCURRENCY) {
+        for session in batch {
             if cancel.load(Ordering::SeqCst) {
-                break;
+                break 'batch;
             }
-            let results = std::thread::scope(|scope| {
-                let workers = group
-                    .iter()
-                    .map(|(session, input)| {
-                        let worker_cancel = cancel.clone();
-                        let worker_children = children.clone();
-                        let worker_active_sessions = active_sessions.clone();
-                        let worker_ai = ai.clone();
-                        scope.spawn(move || {
-                            let Some(lease) = try_claim_session(
-                                &worker_active_sessions,
-                                &session.kind,
-                                &session.session_id,
-                            ) else {
-                                return (session, BatchSessionResult::Busy);
-                            };
-                            let result = execute_session(input, &worker_ai, &worker_cancel, &worker_children)
-                                .and_then(|raw| {
-                                    validate_output(&raw, &input.id).map_err(|err| {
-                                        format!(
-                                            "{err}; raw: {}",
-                                            crate::ailog::truncate_chars(&raw, 500)
-                                        )
-                                    })
-                                });
-                            (session, BatchSessionResult::Completed(result, lease))
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                workers
-                    .into_iter()
-                    .map(|worker| {
-                        worker
-                            .join()
-                            .map_err(|_| "summarizer worker panicked".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?;
-            for (session, result) in results {
-                match result {
-                    BatchSessionResult::Completed(Ok(result), _lease) => {
-                        upsert_result(&mut conn, session, &result, &ai)?;
-                        report.sessions_done += 1;
-                        // `force` deliberately includes already summarized sessions, so
-                        // the database query alone would select this same row again.
-                        // Exclude every handled row for the lifetime of this run.
-                        excluded.insert(key(session));
-                    }
-                    BatchSessionResult::Completed(Err(error), _lease) => {
-                        save_parse_error(&mut conn, session, &error)?;
-                        excluded.insert(key(session));
-                        report
-                            .errors
-                            .push(format!("{}/{}: {error}", session.kind, session.session_id));
-                    }
-                    BatchSessionResult::Busy => {
-                        // Another explicit or batch request owns this session.
-                        // It remains pending for a later pass, but must not be
-                        // refetched forever or recorded as a parse failure.
-                        excluded.insert(key(session));
+            if limit_reached(&conn, chrono::Local::now().date_naive())? {
+                report.stop_reason = Some(DAILY_LIMIT_MESSAGE.into());
+                break 'batch;
+            }
+            excluded.insert(key(&session));
+            let Some(_lease) = try_claim_session(&active_sessions, &session.kind, &session.session_id) else {
+                continue;
+            };
+            if !force && already_summarized(&conn, &session)? {
+                continue;
+            }
+            let input = match build_input(&conn, &session) {
+                Ok(input) => input,
+                Err(reason) if reason == RECORD_MISSING || reason == MASK_FAILED => {
+                    report.sessions_skipped += 1;
+                    emit(&progress, "running", &report, started);
+                    continue;
+                }
+                Err(_) => return Err(STORAGE_ERROR.into()),
+            };
+            let _slot = loop {
+                match CLI_SLOT.try_lock() {
+                    Ok(slot) => break slot,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            break 'batch;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
                     }
                 }
-                report.sessions_remaining = if force {
-                    total.saturating_sub(report.sessions_done)
-                } else {
-                    pending_count(&conn, force, range)?
-                };
-                emit(&progress, "running", &report, started);
+            };
+            let ai = match ai_now() {
+                Ok(ai) => ai,
+                Err(reason) => {
+                    report.stop_reason = Some(reason.into());
+                    break 'batch;
+                }
+            };
+            if cancel.load(Ordering::SeqCst) {
+                break 'batch;
             }
+            if !force && already_summarized(&conn, &session)? {
+                continue;
+            }
+            if !reserve_summary(&conn, chrono::Local::now().date_naive())? {
+                report.stop_reason = Some(DAILY_LIMIT_MESSAGE.into());
+                break 'batch;
+            }
+            let worker_children = children.clone();
+            let reply = execute(&input, &ai, &cancel, &worker_children);
+            let (usage, failure) = persist_reply(&mut conn, &session, &ai, reply)?;
+            report.input_tokens = report.input_tokens.saturating_add(usage.input);
+            report.output_tokens = report.output_tokens.saturating_add(usage.output);
+            match failure {
+                None => report.sessions_done += 1,
+                Some(Failure::Cancelled) => break 'batch,
+                Some(Failure::Spawn) => {
+                    report.stop_reason = Some(Failure::Spawn.message());
+                    break 'batch;
+                }
+                Some(Failure::Model) => {
+                    // The panel receives only the first error. Show why the batch stopped.
+                    report.errors.insert(0, crate::ai::MODEL_UNAVAILABLE.into());
+                    break 'batch;
+                }
+                Some(failure) => {
+                    let reason = failure.message();
+                    if !report.errors.contains(&reason) {
+                        report.errors.push(reason);
+                    }
+                }
+            }
+            report.sessions_remaining = total.saturating_sub(excluded.len());
+            emit(&progress, "running", &report, started);
         }
     }
     report.cancelled = cancel.load(Ordering::SeqCst);
@@ -362,13 +462,6 @@ fn run_summarize_blocking(
     } else {
         pending_count(&conn, force, range)?
     };
-    let (input_tokens, output_tokens) = conn.query_row(
-        "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) FROM summary WHERE prompt_version = ?1",
-        [PROMPT_VERSION], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap_or((0, 0));
-    report.input_tokens = input_tokens;
-    report.output_tokens = output_tokens;
-    emit(&progress, "done", &report, started);
     Ok(report)
 }
 
@@ -383,6 +476,7 @@ fn emit(progress: &Option<ProgressSink>, phase: &str, report: &SummarizeReport, 
             sessions_done: report.sessions_done,
             sessions_total: report.sessions_total,
             sessions_remaining: report.sessions_remaining,
+            sessions_skipped: report.sessions_skipped,
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -392,7 +486,7 @@ fn pending_where(force: bool) -> &'static str {
     if force {
         "COALESCE(s.origin, 'unknown') <> 'ailog-internal'"
     } else {
-        "COALESCE(s.origin, 'unknown') <> 'ailog-internal' AND s.is_sidechain=0 AND s.turn_count>=3 AND EXISTS (SELECT 1 FROM source_file sf WHERE sf.kind=s.kind AND sf.session_id=s.session_id) AND (x.prompt_version IS NULL OR x.prompt_version < ?3 OR (x.parse_error IS NOT NULL AND COALESCE(x.attempt_count, 0) < ?4 AND COALESCE(x.last_error_at, x.created_at, 0) <= ?5))"
+        "COALESCE(s.origin, 'unknown') <> 'ailog-internal' AND s.is_sidechain=0 AND s.user_msg_count>=3 AND (x.prompt_version IS NULL OR x.prompt_version < ?3 OR (x.parse_error IS NOT NULL AND COALESCE(x.attempt_count, 0) < ?4 AND COALESCE(x.last_error_at, x.created_at, 0) <= ?5))"
     }
 }
 
@@ -432,7 +526,7 @@ fn fetch_pending(
     excluded: &HashSet<String>,
 ) -> Result<Vec<PendingSession>, String> {
     let sql = format!(
-        "SELECT s.kind, s.session_id, sf.path, s.ai_title, s.first_prompt, s.turn_count, s.compact_count, s.wall_ms, s.cost_usd \
+        "SELECT s.kind, s.session_id, sf.path, s.ai_title, s.turn_count, s.compact_count, s.wall_ms, s.cost_usd \
          FROM session s LEFT JOIN summary x ON x.kind=s.kind AND x.session_id=s.session_id \
          LEFT JOIN source_file sf ON sf.kind=s.kind AND sf.session_id=s.session_id \
            AND sf.path=(SELECT latest.path FROM source_file latest WHERE latest.kind=s.kind AND latest.session_id=s.session_id ORDER BY latest.last_indexed DESC, latest.path ASC LIMIT 1) \
@@ -465,6 +559,9 @@ fn fetch_pending(
         let entry = row.map_err(|err| format!("read pending summary: {err}"))?;
         if !excluded.contains(&key(&entry)) {
             out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
         }
     }
     Ok(out)
@@ -476,30 +573,32 @@ fn pending_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSession> {
         session_id: row.get(1)?,
         source_path: row.get(2)?,
         ai_title: row.get(3)?,
-        first_prompt: row.get(4)?,
-        turn_count: row.get(5)?,
-        compact_count: row.get(6)?,
-        wall_ms: row.get(7)?,
-        cost_usd: row.get(8)?,
+        turn_count: row.get(4)?,
+        compact_count: row.get(5)?,
+        wall_ms: row.get(6)?,
+        cost_usd: row.get(7)?,
     })
 }
 
+fn masked(text: &str) -> Result<String, String> {
+    crate::ai::presend::scrub_for_reading(text).ok_or_else(|| MASK_FAILED.to_string())
+}
+
 fn build_input(conn: &Connection, session: &PendingSession) -> Result<InputSession, String> {
-    let raw = session
-        .source_path
-        .as_deref()
-        .map(|path| read_transcript_material(&session.kind, &session.session_id, path))
-        .transpose()?
-        .unwrap_or_default();
+    let path = session.source_path.as_deref().ok_or(RECORD_MISSING)?;
+    let raw = read_transcript_material(&session.kind, &session.session_id, path)?;
+    if raw.user.is_empty() && raw.assistant_last.is_none() && raw.errors.is_empty() {
+        return Err(RECORD_MISSING.into());
+    }
     let mut parts = Vec::new();
     for value in raw.user {
-        parts.push(("ユーザー発話", crate::ailog::truncate_chars(&value, 500)));
+        parts.push(("ユーザー発話", crate::ailog::truncate_chars(&masked(&value)?, 500)));
     }
-    for value in raw.errors.into_iter().take(10) {
-        parts.push((
-            "エラー tool_result",
-            crate::ailog::truncate_chars(&value, 300),
-        ));
+    for (index, value) in raw.errors.into_iter().enumerate() {
+        let safe = masked(&value)?;
+        if index < 10 {
+            parts.push(("エラー tool_result", crate::ailog::truncate_chars(&safe, 300)));
+        }
     }
     let churn = churn_files(conn, session)?;
     if !churn.is_empty() {
@@ -509,23 +608,17 @@ fn build_input(conn: &Connection, session: &PendingSession) -> Result<InputSessi
         parts.push(("失敗後に再実行された Bash", raw.bash.join(", ")));
     }
     if let Some(last) = raw.assistant_last {
-        parts.push((
-            "最終アシスタントメッセージ",
-            crate::ailog::truncate_chars(&last, 1500),
-        ));
+        parts.push(("最終アシスタントメッセージ", crate::ailog::truncate_chars(&masked(&last)?, 1500)));
     }
     let tools = tool_stats(conn, session)?;
     if !tools.is_empty() {
         parts.push(("ツール統計", tools));
     }
-    let quantitative = quantitative(conn, session)?;
-    parts.push(("定量値", quantitative));
-    if let Some(title) = session
-        .ai_title
-        .as_deref()
-        .or(session.first_prompt.as_deref())
-    {
-        parts.push(("補足タイトル", crate::ailog::truncate_chars(title, 300)));
+    parts.push(("定量値", quantitative(conn, session)?));
+    // first_prompt was clipped at ingestion. The complete first message
+    // already appears in the masked user material above.
+    if let Some(title) = session.ai_title.as_deref() {
+        parts.push(("補足タイトル", crate::ailog::truncate_chars(&masked(title)?, 300)));
     }
     let mut material = String::new();
     let mut truncated = false;
@@ -544,7 +637,7 @@ fn build_input(conn: &Connection, session: &PendingSession) -> Result<InputSessi
         material.push_str(&section);
     }
     Ok(InputSession {
-        id: session.session_id.clone(),
+        id: masked(&session.session_id)?,
         material,
         truncated,
     })
@@ -557,10 +650,12 @@ fn churn_files(conn: &Connection, s: &PendingSession) -> Result<String, String> 
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })
         .map_err(|err| format!("read churn files: {err}"))?;
-    rows.map(|r| r.map(|(path, count)| format!("{path} ({count}回)")))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|v| v.join("\n"))
-        .map_err(|err| format!("churn row: {err}"))
+    let mut files = Vec::new();
+    for row in rows {
+        let (path, count) = row.map_err(|_| STORAGE_ERROR)?;
+        files.push(format!("{} ({count}回)", masked(&path)?));
+    }
+    Ok(files.join("\n"))
 }
 
 fn tool_stats(conn: &Connection, s: &PendingSession) -> Result<String, String> {
@@ -574,10 +669,12 @@ fn tool_stats(conn: &Connection, s: &PendingSession) -> Result<String, String> {
             ))
         })
         .map_err(|err| format!("read tool stats: {err}"))?;
-    rows.map(|r| r.map(|(name, calls, errors)| format!("{name}: {calls}回 / エラー {errors}回")))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|v| v.join("\n"))
-        .map_err(|err| format!("tool stat row: {err}"))
+    let mut tools = Vec::new();
+    for row in rows {
+        let (name, calls, errors) = row.map_err(|_| STORAGE_ERROR)?;
+        tools.push(format!("{}: {calls}回 / エラー {errors}回", masked(&name)?));
+    }
+    Ok(tools.join("\n"))
 }
 
 fn quantitative(conn: &Connection, s: &PendingSession) -> Result<String, String> {
@@ -603,7 +700,7 @@ fn read_transcript_material(
             text.push_str(line);
             std::ops::ControlFlow::Continue(())
         },
-    )?;
+    ).map_err(|_| RECORD_MISSING)?;
     if kind == crate::ailog::KIND_GROK {
         let material = crate::ailog::parse_grok::extract_material(&text, session_id);
         return Ok(TranscriptMaterial {
@@ -693,7 +790,7 @@ fn read_transcript_material(
                             .and_then(|v| v.get("command"))
                             .and_then(Value::as_str)
                         {
-                            let word = command
+                            let word = masked(command)?
                                 .split_whitespace()
                                 .next()
                                 .unwrap_or_default()
@@ -737,97 +834,250 @@ fn text_blocks(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TokenUsage {
+    input: i64,
+    output: i64,
+}
+
+#[derive(Debug)]
+struct CliReply {
+    text: String,
+    usage: TokenUsage,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Spawn,
+    Timeout,
+    Cancelled,
+    Exit(Option<i32>),
+    Parse,
+    Model,
+}
+
+impl Failure {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::Exit(_) | Self::Model => "exit",
+            Self::Parse => "parse",
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Spawn => "要約のAIを起動できません。設定でAIを確認してから、もう一度お試しください。".into(),
+            Self::Timeout => "要約が120秒で終わりませんでした。時間をおいてもう一度お試しください。".into(),
+            Self::Cancelled => "要約を中断しました。".into(),
+            Self::Exit(Some(code)) => format!("要約のAIが終了しました（終了コード {code}）。設定でAIを確認してください。"),
+            Self::Exit(None) => "要約のAIが終了しました。設定でAIを確認してください。".into(),
+            Self::Parse => "要約を読み取れませんでした。もう一度お試しください。".into(),
+            Self::Model => crate::ai::MODEL_UNAVAILABLE.into(),
+        }
+    }
+}
+
+fn summary_directory(runtime: &std::path::Path) -> Result<PathBuf, Failure> {
+    let dir = runtime.join("ai-cwd");
+    std::fs::create_dir_all(&dir).map_err(|_| Failure::Spawn)?;
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+        || std::fs::read_dir(&dir).map_err(|_| Failure::Spawn)?.next().is_some()
+    {
+        return Err(Failure::Spawn);
+    }
+    Ok(dir)
+}
+
+fn summary_args(ai: &crate::ai::AiConfig) -> Vec<String> {
+    let mut args = crate::ai::naming_args(ai);
+    match ai.provider {
+        crate::ai::AiProvider::ClaudeCode => {
+            if let Some(i) = args.iter().position(|arg| arg == "--output-format") {
+                args[i + 1] = "json".into();
+            }
+        }
+        crate::ai::AiProvider::Codex => args.insert(args.len() - 1, "--json".into()),
+    }
+    args
+}
+
+fn parse_cli(provider: crate::ai::AiProvider, stdout: &str) -> Result<CliReply, Failure> {
+    let count = |usage: &Value, name: &str| {
+        usage[name].as_i64().filter(|n| *n >= 0).ok_or(Failure::Parse)
+    };
+    match provider {
+        crate::ai::AiProvider::ClaudeCode => {
+            let result: Value = serde_json::from_str(stdout).map_err(|_| Failure::Parse)?;
+            if result["is_error"].as_bool() == Some(true) {
+                return Err(Failure::Exit(None));
+            }
+            let usage = &result["usage"];
+            let mut input = count(usage, "input_tokens")?;
+            for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+                if !usage[key].is_null() {
+                    input = input.saturating_add(count(usage, key)?);
+                }
+            }
+            Ok(CliReply {
+                text: result["result"].as_str().ok_or(Failure::Parse)?.to_owned(),
+                usage: TokenUsage { input, output: count(usage, "output_tokens")? },
+            })
+        }
+        crate::ai::AiProvider::Codex => {
+            let mut text = None;
+            let mut usage = TokenUsage::default();
+            let mut completed = false;
+            let mut incomplete = Failure::Parse;
+            for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+                let event: Value = serde_json::from_str(line).map_err(|_| Failure::Parse)?;
+                match event["type"].as_str() {
+                    Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                        text = event["item"]["text"].as_str().map(str::to_owned);
+                    }
+                    Some("turn.completed") => {
+                        // Codex input already includes the cached portion.
+                        let turn = &event["usage"];
+                        usage.input = usage.input.saturating_add(count(turn, "input_tokens")?);
+                        usage.output = usage.output.saturating_add(count(turn, "output_tokens")?);
+                        completed = true;
+                    }
+                    Some("turn.failed") => return Err(Failure::Exit(None)),
+                    // A reconnect notice can precede a successful turn.
+                    Some("error") => incomplete = Failure::Exit(None),
+                    _ => {}
+                }
+            }
+            if !completed {
+                return Err(incomplete);
+            }
+            Ok(CliReply { text: text.ok_or(incomplete)?, usage })
+        }
+    }
+}
+
+// The quota check covered the local CLI login. Do not inherit a shell's
+// alternative service, billing key or login directory for this child.
+fn summary_env_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    !key.starts_with("ANTHROPIC_")
+        && !key.starts_with("OPENAI_")
+        && !key.starts_with("CLAUDE_CODE_USE_")
+        && !matches!(key.as_str(), "CLAUDE_CONFIG_DIR" | "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT"
+            | "CODEX_API_KEY" | "OPENROUTER_API_KEY")
+}
+
 fn execute_session(
     input: &InputSession,
     ai: &crate::ai::AiConfig,
     cancel: &AtomicBool,
     children: &ChildRegistry,
-) -> Result<String, String> {
-    let payload =
-        serde_json::to_string(input).map_err(|err| format!("encode summary input: {err}"))?;
+) -> Result<CliReply, Failure> {
+    let payload = serde_json::to_string(input).map_err(|_| Failure::Parse)?;
     let prompt = format!("{MARKER}\n{PROMPT}\n{payload}");
-    let cwd = env::current_dir().map_err(|err| format!("summary working directory: {err}"))?;
-    let mut command = crate::ai::build_command(ai, env::vars());
-    command.current_dir(cwd);
-    configure_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("start AI summarizer: {err}"))?;
-    // Take (not borrow) stdin so it drops after the write; the AI command reads
-    // "-" until EOF and never starts while the pipe stays open.
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|err| format!("write summarizer stdin: {err}"))?;
+    let runtime = crate::test_profile::runtime_dir().map_err(|_| Failure::Spawn)?;
+    let env = env::vars().filter(|(key, _)| summary_env_key(key));
+    let mut command = crate::ai::build_command_with(ai, summary_args(ai), env);
+    command.current_dir(summary_directory(&runtime)?);
+    let stdout = run_cli(command, prompt, cancel, children, SESSION_TIMEOUT)?;
+    match parse_cli(ai.provider, &stdout) {
+        Err(Failure::Exit(_)) if crate::ai::model_rejected(&stdout, "", "") => Err(Failure::Model),
+        result => result,
     }
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let pid = child.id();
-    let mut child = Some(child);
-    let cancelled_before_register = {
-        let mut guard = children.lock().unwrap_or_else(|err| err.into_inner());
-        if cancel.load(Ordering::SeqCst) {
-            true
-        } else {
-            guard.insert(pid, child.take().expect("child not yet registered"));
-            false
+}
+
+// Keep draining after the cap so a noisy CLI cannot block on its own output.
+fn drain(mut pipe: impl std::io::Read) -> std::io::Result<String> {
+    const CAP: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    let mut truncated = false;
+    loop {
+        let n = pipe.read(&mut buf)?;
+        if n == 0 {
+            if truncated {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
         }
-    };
-    if cancelled_before_register {
-        stop_child_tree(child.expect("cancelled child"));
-        return Err("summarizer cancelled".to_string());
+        let keep = n.min(CAP - bytes.len());
+        truncated |= keep < n;
+        bytes.extend_from_slice(&buf[..keep]);
+    }
+}
+
+fn run_cli(
+    mut command: Command,
+    prompt: String,
+    cancel: &AtomicBool,
+    children: &ChildRegistry,
+    timeout: Duration,
+) -> Result<String, Failure> {
+    configure_process_group(&mut command);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Failure::Cancelled);
     }
     let started = Instant::now();
-    loop {
-        if cancel.load(Ordering::SeqCst) || started.elapsed() >= SESSION_TIMEOUT {
-            if let Some(running) = children
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&pid)
-            {
-                stop_child_tree(running);
-            }
-            return Err(if cancel.load(Ordering::SeqCst) {
-                "summarizer cancelled".to_string()
-            } else {
-                "summarizer timed out after 120 seconds".to_string()
-            });
+    let mut child = command.spawn().map_err(|_| Failure::Spawn)?;
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        stop_child_tree(child);
+        return Err(Failure::Spawn);
+    };
+    let pid = child.id();
+    {
+        let mut guard = children.lock().unwrap_or_else(|err| err.into_inner());
+        if cancel.load(Ordering::SeqCst) {
+            drop(guard);
+            stop_child_tree(child);
+            return Err(Failure::Cancelled);
         }
-        let finished = {
-            let mut guard = children.lock().unwrap_or_else(|err| err.into_inner());
-            guard
-                .get_mut(&pid)
-                .map(|running| running.try_wait())
-                .transpose()
-                .map_err(|err| format!("wait summarizer: {err}"))?
-        };
-        if let Some(status) = finished.flatten() {
-            let _ = children
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&pid);
-            let mut stdout_bytes = Vec::new();
-            let mut stderr_bytes = Vec::new();
-            if let Some(mut handle) = stdout {
-                use std::io::Read;
-                let _ = handle.read_to_end(&mut stdout_bytes);
-            }
-            if let Some(mut handle) = stderr {
-                use std::io::Read;
-                let _ = handle.read_to_end(&mut stderr_bytes);
-            }
-            let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
-            let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
-            if !status.success() {
-                return Err(format!(
-                    "summarizer exited {status}: {}",
-                    stderr_text.trim()
-                ));
-            }
-            return Ok(stdout_text);
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        guard.insert(pid, child);
     }
+    // Register first. The deadline must also cover a full stdin pipe and a
+    // descendant that keeps one of the output handles open after the CLI exits.
+    let sent = Arc::new(prompt);
+    let bytes = sent.clone();
+    let writer = std::thread::spawn(move || stdin.write_all(bytes.as_bytes()));
+    let out = std::thread::spawn(move || drain(stdout));
+    let err = std::thread::spawn(move || drain(stderr));
+    let result = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(Failure::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            break Err(Failure::Timeout);
+        }
+        let status = children.lock().unwrap_or_else(|e| e.into_inner())
+            .get_mut(&pid).map(Child::try_wait);
+        match status {
+            None => break Err(Failure::Cancelled),
+            Some(Err(_)) => break Err(Failure::Exit(None)),
+            Some(Ok(Some(status))) if writer.is_finished() && out.is_finished() && err.is_finished() => {
+                break Ok(status);
+            }
+            _ => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let child = children.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+    let status = result.inspect_err(|_| {
+        if let Some(child) = child {
+            stop_child_tree(child);
+        }
+    })?;
+    let stdout = out.join().ok().and_then(Result::ok).ok_or(Failure::Parse)?;
+    let stderr = err.join().ok().and_then(Result::ok).ok_or(Failure::Parse)?;
+    let written = matches!(writer.join(), Ok(Ok(())));
+    if !status.success() || !written {
+        if crate::ai::model_rejected(&stdout, &stderr, &sent) {
+            return Err(Failure::Model);
+        }
+        return Err(Failure::Exit(status.code()));
+    }
+    Ok(stdout)
 }
 
 pub fn stop_child_tree(mut child: Child) {
@@ -865,15 +1115,10 @@ fn configure_process_group(command: &mut Command) {
     let _ = command;
 }
 
-fn validate_output(raw: &str, expected_id: &str) -> Result<ValidResult, String> {
-    let value = extract_json(raw)
-        .ok_or_else(|| "summarizer output contained no JSON object".to_string())?;
-    let parsed: OutputResult =
-        serde_json::from_str(value).map_err(|err| format!("parse summarizer JSON: {err}"))?;
+fn validate_output(raw: &str, expected_id: &str) -> Result<ValidResult, Failure> {
+    let value = extract_json(raw).ok_or(Failure::Parse)?;
+    let parsed: OutputResult = serde_json::from_str(value).map_err(|_| Failure::Parse)?;
     let id_mismatch = parsed.id != expected_id;
-    if id_mismatch {
-        crate::diag_warn!("ailog", "summary output id mismatch: expected {expected_id}, received {}", parsed.id);
-    }
     let findings = parsed
         .findings
         .into_iter()
@@ -986,11 +1231,13 @@ fn upsert_result(
     session: &PendingSession,
     result: &ValidResult,
     ai: &crate::ai::AiConfig,
+    usage: TokenUsage,
 ) -> Result<(), String> {
     let tx = super::db::write_transaction(conn)
         .map_err(|err| format!("begin summary transaction: {err}"))?;
     #[cfg(test)]
     super::db::write_checkpoint(&tx, "summary");
+    let revision_matched = super::migrate::priced_revision_matches(&tx)?;
     let now = chrono::Utc::now().timestamp_millis();
     tx.execute(
         "UPDATE session SET goal_summary=?3, goal_cluster=?4 WHERE kind=?1 AND session_id=?2",
@@ -1007,10 +1254,13 @@ fn upsert_result(
     let rework = serde_json::json!({"happened": result.rework_happened, "cause": result.rework_cause, "category": result.rework_category}).to_string();
     tx.execute(
         "INSERT INTO summary (kind,session_id,created_at,model_used,findings,rework_note,cost_note,goal_summary,goal_cluster,summary,cluster,model,outcome,confidence,rework_category,prompt_version,parse_error,error_kind,input_tokens,output_tokens,attempt_count,last_error_at,last_ok_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?8,?9,?4,?10,?11,?12,?13,NULL,CASE WHEN ?14 THEN 'id-mismatch' ELSE NULL END,0,0,0,NULL,?3) \
-         ON CONFLICT(kind,session_id) DO UPDATE SET created_at=excluded.created_at, model_used=excluded.model_used, findings=excluded.findings, rework_note=excluded.rework_note, cost_note=excluded.cost_note, goal_summary=excluded.goal_summary, goal_cluster=excluded.goal_cluster, summary=excluded.summary, cluster=excluded.cluster, model=excluded.model, outcome=excluded.outcome, confidence=excluded.confidence, rework_category=excluded.rework_category, prompt_version=excluded.prompt_version, parse_error=NULL, error_kind=excluded.error_kind, last_ok_at=excluded.created_at, last_error_at=NULL",
-         params![session.kind, session.session_id, now, ai.sanitized_model(), findings, rework, result.cost_note, result.goal, result.cluster, result.outcome, result.confidence, result.rework_category, PROMPT_VERSION, result.id_mismatch],
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?8,?9,?4,?10,?11,?12,?13,NULL,CASE WHEN ?14 THEN 'id-mismatch' ELSE NULL END,?15,?16,0,NULL,?3) \
+         ON CONFLICT(kind,session_id) DO UPDATE SET created_at=excluded.created_at, model_used=excluded.model_used, findings=excluded.findings, rework_note=excluded.rework_note, cost_note=excluded.cost_note, goal_summary=excluded.goal_summary, goal_cluster=excluded.goal_cluster, summary=excluded.summary, cluster=excluded.cluster, model=excluded.model, outcome=excluded.outcome, confidence=excluded.confidence, rework_category=excluded.rework_category, prompt_version=excluded.prompt_version, parse_error=NULL, error_kind=excluded.error_kind, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, attempt_count=0, last_ok_at=excluded.created_at, last_error_at=NULL",
+         params![session.kind, session.session_id, now, ai.sanitized_model(), findings, rework, result.cost_note, result.goal, result.cluster, result.outcome, result.confidence, result.rework_category, PROMPT_VERSION, result.id_mismatch, usage.input, usage.output],
     ).map_err(|err| format!("upsert summary row: {err}"))?;
+    if revision_matched {
+        super::migrate::record_priced_revision(&tx)?;
+    }
     tx.commit()
         .map_err(|err| format!("commit summary transaction: {err}"))
 }
@@ -1018,18 +1268,33 @@ fn upsert_result(
 fn save_parse_error(
     conn: &mut Connection,
     session: &PendingSession,
-    error: &str,
+    failure: &Failure,
+    usage: TokenUsage,
 ) -> Result<(), String> {
-    let tx = super::db::write_transaction(conn)
-        .map_err(|err| format!("begin summary error transaction: {err}"))?;
+    let tx = super::db::write_transaction(conn).map_err(|_| STORAGE_ERROR)?;
     #[cfg(test)]
     super::db::write_checkpoint(&tx, "summary");
+    let revision_matched = super::migrate::priced_revision_matches(&tx).map_err(|_| STORAGE_ERROR)?;
     let now = chrono::Utc::now().timestamp_millis();
-    let kind = if error.contains("timed out") { "timeout" } else if error.contains("cancelled") { "cancelled" } else if error.contains("start AI") { "spawn" } else if error.contains("exited") { "exit" } else { "parse" };
-    conn.execute("INSERT INTO summary (kind,session_id,created_at,parse_error,error_kind,prompt_version,attempt_count,last_error_at) VALUES (?1,?2,?3,?4,?5,?6,1,?3) ON CONFLICT(kind,session_id) DO UPDATE SET created_at=excluded.created_at,parse_error=excluded.parse_error,error_kind=excluded.error_kind,prompt_version=excluded.prompt_version,attempt_count=COALESCE(summary.attempt_count,0)+1,last_error_at=excluded.last_error_at", params![session.kind, session.session_id, now, crate::ailog::truncate_chars(error, 500), kind, PROMPT_VERSION]).map_err(|err| format!("save parse error: {err}"))?;
-    tx.commit().map_err(|err| format!("commit summary error transaction: {err}"))
+    let kind = failure.kind();
+    let detail = match failure {
+        Failure::Exit(Some(code)) => format!("exit {code}"),
+        _ => kind.to_string(),
+    };
+    tx.execute(
+        "INSERT INTO summary (kind,session_id,created_at,parse_error,error_kind,prompt_version,
+         attempt_count,last_error_at,input_tokens,output_tokens) VALUES (?1,?2,?3,?4,?5,?6,1,?3,?7,?8)
+         ON CONFLICT(kind,session_id) DO UPDATE SET created_at=COALESCE(summary.last_ok_at,excluded.created_at),
+         parse_error=excluded.parse_error,error_kind=excluded.error_kind,prompt_version=excluded.prompt_version,
+         attempt_count=COALESCE(summary.attempt_count,0)+1,last_error_at=excluded.last_error_at,
+         input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens",
+        params![session.kind, session.session_id, now, detail, kind, PROMPT_VERSION, usage.input, usage.output],
+    ).map_err(|_| STORAGE_ERROR)?;
+    if revision_matched {
+        super::migrate::record_priced_revision(&tx).map_err(|_| STORAGE_ERROR)?;
+    }
+    tx.commit().map_err(|_| STORAGE_ERROR.into())
 }
-
 
 /// Exercise the real success/error persistence without running an AI process.
 #[cfg(test)]
@@ -1043,7 +1308,7 @@ pub(crate) fn save_summary_for_writer_test(
 ) -> Result<(), String> {
     let session = PendingSession {
         kind:kind.into(), session_id:session_id.into(), source_path:None,
-        ai_title:None, first_prompt:None, turn_count:10, compact_count:0,
+        ai_title:None, turn_count:10, compact_count:0,
         wall_ms:None, cost_usd:1.0,
     };
     if success {
@@ -1053,15 +1318,17 @@ pub(crate) fn save_summary_for_writer_test(
             rework_cause:String::new(), rework_category:"none".into(),
             cost_note:String::new(), confidence:"high".into(),
         };
-        upsert_result(conn, &session, &result, &crate::ai::AiConfig::default())
+        upsert_result(conn, &session, &result, &crate::ai::AiConfig::default(), TokenUsage::default())
     } else {
-        save_parse_error(conn, &session, "injected parse error")
+        save_parse_error(conn, &session, &Failure::Parse, TokenUsage::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("tests/summary_automation_tests.rs");
+
     const ALL_RANGE: ResolvedRange = ResolvedRange {
         from: i64::MIN / 4,
         to: i64::MAX / 4,
@@ -1069,7 +1336,7 @@ mod tests {
 
     fn insert_eligible_session(conn: &Connection, id: &str, started_at: i64) {
         conn.execute(
-            "INSERT INTO session(kind, session_id, origin, started_at, is_sidechain, turn_count) VALUES ('codex', ?1, 'unknown', ?2, 0, 3)",
+            "INSERT INTO session(kind, session_id, origin, started_at, is_sidechain, turn_count, user_msg_count) VALUES ('codex', ?1, 'unknown', ?2, 0, 3, 3)",
             params![id, started_at],
         )
         .expect("eligible session");
@@ -1078,6 +1345,184 @@ mod tests {
             params![format!("C:/test/{id}.jsonl"), id],
         )
         .expect("eligible source file");
+    }
+
+    /// A log database on disk holding `count` sessions waiting for a summary.
+    fn waiting_sessions(count: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("ailog.db");
+        let conn = crate::ailog::open_db(&db).expect("open db");
+        for index in 0..count {
+            let id = format!("s{index}");
+            let source = dir.path().join(format!("{id}.jsonl"));
+            fs::write(&source, r#"{"type":"user","message":{"content":"task"}}"#).expect("source");
+            conn.execute(
+                "INSERT INTO session(kind, session_id, origin, started_at, is_sidechain, turn_count, user_msg_count) VALUES ('codex', ?1, 'unknown', ?2, 0, 3, 3)",
+                params![id, index as i64],
+            )
+            .expect("session");
+            conn.execute(
+                "INSERT INTO source_file(path, kind, size_bytes, mtime_ns, parsed_bytes, parsed_lines, session_id, last_indexed) VALUES (?1, 'codex', 0, 0, 0, 0, ?2, 0)",
+                params![source.to_string_lossy().into_owned(), id],
+            )
+            .expect("source file");
+        }
+        (dir, db)
+    }
+
+    /// A batch run in which `execute` stands in for the CLI.
+    fn run_over(
+        db: &std::path::Path,
+        ai_now: impl Fn() -> Ready,
+        execute: impl Fn(&InputSession, &crate::ai::AiConfig, &AtomicBool, &ChildRegistry) -> Response,
+    ) -> SummarizeReport {
+        run_summarize_blocking(
+            db.to_path_buf(), 50, false, ALL_RANGE, ai_now, Arc::new(AtomicBool::new(false)),
+            ChildRegistry::default(), SessionSummaryRegistry::default(), None, execute,
+        )
+        .expect("summary run")
+    }
+
+    fn answer(input: &InputSession) -> Response {
+        Ok(CliReply {
+            text: format!(
+                r#"{{"id":"{}","goal":"goal","goal_cluster":"other","outcome":"done","confidence":"high"}}"#,
+                input.id
+            ),
+            usage: TokenUsage { input: 8, output: 2 },
+        })
+    }
+
+    fn summary_rows(db: &std::path::Path) -> i64 {
+        crate::ailog::open_db(db)
+            .expect("open db")
+            .query_row("SELECT COUNT(*) FROM summary", [], |row| row.get(0))
+            .expect("summary rows")
+    }
+
+    fn pending_in(db: &std::path::Path) -> usize {
+        pending_count(&crate::ailog::open_db(db).expect("open db"), false, ALL_RANGE).expect("pending")
+    }
+
+    #[test]
+    fn model_refusal_is_reported_first_even_after_a_parse_error() {
+        let (_dir, db) = waiting_sessions(3);
+        let calls = std::cell::Cell::new(0);
+        let report = run_over(&db, ready, |_, _, _, _| {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => Err(Failure::Parse),
+                2 => Err(Failure::Model),
+                _ => panic!("continued after model refusal"),
+            }
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(report.errors.first().map(String::as_str), Some(crate::ai::MODEL_UNAVAILABLE));
+        assert_eq!(summary_rows(&db), 1);
+    }
+
+    #[test]
+    fn a_refused_model_stops_the_batch_and_leaves_every_session_pending() {
+        let (_dir, db) = waiting_sessions(5);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ai = ready;
+
+        let report = run_over(&db, ai, |_, _, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(Failure::Model)
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.errors, vec![crate::ai::MODEL_UNAVAILABLE.to_string()]);
+        assert_eq!((report.sessions_done, report.sessions_remaining), (0, 5));
+        assert_eq!(summary_rows(&db), 0);
+        assert_eq!(pending_in(&db), 5);
+
+        // Another model was picked: the very next run takes the same sessions.
+        let report = run_over(&db, ai, |input, _, _, _| answer(input));
+        assert_eq!((report.sessions_done, report.sessions_remaining), (5, 0));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn scheduled_sends_recheck_live_switches_and_model_while_layout_saves_fail() {
+        use crate::ai::shared_settings::ChangeForTest;
+        use crate::db::storage;
+        let _serial = storage::persistence_test_lock();
+        storage::reset_quarantined_schema_for_test();
+        let (dir, db) = waiting_sessions(3);
+        let path = dir.path().join("data.json");
+        let mut saved = storage::PersistentData::default();
+        saved.settings.ai_link_enabled = Some(true);
+        saved.settings.ailog_auto_summary_enabled = Some(true);
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let change = |patch| {
+            let live = ChangeForTest::new(patch);
+            storage::FAIL_MIRROR_REPLACE.with(|fault| fault.set(true));
+            let result = storage::update(path.as_path(), |data| {
+                crate::ai::shared_settings::apply(&mut data.settings);
+            });
+            storage::FAIL_MIRROR_REPLACE.with(|fault| fault.set(false));
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&saved).unwrap());
+            live
+        };
+        let current = || crate::commands::ailog::load_auto_summary_config(path.as_path()).ok_or("disabled");
+        let _model = change(serde_json::json!({
+            "ai_feature_sets": { "session_summary": {
+                "provider": "claude-code", "model": "opus", "family": null, "effort": "high"
+            }}
+        }));
+        let off = std::cell::OnceCell::new();
+        let report = run_over(&db, current, |input, ai, _, _| {
+            assert_eq!(ai.provider, AiProvider::ClaudeCode);
+            assert_eq!((ai.model.as_str(), ai.effort.as_str()), ("opus", "high"));
+            let args = summary_args(ai);
+            assert!(args.windows(2).any(|pair| pair == ["--model", "opus"]));
+            assert!(args.windows(2).any(|pair| pair == ["--effort", "high"]));
+            assert!(off.set(change(serde_json::json!({ "ai_link_enabled": false }))).is_ok());
+            answer(input)
+        });
+        assert_eq!((report.sessions_done, report.sessions_remaining), (1, 2));
+        let stopped = run_over(&db, current, |_, _, _, _| panic!("sent after AI was disabled"));
+        assert_eq!(stopped.sessions_done, 0);
+
+        let _manual_only = change(serde_json::json!({
+            "ai_link_enabled": true, "ailog_auto_summary_enabled": false
+        }));
+        let manual = crate::ai::resolve_loaded(
+            storage::load_for_ai(path.as_path()), crate::ai::AiFeature::SessionSummary,
+        ).unwrap();
+        assert_eq!(manual.model, "opus");
+        let stopped = run_over(&db, current, |_, _, _, _| panic!("automatic summary was disabled"));
+        assert_eq!((stopped.sessions_done, stopped.sessions_remaining), (0, 2));
+    }
+
+    #[test]
+    fn nothing_waiting_is_sent_once_ai_is_off() {
+        let (_dir, db) = waiting_sessions(5);
+
+        // Off before the first send: no CLI, nothing recorded.
+        let report = run_over(&db, || Err("disabled"), |_, _, _, _| panic!("sent while AI is off"));
+        assert_eq!((report.sessions_done, report.sessions_remaining), (0, 5));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(summary_rows(&db), 0);
+
+        // Turned off while the first session ran: only that session was sent.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let report = run_over(
+            &db,
+            || (asked.fetch_add(1, Ordering::SeqCst) == 0).then(crate::ai::AiConfig::default).ok_or("disabled"),
+            |input, _, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                answer(input)
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!((report.sessions_done, report.sessions_remaining), (1, 4));
+        assert_eq!(summary_rows(&db), 1);
     }
 
     #[test]
@@ -1245,7 +1690,7 @@ mod tests {
         crate::ailog::schema::init(&conn).expect("schema");
         insert_eligible_session(&conn, "main", 1);
         conn.execute(
-            "INSERT INTO session(kind, session_id, origin, started_at, is_sidechain, turn_count) VALUES ('codex', 'sidechain', 'unknown', 1, 1, 3)",
+            "INSERT INTO session(kind, session_id, origin, started_at, is_sidechain, turn_count, user_msg_count) VALUES ('codex', 'sidechain', 'unknown', 1, 1, 3, 3)",
             [],
         )
         .expect("sidechain session");
@@ -1315,13 +1760,12 @@ mod tests {
             session_id: "old-retry".to_string(),
             source_path: None,
             ai_title: None,
-            first_prompt: None,
             turn_count: 0,
             compact_count: 0,
             wall_ms: None,
             cost_usd: 0.0,
         };
-        save_parse_error(&mut conn, &session, "new failure").expect("save failure");
+        save_parse_error(&mut conn, &session, &Failure::Parse, TokenUsage::default()).expect("save failure");
         let (version, attempts, last_error_at): (i64, i64, i64) = conn
             .query_row(
                 "SELECT prompt_version, attempt_count, last_error_at FROM summary WHERE kind='codex' AND session_id='old-retry'",
@@ -1361,10 +1805,10 @@ mod tests {
     fn upsert_result_records_configured_model() {
         let mut conn = Connection::open_in_memory().expect("memory database");
         crate::ailog::schema::init(&conn).expect("schema");
-        let session = PendingSession { kind: "codex".into(), session_id: "model-test".into(), source_path: None, ai_title: None, first_prompt: None, turn_count: 0, compact_count: 0, wall_ms: None, cost_usd: 0.0 };
+        let session = PendingSession { kind: "codex".into(), session_id: "model-test".into(), source_path: None, ai_title: None, turn_count: 0, compact_count: 0, wall_ms: None, cost_usd: 0.0 };
         let result = ValidResult { id_mismatch: false, goal: "goal".into(), cluster: "other".into(), outcome: "done".into(), findings: vec![], rework_happened: false, rework_cause: String::new(), rework_category: "none".into(), cost_note: String::new(), confidence: "high".into() };
-        let ai = crate::ai::AiConfig { provider: crate::ai::AiProvider::Codex, model: "configured-test-model".into(), enabled: true };
-        upsert_result(&mut conn, &session, &result, &ai).expect("upsert");
+        let ai = crate::ai::AiConfig { provider: crate::ai::AiProvider::Codex, model: "configured-test-model".into(), effort: "low".into() };
+        upsert_result(&mut conn, &session, &result, &ai, TokenUsage::default()).expect("upsert");
         let model: String = conn.query_row("SELECT model_used FROM summary WHERE kind=?1 AND session_id=?2", params![session.kind, session.session_id], |row| row.get(0)).expect("model");
         assert_eq!(model, "configured-test-model");
     }
@@ -1413,7 +1857,6 @@ mod tests {
             session_id: "G1".into(),
             source_path: Some(path.to_string_lossy().into_owned()),
             ai_title: None,
-            first_prompt: None,
             turn_count: 3,
             compact_count: 0,
             wall_ms: None,

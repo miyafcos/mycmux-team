@@ -16,7 +16,10 @@ def test_native_handle_ownership_is_pinned_to_the_leaking_runtime_version():
     lib=(ROOT/'src-tauri/src/lib.rs').read_text(encoding='utf-8')
     assert '#[cfg(target_os = "macos")]\nmod mac_webview;' in lib
     for relative in ['src-tauri/src/e2e.rs','src-tauri/src/commands/webpane_native_mac.rs']:
-        assert not re.search(r'\.with_webview\s*\(', (ROOT/relative).read_text(encoding='utf-8'))
+        text=(ROOT/relative).read_text(encoding='utf-8')
+        # The leak is WebKit's. A function built only for Windows may ask WebView2 directly.
+        text=re.sub(r'\n#\[cfg\(windows\)\]\n(?:pub(?:\(crate\))? )?(?:async )?fn .*?\n\}\n','\n',text,flags=re.S)
+        assert not re.search(r'\.with_webview\s*\(', text)
     watchdog=(ROOT/'src-tauri/src/watchdog.rs').read_text(encoding='utf-8')
     mac=watchdog.split('#[cfg(target_os = "macos")]\npub(crate) fn register_process_failed',1)[1]
     assert 'crate::mac_webview::with_webview(webview,' in mac

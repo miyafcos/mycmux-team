@@ -63,7 +63,7 @@ export function jevErrorMessage(error: unknown): string {
     : typeof error === "string" ? error
     : typeof error === "object" && error && "detail" in error ? String(error.detail) : "";
   const messages: Record<string, string> = {
-    missing_key: "OpenRouterのAPIキーを設定 > AI > Jevで登録してください。",
+    missing_key: "設定の「アカウント・使用量」の「OpenRouter の API キー」でキーを登録してください。",
     authentication: "OpenRouterの認証に失敗しました。APIキーと利用権限を確認してください。",
     invalid_key: "APIキーに空白や改行が含まれていないか確認してください。",
     invalid_model: "JevのモデルIDを確認してください（例: typesafe/jev-1.13）。",
@@ -77,8 +77,8 @@ export function jevErrorMessage(error: unknown): string {
     invalid_response: "Jevの応答を検証できませんでした。再度お試しください。",
     invalid_request: "Jevに送るデータを準備できませんでした。",
     provider_error: "OpenRouterでエラーが発生しました。少し待って再度お試しください。",
-    jev_disabled: "設定 > AIでJevによるタブ再配置を有効にしてください。",
+    jev_disabled: "設定の「作業の補助と自動化」で「Jev も使う」をオンにしてください。",
     cancelled: "再配置の分析を中止しました。",
   };
-  return messages[value] ?? "Jevに接続できませんでした。設定 > AIの接続テストで確認してください。";
+  return messages[value] ?? "Jev に接続できませんでした。設定の「アカウント・使用量」の「OpenRouter の API キー」で「接続を試す」を押してください。";
 }

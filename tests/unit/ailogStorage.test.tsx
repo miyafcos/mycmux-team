@@ -122,7 +122,7 @@ it("storage_merge names only the full-text mirror when indexing continues and gi
       flushSync(() => root.render(<IndexBadge />));
       expect(el.textContent).toBe("全文の控えの保存を止めています");
       const title = el.querySelector("span")!.title;
-      expect(title.includes("設定 → AI → AI ログの全文の控え で保存先を確認してください")).toBe(reason === "space_unknown");
+      expect(title.includes("設定 → 作業の補助と自動化 → 会話の記録を残す で保存先を確認してください")).toBe(reason === "space_unknown");
       expect(title).not.toContain("検索や集計に出ません");
     }
   } finally { root.unmount(); }

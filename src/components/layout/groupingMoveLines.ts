@@ -1,7 +1,7 @@
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import type { Workspace } from "../../types/workspace";
 import { WORKSPACE_COLORS, resolveWorkspaceColor } from "../../lib/workspaceColors";
-import { findTabLocation } from "./tabGrouping";
+import { groupingTabMoves } from "./tabGrouping";
 
 export type GroupingMoveLineOrientation = "horizontal" | "vertical";
 
@@ -63,76 +63,52 @@ export interface GroupingMeasureInput {
   orientation: GroupingMoveLineOrientation;
 }
 
-function paneColumnIndex(workspaces: readonly Workspace[], workspaceId: string, paneId: string): number {
-  const workspace = workspaces.find((candidate) => candidate.id === workspaceId);
-  if (!workspace) return 0;
-  const columns = workspace.splitColumns ?? [workspace.panes.map((pane) => pane.id)];
-  const index = columns.findIndex((column) => column.includes(paneId));
-  return index < 0 ? 0 : index;
-}
-
 export function groupingMoveDiffs(
   before: readonly Workspace[],
   after: readonly Workspace[],
+  byKind = false,
 ): GroupingMoveDiff[] {
-  const diffs: GroupingMoveDiff[] = [];
-  for (const workspace of after) {
-    const columns = workspace.splitColumns ?? [workspace.panes.map((pane) => pane.id)];
-    for (const [toColumnIndex, column] of columns.entries()) {
-      for (const paneId of column) {
-        const pane = workspace.panes.find((candidate) => candidate.id === paneId);
-        if (!pane) continue;
-        for (const tab of pane.tabs) {
-          const from = findTabLocation(before, tab.id);
-          if (!from || (from.workspaceId === workspace.id && from.paneId === pane.id)) continue;
-          diffs.push({
-            tabId: tab.id,
-            label: getTabDisplayLabel(tab).trim(),
-            kind: from.workspaceId === workspace.id ? "within-workspace" : "cross-workspace",
-            fromWorkspaceId: from.workspaceId,
-            toWorkspaceId: workspace.id,
-            fromPaneId: from.paneId,
-            toPaneId: pane.id,
-            fromColumnIndex: paneColumnIndex(before, from.workspaceId, from.paneId),
-            toColumnIndex,
-          });
-        }
-      }
-    }
-  }
-  return diffs;
+  return groupingTabMoves(before, after, byKind).map(({ from, to }) => ({
+    tabId: to.tab.id,
+    label: getTabDisplayLabel(to.tab).trim(),
+    kind: from.workspaceId === to.workspaceId ? "within-workspace" : "cross-workspace",
+    fromWorkspaceId: from.workspaceId,
+    toWorkspaceId: to.workspaceId,
+    fromPaneId: from.paneId,
+    toPaneId: to.paneId,
+    fromColumnIndex: from.columnIndex,
+    toColumnIndex: to.columnIndex,
+  }));
+}
+
+export function groupingMoveLinesForDiffs(
+  diffs: readonly GroupingMoveDiff[],
+  kind: GroupingMoveKind,
+): GroupingMoveLine[] {
+  return diffs
+    .filter((diff) => diff.kind === kind)
+    .map((diff) => ({
+      tabId: diff.tabId,
+      label: diff.label,
+      fromWorkspaceId: diff.fromWorkspaceId,
+      toWorkspaceId: diff.toWorkspaceId,
+      fromRect: null,
+      toRect: null,
+    }));
 }
 
 export function groupingMoveLines(
   before: readonly Workspace[],
   after: readonly Workspace[],
 ): GroupingMoveLine[] {
-  return groupingMoveDiffs(before, after)
-    .filter((diff) => diff.kind === "cross-workspace")
-    .map((diff) => ({
-      tabId: diff.tabId,
-      label: diff.label,
-      fromWorkspaceId: diff.fromWorkspaceId,
-      toWorkspaceId: diff.toWorkspaceId,
-      fromRect: null,
-      toRect: null,
-    }));
+  return groupingMoveLinesForDiffs(groupingMoveDiffs(before, after), "cross-workspace");
 }
 
 export function groupingWithinWorkspaceMoveLines(
   before: readonly Workspace[],
   after: readonly Workspace[],
 ): GroupingMoveLine[] {
-  return groupingMoveDiffs(before, after)
-    .filter((diff) => diff.kind === "within-workspace")
-    .map((diff) => ({
-      tabId: diff.tabId,
-      label: diff.label,
-      fromWorkspaceId: diff.fromWorkspaceId,
-      toWorkspaceId: diff.toWorkspaceId,
-      fromRect: null,
-      toRect: null,
-    }));
+  return groupingMoveLinesForDiffs(groupingMoveDiffs(before, after), "within-workspace");
 }
 
 export function groupingRelativeRect(

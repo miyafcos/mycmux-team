@@ -31,8 +31,8 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
   emitTo: bridge.emitTo,
 }));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: async () => [...bridge.windows.keys()] }));
 vi.mock("@tauri-apps/api/window", () => ({
-  getAllWindows: async () => [...bridge.windows.keys()].map(label => ({ label })),
   getCurrentWindow: () => {
     const label = bridge.label;
     return { label, destroy: () => bridge.destroy(label), onCloseRequested: async () => () => {},

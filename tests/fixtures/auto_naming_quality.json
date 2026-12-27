@@ -3026,7 +3026,7 @@
         },
         "workspaceMust": [
           "機材費見積",
-          "ほか2"
+          "窓口のアップロード処理修正"
         ],
         "jobs": 3,
         "duplicateException": "同一のスライド仕事を委譲した親子は番号だけで区別する。"
@@ -3240,7 +3240,7 @@
         },
         "workspaceMust": [
           "機材費見積",
-          "ほか2"
+          "窓口のアップロード処理修正"
         ],
         "jobs": 3,
         "duplicateException": "同一のスライド仕事を委譲した親子は番号だけで区別する。"
@@ -3400,9 +3400,8 @@
             "unknown": true
           }
         },
-        "workspaceMust": [
-          "作業内容未取得"
-        ]
+        "workspaceProtected": true,
+        "jobs": 1
       },
       "frames": [
         {
@@ -3739,9 +3738,9 @@
         },
         "workspaceMust": [
           "解説スライド制作",
-          "機材費見積",
-          "ほか1"
-        ]
+          "機材費見積"
+        ],
+        "jobs": 3
       },
       "frames": [
         {

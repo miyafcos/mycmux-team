@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import postcss from "postcss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MinimapWorkspaceBlock } from "../../src/components/dashboard/MinimapWorkspaceBlock";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { UI_DENSITY_TOKENS, useThemeStore } from "../../src/stores/themeStore";
 import type { Workspace } from "../../src/types";
 
@@ -53,6 +54,25 @@ describe("N20 narrow minimap padding", () => {
     expect(markup).toContain('aria-label="Sample 0');
     await act(async () => useThemeStore.setState({ uiDensity: density === "standard" ? "relaxed" : "standard" }));
     expect(host.querySelector(".cmux-minimap-map")?.getAttribute("data-minimap-density")).not.toBe(density);
+    } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+  });
+  it("names a tab by the folder it is in now, as the headings do", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const tab = { id: "moved", sessionId: "moved-session", agentId: "shell-starter", type: "terminal" as const, cwd: "C:/work/old" };
+    const sample = { ...workspace, splitColumns: undefined,
+      panes: [{ ...workspace.panes[0], activeTabId: tab.id, sessionId: tab.sessionId, tabs: [tab] }] };
+    const props = { workspace: sample, expanded: true, selectedTabId: null, selectedTabIds: new Set<string>(),
+      openColumnByTabId: new Map<string, number>(), groupPulseTabIds: new Set<string>(), displayStateByTabId: new Map(),
+      activePaneId: null, now: 1, onToggle: () => {}, onSelect: () => {}, onSelectGroup: () => {} };
+    try {
+      await act(async () => root.render(<MinimapWorkspaceBlock {...props} />));
+      expect(host.textContent).toContain("· old");
+      await act(async () => usePaneMetadataStore.getState().setMetadata(tab.sessionId, { cwd: "C:/work/new" }));
+      expect(host.textContent).toContain("· new");
+      expect(host.textContent).not.toContain("· old");
     } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
   });
   it.each([1, 2, 3, 4, 5, 6, 7])("limits the tight attribute to eligible densities at %i columns", async count => {

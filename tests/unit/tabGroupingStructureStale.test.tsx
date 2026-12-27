@@ -34,6 +34,7 @@ vi.mock("../../src/components/layout/tabGrouping", async (importActual) => {
 
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import type { GroupingAnalysisResult } from "../../src/components/layout/tabGrouping";
 import {
   __resetGroupingPrecomputeForTests,
@@ -94,6 +95,8 @@ function planCards(): number {
 
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   resetStores();
   analysisHarness.calls = 0;
   analysisHarness.release = null;

@@ -4,6 +4,33 @@ import { forgetSessionDraft } from "../../lib/inputLineDraft";
 import { usePaneMetadataStore, useUiStore } from "../../stores/workspaceStore";
 import { registerTerminalCacheEvictionCleanup } from "./terminalCache";
 
+/** A slow launch must yield even to a click that leaves focus on the document body. */
+export function captureTerminalOpenFocus(sessionId: string, container: HTMLElement) {
+  const doc = container.ownerDocument;
+  const { activePaneId, focusRevision } = useUiStore.getState();
+  if (activePaneId !== sessionId || (doc.activeElement !== doc.body
+    && doc.activeElement !== container.closest("[data-dnd-pane-id]"))) return;
+  let pending = true;
+  const cancel = () => {
+    pending = false;
+    doc.removeEventListener("pointerdown", cancel, true);
+    doc.removeEventListener("focusin", cancel, true);
+  };
+  doc.addEventListener("pointerdown", cancel, true);
+  doc.addEventListener("focusin", cancel, true);
+  const focus = () => {
+    if (!pending || !doc.hasFocus()) return;
+    cancel();
+    const ui = useUiStore.getState();
+    if (ui.focusRevision !== focusRevision || ui.activePaneId !== sessionId
+      || container.closest("[hidden],[data-terminal-pane-hidden]") || container.parentElement?.closest("[inert]")) return;
+    focusController.focusSessionSoon(sessionId, {
+      immediate: true, requireRegisteredTarget: true, requireEligibleTerminal: true,
+    });
+  };
+  return { focus, cancel };
+}
+
 const TERMINAL_PLAIN_INPUT_KEYS = new Set([
   "Backspace",
   "Delete",

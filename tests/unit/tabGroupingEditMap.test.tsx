@@ -71,6 +71,7 @@ import {
   groupingEditDropTargets,
   TabGroupingPanel,
 } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import { TabGroupingButton } from "../../src/components/layout/TabGroupingButton";
 import { paneRefKey, parsePaneRefKey } from "../../src/components/layout/groupingEdit";
 import {
@@ -160,6 +161,8 @@ async function click(element: HTMLElement): Promise<void> {
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
   localStorage.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.value = mockGroupingAnalysis;
   editHarness.commands = [];
   prepareHarness.calls = 0;

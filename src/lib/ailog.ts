@@ -671,6 +671,7 @@ export interface StorageVolume {
 }
 
 export interface IndexStatus {
+  reprice?: "running" | "waiting" | "failed" | "done" | null;
   running: boolean;
   filesDone: number;
   filesTotal: number;
@@ -743,6 +744,8 @@ export interface IndexStartResult {
 
 export interface SummarizeStatus {
   running: boolean;
+  sessionsSkipped?: number;
+  stopReason?: string | null;
   sessionsDone: number;
   sessionsTotal: number;
   sessionsRemaining: number;
@@ -802,6 +805,7 @@ export interface DigestReport {
 
 export interface SummarizeProgress {
   phase: string;
+  sessionsSkipped?: number;
   sessionsDone: number;
   sessionsTotal: number;
   sessionsRemaining: number;
@@ -888,6 +892,10 @@ export async function ailogIndexCancel(): Promise<IndexCancelResult> {
 
 export async function ailogIndexStatus(): Promise<IndexStatus> {
   return invoke<IndexStatus>("ailog_index_status");
+}
+
+export async function ailogRepriceNow(): Promise<void> {
+  return invoke<void>("ailog_reprice_now");
 }
 
 export type SummaryRangePreset = "7d" | "30d" | "all";

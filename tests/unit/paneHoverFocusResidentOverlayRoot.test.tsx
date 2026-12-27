@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { setup, cleanup, mount, content, pointer, advance } from "./paneHoverFocusHarness";
+import { openResumePanel } from "../helpers/openResumePanel";
 import { GroupingFlightHost } from "../../src/components/layout/GroupingFlightHost";
 import { useUiStore } from "../../src/stores/uiStore";
 
@@ -27,6 +28,17 @@ async function mountResidentFlightHost() {
 }
 
 describe("resident overlay roots", () => {
+  it("keeps hover focus available while the resume list is open, including after a checkbox click", async () => {
+    await mount();
+    const list = await openResumePanel();
+    try {
+      const input = list.panel.querySelector("input")!;
+      await act(async () => { input.focus(); input.click(); });
+      expect(document.activeElement).toBe(input);
+      await aim(); await advance(100); await advance(0);
+      expect(active()).toBe("b");
+    } finally { await list.close(); }
+  });
   it("R01 the idle GroupingFlightHost does not block hover focus", async () => {
     await mountResidentFlightHost();
     await mount(); await aim(); await advance(99); expect(active()).toBe("a");

@@ -46,9 +46,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Where the iPhone app can be installed from (a TestFlight public link).
@@ -63,6 +63,7 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 const GRACEFUL_STOP: Duration = Duration::from_millis(1500);
 /// While running, re-check that the route is published every N intervals.
 const PUBLISH_CHECK_EVERY: u32 = 5;
+const SETTINGS_RETRIES: u8 = 6;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -75,6 +76,8 @@ pub struct Timing {
     pub stable_after: Duration,
     /// How often the supervisor looks.
     pub supervise: Duration,
+    /// Delay between attempts to read the switch at startup.
+    pub settings_retry: Duration,
     /// Looks (one `grace_step` apart) at a foreign route's server before it is
     /// called silent.
     pub grace_tries: u32,
@@ -89,6 +92,7 @@ impl Default for Timing {
             start_timeout: Duration::from_secs(25),
             stable_after: Duration::from_secs(60),
             supervise: Duration::from_secs(3),
+            settings_retry: Duration::from_secs(10),
             grace_tries: 8,
             grace_step: Duration::from_secs(1),
             delays: [5, 10, 20, 60].map(Duration::from_secs),
@@ -104,6 +108,9 @@ pub trait TailscaleApi: Send + Sync {
     fn info(&self) -> BoxFuture<'_, TailscaleInfo>;
     /// `tailscale serve status --json`; `None` when it could not be read.
     fn serve_status(&self) -> BoxFuture<'_, Option<String>>;
+    fn funnel_status(&self) -> BoxFuture<'_, (Option<String>, TailscaleInfo)> {
+        Box::pin(async move { tokio::join!(self.serve_status(), self.info()) })
+    }
     /// Publish `/pocket` on this PC, proxying to `127.0.0.1:<port>`.
     fn serve_set(&self, port: u16) -> BoxFuture<'_, bool>;
     /// Remove only the `/pocket` route.
@@ -112,6 +119,12 @@ pub trait TailscaleApi: Send + Sync {
 
 pub struct RealTailscale;
 
+fn valid_serve_status(text: String) -> Option<String> {
+    // Unreadable output must never be interpreted as an empty configuration.
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    (value.is_object() || value.is_null()).then_some(text)
+}
+
 impl TailscaleApi for RealTailscale {
     fn info(&self) -> BoxFuture<'_, TailscaleInfo> {
         Box::pin(pocket::tailscale_info())
@@ -119,10 +132,21 @@ impl TailscaleApi for RealTailscale {
     fn serve_status(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async {
             let text = pocket::run_tailscale(&["serve", "status", "--json"]).await?;
-            // Text that is not a configuration counts as "could not be read",
-            // never as "there is no route".
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            (value.is_object() || value.is_null()).then_some(text)
+            valid_serve_status(text)
+        })
+    }
+    fn funnel_status(&self) -> BoxFuture<'_, (Option<String>, TailscaleInfo)> {
+        Box::pin(async {
+            // Busy PCs can need over two seconds. Keep the longer timeout
+            // local to the watchdog, off the settings and exit paths.
+            let limit = Duration::from_secs(3);
+            let (serve, info) = tokio::join!(
+                pocket::run_tailscale_probe(&["serve", "status", "--json"], limit),
+                pocket::run_tailscale_probe(&["status", "--json"], limit),
+            );
+            let json = serve.success.then_some(serve.stdout).flatten().and_then(valid_serve_status);
+            let ts = pocket::parse_tailscale_status(info.installed, info.stdout.as_deref().unwrap_or(""));
+            (json, ts)
         })
     }
     fn serve_set(&self, port: u16) -> BoxFuture<'_, bool> {
@@ -138,7 +162,7 @@ async fn run_serve_change(args: Vec<String>) -> bool {
     pocket::run_tailscale_change(&refs).await
 }
 
-/// `tailscale serve --bg --set-path=/pocket http://127.0.0.1:<port>/pocket`
+/// The public handler stays put. Only its local target carries the value.
 pub fn serve_set_args(port: u16) -> Vec<String> {
     vec![
         "serve".into(),
@@ -159,9 +183,39 @@ pub fn serve_off_args() -> Vec<String> {
     ]
 }
 
-/// The whole proxy URL this module publishes for a local port.
+fn new_access_key() -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn access_key() -> &'static str {
+    // Child restarts within one mycmux process must keep the same target.
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(new_access_key)
+}
+
+/// Private local target. Never put it in diagnostics or pairing data.
 pub fn proxy_url(port: u16) -> String {
-    format!("http://127.0.0.1:{port}/pocket")
+    format!("http://127.0.0.1:{port}/{}/pocket", access_key())
+}
+
+pub(crate) fn is_keyed_proxy(proxy: &str) -> bool {
+    let Some((port, key)) = proxy.trim_end_matches('/')
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.strip_suffix("/pocket"))
+        .and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    port.parse::<u16>().is_ok()
+        && key.len() >= 32
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn managed_target(proxy: &str, port: u16) -> bool {
+    is_keyed_proxy(proxy) || same_proxy(proxy, &format!("http://127.0.0.1:{port}/pocket"))
 }
 
 /// The local port of a `Proxy` target, when it points at this PC.
@@ -171,6 +225,28 @@ pub fn local_port_of_proxy(proxy: &str) -> Option<u16> {
         "127.0.0.1" | "localhost" | "[::1]" | "::1" => url.port_or_known_default(),
         _ => None,
     }
+}
+
+// Regular installations can use the same local server.
+// OS locks go away even after a crash. No profile writes to another's files.
+fn route_lock_file(port: u16) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true).truncate(false).read(true).write(true)
+        .open(std::env::temp_dir().join(format!("mycmux-pocket-{port}.lock")))
+}
+
+fn share_route(port: u16) -> Option<std::fs::File> {
+    let file = route_lock_file(port).ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
+}
+
+// The departing publisher can release one exact target to its last user.
+// Never put the local access key in the shared temp folder.
+fn route_handoff(dns: &str, proxy: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = Sha256::digest(format!("{dns}\n{}", proxy.trim_end_matches('/')).as_bytes());
+    std::env::temp_dir().join(format!("mycmux-pocket-{}.handoff", hex::encode(id)))
 }
 
 fn same_proxy(a: &str, b: &str) -> bool {
@@ -520,8 +596,10 @@ pub fn machine_config(home: &Path, windows: bool, bridge_cli: &Path) -> serde_js
 /// nothing about mycmux, and on Windows the job object covers that case. The
 /// program also adds the server folder to `sys.path` itself, so it works the
 /// same with `-I` and with or without a `python3XX._pth` file.
-pub const LAUNCHER_PY: &str = r#"import os, runpy, stat, sys, threading, time
+pub const LAUNCHER_PY: &str = r#"import os, runpy, signal, stat, sys, threading, time
 
+# A background parent may have ignored SIGINT. interrupt_main needs a handler.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 server_dir, port, state_dir = sys.argv[1:4]
 GRACE_SECONDS = 4.0
 
@@ -536,7 +614,6 @@ def stdin_is_a_pipe():
 def hard_stop():
     if os.name != "nt":
         try:
-            import signal
             if os.getpgrp() == os.getpid():
                 os.killpg(os.getpid(), signal.SIGKILL)
         except Exception:
@@ -665,41 +742,38 @@ impl Env {
 /// counts as off, and the routes we had published are salvaged from the text
 /// when they can still be read, so that they are not mistaken for somebody
 /// else's.
-fn load_settings(env: &Env) -> StoredSettings {
+fn read_settings(env: &Env) -> Result<StoredSettings, &'static str> {
     let path = env.settings_path();
-    // A file that exists but cannot be read right now (a virus scanner holding
-    // it) is tried again: "no settings" would lose the record of our route.
-    let mut read = std::fs::read(&path);
-    for _ in 0..FILE_BUSY_TRIES {
-        match &read {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+    // A virus scanner can briefly hold the file open without sharing on Windows.
+    // Wait out that lock before reporting a failure or delaying startup.
+    let mut retries = 0;
+    let bytes = loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoredSettings::default()),
+            Err(_) if retries < FILE_BUSY_TRIES => {
+                retries += 1;
                 std::thread::sleep(FILE_BUSY_WAIT);
-                read = std::fs::read(&path);
             }
-            _ => break,
+            Err(_) => return Err("settings_unreadable"),
         }
-    }
-    let Ok(bytes) = read else {
-        return StoredSettings::default();
     };
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    if let Ok(settings) = serde_json::from_str::<StoredSettings>(&text) {
-        return settings;
+    if let Ok(settings) = serde_json::from_slice::<StoredSettings>(&bytes) {
+        return Ok(settings);
     }
+    let text = String::from_utf8_lossy(&bytes);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_or(0, |d| d.as_nanos());
     let aside = path.with_file_name(format!("settings.json.broken-{stamp}"));
-    let moved = std::fs::rename(&path, &aside).is_ok();
+    std::fs::rename(&path, &aside).map_err(|_| "settings_unreadable")?;
     let salvaged = StoredSettings {
         enabled: false,
         published_proxy: scrape_string_value(&text, "publishedProxy"),
         previous_proxy: scrape_string_value(&text, "previousProxy"),
     };
-    if moved && salvaged.has_record() {
-        let _ = save_settings(env, &salvaged);
-    }
-    salvaged
+    save_settings(env, &salvaged).map_err(|_| "settings_failed")?;
+    Ok(salvaged)
 }
 
 /// How often, and how long apart, a file another program holds open is tried.
@@ -727,6 +801,34 @@ fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
 fn save_settings(env: &Env, settings: &StoredSettings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     write_atomically(&env.settings_path(), &text)
+}
+
+fn clear_login_copies(env: &Env) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let entries = match std::fs::read_dir(env.state_dir()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut result = Ok(());
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                result = Err(error);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if name == "quota-accounts.json" || name.to_string_lossy().starts_with("quota-accounts.json.tmp.") {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                if e.kind() != ErrorKind::NotFound {
+                    result = Err(e);
+                }
+            }
+        }
+    }
+    result
 }
 
 fn write_support_files(env: &Env, bundle: &Bundle) -> Result<(), String> {
@@ -888,6 +990,8 @@ fn spawn_process(env: &Env, bundle: &Bundle, port: u16) -> Result<ServerProcess,
     let log = open_log(&env.log_path())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
     let (program, args) = server_command(bundle, &env.launcher_path(), &state_dir, port);
+    // With these scripts of ours the server reads and answers Claude's questions.
+    let ask_bridge = bundle.server_dir.with_file_name("bridge");
     let mut command = Command::new(program);
     command
         .args(args)
@@ -895,8 +999,11 @@ fn spawn_process(env: &Env, bundle: &Bundle, port: u16) -> Result<ServerProcess,
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
+        .env("POCKET_ACCESS_KEY", access_key())
         .env("POCKET_STATE_DIR", &state_dir)
         .env("POCKET_MACHINE_CONFIG", state_dir.join("machine.json"))
+        .env("POCKET_ASK_BRIDGE_DIR", &ask_bridge)
+        .env("MYCMUX_AGENT_CLI", ask_bridge.join("mycmux_agent_cli.py"))
         .env("PYTHONDONTWRITEBYTECODE", "1");
     if let Some(runtime) = &env.runtime_dir {
         command.env("MYCMUX_RUNTIME_DIR", runtime);
@@ -931,38 +1038,51 @@ fn spawn_process(env: &Env, bundle: &Bundle, port: u16) -> Result<ServerProcess,
     })
 }
 
-/// What answered on a port's `/pocket/api/hello`.
+/// What answered the local target's hello request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HelloInfo {
     /// It is this app's server.
     pocket: bool,
+    /// Pocket specifically refused the request. Other programs also return 401 or 403.
+    denied: bool,
     /// The state folder the server says it uses (`stateDir`).
     state_dir: Option<String>,
 }
 
 /// `None`: nothing answered (refused, timed out). Otherwise what did.
-async fn hello_info(port: u16) -> Option<HelloInfo> {
+async fn hello_info(proxy: &str) -> Option<HelloInfo> {
+    local_port_of_proxy(proxy)?;
+    let target = reqwest::Url::parse(proxy).ok()?;
+    if !matches!(target.scheme(), "http" | "https") || !target.username().is_empty()
+        || target.password().is_some() || target.query().is_some() || target.fragment().is_some()
+        || (target.path().trim_end_matches('/') != "/pocket" && !is_keyed_proxy(proxy))
+    {
+        return None;
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let url = format!("http://127.0.0.1:{port}/pocket/api/hello");
+    let url = format!("{}/api/hello", proxy.trim_end_matches('/'));
     let response = client.get(url).send().await.ok()?;
-    let success = response.status().is_success();
+    let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    let state_dir = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.get("stateDir").and_then(|d| d.as_str()).map(str::to_string));
+    let reply = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
     Some(HelloInfo {
-        pocket: success && is_pocket_hello(&body),
-        state_dir,
+        pocket: status.is_success() && is_pocket_hello(&body),
+        denied: matches!(status.as_u16(), 401 | 403) && reply["error"] == "notAllowed",
+        state_dir: reply["stateDir"].as_str().map(str::to_string),
     })
 }
 
+pub(crate) async fn proxy_answers(proxy: &str) -> bool {
+    hello_info(proxy).await.is_some_and(|info| info.pocket)
+}
+
 async fn hello_ok(port: u16) -> bool {
-    hello_info(port).await.is_some_and(|info| info.pocket)
+    proxy_answers(&proxy_url(port)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -972,10 +1092,18 @@ async fn hello_ok(port: u16) -> bool {
 #[derive(Default)]
 struct Inner {
     env: Option<Env>,
+    /// Last known choice for the panel. Never write this back after a failed read.
+    enabled: bool,
     process: Option<ServerProcess>,
     port: Option<u16>,
     /// An already published server is being used; nothing of ours runs.
     external: bool,
+    shared_route: Option<std::fs::File>,
+    // Keep the identity even if the supervisor lets go of the stopped server.
+    shared_target: Option<(u16, PathBuf)>,
+    /// Keep watching the original port after stopping, even without a route.
+    funnel_port: Option<u16>,
+    external_funnel: bool,
     /// Machine-readable reason of the last failure ("" when none).
     error: String,
     /// When the supervisor tries again (no running child, or a dead one).
@@ -1005,9 +1133,15 @@ const MISSED_CHECKS_TO_RESTART: u8 = 6;
 const LEFTOVER_CHECK_EVERY: u32 = 20;
 
 pub struct PocketRuntime {
+    // Capture the launch mode once, before restore and supervision move to other threads.
+    local_only: bool,
     tailscale: Arc<dyn TailscaleApi>,
     timing: Timing,
     transition: AsyncMutex<()>,
+    // An off press can write before the current transition finishes.
+    settings_io: Mutex<()>,
+    retry: tokio::sync::Notify,
+    app: std::sync::OnceLock<tauri::AppHandle>,
     inner: Mutex<Inner>,
     exiting: AtomicBool,
     /// Bumped on every start/stop so that an older supervisor ends itself.
@@ -1015,13 +1149,14 @@ pub struct PocketRuntime {
     /// A server whose pipe was closed by `close_pipe_for_exit`, waiting for
     /// `see_out_for_exit` to see it out.
     dying: Mutex<Option<ServerProcess>>,
+    unpublishing: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PocketSetup {
     /// The user turned the feature on.
     pub enabled: bool,
-    /// This build carries the server (or an existing one is in use).
+    /// This build carries the server, independently of any external route.
     pub bundle_present: bool,
     /// mycmux itself runs the server.
     pub managed: bool,
@@ -1032,7 +1167,7 @@ pub struct PocketSetup {
     pub stages: Stages,
     /// `no_bundle`, `spawn_failed`, `start_timeout`, `server_exited`,
     /// `serve_failed`, `foreign_route`, `foreign_route_remote`,
-    /// `funnel_in_use`, `settings_failed`, or empty.
+    /// Funnel, settings and local cleanup errors, or empty.
     pub error: String,
     /// The server's own log, for a failure the screen cannot explain.
     pub log_path: String,
@@ -1043,7 +1178,7 @@ pub struct PocketSetup {
 /// How one start attempt ended.
 enum Attempt {
     Running(u16),
-    External(u16),
+    External(u16, std::fs::File, PathBuf),
     /// The serve configuration could not be read: nothing was done.
     Unreadable,
     /// A foreign `/pocket` route nobody answers behind (`remote`: it points at
@@ -1068,13 +1203,18 @@ impl PocketRuntime {
 
     pub fn with_timing(tailscale: Arc<dyn TailscaleApi>, timing: Timing) -> Arc<Self> {
         Arc::new(Self {
+            local_only: crate::test_profile::is_active(),
             tailscale,
             timing,
             transition: AsyncMutex::new(()),
+            settings_io: Mutex::new(()),
+            retry: tokio::sync::Notify::new(),
+            app: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
             exiting: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             dying: Mutex::new(None),
+            unpublishing: Mutex::new(None),
         })
     }
 
@@ -1084,6 +1224,28 @@ impl PocketRuntime {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn settings(&self, env: &Env) -> Result<StoredSettings, &'static str> {
+        let _guard = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
+        read_settings(env)
+    }
+
+    /// Never write a snapshot that predates an await or another window's off press.
+    fn edit_settings(
+        &self,
+        env: &Env,
+        expected: Option<&StoredSettings>,
+        edit: impl FnOnce(&mut StoredSettings),
+    ) -> Result<StoredSettings, &'static str> {
+        let _guard = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stored = read_settings(env)?;
+        if expected.is_some_and(|before| before != &stored) {
+            return Err("settings_changed");
+        }
+        edit(&mut stored);
+        save_settings(env, &stored).map_err(|_| "settings_failed")?;
+        Ok(stored)
     }
 
     fn delay(&self, attempt: usize) -> Duration {
@@ -1101,11 +1263,56 @@ impl PocketRuntime {
     pub fn close_pipe_for_exit(&self) {
         self.exiting.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let process = self.lock().process.take();
+        let process = {
+            let mut inner = self.lock();
+            inner.shared_route = None;
+            if !inner.process.as_mut().is_some_and(ServerProcess::alive) {
+                inner.port = None;
+            }
+            inner.process.take()
+        };
         if let Some(mut process) = process {
             process.close_pipe();
             *self.dying.lock().unwrap_or_else(|p| p.into_inner()) = Some(process);
         }
+    }
+
+    /// Start after the layout is safe. Scrollback and terminal cleanup can
+    /// proceed in parallel, all within the same exit deadline.
+    pub fn unpublish_for_exit(self: &Arc<Self>, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            crate::diag_warn!("pocket", "no time left to check the route on exit");
+            return;
+        }
+        // Leave time to cancel the CLI and log before the exit worker is cut off.
+        let cutoff = deadline - (remaining / 10).min(Duration::from_millis(100));
+        let (done, receiver) = mpsc::channel();
+        *self.unpublishing.lock().unwrap_or_else(|p| p.into_inner()) = Some(receiver);
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let cleanup = async {
+                let _guard = runtime.transition.lock().await;
+                if Instant::now() >= cutoff {
+                    return false;
+                }
+                let (env, port, external, shared) = {
+                    let mut inner = runtime.lock();
+                    inner.shared_route = None;
+                    (inner.env.clone(), inner.port, inner.external, inner.shared_target.take())
+                };
+                if let Some((port, marker)) = shared.filter(|(_, path)| path.is_file()) {
+                    return runtime.remove_handed_off_route(port, &marker).await;
+                }
+                let Some(env) = env else { return true };
+                external || runtime.remove_recorded_route(&env, port, true).await
+            };
+            let remaining = cutoff.saturating_duration_since(Instant::now());
+            if !tokio::time::timeout(remaining, cleanup).await.unwrap_or(false) {
+                crate::diag_warn!("pocket", "exit could not confirm route removal; keeping the record for startup");
+            }
+            let _ = done.send(());
+        });
     }
 
     /// Last step of leaving: see the server out, waiting no longer than
@@ -1116,12 +1323,20 @@ impl PocketRuntime {
         if let Some(process) = process {
             process.finish(deadline);
         }
+        let pending = self.unpublishing.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(done) = pending {
+            if done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+                crate::diag_warn!("pocket", "exit budget exhausted while checking the route");
+            }
+        }
     }
 
     /// Both steps at once (tests, and callers with no budget of their own).
-    pub fn shutdown(&self) {
+    pub fn shutdown(self: &Arc<Self>) {
+        let deadline = Instant::now() + GRACEFUL_STOP;
         self.close_pipe_for_exit();
-        self.see_out_for_exit(Instant::now() + GRACEFUL_STOP);
+        self.unpublish_for_exit(deadline);
+        self.see_out_for_exit(deadline);
     }
 
     /// Stop the server and the supervisor for an update install, without
@@ -1147,6 +1362,9 @@ impl PocketRuntime {
             let old = inner.process.take();
             *inner = Inner {
                 env: Some(env.clone()),
+                enabled: true,
+                funnel_port: inner.funnel_port,
+                shared_target: inner.shared_target.take(),
                 ..Inner::default()
             };
             old
@@ -1163,12 +1381,13 @@ impl PocketRuntime {
     }
 
     /// One try at bringing things up, with its bookkeeping.
-    async fn run_attempt(&self, env: &Env, generation: u64) -> Result<(), String> {
+    async fn run_attempt(self: &Arc<Self>, env: &Env, generation: u64) -> Result<(), String> {
         let attempt = self.attempt_start(env, generation).await;
         let mut ensure = false;
         let result = {
             let mut inner = self.lock();
             match attempt {
+                Attempt::Running(_) if inner.funnel_port.is_some() => Err("funnel_in_use".into()),
                 Attempt::Running(_) => {
                     inner.error.clear();
                     inner.restart_due = None;
@@ -1176,7 +1395,10 @@ impl PocketRuntime {
                     ensure = true;
                     Ok(())
                 }
-                Attempt::External(port) => {
+                Attempt::External(port, lease, marker) => {
+                    inner.funnel_port = None;
+                    inner.shared_target = Some((port, marker));
+                    inner.shared_route = Some(lease);
                     inner.external = true;
                     inner.port = Some(port);
                     inner.error.clear();
@@ -1205,7 +1427,12 @@ impl PocketRuntime {
                 }
                 Attempt::Failed(code) => {
                     inner.error = code.clone();
-                    inner.restart_due = Some(Instant::now() + self.delay(inner.attempt));
+                    let mut wait = self.delay(inner.attempt);
+                    if inner.funnel_port.is_some() {
+                        // Leave room for the next supervisor tick and status reads.
+                        wait = wait.min(Duration::from_secs(45));
+                    }
+                    inner.restart_due = Some(Instant::now() + wait);
                     inner.attempt = inner.attempt.saturating_add(1);
                     Err(code)
                 }
@@ -1219,8 +1446,13 @@ impl PocketRuntime {
         result
     }
 
+    // Test profiles still check for Funnel exposure, but never probe or adopt a Serve target.
+    fn usable_proxy(&self, serve: &str, dns: &str) -> Option<String> {
+        if self.local_only { None } else { pocket::pocket_proxy_from_serve(serve, dns) }
+    }
+
     /// Decide from the serve configuration what to do, and do it.
-    async fn attempt_start(&self, env: &Env, generation: u64) -> Attempt {
+    async fn attempt_start(self: &Arc<Self>, env: &Env, generation: u64) -> Attempt {
         if !self.is_current(generation) {
             return Attempt::Failed("exiting".into());
         }
@@ -1253,18 +1485,39 @@ impl PocketRuntime {
             self.lock().known_routes = Some(other_routes(&json));
             json
         };
-        let current = pocket::pocket_proxy_from_serve(&serve, &ts.dns_name);
-        let stored = load_settings(env);
+        let current = self.usable_proxy(&serve, &ts.dns_name);
+        let Ok(stored) = self.settings(env) else { return Attempt::Unreadable };
         let current_ours = match current.as_deref() {
             Some(proxy) if self.route_is_ours(env, &stored, proxy, None).await => Some(proxy),
             _ => None,
         };
-        // Our own route leads in from the internet while a Funnel is on: nothing is started behind it.
-        if current_ours.is_some() && env.bundle.is_some() && pocket::funnel_on_443(&serve, &ts.dns_name) {
-            return Attempt::Failed("funnel_in_use".into());
+        let preferred = stored.published_proxy.as_deref().filter(|_| !self.local_only).and_then(local_port_of_proxy);
+        let (blocked, ran_here) = {
+            let inner = self.lock();
+            (inner.funnel_port, inner.started_at.is_some())
+        };
+        // A lost record never grants permission to modify a route. We can
+        // still resume our own stopped child on its original private port.
+        let resume = blocked.filter(|&port| {
+            ran_here && stored.enabled && env.bundle.is_some() && current_ours.is_none()
+                && current.as_deref().is_some_and(|c| same_proxy(c, &proxy_url(port)))
+        });
+        if env.bundle.is_some() && (current.is_none() || current_ours.is_some() || resume.is_some()) {
+            for port in [blocked, current_ours.and_then(local_port_of_proxy), preferred].into_iter().flatten() {
+                if pocket::funnel_reaches_port(&serve, &ts.dns_name, port) {
+                    self.lock().funnel_port = Some(port);
+                    return Attempt::Failed("funnel_in_use".into());
+                }
+            }
+        }
+        let resume = resume.filter(|&port| port_is_free(port));
+        if blocked.is_some() {
+            let mut inner = self.lock();
+            inner.funnel_port = None;
+            inner.error.clear();
         }
         let mut foreign_answers = false;
-        if let (Some(proxy), None) = (current.as_deref(), current_ours) {
+        if let (Some(proxy), None, None) = (current.as_deref(), current_ours, resume) {
             if let Some(port) = local_port_of_proxy(proxy) {
                 // A route someone else made may point at a server that is just
                 // starting (this PC booting, a scheduled task not yet up).
@@ -1272,7 +1525,7 @@ impl PocketRuntime {
                     if !self.is_current(generation) {
                         return Attempt::Failed("exiting".into());
                     }
-                    if hello_ok(port).await {
+                    if proxy_answers(proxy).await {
                         foreign_answers = true;
                         break;
                     }
@@ -1284,12 +1537,14 @@ impl PocketRuntime {
                     if !self.is_current(generation) {
                         return Attempt::Failed("exiting".into());
                     }
-                    return Attempt::External(port);
+                    let Some(lease) = share_route(port) else { return Attempt::Unreadable };
+                    return Attempt::External(port, lease, route_handoff(&ts.dns_name, proxy));
                 }
             }
         }
         let route = classify_route(current.as_deref(), current_ours, foreign_answers);
-        match plan(true, env.bundle.is_some(), route) {
+        let action = if resume.is_some() { Plan::StartBundled } else { plan(true, env.bundle.is_some(), route) };
+        match action {
             Plan::Disabled => Attempt::Failed("disabled".into()),
             Plan::UseExisting => Attempt::Failed("unreachable".into()),
             Plan::Foreign => Attempt::Foreign {
@@ -1298,9 +1553,9 @@ impl PocketRuntime {
             Plan::NoBundle => Attempt::NoBundle,
             Plan::StartBundled => {
                 // The port of our own earlier route when it is still free.
-                let preferred = stored.published_proxy.as_deref().and_then(local_port_of_proxy);
-                match self.spawn_server(env, preferred, generation).await {
+                match self.spawn_server(env, resume.or(preferred), generation, &ts).await {
                     Ok(port) => Attempt::Running(port),
+                    Err(code) if code == "serve_unreadable" => Attempt::Unreadable,
                     Err(code) => Attempt::Failed(code.split(':').next().unwrap_or("spawn_failed").to_string()),
                 }
             }
@@ -1309,11 +1564,32 @@ impl PocketRuntime {
 
     /// Start the child, keep it in `inner` from the first moment, and wait
     /// until it answers.
-    async fn spawn_server(&self, env: &Env, preferred: Option<u16>, generation: u64) -> Result<u16, String> {
+    async fn spawn_server(
+        self: &Arc<Self>,
+        env: &Env,
+        preferred: Option<u16>,
+        generation: u64,
+        ts: &TailscaleInfo,
+    ) -> Result<u16, String> {
         let bundle = env.bundle.clone().ok_or("no_bundle")?;
         write_support_files(env, &bundle)?;
         let port = choose_port(preferred, port_is_free, any_free_port)
             .ok_or("spawn_failed: no free port")?;
+        if ts.installed {
+            // Port selection and the earlier ownership check can both take time.
+            let latest = self.tailscale.serve_status().await.ok_or("serve_unreadable")?;
+            // Even a vacant port can still be the target of a stopped installation's route.
+            if self.local_only && pocket::pocket_proxy_from_serve(&latest, &ts.dns_name)
+                .as_deref().and_then(local_port_of_proxy) == Some(port)
+            {
+                return Err("serve_unreadable".into());
+            }
+            if pocket::funnel_reaches_port(&latest, &ts.dns_name, port) {
+                self.lock().funnel_port = Some(port);
+                return Err("funnel_in_use".into());
+            }
+        }
+        let started;
         {
             // Spawn and store under one lock, so that an exit that arrives
             // now either stops this child or is seen by the check below.
@@ -1322,10 +1598,16 @@ impl PocketRuntime {
                 return Err("exiting".into());
             }
             let process = spawn_process(env, &bundle, port)?;
+            started = Instant::now();
             inner.process = Some(process);
+            inner.shared_target = None;
             inner.port = Some(port);
-            inner.started_at = Some(Instant::now());
+            if inner.funnel_port.take().is_some() {
+                inner.error.clear();
+            }
+            inner.started_at = Some(started);
         }
+        self.watch_funnel(generation, port, started);
         let deadline = Instant::now() + self.timing.start_timeout;
         loop {
             if hello_ok(port).await {
@@ -1335,6 +1617,7 @@ impl PocketRuntime {
                 let mut inner = self.lock();
                 let alive = inner.process.as_mut().map(ServerProcess::alive);
                 match alive {
+                    None if inner.funnel_port.is_some() => return Err("funnel_in_use".into()),
                     None => return Err("exiting".into()),
                     Some(false) => {
                         // Already dead: stopping it only reaps it, no waiting.
@@ -1373,9 +1656,9 @@ impl PocketRuntime {
     /// is not ours. Returns whether it is published; `Ok(false)` means it
     /// cannot be yet (Tailscale not ready, status unreadable, foreign route).
     async fn ensure_published(&self) -> Result<bool, String> {
-        let (port, env) = {
+        let (port, env, started) = {
             let inner = self.lock();
-            (inner.port, inner.env.clone())
+            (inner.port, inner.env.clone(), inner.started_at)
         };
         let (Some(port), Some(env)) = (port, env) else {
             return Ok(false);
@@ -1384,15 +1667,22 @@ impl PocketRuntime {
             return Ok(false);
         }
         let ts = self.tailscale.info().await;
-        if !(ts.installed && ts.running() && ts.https_enabled) {
+        if !ts.installed || !ts.running() {
             return Ok(false);
         }
         let Some(serve) = self.tailscale.serve_status().await else {
             return Ok(false);
         };
+        if pocket::funnel_reaches_port(&serve, &ts.dns_name, port) {
+            self.stop_behind_funnel(port, started).await;
+            return Ok(false);
+        }
+        if self.local_only || !ts.https_enabled {
+            return Ok(false);
+        }
         let current = pocket::pocket_proxy_from_serve(&serve, &ts.dns_name);
         let desired = proxy_url(port);
-        let mut stored = load_settings(&env);
+        let Ok(stored) = self.settings(&env) else { return Ok(false) };
         let first_routes = other_routes(&serve);
         let mut replaced = None;
         if let Some(current) = &current {
@@ -1401,15 +1691,11 @@ impl PocketRuntime {
                 // included), on a number outside the dynamic range, or answered
                 // by a server with another state folder. Never adopted, never
                 // overwritten.
-                return Ok(self.meet_foreign_route(current, port).await);
+                return Ok(self.meet_foreign_route(current, port, &ts.dns_name).await);
             }
             if same_proxy(current, &desired) {
-                if pocket::funnel_on_443(&serve, &ts.dns_name) {
-                    self.stop_behind_funnel().await;
-                    return Ok(false);
-                }
-                if stored.previous_proxy.take().is_some() {
-                    let _ = save_settings(&env, &stored);
+                if stored.previous_proxy.is_some() {
+                    let _ = self.edit_settings(&env, Some(&stored), |s| s.previous_proxy = None);
                 }
                 self.clear_publish_errors();
                 return Ok(true);
@@ -1428,6 +1714,10 @@ impl PocketRuntime {
         let Some(again) = self.tailscale.serve_status().await else {
             return Ok(false);
         };
+        if pocket::funnel_reaches_port(&again, &ts.dns_name, port) {
+            self.stop_behind_funnel(port, started).await;
+            return Ok(false);
+        }
         let second_routes = other_routes(&again);
         {
             let mut inner = self.lock();
@@ -1461,19 +1751,27 @@ impl PocketRuntime {
         }
         // The record comes first: if `serve --bg` times out or mycmux dies in
         // the middle, whatever it left behind is still recognised as ours.
-        stored.previous_proxy = replaced;
-        stored.published_proxy = Some(desired);
-        if save_settings(&env, &stored).is_err() {
-            // Without the record our own route would look like somebody else's.
-            self.lock().error = "settings_failed".into();
-            return Err("settings_failed".into());
+        if self.exiting.load(Ordering::SeqCst) || self.lock().process.is_none() {
+            return Ok(false);
         }
+        let recorded = match self.edit_settings(&env, Some(&stored), |s| {
+            s.previous_proxy = replaced;
+            s.published_proxy = Some(desired);
+        }) {
+            Ok(record) => record,
+            Err("settings_failed") => {
+                self.lock().error = "settings_failed".into();
+                return Err("settings_failed".into());
+            }
+            Err(_) => return Ok(false),
+        };
         if !self.tailscale.serve_set(port).await {
             self.lock().error = "serve_failed".into();
             return Err("serve_failed".into());
         }
-        stored.previous_proxy = None;
-        let _ = save_settings(&env, &stored);
+        if recorded.previous_proxy.is_some() {
+            let _ = self.edit_settings(&env, Some(&recorded), |s| s.previous_proxy = None);
+        }
         self.clear_publish_errors();
         Ok(true)
     }
@@ -1483,8 +1781,9 @@ impl PocketRuntime {
     /// hand-written and name somebody else's server.
     /// * Not in the record, not on this PC, or outside the dynamic port range
     ///   (except the port we are running on right now): not ours.
-    /// * A server answers there: ours only when it is this app's and its
-    ///   `stateDir` is this installation's state folder.
+    /// * A Pocket hello must name this installation's state folder.
+    /// * If Pocket refuses the request, only a matching record with the full
+    ///   private path identifies our route. A legacy path has no such proof.
     /// * Nothing answers (our server is stopped or not started yet), or
     ///   something that is no phone server at all (another program was given
     ///   the number while ours was off): ours, because the number is in range
@@ -1502,21 +1801,29 @@ impl PocketRuntime {
         let Some(port) = local_port_of_proxy(proxy) else {
             return false;
         };
-        if Some(port) != own_port && !in_dynamic_range(port) {
+        if !managed_target(proxy, port) || (Some(port) != own_port && !in_dynamic_range(port)) {
             return false;
         }
-        match hello_info(port).await {
+        // After reusing a free port the new child only accepts this launch's
+        // value, while Serve still points at the previous target.
+        let rekeying = Some(port) == own_port && !same_proxy(proxy, &proxy_url(port)) && {
+            let mut inner = self.lock();
+            inner.port == Some(port) && inner.process.as_mut().is_some_and(ServerProcess::alive)
+        };
+        let current = rekeying.then(|| proxy_url(port));
+        match hello_info(current.as_deref().unwrap_or(proxy)).await {
+            Some(info) if info.denied && !is_keyed_proxy(proxy) => false,
             Some(info) if info.pocket => info
                 .state_dir
                 .as_deref()
                 .is_some_and(|dir| is_own_state_dir(env, dir)),
-            _ => true,
+            _ => !rekeying,
         }
     }
 
     fn clear_publish_errors(&self) {
         let mut inner = self.lock();
-        if matches!(inner.error.as_str(), "serve_failed" | "foreign_route" | "foreign_route_remote" | "funnel_in_use" | "settings_failed") {
+        if inner.funnel_port.is_none() && matches!(inner.error.as_str(), "serve_failed" | "foreign_route" | "foreign_route_remote" | "funnel_in_use" | "settings_failed") {
             inner.error.clear();
         }
     }
@@ -1525,7 +1832,7 @@ impl PocketRuntime {
     /// When its server answers, ours steps aside and that one is used; when it
     /// does not (or it points at another machine) nothing is touched and the
     /// panel says why. Returns whether `/pocket` ends up usable.
-    async fn meet_foreign_route(&self, proxy: &str, own_port: u16) -> bool {
+    async fn meet_foreign_route(&self, proxy: &str, own_port: u16, dns: &str) -> bool {
         match local_port_of_proxy(proxy) {
             // Our own port without our record: do not trust it, do not stop
             // the one server that demonstrably works.
@@ -1534,12 +1841,15 @@ impl PocketRuntime {
                 false
             }
             Some(port) => {
-                if hello_ok(port).await {
+                if proxy_answers(proxy).await {
+                    let Some(lease) = share_route(port) else { return false };
                     let process = self.lock().process.take();
                     if let Some(process) = process {
                         stop_process(process).await;
                     }
                     let mut inner = self.lock();
+                    inner.shared_target = Some((port, route_handoff(dns, proxy)));
+                    inner.shared_route = Some(lease);
                     inner.external = true;
                     inner.port = Some(port);
                     inner.error.clear();
@@ -1566,7 +1876,15 @@ impl PocketRuntime {
     async fn supervise(self: Arc<Self>, generation: u64) {
         let mut ticks = 0u32;
         loop {
-            tokio::time::sleep(self.timing.supervise).await;
+            tokio::select! {
+                _ = tokio::time::sleep(self.timing.supervise) => {}
+                _ = self.retry.notified() => {
+                    let mut inner = self.lock();
+                    if inner.funnel_port.is_some() && self.is_current(generation) {
+                        inner.restart_due = Some(Instant::now());
+                    }
+                }
+            }
             if !self.is_current(generation) {
                 return;
             }
@@ -1608,14 +1926,25 @@ impl PocketRuntime {
             (inner.port, inner.external)
         };
         let Some(port) = port else { return true };
-        let mut fine = hello_ok(port).await;
-        if fine && external {
+        let fine = if external {
             let ts = self.tailscale.info().await;
-            if let (true, Some(serve)) = (ts.running(), self.tailscale.serve_status().await) {
-                let proxy = pocket::pocket_proxy_from_serve(&serve, &ts.dns_name);
-                fine = proxy.as_deref().and_then(local_port_of_proxy) == Some(port);
+            let (true, Some(serve)) = (ts.running(), self.tailscale.serve_status().await) else {
+                return true;
+            };
+            let proxy = pocket::pocket_proxy_from_serve(&serve, &ts.dns_name);
+            let fine = match proxy.as_deref() {
+                Some(target) if local_port_of_proxy(target) == Some(port) => proxy_answers(target).await,
+                _ => false,
+            };
+            let public = fine && pocket::funnel_reaches_port(&serve, &ts.dns_name, port);
+            let was_public = std::mem::replace(&mut self.lock().external_funnel, public);
+            if public && !was_public {
+                self.notify_funnel();
             }
-        }
+            fine
+        } else {
+            hello_ok(port).await
+        };
         let mut inner = self.lock();
         inner.missed = if fine { 0 } else { inner.missed.saturating_add(1) };
         let limit = if external { MISSED_CHECKS_TO_LET_GO } else { MISSED_CHECKS_TO_RESTART };
@@ -1628,11 +1957,71 @@ impl PocketRuntime {
         self.stop_current("server_exited", Duration::ZERO).await;
     }
 
-    /// A Funnel was switched on over our route: the server is stopped, the route and the Funnel are left as
-    /// they are, and a later attempt starts it again once the Funnel is off.
-    async fn stop_behind_funnel(&self) {
-        let wait = self.delay(self.lock().attempt);
-        self.stop_current("funnel_in_use", wait).await;
+    fn notify_funnel(&self) {
+        if let Some(app) = self.app.get() {
+            let _ = app.emit("mycmux://pocket-funnel", ());
+        }
+    }
+
+    /// A publish can wait twenty seconds and a new child can take even
+    /// longer to answer. Neither may hold up the safety check.
+    fn watch_funnel(self: &Arc<Self>, generation: u64, port: u16, started: Instant) {
+        let weak = Arc::downgrade(self);
+        let interval = (self.timing.supervise * 2).clamp(Duration::from_millis(100), Duration::from_secs(6));
+        tauri::async_runtime::spawn(async move {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = weak.upgrade() else { return };
+                if !runtime.is_current(generation) {
+                    return;
+                }
+                {
+                    let inner = runtime.lock();
+                    if inner.process.is_none() || inner.started_at != Some(started) {
+                        return;
+                    }
+                }
+                // One immediate retry still fits: 6s + 2 x 3.5s + 1.5s to stop.
+                for _ in 0..2 {
+                    let read = runtime.tailscale.funnel_status();
+                    let Ok((json, ts)) = tokio::time::timeout(Duration::from_millis(3500), read).await else {
+                        continue;
+                    };
+                    let Some(json) = json else {
+                        if !ts.installed {
+                            break;
+                        }
+                        continue;
+                    };
+                    if pocket::funnel_reaches_port(&json, &ts.dns_name, port) {
+                        runtime.stop_behind_funnel(port, Some(started)).await;
+                        return;
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn stop_behind_funnel(&self, port: u16, started: Option<Instant>) {
+        let mut process = {
+            let mut inner = self.lock();
+            if inner.external || inner.port != Some(port) || inner.started_at != started {
+                return;
+            }
+            let Some(process) = inner.process.take() else { return };
+            inner.port = None;
+            inner.funnel_port = Some(port);
+            inner.missed = 0;
+            inner.error = "funnel_in_use".into();
+            inner.restart_due = Some(Instant::now() + self.delay(inner.attempt).min(Duration::from_secs(45)));
+            process
+        };
+        process.close_pipe();
+        self.notify_funnel();
+        stop_process(process).await;
     }
 
     async fn stop_current(&self, error: &str, wait: Duration) {
@@ -1641,6 +2030,8 @@ impl PocketRuntime {
             inner.missed = 0;
             inner.port = None;
             inner.external = false;
+            inner.shared_route = None;
+            inner.external_funnel = false;
             inner.error = error.into();
             inner.restart_due = Some(Instant::now() + wait);
             inner.process.take()
@@ -1699,8 +2090,12 @@ impl PocketRuntime {
             let process = inner.process.take();
             let env = inner.env.clone();
             let own_port = process.is_some().then_some(inner.port).flatten();
+            inner.enabled = false;
             inner.port = None;
             inner.external = false;
+            inner.shared_route = None;
+            inner.funnel_port = None;
+            inner.external_funnel = false;
             inner.error.clear();
             inner.restart_due = None;
             inner.attempt = 0;
@@ -1710,48 +2105,201 @@ impl PocketRuntime {
             stop_process(process).await;
         }
         if let Some(env) = env {
+            if clear_login_copies(&env).is_err() {
+                self.lock().error = "cleanup_failed".into();
+            }
             self.remove_own_route(&env, own_port).await;
         }
     }
 
-    /// Remove the `/pocket` route we published, for a feature that is off, and
-    /// drop the record once the route is confirmed gone. The caller holds
-    /// `transition`.
     async fn remove_own_route(&self, env: &Env, own_port: Option<u16>) {
-        let mut stored = load_settings(env);
+        self.remove_recorded_route(env, own_port, false).await;
+    }
+
+    async fn remove_handed_off_route(&self, port: u16, marker: &Path) -> bool {
+        let Ok(file) = route_lock_file(port) else { return false };
+        if let Err(error) = file.try_lock() {
+            return matches!(error, std::fs::TryLockError::WouldBlock);
+        }
+        if !marker.is_file() {
+            return true;
+        }
+        let (ts, serve) = tokio::join!(self.tailscale.info(), self.tailscale.serve_status());
+        let Some(serve) = serve else { return false };
+        if !ts.running() {
+            return false;
+        }
+        let current = pocket::published_proxy_on_443(&serve, &ts.dns_name);
+        if let Some(proxy) = current.filter(|p| route_handoff(&ts.dns_name, p) == marker) {
+            if !in_dynamic_range(port) || !is_keyed_proxy(&proxy) || !port_is_free(port) {
+                return false;
+            }
+            if !self.tailscale.serve_off().await {
+                return false;
+            }
+        }
+        let _ = std::fs::remove_file(marker);
+        true
+    }
+
+    /// The caller holds transition. Exit leaves the user's switch alone.
+    /// Keep the record until absence is confirmed, including across a timeout.
+    async fn remove_recorded_route(&self, env: &Env, own_port: Option<u16>, keep_enabled: bool) -> bool {
+        if self.local_only {
+            return true;
+        }
+        let Ok(stored) = self.settings(env) else { return false };
         if !stored.has_record() {
+            return true;
+        }
+        let leaving = keep_enabled && self.exiting.load(Ordering::SeqCst);
+        let (serve, dns) = if leaving {
+            // A positive route match needs only one snapshot before off.
+            let (ts, serve) = tokio::join!(self.tailscale.info(), self.tailscale.serve_status());
+            let Some(serve) = serve else { return false };
+            if !ts.running() {
+                return false;
+            }
+            (serve, ts.dns_name)
+        } else {
+            let Some(status) = self.trusted_serve_status().await else { return false };
+            status
+        };
+        if dns.is_empty() {
+            return false;
+        }
+        let current = pocket::published_proxy_on_443(&serve, &dns);
+        if let Some(proxy) = current.as_deref().filter(|c| stored.is_ours(c)) {
+            let Some(port) = local_port_of_proxy(proxy) else { return false };
+            if !managed_target(proxy, port) {
+                return false;
+            }
+            // Windows can spend two seconds trying to reach a closed port.
+            // A child stopped earlier for Funnel may already have lost its port.
+            // A previous launch may have published a different target on the same port.
+            let just_stopped = leaving && same_proxy(proxy, &proxy_url(port))
+                && (own_port == Some(port)
+                    || (self.lock().funnel_port == Some(port) && in_dynamic_range(port) && port_is_free(port)));
+            if just_stopped || self.route_is_ours(env, &stored, proxy, own_port).await {
+                let Ok(file) = route_lock_file(port) else { return false };
+                let mut recheck = !just_stopped;
+                if let Err(error) = file.try_lock() {
+                    if !matches!(error, std::fs::TryLockError::WouldBlock)
+                        || !just_stopped || !in_dynamic_range(port) || self.settings(env).as_ref() != Ok(&stored)
+                    {
+                        return false;
+                    }
+                    let marker = route_handoff(&dns, proxy);
+                    if std::fs::File::create_new(&marker).is_err() {
+                        return false;
+                    }
+                    // A concurrent last exit may have checked before the marker existed.
+                    if let Err(error) = file.try_lock() {
+                        return matches!(error, std::fs::TryLockError::WouldBlock);
+                    }
+                    let _ = std::fs::remove_file(marker);
+                    recheck = true;
+                }
+                if recheck {
+                    // The target may have changed during a probe or concurrent exit.
+                    let Some(latest) = self.tailscale.serve_status().await else { return false };
+                    if pocket::published_proxy_on_443(&latest, &dns) != current {
+                        return false;
+                    }
+                }
+                if self.settings(env).as_ref() != Ok(&stored) {
+                    return false;
+                }
+                let removed = self.tailscale.serve_off().await;
+                if !removed {
+                    crate::diag_warn!("pocket", "route removal failed; checking whether it took effect");
+                }
+                if !leaving || !removed {
+                    let Some((after, name)) = self.trusted_serve_status().await else { return false };
+                    if name != dns || pocket::published_proxy_on_443(&after, &dns).is_some_and(|c| stored.is_ours(&c)) {
+                        return false;
+                    }
+                }
+            } else {
+                // The recorded route is still published. Keep it for a later check.
+                return false;
+            }
+        } else if leaving && current.is_none() {
+            // A disconnected daemon can briefly report an empty configuration.
+            let after = self.tailscale.info().await;
+            if !after.running() || after.dns_name != dns {
+                return false;
+            }
+        }
+        self.edit_settings(env, Some(&stored), |s| {
+            s.enabled &= keep_enabled;
+            s.published_proxy = None;
+            s.previous_proxy = None;
+        }).is_ok()
+    }
+
+    async fn restore_on_startup(self: &Arc<Self>, env: Env) {
+        self.restore_with(env, |env| self.settings(env)).await;
+    }
+
+    async fn restore_with(
+        self: &Arc<Self>,
+        env: Env,
+        mut read: impl FnMut(&Env) -> Result<StoredSettings, &'static str>,
+    ) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        for retry in 0..=SETTINGS_RETRIES {
+            if retry > 0 {
+                tokio::time::sleep(self.timing.settings_retry).await;
+            }
+            let _guard = self.transition.lock().await;
+            if !self.is_current(generation) || self.lock().error == "disable_failed" {
+                return;
+            }
+            if let Ok(stored) = read(&env) {
+                if self.is_current(generation) {
+                    self.apply_settings(env, stored).await;
+                }
+                return;
+            }
+            self.lock().error = if retry < SETTINGS_RETRIES {
+                "settings_retrying".into()
+            } else {
+                "settings_unreadable".into()
+            };
+        }
+    }
+
+    async fn retry_settings(self: &Arc<Self>, env: &Env) {
+        let _guard = self.transition.lock().await;
+        if !self.exiting.load(Ordering::SeqCst) && self.lock().error == "settings_unreadable" {
+            if let Ok(stored) = self.settings(env) {
+                self.apply_settings(env.clone(), stored).await;
+            }
+        }
+    }
+
+    async fn apply_settings(self: &Arc<Self>, env: Env, stored: StoredSettings) {
+        {
+            let mut inner = self.lock();
+            inner.error.clear();
+            inner.enabled = stored.enabled;
+        }
+        if !stored.enabled {
+            if stored.has_record() {
+                self.remove_own_route(&env, None).await;
+                self.watch_leftover_route(&env);
+            }
             return;
         }
-        // Only a route that still has a target we published is ours to remove;
-        // the record is dropped once the route is confirmed gone.
-        let Some((serve, dns_name)) = self.trusted_serve_status().await else {
-            return; // cannot tell: keep the record
-        };
-        let current = pocket::pocket_proxy_from_serve(&serve, &dns_name);
-        // The record may name somebody else's server (an old build, a copied
-        // file): then nothing is removed, and the stale record is dropped.
-        let removable = match current.as_deref() {
-            Some(c) => self.route_is_ours(env, &stored, c, own_port).await,
-            None => false,
-        };
-        if removable {
-            if !self.tailscale.serve_off().await {
-                crate::diag_warn!("pocket", "`tailscale serve ... off` reported a failure; checking the route");
+        // Reuse a surviving route when possible. A build with no server
+        // must not leave a vacant local port published after a crash.
+        if let Err(error) = self.start(env.clone()).await {
+            if error == "no_bundle" && stored.has_record() {
+                self.remove_recorded_route(&env, None, true).await;
             }
-            let Some((after, dns_name)) = self.trusted_serve_status().await else {
-                return; // cannot read it back: keep the record
-            };
-            let still_ours = pocket::pocket_proxy_from_serve(&after, &dns_name)
-                .is_some_and(|c| stored.is_ours(&c));
-            if still_ours {
-                return; // still there: keep the record
-            }
+            crate::diag_warn!("pocket", "the phone server is not up yet: {error}");
         }
-        // Gone (or replaced by someone else's): nothing of ours is left.
-        stored.enabled = false;
-        stored.published_proxy = None;
-        stored.previous_proxy = None;
-        let _ = save_settings(env, &stored);
     }
 
     /// The route of a feature turned off while Tailscale was disconnected comes
@@ -1764,77 +2312,152 @@ impl PocketRuntime {
             if !self.is_current(generation) {
                 return;
             }
-            let stored = load_settings(&env);
-            if stored.enabled || !stored.has_record() {
+            // The last off press may have stopped the child while the file was
+            // unreadable. Finish saving it before trusting the old switch.
+            let pending_off = self.lock().error == "disable_failed";
+            let result = if pending_off {
+                self.edit_settings(&env, None, |s| s.enabled = false)
+            } else {
+                self.settings(&env)
+            };
+            let Ok(stored) = result else { continue };
+            if pending_off {
+                self.lock().error.clear();
+            }
+            if self.local_only || stored.enabled || !stored.has_record() {
                 return;
             }
             self.remove_own_route(&env, None).await;
         }
     }
 
-    /// Start `clear_leftover_route` when the feature is off and a record is left.
+    /// Retry an unsaved off press or a route left behind after turning off.
     fn watch_leftover_route(self: &Arc<Self>, env: &Env) {
-        let stored = load_settings(env);
-        if !stored.enabled && stored.has_record() {
+        let pending_off = self.lock().error == "disable_failed";
+        if pending_off || (!self.local_only && self.settings(env).map_or(true, |s| !s.enabled && s.has_record())) {
             let generation = self.generation.load(Ordering::SeqCst);
             tauri::async_runtime::spawn(self.clone().clear_leftover_route(env.clone(), generation));
         }
     }
 
-    /// Read-only snapshot for the settings panel (plus one publish attempt
-    /// when everything else is ready).
+    /// The open panel can notice a Funnel change before the supervisor does.
     pub async fn setup(&self, env: &Env) -> PocketSetup {
-        let stored = load_settings(env);
-        let starting = self.transition.try_lock().is_err();
-        let (serve, ts) = tokio::join!(self.tailscale.serve_status(), self.tailscale.info());
-        let proxy_in = |json: &str| pocket::pocket_proxy_from_serve(json, &ts.dns_name);
+        let (stored, mut starting) = {
+            let transition = self.transition.try_lock();
+            // Panel refreshes, even in several windows, must not spend extra retries.
+            let inner = self.lock();
+            if matches!(inner.error.as_str(),
+                "settings_retrying" | "settings_unreadable" | "disable_failed" | "cleanup_failed"
+            ) {
+                return PocketSetup {
+                    enabled: inner.enabled,
+                    bundle_present: env.bundle.is_some(),
+                    managed: false,
+                    external: false,
+                    starting: inner.error == "settings_retrying",
+                    stages: compute_stages(&TailscaleInfo::default(), false, false),
+                    error: inner.error.clone(),
+                    log_path: String::new(),
+                    app_install_url: String::new(),
+                    app_install_qr_svg: String::new(),
+                };
+            }
+            drop(inner);
+            let stored = self.settings(env);
+            // A second panel may still see the old file while off is stopping the child.
+            if let (Ok(settings), Ok(_)) = (&stored, &transition) {
+                self.lock().enabled = settings.enabled;
+            }
+            (stored, transition.is_err())
+        };
+        let (mut serve, ts) = tokio::join!(self.tailscale.serve_status(), self.tailscale.info());
+        let proxy_in = |json: &str| self.usable_proxy(json, &ts.dns_name);
         let mut proxy = serve.as_deref().and_then(proxy_in);
 
-        let (managed, external, managed_port, mut error) = {
-            let mut inner = self.lock();
-            let managed = inner.process.as_mut().is_some_and(|p| p.alive());
-            (managed, inner.external, inner.port, inner.error.clone())
+        let (port, started) = {
+            let inner = self.lock();
+            (inner.port, inner.started_at)
         };
+        if let (Some(port), Some(json)) = (port, serve.as_deref()) {
+            if pocket::funnel_reaches_port(json, &ts.dns_name, port) {
+                self.stop_behind_funnel(port, started).await;
+            }
+        }
 
-        if stored.enabled
-            && managed
+        if stored.as_ref().is_ok_and(|s| s.enabled)
             && proxy.is_none()
             && serve.is_some()
             && ts.installed
             && ts.running()
             && ts.https_enabled
+            && self.lock().process.is_some()
         {
             if let Ok(_guard) = self.transition.try_lock() {
                 if self.ensure_published().await == Ok(true) {
-                    proxy = self
-                        .tailscale
-                        .serve_status()
-                        .await
-                        .as_deref()
-                        .and_then(proxy_in);
+                    serve = self.tailscale.serve_status().await;
+                    proxy = serve.as_deref().and_then(proxy_in);
                 }
-                // A failure this attempt has just put right is not told any more.
-                error = self.lock().error.clone();
             }
         }
 
-        let proxy_port = proxy.as_deref().and_then(local_port_of_proxy);
-        let probe_port = managed_port.or(proxy_port);
-        let server_ok = match probe_port {
-            Some(port) => hello_ok(port).await,
-            None => false,
+        let (managed, external, managed_port, blocked, mut error) = {
+            let mut inner = self.lock();
+            let managed = inner.process.as_mut().is_some_and(|p| p.alive());
+            (managed, inner.external, inner.port, inner.funnel_port, inner.error.clone())
         };
-        let settled = server_ok && !managed && !external && error != "settings_failed";
-        let error = if settled { String::new() } else { error };
-        let (install_url, install_qr) = app_install();
+        let blocked_here = blocked.is_some_and(|port| {
+            !ts.running() || serve.as_deref().is_none_or(|json| pocket::funnel_reaches_port(json, &ts.dns_name, port))
+        });
+        let public_route = match serve.as_deref() {
+            _ if self.local_only => false,
+            Some(json) if ts.running() => {
+                let public = pocket::pocket_is_public(json, &ts.dns_name);
+                self.lock().external_funnel = public && !blocked_here;
+                public
+            }
+            _ => self.lock().external_funnel || serve.as_deref().is_some_and(|json| pocket::pocket_is_public(json, &ts.dns_name)),
+        };
+        let public = blocked_here || public_route;
+        if stored.as_ref().is_ok_and(|s| s.enabled) && blocked.is_some() && !public && !self.exiting.load(Ordering::SeqCst) {
+            // Do not wait for the back-off when the panel sees a private route.
+            self.retry.notify_one();
+            starting = true;
+            error.clear();
+        }
+
+        let server_ok = match (managed_port, proxy.as_deref()) {
+            _ if blocked_here => false,
+            (Some(port), _) if !external => hello_ok(port).await,
+            (_, Some(target)) => proxy_answers(target).await,
+            _ => false,
+        };
+        let published = !public && server_ok && proxy.as_deref().is_some_and(|target| {
+            managed_port.is_none_or(|port| {
+                if external { local_port_of_proxy(target) == Some(port) }
+                else { same_proxy(target, &proxy_url(port)) }
+            })
+        });
+        let enabled = stored.as_ref().map_or_else(|_| self.lock().enabled, |s| s.enabled);
+        if blocked_here || (public_route && enabled && !external && !server_ok
+            && env.bundle.is_some() && proxy.as_deref().is_some_and(|target| stored.as_ref().is_ok_and(|s| s.is_ours(target))))
+        {
+            error = "funnel_stopped".into();
+        } else if public_route {
+            error = "funnel_external".into();
+        } else if stored.is_err() && error != "settings_failed" {
+            error = "settings_unreadable".into();
+        } else if server_ok && !managed && !external && error != "settings_failed" {
+            error.clear();
+        }
+        let (install_url, install_qr) = if public { (String::new(), String::new()) } else { app_install() };
         PocketSetup {
-            enabled: stored.enabled,
-            bundle_present: env.bundle.is_some() || external || server_ok,
+            enabled,
+            bundle_present: env.bundle.is_some(),
             managed,
             external,
             starting,
             // Published means: the route leads to the server that answered.
-            stages: compute_stages(&ts, server_ok, server_ok && proxy_port == probe_port),
+            stages: compute_stages(&ts, server_ok, published),
             error,
             log_path: if env.bundle.is_some() {
                 env.log_path().to_string_lossy().to_string()
@@ -1848,39 +2471,35 @@ impl PocketRuntime {
 
     /// The "use it" / "retry" / "stop using it" button.
     pub async fn set_enabled(self: &Arc<Self>, env: Env, enabled: bool) -> PocketSetup {
-        if !enabled {
+        let saved_early = if !enabled {
             // Before waiting for a start that is under way: it gives up sooner,
             // and a mycmux closed meanwhile does not come back with it on.
             self.generation.fetch_add(1, Ordering::SeqCst);
-            let mut stored = load_settings(&env);
-            stored.enabled = false;
-            let _ = save_settings(&env, &stored);
-        }
+            self.edit_settings(&env, None, |s| s.enabled = false).is_ok()
+        } else {
+            false
+        };
         {
             let _guard = self.transition.lock().await;
             if enabled {
-                let mut stored = load_settings(&env);
-                stored.enabled = true;
-                if save_settings(&env, &stored).is_err() {
-                    // Running without a record could not be undone later.
-                    self.lock().error = "settings_failed".into();
-                } else if self.is_running_fine() {
-                    // A second press while all is well changes nothing.
-                } else if self.start(env.clone()).await == Err("no_bundle".to_string()) {
-                    // Nothing to run: do not come back at every launch.
-                    stored.enabled = false;
-                    let _ = save_settings(&env, &stored);
+                match self.edit_settings(&env, None, |s| s.enabled = true) {
+                    Err(_) => self.lock().error = "settings_failed".into(),
+                    Ok(_) if self.is_running_fine() => {}
+                    Ok(stored) => {
+                        if self.start(env.clone()).await == Err("no_bundle".to_string()) {
+                            // Nothing to run: do not come back at every launch.
+                            let _ = self.edit_settings(&env, Some(&stored), |s| s.enabled = false);
+                        }
+                    }
                 }
             } else {
-                // Once more: a publish that was under way may have written back
-                // what it had read before.
-                let mut stored = load_settings(&env);
-                stored.enabled = false;
-                let saved = save_settings(&env, &stored);
-                // `stop` also clears the published record in the same file.
+                let saved = self.edit_settings(&env, None, |s| s.enabled = false);
+                self.lock().env = Some(env.clone());
                 self.stop().await;
-                if saved.is_err() && load_settings(&env).enabled {
-                    self.lock().error = "settings_failed".into();
+                if saved.is_err() && !saved_early {
+                    let mut inner = self.lock();
+                    inner.enabled = false;
+                    inner.error = "disable_failed".into();
                 }
                 self.watch_leftover_route(&env);
             }
@@ -1966,40 +2585,40 @@ pub async fn around_update_install(app: &tauri::AppHandle, install: impl FnOnce(
 pub fn autostart(app: &tauri::AppHandle) {
     let Ok(env) = env_from_app(app) else { return };
     let runtime = app.state::<Arc<PocketRuntime>>().inner().clone();
-    if !load_settings(&env).enabled {
-        runtime.watch_leftover_route(&env);
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let _guard = runtime.transition.lock().await;
-        // The user may have switched it off while this waited for the lock.
-        if !load_settings(&env).enabled {
-            return;
-        }
-        if let Err(error) = runtime.start(env).await {
-            crate::diag_warn!("pocket", "the phone server is not up yet: {error}");
-        }
-    });
+    let _ = runtime.app.set(app.clone());
+    runtime.lock().env = Some(env.clone());
+    tauri::async_runtime::spawn(async move { runtime.restore_on_startup(env).await });
 }
+
+const POCKET_CHANGED: &str = "mycmux://pocket-changed";
 
 #[tauri::command]
 pub async fn get_pocket_setup(
     app: tauri::AppHandle,
+    window: tauri::Window,
     runtime: tauri::State<'_, Arc<PocketRuntime>>,
+    retry_settings: Option<bool>,
 ) -> Result<PocketSetup, String> {
     let env = env_from_app(&app)?;
+    if retry_settings == Some(true) {
+        runtime.inner().retry_settings(&env).await;
+        let _ = app.emit(POCKET_CHANGED, window.label());
+    }
     Ok(runtime.setup(&env).await)
 }
 
 #[tauri::command]
 pub async fn set_pocket_enabled(
     app: tauri::AppHandle,
+    window: tauri::Window,
     runtime: tauri::State<'_, Arc<PocketRuntime>>,
     enabled: bool,
 ) -> Result<PocketSetup, String> {
     let env = env_from_app(&app)?;
     let runtime = runtime.inner().clone();
-    Ok(runtime.set_enabled(env, enabled).await)
+    let setup = runtime.set_enabled(env, enabled).await;
+    let _ = app.emit(POCKET_CHANGED, window.label());
+    Ok(setup)
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,16 +2699,178 @@ mod tests {
 
     #[test]
     fn serve_commands_touch_only_the_pocket_path() {
-        assert_eq!(
-            serve_set_args(18994),
-            ["serve", "--bg", "--set-path=/pocket", "http://127.0.0.1:18994/pocket"]
-        );
-        assert_eq!(serve_set_args(51000).last().unwrap(), "http://127.0.0.1:51000/pocket");
+        let args = serve_set_args(18994);
+        assert_eq!(&args[..3], ["serve", "--bg", "--set-path=/pocket"]);
+        assert!(args[3] == format!("http://127.0.0.1:18994/{}/pocket", access_key()));
+        assert!(serve_set_args(51000).last().unwrap() == &proxy_url(51000));
         let off = serve_off_args();
         assert!(off.contains(&"--set-path=/pocket".to_string()));
         assert_eq!(off.last().unwrap(), "off");
         // Never the whole-config reset.
         assert!(!off.iter().chain(serve_set_args(1).iter()).any(|a| a == "reset"));
+    }
+
+    #[test]
+    fn the_access_value_is_fresh_per_launch_and_safe_in_a_single_path_segment() {
+        let a = new_access_key();
+        let b = new_access_key();
+        assert!(a != b && a != access_key());
+        for value in [a.as_str(), b.as_str(), access_key()] {
+            assert!(value.len() >= 32);
+            assert!(value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
+        }
+        let target = proxy_url(51234);
+        assert!(is_keyed_proxy(&target));
+        assert!(!is_keyed_proxy("http://127.0.0.1:51234/short/pocket"));
+        assert!(!is_keyed_proxy(&target.replace("127.0.0.1", "example.com")));
+        assert!(!is_keyed_proxy(&format!("{target}?query")));
+        assert!(!is_keyed_proxy(&format!("{target}/elsewhere")));
+        assert!(!is_keyed_proxy("http://127.0.0.1:51234/pocket"));
+    }
+
+    #[tokio::test]
+    async fn the_child_gets_the_value_but_the_screen_and_the_public_url_do_not() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        let setup = runtime.set_enabled(env.clone(), true).await;
+        let port = runtime.lock().port.unwrap();
+        let proxy = proxy_url(port);
+        assert!(setup.managed && setup.stages.published == Stage::Ok);
+        assert!(proxy_answers(&proxy).await);
+        let plain = format!("http://127.0.0.1:{port}/pocket");
+        let wrong = proxy.replace(access_key(), &new_access_key());
+        let record = load_settings(&env);
+        for (target, identifiable) in [(&plain, false), (&wrong, true)] {
+            assert!(hello_info(target).await.unwrap().denied);
+            assert!(!proxy_answers(target).await);
+            assert!(!runtime.route_is_ours(&env, &record, target, None).await);
+            // A previous private path still identifies our publication even when
+            // the new child refuses that path.
+            let old = StoredSettings { published_proxy: Some(target.to_string()), ..StoredSettings::default() };
+            assert_eq!(runtime.route_is_ours(&env, &old, target, None).await, identifiable);
+        }
+        let status = fake.serve.lock().unwrap().clone().unwrap();
+        assert_eq!(pocket::parse_pocket_url_from_serve(&status, &ts_ready().dns_name).unwrap().as_deref(),
+            Some("https://pc.example.ts.net/pocket/"));
+        assert!(!serde_json::to_string(&setup).unwrap().contains(access_key()));
+        let bundle = env.bundle.as_ref().unwrap();
+        let (_, args) = server_command(bundle, &env.launcher_path(), &env.state_dir(), port);
+        assert!(!args.iter().any(|arg| arg.contains(access_key())));
+        assert!(!std::fs::read_to_string(env.log_path()).unwrap().contains(access_key()));
+        runtime.set_enabled(env, false).await;
+    }
+
+    #[tokio::test]
+    async fn startup_replaces_our_legacy_or_previous_target_on_the_same_port() {
+        let Some(python) = stub_python() else { return };
+        for prefix in [String::new(), format!("{}/", new_access_key())] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let port = port_is_free_pick();
+            let old = format!("http://127.0.0.1:{port}/{prefix}pocket");
+            let fake = FakeTailscale::ready();
+            fake.with_route(&old);
+            let record = serde_json::json!({"enabled": true, "publishedProxy": old});
+            write_atomically(&env.settings_path(), &record.to_string()).unwrap();
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            runtime.restore_on_startup(env.clone()).await;
+            assert_eq!(runtime.lock().port, Some(port));
+            assert_eq!(fake.sets().len(), 1);
+            let target = proxy_url(port);
+            let json = std::fs::read_to_string(env.settings_path()).unwrap();
+            let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(saved["enabled"].as_bool(), Some(true));
+            assert!(saved["publishedProxy"].as_str() == Some(target.as_str()));
+            assert!(saved.get("previousProxy").is_none());
+            // Older builds match the entire string and then reuse its local port.
+            assert_eq!(classify_route(Some(&target), saved["publishedProxy"].as_str(), false), Route::Ours);
+            assert_eq!(local_port_of_proxy(&target), Some(port));
+            runtime.set_enabled(env, false).await;
+            assert_eq!(fake.calls().last().unwrap(), "off");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adopted_server_is_probed_at_its_own_target_and_never_rekeyed() {
+        for prefix in [String::new(), format!("{}/", new_access_key())] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = some_env(dir.path(), None);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fake = FakeTailscale::ready();
+            fake.with_route(&format!("http://127.0.0.1:{port}/{prefix}pocket"));
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut line = String::new();
+                    BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+                    let expected = format!("GET /{prefix}pocket/api/hello ");
+                    let answer = if line.starts_with(expected.as_str()) {
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"app\":\"pocket-mycmux\"}"
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            let setup = runtime.set_enabled(env.clone(), true).await;
+            assert!(setup.external && setup.stages.published == Stage::Ok);
+            for _ in 0..MISSED_CHECKS_TO_LET_GO {
+                assert!(runtime.still_answers().await);
+            }
+            runtime.set_enabled(env, false).await;
+            assert!(fake.calls().is_empty());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_off_clears_the_local_login_copies_even_when_already_stopped() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake, fast());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let state = env.state_dir();
+        let copies = ["quota-accounts.json", "quota-accounts.json.tmp.1", "quota-accounts.json.tmp.2"];
+        let keep = ["quota-accounts.json.bak", "quota-accounts.json.tmp", "other.json"];
+        for name in copies.iter().chain(keep.iter()) {
+            std::fs::write(state.join(name), b"sample").unwrap();
+        }
+        runtime.suspend().await;
+        assert!(copies.iter().all(|name| state.join(name).exists()));
+        block_settings(&env);
+        let setup = runtime.set_enabled(env.clone(), false).await;
+        assert_eq!(setup.error, "disable_failed");
+        assert!(copies.iter().all(|name| !state.join(name).exists()));
+        assert!(keep.iter().all(|name| state.join(name).exists()));
+        unblock_settings(&env);
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        std::fs::write(state.join(copies[0]), b"sample").unwrap();
+        runtime.set_enabled(env, false).await;
+        assert!(!state.join(copies[0]).exists());
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_cleanup_is_reported_and_off_can_be_pressed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let runtime = PocketRuntime::with_timing(FakeTailscale::ready(), fast());
+        let copy = env.state_dir().join("quota-accounts.json");
+        let unfinished = env.state_dir().join("quota-accounts.json.tmp.5");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(&unfinished, b"sample").unwrap();
+        assert_eq!(runtime.set_enabled(env.clone(), false).await.error, "cleanup_failed");
+        assert!(!unfinished.exists() && copy.is_dir());
+        std::fs::rename(&copy, env.state_dir().join("blocker")).unwrap();
+        std::fs::write(&copy, b"sample").unwrap();
+        assert!(runtime.set_enabled(env, false).await.error.is_empty());
+        assert!(!copy.exists());
     }
 
     #[test]
@@ -2274,6 +3055,245 @@ mod tests {
         assert!(!asked.get(), "no probing of the system Python when the bundle has its own");
     }
 
+    fn load_settings(env: &Env) -> StoredSettings {
+        read_settings(env).unwrap()
+    }
+
+    fn block_settings(env: &Env) {
+        std::fs::rename(env.settings_path(), env.pocket_dir().join("saved")).unwrap();
+        std::fs::create_dir(env.settings_path()).unwrap();
+    }
+
+    fn unblock_settings(env: &Env) {
+        std::fs::rename(env.settings_path(), env.pocket_dir().join("blocker")).unwrap();
+        std::fs::rename(env.pocket_dir().join("saved"), env.settings_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_reads_once_on_a_new_pc_and_only_retries_io_errors() {
+        assert_eq!(Timing::default().settings_retry, Duration::from_secs(10));
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        let mut reads = 0;
+        runtime.restore_with(env.clone(), |env| {
+            reads += 1;
+            read_settings(env)
+        }).await;
+        assert_eq!(reads, 1);
+        assert!(!env.settings_path().exists());
+        assert!(runtime.setup(&env).await.error.is_empty());
+
+        save_settings(&env, &StoredSettings::default()).unwrap();
+        std::fs::write(env.settings_path(), b"{broken").unwrap();
+        reads = 0;
+        runtime.restore_with(env.clone(), |env| {
+            reads += 1;
+            read_settings(env)
+        }).await;
+        assert_eq!(reads, 1);
+        assert_eq!(broken_files(&env).len(), 1);
+        assert!(!load_settings(&env).enabled);
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_uses_the_first_readable_switch_even_on_the_sixth_retry() {
+        let Some(python) = stub_python() else { return };
+        for enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let fake = FakeTailscale::ready();
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            let mut reads = 0;
+            runtime.restore_with(env.clone(), |env| {
+                reads += 1;
+                assert!(fake.calls().is_empty() && runtime.lock().process.is_none());
+                if reads < 7 {
+                    return Err("settings_unreadable");
+                }
+                save_settings(env, &StoredSettings { enabled, ..StoredSettings::default() }).unwrap();
+                read_settings(env)
+            }).await;
+            assert_eq!(reads, 7);
+            let setup = runtime.setup(&env).await;
+            assert_eq!(setup.enabled, enabled);
+            assert_eq!(setup.managed, enabled);
+            assert!(setup.error.is_empty() && !setup.starting);
+            runtime.set_enabled(env, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_reads_wait_for_a_manual_retry_without_forcing_on() {
+        let Some(python) = stub_python() else { return };
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let fake = FakeTailscale::ready();
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            save_settings(&env, &StoredSettings { enabled, ..StoredSettings::default() }).unwrap();
+            block_settings(&env);
+            let mut reads = 0;
+            runtime.restore_with(env.clone(), |env| {
+                reads += 1;
+                read_settings(env)
+            }).await;
+            assert_eq!(reads, 7);
+            let setup = runtime.setup(&env).await;
+            assert_eq!(setup.error, "settings_unreadable");
+            assert!(!setup.managed && !setup.starting);
+            runtime.retry_settings(&env).await;
+            assert_eq!(runtime.setup(&env).await.error, "settings_unreadable");
+            unblock_settings(&env);
+            assert_eq!(runtime.setup(&env).await.error, "settings_unreadable");
+            assert!(fake.calls().is_empty());
+            runtime.retry_settings(&env).await;
+            let setup = runtime.setup(&env).await;
+            assert!(setup.error.is_empty());
+            assert_eq!(setup.enabled, enabled);
+            assert_eq!(setup.managed, enabled);
+            runtime.set_enabled(env, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn off_cancels_a_pending_settings_retry_even_if_off_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        save_settings(&env, &StoredSettings { enabled: true, ..StoredSettings::default() }).unwrap();
+        block_settings(&env);
+        let mut attempts = 0;
+        let restore = runtime.restore_with(env.clone(), |env| {
+            attempts += 1;
+            read_settings(env)
+        });
+        let cancel = async {
+            let setup = runtime.setup(&env).await;
+            assert!(setup.starting && setup.error == "settings_retrying");
+            assert_eq!(runtime.set_enabled(env.clone(), false).await.error, "disable_failed");
+            unblock_settings(&env);
+        };
+        tokio::join!(biased; restore, cancel);
+        assert_eq!(attempts, 1);
+        assert!(fake.calls().is_empty());
+        runtime.retry_settings(&env).await;
+        assert_eq!(runtime.setup(&env).await.error, "disable_failed");
+        assert!(runtime.set_enabled(env.clone(), false).await.error.is_empty());
+        assert!(!load_settings(&env).enabled);
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_off_is_retried_before_removing_the_route_when_settings_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let target = proxy_url(port_answering_with_error(404, "").await);
+        let record = StoredSettings { enabled: true, published_proxy: Some(target.clone()), previous_proxy: None };
+        save_settings(&env, &record).unwrap();
+        let fake = FakeTailscale::ready();
+        fake.with_route(&target);
+        *fake.watch_file.lock().unwrap() = Some(env.settings_path());
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        block_settings(&env);
+        assert_eq!(runtime.set_enabled(env.clone(), false).await.error, "disable_failed");
+        assert!(fake.calls().is_empty());
+        unblock_settings(&env);
+
+        eventually("off saved and the recorded route removed", || !load_settings(&env).has_record()).await;
+        assert_eq!(fake.calls(), ["off"]);
+        let at_off = fake.file_at_off.lock().unwrap()[0].clone().unwrap();
+        let at_off: StoredSettings = serde_json::from_str(&at_off).unwrap();
+        assert!(!at_off.enabled && at_off.is_ours(&target));
+        assert!(!load_settings(&env).enabled);
+        let setup = runtime.setup(&env).await;
+        assert!(!setup.enabled && setup.error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_off_is_retried_even_if_the_file_is_readable_before_the_watch_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        save_settings(&env, &StoredSettings { enabled: true, ..StoredSettings::default() }).unwrap();
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        runtime.lock().error = "disable_failed".into();
+        runtime.watch_leftover_route(&env);
+        eventually("off saved without a route to remove", || runtime.lock().error.is_empty()).await;
+        assert!(!load_settings(&env).enabled);
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_never_replace_a_record_and_publication_can_resume() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let original = load_settings(&env);
+        let guard = runtime.transition.lock().await;
+        *fake.serve.lock().unwrap() = Some("{}".into());
+        block_settings(&env);
+        assert!(read_settings(&env).is_err());
+        assert_eq!(runtime.ensure_published().await, Ok(false));
+        assert!(!runtime.remove_recorded_route(&env, None, true).await);
+        assert_eq!(fake.sets().len(), 1);
+        assert!(runtime.setup(&env).await.enabled);
+        unblock_settings(&env);
+        assert_eq!(load_settings(&env), original);
+        assert_eq!(runtime.ensure_published().await, Ok(true));
+        assert_eq!(fake.sets().len(), 2);
+        drop(guard);
+        runtime.set_enabled(env, false).await;
+    }
+
+    #[test]
+    fn a_late_publication_cannot_write_back_an_older_switch_or_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let runtime = PocketRuntime::with_timing(FakeTailscale::ready(), fast());
+        let stored = StoredSettings {
+            enabled: true,
+            published_proxy: Some(proxy_url(51111)),
+            previous_proxy: Some(proxy_url(51112)),
+        };
+        save_settings(&env, &stored).unwrap();
+        let off = runtime.edit_settings(&env, None, |s| s.enabled = false).unwrap();
+        assert!(runtime.edit_settings(&env, Some(&stored), |s| s.previous_proxy = None).is_err());
+        assert_eq!(load_settings(&env), off);
+        assert!(!off.enabled);
+        assert_eq!(off.previous_proxy, stored.previous_proxy);
+        assert_eq!(off.published_proxy, stored.published_proxy);
+    }
+
+    #[tokio::test]
+    async fn unreadable_switch_does_not_start_but_cannot_prevent_a_stop() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let original = load_settings(&env);
+        let port = runtime.lock().port.unwrap();
+        block_settings(&env);
+        let stopped = runtime.set_enabled(env.clone(), false).await;
+        assert_eq!(stopped.error, "disable_failed");
+        assert!(!stopped.managed && !stopped.enabled && !hello_ok(port).await);
+        assert_eq!(fake.calls().len(), 1);
+        assert!(!runtime.set_enabled(env.clone(), true).await.managed);
+        unblock_settings(&env);
+        assert_eq!(load_settings(&env), original);
+        let stopped = runtime.set_enabled(env.clone(), false).await;
+        assert!(!stopped.enabled && stopped.error.is_empty());
+        assert_eq!(load_settings(&env), StoredSettings::default());
+        assert_eq!(fake.calls().last().unwrap(), "off");
+    }
+
     #[test]
     fn settings_round_trip_and_default_to_off() {
         let dir = tempfile::tempdir().unwrap();
@@ -2358,6 +3378,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeTailscale {
+        delay_ms: AtomicU64,
+        reads: AtomicU64,
         info: StdMutex<TailscaleInfo>,
         serve: StdMutex<Option<String>>,
         calls: StdMutex<Vec<String>>,
@@ -2379,6 +3401,33 @@ mod tests {
     }
 
     impl FakeTailscale {
+        async fn delay(&self) {
+            let ms = self.delay_ms.load(Ordering::Relaxed);
+            if ms != 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
+
+        fn remove_pocket_path(&self) {
+            let mut serve = self.serve.lock().unwrap();
+            let mut config: serde_json::Value = serde_json::from_str(serve.as_deref().unwrap()).unwrap();
+            let host = "pc.example.ts.net:443";
+            let handlers = config["Web"][host]["Handlers"].as_object_mut().unwrap();
+            handlers.remove("/pocket");
+            handlers.remove("/pocket/");
+            if handlers.is_empty() {
+                for (section, key) in [("Web", host), ("TCP", "443"), ("AllowFunnel", host)] {
+                    if let Some(entries) = config.get_mut(section).and_then(|v| v.as_object_mut()) {
+                        entries.remove(key);
+                        if entries.is_empty() {
+                            config.as_object_mut().unwrap().remove(section);
+                        }
+                    }
+                }
+            }
+            *serve = Some(config.to_string());
+        }
+
         fn ready() -> Arc<Self> {
             let fake = Arc::new(Self::default());
             *fake.info.lock().unwrap() = ts_ready();
@@ -2412,6 +3461,8 @@ mod tests {
     impl TailscaleApi for FakeTailscale {
         fn info(&self) -> BoxFuture<'_, TailscaleInfo> {
             Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.delay().await;
                 if let Some(next) = self.info_queue.lock().unwrap().pop_front() {
                     return next;
                 }
@@ -2420,6 +3471,8 @@ mod tests {
         }
         fn serve_status(&self) -> BoxFuture<'_, Option<String>> {
             Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.delay().await;
                 let mut failing = self.failing_reads.lock().unwrap();
                 if *failing > 0 {
                     *failing -= 1;
@@ -2447,6 +3500,7 @@ mod tests {
         }
         fn serve_off(&self) -> BoxFuture<'_, bool> {
             Box::pin(async move {
+                self.delay().await;
                 self.calls.lock().unwrap().push("off".into());
                 let watched = self.watch_file.lock().unwrap().clone();
                 if let Some(path) = watched {
@@ -2454,7 +3508,7 @@ mod tests {
                 }
                 let ok = self.off_results.lock().unwrap().pop_front().unwrap_or(true);
                 if ok {
-                    *self.serve.lock().unwrap() = Some(serve_json(None));
+                    self.remove_pocket_path();
                 }
                 *self.failing_reads.lock().unwrap() = *self.fail_reads_after_off.lock().unwrap();
                 ok
@@ -2467,6 +3521,7 @@ mod tests {
             start_timeout: Duration::from_secs(25),
             stable_after: Duration::from_secs(60),
             supervise: Duration::from_millis(40),
+            settings_retry: Duration::from_millis(10),
             grace_tries: 2,
             grace_step: Duration::from_millis(30),
             delays: [Duration::from_millis(60); 4],
@@ -2504,10 +3559,15 @@ mod tests {
     const STUB: &str = r#"
 import sys, os, json, http.server
 port = int(sys.argv[sys.argv.index('--port') + 1])
+key = os.environ.pop("POCKET_ACCESS_KEY", "")
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = json.dumps({"app": "pocket-mycmux", "apiVersion": 1, "stateDir": os.environ.get("POCKET_STATE_DIR")}).encode()
-        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        if key and self.path != f"/{key}/pocket/api/hello":
+            status, reply = 403, {"error": "notAllowed"}
+        else:
+            status, reply = 200, {"app": "pocket-mycmux", "apiVersion": 1, "stateDir": os.environ.get("POCKET_STATE_DIR")}
+        body = json.dumps(reply).encode()
+        self.send_response(status); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
 sys.stderr.write("stub started\n"); sys.stderr.flush()
 http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
@@ -2564,6 +3624,27 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
             home: dir.to_path_buf(),
             runtime_dir: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_answering_route_does_not_count_as_a_bundled_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(answering_listener(listener));
+        let fake = FakeTailscale::ready();
+        fake.with_route(&proxy_url(port));
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+
+        let setup = runtime.setup(&env).await;
+        assert_eq!(setup.stages.server, Stage::Ok);
+        assert!(!setup.bundle_present);
+        let setup = runtime.set_enabled(env.clone(), true).await;
+        assert!(setup.external && !setup.bundle_present);
+        assert_eq!(setup.stages.published, Stage::Ok);
+        runtime.set_enabled(env, false).await;
+        assert!(fake.calls().is_empty());
     }
 
     #[tokio::test]
@@ -2716,6 +3797,79 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         assert!(!fake.calls().contains(&"off".to_string()));
     }
 
+    fn profile_runtime(fake: &Arc<FakeTailscale>) -> Arc<PocketRuntime> {
+        let _profile = crate::test_profile::preview_for_test();
+        PocketRuntime::with_timing(fake.clone(), fast())
+    }
+
+    #[tokio::test]
+    async fn test_profile_keeps_a_private_server_in_both_start_orders() {
+        let Some(python) = stub_python() else { return };
+        for (profile_first, restore) in [(false, false), (false, true), (true, false), (true, true)] {
+            let live_dir = tempfile::tempdir().unwrap();
+            let trial_dir = tempfile::tempdir().unwrap();
+            let live_env = stub_env(live_dir.path(), python.clone());
+            let trial_env = stub_env(trial_dir.path(), python.clone());
+            let fake = FakeTailscale::ready();
+            let live = PocketRuntime::with_timing(fake.clone(), fast());
+            let trial = profile_runtime(&fake);
+            if !profile_first {
+                assert!(live.set_enabled(live_env.clone(), true).await.managed);
+                assert_eq!(trial.setup(&trial_env).await.stages.server, Stage::Todo);
+            }
+            if restore {
+                save_settings(&trial_env, &StoredSettings { enabled: true, ..Default::default() }).unwrap();
+                trial.restore_on_startup(trial_env.clone()).await;
+            } else {
+                assert!(trial.set_enabled(trial_env.clone(), true).await.managed);
+            }
+            assert!(trial.setup(&trial_env).await.managed);
+            if profile_first {
+                assert!(fake.calls().is_empty());
+                assert!(live.set_enabled(live_env.clone(), true).await.managed);
+            }
+            let live_port = live.lock().port.unwrap();
+            // Repeat the supervisor check after both servers are up.
+            assert_eq!(trial.ensure_published().await, Ok(false));
+            let setup = trial.setup(&trial_env).await;
+            assert!(setup.managed && !setup.external, "{setup:?}");
+            assert_eq!(setup.stages.server, Stage::Ok);
+            assert_ne!(setup.stages.published, Stage::Ok);
+            let trial_port = trial.lock().port.unwrap();
+            assert_ne!(trial_port, live_port);
+            assert!(hello_ok(trial_port).await);
+            assert!(!load_settings(&trial_env).has_record());
+
+            if profile_first {
+                trial.set_enabled(trial_env, false).await;
+            }
+            leave(&trial, crate::shutdown::SHUTDOWN_BUDGET);
+            assert!(hello_ok(live_port).await);
+            assert_eq!(fake.calls(), [format!("set:{live_port}")]);
+            assert!(fake.serve.lock().unwrap().as_deref() == Some(serve_json(Some(live_port)).as_str()));
+            live.set_enabled(live_env, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_profile_never_removes_a_recorded_route_even_without_a_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let fake = FakeTailscale::ready();
+        let proxy = proxy_url(port_is_free_pick());
+        fake.with_route(&proxy);
+        for enabled in [false, true] {
+            let trial = profile_runtime(&fake);
+            let stored = StoredSettings { enabled, published_proxy: Some(proxy.clone()), previous_proxy: None };
+            save_settings(&env, &stored).unwrap();
+            trial.restore_on_startup(env.clone()).await;
+            trial.set_enabled(env.clone(), false).await;
+            leave(&trial, crate::shutdown::SHUTDOWN_BUDGET);
+            assert!(fake.calls().is_empty());
+            assert!(load_settings(&env).published_proxy.as_ref() == Some(&proxy));
+        }
+    }
+
     #[tokio::test]
     async fn two_mycmux_with_the_feature_on_share_one_route_without_fighting() {
         let Some(python) = stub_python() else { return };
@@ -2828,6 +3982,215 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         }
     }
 
+    fn through_another_path(port: u16, own_route: bool) -> String {
+        let mut status: serde_json::Value = serde_json::from_str(&serve_json(own_route.then_some(port))).unwrap();
+        status["Web"]["pc.example.ts.net:8443"] = serde_json::json!({
+            "Handlers": { "/files": { "Proxy": format!("http://localhost:{port}/") } }
+        });
+        status["AllowFunnel"] = serde_json::json!({"pc.example.ts.net:8443": true});
+        status.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_public_port_is_checked_before_first_listen_retry_and_automatic_restart() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let port = port_is_free_pick();
+        let record = StoredSettings { enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None };
+        save_settings(&env, &record).unwrap();
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, false));
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        for _ in 0..2 {
+            let setup = runtime.set_enabled(env.clone(), true).await;
+            assert_eq!(setup.error, "funnel_stopped");
+            assert!(!setup.managed && !env.pid_path().exists());
+        }
+        tokio::time::sleep(fast().supervise * 5).await;
+        assert!(!env.pid_path().exists() && fake.calls().is_empty());
+        *fake.serve.lock().unwrap() = Some("{}".into());
+        eventually("automatic private restart", || !fake.sets().is_empty()).await;
+        runtime.set_enabled(env, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_final_preflight_retries_without_a_panel_error() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        fake.serve_queue.lock().unwrap().extend([Some("{}".into()), None]);
+        let timing = Timing { delays: [Duration::from_secs(1); 4], ..fast() };
+        let runtime = PocketRuntime::with_timing(fake.clone(), timing);
+        let setup = runtime.set_enabled(env.clone(), true).await;
+        assert!(setup.enabled && !setup.managed && setup.error.is_empty(), "{setup:?}");
+        assert!(!env.pid_path().exists() && fake.calls().is_empty());
+        eventually("the next preflight succeeds", || !fake.sets().is_empty()).await;
+        assert_eq!(fake.sets().len(), 1);
+        runtime.set_enabled(env, false).await;
+    }
+
+    #[tokio::test]
+    async fn the_last_check_before_spawn_catches_a_new_tcp_funnel() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let port = port_is_free_pick();
+        save_settings(&env, &StoredSettings {
+            enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None,
+        }).unwrap();
+        fake.serve_queue.lock().unwrap().push_back(Some(serve_json(Some(port))));
+        *fake.serve.lock().unwrap() = Some(serde_json::json!({
+            "TCP": {"10000": {"TCPForward": format!("127.0.0.1:{port}")}},
+            "AllowFunnel": {"pc.example.ts.net:10000": true}
+        }).to_string());
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        let attempt = runtime.attempt_start(&env, 0).await;
+        assert!(matches!(attempt, Attempt::Failed(code) if code == "funnel_in_use"));
+        assert!(!env.pid_path().exists() && fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_funnel_stops_our_live_port_even_without_the_record_or_a_certificate() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        runtime.set_enabled(env.clone(), true).await;
+        let _guard = runtime.transition.lock().await;
+        let port = runtime.lock().port.unwrap();
+        save_settings(&env, &StoredSettings { enabled: true, ..StoredSettings::default() }).unwrap();
+        fake.info.lock().unwrap().https_enabled = false;
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, true));
+        assert_eq!(runtime.ensure_published().await, Ok(false));
+        assert!(runtime.lock().process.is_none());
+        assert!(!hello_ok(port).await);
+        assert_eq!(fake.calls(), [format!("set:{port}")]);
+        assert_eq!(runtime.setup(&env).await.error, "funnel_stopped");
+        fake.info.lock().unwrap().https_enabled = true;
+        fake.with_route(&proxy_url(port));
+        runtime.run_attempt(&env, runtime.generation.load(Ordering::SeqCst)).await.unwrap();
+        assert!(hello_ok(port).await);
+        assert!(!load_settings(&env).has_record(), "a missing record is never recreated from the URL");
+        assert_eq!(fake.calls(), [format!("set:{port}")]);
+        drop(_guard);
+        runtime.set_enabled(env, false).await;
+        assert_eq!(fake.calls(), [format!("set:{port}")]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_funnel_check_retries_a_missed_read_within_fifteen_seconds() {
+        let Some(python) = stub_python() else { return };
+        for delay_ms in [1500, 2500] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let fake = FakeTailscale::ready();
+            let runtime = PocketRuntime::new(fake.clone());
+            assert!(runtime.set_enabled(env, true).await.managed);
+            let _guard = runtime.transition.lock().await;
+            let port = runtime.lock().port.unwrap();
+            fake.delay_ms.store(delay_ms, Ordering::Relaxed);
+            *fake.failing_reads.lock().unwrap() = 1;
+            let started = Instant::now();
+            *fake.serve.lock().unwrap() = Some(through_another_path(port, false));
+            while hello_ok(port).await {
+                assert!(started.elapsed() < Duration::from_secs(15), "delay {delay_ms} ms");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "delay {delay_ms} ms");
+            assert_eq!(runtime.lock().funnel_port, Some(port));
+            runtime.close_pipe_for_exit();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_publish_cannot_delay_the_funnel_stop_past_fifteen_seconds() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::new(fake.clone());
+        runtime.set_enabled(env.clone(), true).await;
+        let _guard = runtime.transition.lock().await;
+        let port = runtime.lock().port.unwrap();
+        let started = Instant::now();
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, false));
+        while hello_ok(port).await {
+            assert!(started.elapsed() < Duration::from_secs(15));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(runtime.lock().process.is_none());
+        assert_eq!(fake.calls(), [format!("set:{port}")]);
+        runtime.close_pipe_for_exit();
+    }
+
+    #[tokio::test]
+    async fn opening_the_panel_stops_a_public_child_and_wakes_it_as_soon_as_it_is_private() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let timing = Timing {
+            supervise: Duration::from_secs(60),
+            delays: [Duration::from_secs(60); 4],
+            ..fast()
+        };
+        let runtime = PocketRuntime::with_timing(fake.clone(), timing);
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let port = runtime.lock().port.unwrap();
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, true));
+        let setup = runtime.setup(&env).await;
+        assert_eq!(setup.error, "funnel_stopped");
+        assert!(!setup.managed && setup.enabled && !hello_ok(port).await);
+        assert_ne!(setup.stages.published, Stage::Ok);
+        assert!(setup.app_install_qr_svg.is_empty());
+        assert!(runtime.lock().restart_due.unwrap() <= Instant::now() + Duration::from_secs(60));
+        fake.with_route(&proxy_url(port));
+        let started = Instant::now();
+        let setup = runtime.setup(&env).await;
+        assert!(setup.starting);
+        eventually("panel wakes the supervisor", || runtime.lock().process.is_some()).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(wait_for_hello(port, 15).await);
+        let setup = runtime.setup(&env).await;
+        assert_eq!(setup.stages.published, Stage::Ok);
+        assert!(setup.error.is_empty());
+        runtime.set_enabled(env, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_external_public_server_is_warned_about_but_never_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let held = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        tokio::spawn(answering_listener(held));
+        let fake = FakeTailscale::ready();
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, true));
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        let setup = runtime.setup(&env).await;
+        assert_eq!(setup.error, "funnel_external");
+        assert!(!setup.enabled && !setup.managed && setup.app_install_qr_svg.is_empty());
+        assert_ne!(setup.stages.published, Stage::Ok);
+        let setup = runtime.set_enabled(env.clone(), true).await;
+        assert!(setup.external && !setup.managed && hello_ok(port).await);
+        assert_eq!(setup.error, "funnel_external");
+        assert_ne!(setup.stages.published, Stage::Ok);
+        // A public site on this PC pointing somewhere else is harmless.
+        *fake.serve.lock().unwrap() = Some(through_another_path(port, true)
+            .replace(&format!("localhost:{port}"), "localhost:3000"));
+        let setup = runtime.setup(&env).await;
+        assert!(setup.external && setup.error.is_empty());
+        assert_eq!(setup.stages.published, Stage::Ok);
+        assert!(fake.calls().is_empty() && hello_ok(port).await);
+        runtime.set_enabled(env, false).await;
+        assert!(fake.calls().is_empty() && hello_ok(port).await);
+    }
+
     #[tokio::test]
     async fn a_funnel_on_443_is_left_alone_and_the_route_follows_once_it_is_off() {
         let Some(python) = stub_python() else { return };
@@ -2885,7 +4248,7 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
             assert!(runtime.lock().process.is_none());
         }
         let setup = runtime.setup(&env).await;
-        assert!(!setup.managed && setup.error == "funnel_in_use", "{setup:?}");
+        assert!(!setup.managed && setup.error == "funnel_stopped", "{setup:?}");
         assert_ne!(setup.stages.published, Stage::Ok);
         assert_eq!(fake.calls(), calls, "the route and the funnel are left alone");
         *fake.serve.lock().unwrap() = Some(route);
@@ -2940,6 +4303,45 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         eventually("the record is dropped", || !load_settings(&env).has_record()).await;
         assert!(!load_settings(&env).enabled);
         assert_eq!(fake.sets().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_removes_a_crash_leftover_immediately_when_disabled_or_missing_the_bundle() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = some_env(dir.path(), None);
+            let port = port_is_free_pick();
+            let fake = FakeTailscale::ready();
+            fake.with_route(&proxy_url(port));
+            let stored = StoredSettings { enabled, published_proxy: Some(proxy_url(port)), previous_proxy: None };
+            save_settings(&env, &stored).unwrap();
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            runtime.restore_on_startup(env.clone()).await;
+            assert_eq!(fake.calls(), ["off"]);
+            assert_eq!(load_settings(&env), StoredSettings { enabled, ..StoredSettings::default() });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_is_repaired_at_startup_with_the_feature_still_on() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        runtime.set_enabled(env.clone(), true).await;
+        fake.off_results.lock().unwrap().push_back(false);
+        leave(&runtime, crate::shutdown::SHUTDOWN_BUDGET);
+        let saved = load_settings(&env);
+        assert!(saved.enabled && saved.has_record());
+        assert!(fake.calls().iter().any(|c| c == "off"));
+        let next = PocketRuntime::with_timing(fake.clone(), fast());
+        next.restore_on_startup(env.clone()).await;
+        let port = next.lock().port.unwrap();
+        assert!(hello_ok(port).await);
+        assert_eq!(fake.serve.lock().unwrap().as_deref(), Some(serve_json(Some(port)).as_str()));
+        leave(&next, crate::shutdown::SHUTDOWN_BUDGET);
+        assert!(load_settings(&env).enabled && !load_settings(&env).has_record());
     }
 
     #[tokio::test]
@@ -3032,6 +4434,50 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         let runtime = PocketRuntime::with_timing(fake, fast());
         tokio::runtime::Runtime::new().unwrap().block_on(runtime.remove_own_route(&env, None));
         assert_eq!(load_settings(&env), StoredSettings::default());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_readable_but_locked_switch_cannot_keep_the_server_running() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(env.settings_path()).unwrap();
+        let original = load_settings(&env);
+        let (off, _) = tokio::join!(
+            biased;
+            runtime.set_enabled(env.clone(), false),
+            runtime.setup(&env),
+        );
+        assert!(!off.managed && !off.enabled);
+        assert_eq!(off.error, "disable_failed");
+        assert!(!runtime.setup(&env).await.enabled);
+        assert_eq!(load_settings(&env), original);
+        drop(held);
+        assert!(runtime.set_enabled(env.clone(), false).await.error.is_empty());
+        assert!(!load_settings(&env).enabled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reading_waits_for_a_file_that_is_open_elsewhere() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let stored = StoredSettings { enabled: true, published_proxy: Some(proxy_url(51234)), ..StoredSettings::default() };
+        save_settings(&env, &stored).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(env.settings_path()).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let read = read_settings(&env);
+        release.join().unwrap();
+        assert!(read == Ok(stored));
     }
 
     /// A file another program has open for a moment is written all the same.
@@ -3127,32 +4573,82 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         runtime.set_enabled(env, false).await;
     }
 
-    #[tokio::test]
-    async fn another_program_on_our_recorded_port_does_not_make_our_route_foreign() {
-        let Some(python) = stub_python() else { return };
-        let dir = tempfile::tempdir().unwrap();
-        let env = stub_env(dir.path(), python);
-        let held = tokio::net::TcpListener::bind(("127.0.0.1", any_free_port().unwrap())).await.unwrap();
+    async fn port_answering_with_error(status: u16, body: &str) -> u16 {
+        let held = tokio::net::TcpListener::bind(("127.0.0.1", port_is_free_pick())).await.unwrap();
         let port = held.local_addr().unwrap().port();
+        let response = format!(
+            "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             while let Ok((mut socket, _)) = held.accept().await {
                 let mut buf = [0u8; 1024];
                 let _ = socket.read(&mut buf).await;
-                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                let _ = socket.write_all(response.as_bytes()).await;
             }
         });
-        let record = StoredSettings { published_proxy: Some(proxy_url(port)), ..StoredSettings::default() };
-        save_settings(&env, &record).unwrap();
-        let fake = FakeTailscale::ready();
-        fake.with_route(&proxy_url(port));
-        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
-        let setup = runtime.set_enabled(env.clone(), true).await;
-        assert_eq!(setup.error, "");
-        let own = runtime.lock().port.unwrap();
-        assert_ne!(own, port);
-        assert_eq!(fake.sets(), vec![format!("set:{own}")]);
-        runtime.set_enabled(env, false).await;
+        port
+    }
+
+    #[tokio::test]
+    async fn another_program_on_our_recorded_port_does_not_make_our_route_foreign() {
+        let Some(python) = stub_python() else { return };
+        for status in [404, 401, 403] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let port = port_answering_with_error(status, "").await;
+            let target = proxy_url(port);
+            let record = StoredSettings { published_proxy: Some(target.clone()), ..StoredSettings::default() };
+            save_settings(&env, &record).unwrap();
+            let fake = FakeTailscale::ready();
+            fake.with_route(&target);
+            let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+            let setup = runtime.set_enabled(env.clone(), true).await;
+            assert_eq!(setup.error, "", "HTTP {status}");
+            let own = runtime.lock().port.unwrap();
+            assert_ne!(own, port);
+            assert_eq!(fake.sets(), vec![format!("set:{own}")]);
+            assert!(load_settings(&env).is_ours(&proxy_url(own)));
+            runtime.set_enabled(env, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn off_removes_a_recorded_route_on_a_reused_port_but_respects_a_legacy_pocket_denial() {
+        for (status, body, remove_legacy) in [
+            (404, "", true),
+            (401, "Unauthorized", true),
+            (403, r#"{"error":"forbidden"}"#, true),
+            (403, r#"{"error":"notAllowed"}"#, false),
+        ] {
+            let port = port_answering_with_error(status, body).await;
+            let keyed = format!("http://127.0.0.1:{port}/{}/pocket", new_access_key());
+            let legacy = format!("http://127.0.0.1:{port}/pocket");
+            for (target, remove) in [(keyed, true), (legacy, remove_legacy)] {
+                let dir = tempfile::tempdir().unwrap();
+                let env = some_env(dir.path(), None);
+                let fake = FakeTailscale::ready();
+                fake.with_route(&target);
+                let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+                let record = StoredSettings { enabled: true, published_proxy: Some(target.clone()), previous_proxy: None };
+                save_settings(&env, &record).unwrap();
+                let setup = runtime.set_enabled(env.clone(), false).await;
+                assert!(!setup.enabled);
+                let stored = load_settings(&env);
+                assert!(!stored.enabled);
+                if remove {
+                    assert_eq!(fake.calls(), ["off"], "HTTP {status}");
+                    assert!(!stored.has_record());
+                } else {
+                    assert!(stored.is_ours(&target));
+                    let _guard = runtime.transition.lock().await;
+                    assert!(!runtime.remove_recorded_route(&env, None, false).await);
+                    assert!(load_settings(&env) == stored);
+                    assert!(fake.calls().is_empty());
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3600,6 +5096,25 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
     }
 
     #[tokio::test]
+    async fn the_server_is_told_where_the_question_scripts_are() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let bundle = env.bundle.clone().unwrap();
+        let told = "import os, sys\nwith open(os.path.join(sys.argv[-1], 'told.txt'), 'wb') as f:\n    f.write('\\n'.join(os.environ[name] for name in ('POCKET_ASK_BRIDGE_DIR', 'MYCMUX_AGENT_CLI')).encode())\n";
+        std::fs::write(&bundle.server_py, told).unwrap();
+        write_support_files(&env, &bundle).unwrap();
+        let mut process = spawn_process(&env, &bundle, any_free_port().unwrap()).unwrap();
+        eventually("the stub server ended", || !process.alive()).await;
+        let folder = dir.path().join("bundle").join("bridge");
+        assert_eq!(
+            std::fs::read_to_string(env.state_dir().join("told.txt")).unwrap(),
+            format!("{}\n{}", folder.display(), folder.join("mycmux_agent_cli.py").display())
+        );
+        process.stop();
+    }
+
+    #[tokio::test]
     async fn the_launcher_ends_the_server_when_our_end_of_the_pipe_is_gone() {
         let Some(python) = stub_python() else { return };
         let dir = tempfile::tempdir().unwrap();
@@ -3735,6 +5250,7 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         runtime.lock().env = Some(env.clone());
         runtime.stop().await;
         assert!(fake.calls().is_empty(), "no serve change: {:?}", fake.calls());
+        assert!(load_settings(&env).is_ours(&proxy_url(theirs)));
     }
 
     #[tokio::test]
@@ -3847,6 +5363,288 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         runtime.set_enabled(env, false).await;
     }
 
+    fn leave(runtime: &Arc<PocketRuntime>, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        runtime.close_pipe_for_exit();
+        runtime.unpublish_for_exit(deadline);
+        runtime.see_out_for_exit(deadline);
+    }
+
+    #[tokio::test]
+    async fn exit_unpublishes_a_known_child_with_slow_cli_calls_inside_the_shared_budget() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::new(fake.clone());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let deadline = Instant::now() + crate::shutdown::SHUTDOWN_BUDGET;
+        runtime.close_pipe_for_exit();
+        fake.reads.store(0, Ordering::Relaxed);
+        fake.delay_ms.store(250, Ordering::Relaxed);
+        // Layout persistence has already spent part of the single exit budget.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        runtime.unpublish_for_exit(deadline);
+        runtime.see_out_for_exit(deadline);
+        assert!(Instant::now() < deadline);
+        assert_eq!(fake.calls().last().map(String::as_str), Some("off"));
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.serve.lock().unwrap().as_deref(), Some("{}"));
+        let settings = load_settings(&env);
+        assert!(settings.enabled && !settings.has_record());
+    }
+
+    #[tokio::test]
+    async fn exit_does_not_wait_for_a_hello_on_the_child_port_it_just_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        // A silent socket makes the two-second Windows wait reproducible on a Mac.
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let fake = FakeTailscale::ready();
+        fake.with_route(&proxy_url(port));
+        save_settings(&env, &StoredSettings {
+            enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None,
+        }).unwrap();
+        let runtime = PocketRuntime::new(fake.clone());
+        runtime.close_pipe_for_exit();
+        let removal = runtime.remove_recorded_route(&env, Some(port), true);
+        assert!(tokio::time::timeout(Duration::from_secs(1), removal).await.unwrap());
+        assert_eq!(fake.calls(), ["off"]);
+        silent.set_nonblocking(true).unwrap();
+        assert_eq!(silent.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn exit_checks_who_uses_a_port_reclaimed_after_a_funnel_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port_is_free_pick())).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(answering_listener_with(listener, Some("other/state".into())));
+        let fake = FakeTailscale::ready();
+        fake.with_route(&proxy_url(port));
+        save_settings(&env, &StoredSettings {
+            enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None,
+        }).unwrap();
+        let runtime = PocketRuntime::new(fake.clone());
+        runtime.lock().funnel_port = Some(port);
+        runtime.close_pipe_for_exit();
+        runtime.remove_recorded_route(&env, None, true).await;
+        assert!(fake.calls().is_empty());
+        assert!(hello_ok(port).await);
+    }
+
+    #[tokio::test]
+    async fn exit_and_disable_remove_only_pocket_from_a_shared_public_listener() {
+        let Some(python) = stub_python() else { return };
+        for exit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = stub_env(dir.path(), python.clone());
+            let fake = FakeTailscale::ready();
+            let runtime = PocketRuntime::new(fake.clone());
+            assert!(runtime.set_enabled(env.clone(), true).await.managed);
+            let port = runtime.lock().port.unwrap();
+            let host = "pc.example.ts.net:443";
+            let mut public: serde_json::Value = serde_json::from_str(&serve_json(Some(port))).unwrap();
+            public["Web"][host]["Handlers"]["/"] = serde_json::json!({"Proxy": "http://127.0.0.1:3000"});
+            public["AllowFunnel"] = serde_json::json!({"pc.example.ts.net:443": true});
+            *fake.serve.lock().unwrap() = Some(public.to_string());
+            let blocked = runtime.setup(&env).await;
+            assert_eq!(blocked.error, "funnel_stopped");
+            assert!(!blocked.managed);
+            if exit {
+                leave(&runtime, crate::shutdown::SHUTDOWN_BUDGET);
+            } else {
+                let setup = runtime.set_enabled(env.clone(), false).await;
+                assert!(!setup.enabled && !setup.managed && setup.error.is_empty(), "{setup:?}");
+            }
+            assert_eq!(fake.calls(), [format!("set:{port}"), "off".to_string()]);
+            public["Web"][host]["Handlers"].as_object_mut().unwrap().remove("/pocket");
+            let actual: serde_json::Value = serde_json::from_str(fake.serve.lock().unwrap().as_deref().unwrap()).unwrap();
+            assert_eq!(actual, public, "the other site and AllowFunnel must survive");
+            let saved = load_settings(&env);
+            assert_eq!(saved.enabled, exit);
+            assert!(!saved.has_record());
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_unpublishes_without_disabling_and_the_same_url_returns_on_startup() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        assert!(runtime.set_enabled(env.clone(), true).await.managed);
+        let url = || {
+            let serve = fake.serve.lock().unwrap().clone().unwrap();
+            pocket::parse_pocket_url_from_serve(&serve, &ts_ready().dns_name).unwrap()
+        };
+        let before = url().unwrap();
+        *fake.watch_file.lock().unwrap() = Some(env.settings_path());
+        leave(&runtime, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(url(), None, "no route depends on an uninstaller");
+        assert!(load_settings(&env).enabled);
+        assert!(!load_settings(&env).has_record());
+        let at_off = fake.file_at_off.lock().unwrap()[0].clone().unwrap();
+        assert!(serde_json::from_str::<StoredSettings>(&at_off).unwrap().enabled);
+        let next = PocketRuntime::with_timing(fake.clone(), fast());
+        next.start(env.clone()).await.unwrap();
+        assert_eq!(url().as_deref(), Some(before.as_str()));
+        leave(&next, crate::shutdown::SHUTDOWN_BUDGET);
+        assert!(load_settings(&env).enabled && url().is_none());
+    }
+
+    #[tokio::test]
+    async fn exit_of_the_last_profile_removes_the_route_even_after_losing_contact() {
+        let Some(python) = stub_python() else { return };
+        for count in [2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = FakeTailscale::ready();
+            let mut users = Vec::new();
+            for i in 0..count {
+                let env = stub_env(&dir.path().join(i.to_string()), python.clone());
+                let runtime = PocketRuntime::new(fake.clone());
+                let setup = runtime.set_enabled(env.clone(), true).await;
+                assert!(if i == 0 { setup.managed } else { setup.external });
+                users.push((runtime, env));
+            }
+            let port = users[0].0.lock().port.unwrap();
+            let ((last, _), others) = users.split_last().unwrap();
+            for (runtime, _) in others {
+                leave(runtime, crate::shutdown::SHUTDOWN_BUDGET);
+                assert_eq!(fake.calls(), [format!("set:{port}")]);
+            }
+            // The supervisor can give up on the stopped server before the last exit.
+            if count == 3 {
+                last.give_up_current().await;
+            }
+            leave(last, crate::shutdown::SHUTDOWN_BUDGET);
+            assert_eq!(fake.calls(), [format!("set:{port}"), "off".to_string()]);
+            assert_eq!(fake.serve.lock().unwrap().as_deref(), Some("{}"));
+            assert!(users.iter().all(|(_, env)| load_settings(env).enabled));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_windows_bundle_can_go_away_after_exit_with_no_route_left() {
+        let Some(python) = stub_python() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let env = stub_env(dir.path(), python);
+        let other = some_env(&dir.path().join("other"), env.bundle.clone());
+        let fake = FakeTailscale::ready();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        let second = PocketRuntime::new(fake.clone());
+        assert!(runtime.set_enabled(env, true).await.managed);
+        assert!(second.set_enabled(other, true).await.external);
+        leave(&runtime, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(fake.calls(), fake.sets());
+        leave(&second, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(fake.serve.lock().unwrap().as_deref(), Some("{}"));
+        // Simulate the installer taking the bundled files out of service.
+        std::fs::rename(dir.path().join("bundle"), dir.path().join("retired")).unwrap();
+        assert_eq!(fake.serve.lock().unwrap().as_deref(), Some("{}"));
+        assert_eq!(fake.calls().last().map(String::as_str), Some("off"));
+    }
+
+    #[tokio::test]
+    async fn exit_can_remove_a_recorded_target_from_an_earlier_launch() {
+        for prefix in [String::new(), format!("{}/", new_access_key())] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = some_env(dir.path(), None);
+            let port = port_is_free_pick();
+            let old = format!("http://127.0.0.1:{port}/{prefix}pocket");
+            let fake = FakeTailscale::ready();
+            fake.with_route(&old);
+            save_settings(&env, &StoredSettings {
+                enabled: true, published_proxy: Some(old), previous_proxy: None,
+            }).unwrap();
+            let runtime = PocketRuntime::new(fake.clone());
+            runtime.close_pipe_for_exit();
+            assert!(runtime.remove_recorded_route(&env, None, true).await);
+            assert_eq!(fake.calls(), ["off"]);
+            let saved = load_settings(&env);
+            assert!(saved.enabled && !saved.has_record());
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_rechecks_the_target_after_the_local_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let port = port_is_free_pick();
+        let fake = FakeTailscale::ready();
+        fake.serve_queue.lock().unwrap().push_back(Some(serve_json(Some(port))));
+        fake.with_route("http://localhost:3000/manual");
+        let stored = StoredSettings { enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None };
+        save_settings(&env, &stored).unwrap();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        runtime.lock().env = Some(env.clone());
+        leave(&runtime, crate::shutdown::SHUTDOWN_BUDGET);
+        assert!(fake.calls().is_empty());
+        assert_eq!(load_settings(&env), stored);
+    }
+
+    #[tokio::test]
+    async fn exit_leaves_a_route_in_use_by_another_profile_and_a_manual_replacement_alone() {
+        let Some(python) = stub_python() else { return };
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first_env = stub_env(a.path(), python.clone());
+        let second_env = stub_env(b.path(), python);
+        let fake = FakeTailscale::ready();
+        let first = PocketRuntime::with_timing(fake.clone(), fast());
+        let second = PocketRuntime::with_timing(fake.clone(), fast());
+        assert!(first.set_enabled(first_env.clone(), true).await.managed);
+        assert!(second.set_enabled(second_env, true).await.external);
+        let port = first.lock().port.unwrap();
+        leave(&first, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(fake.calls(), fake.sets());
+        // A different private path on the very same port is not the released route.
+        fake.with_route(&format!("http://127.0.0.1:{port}/{}/pocket", new_access_key()));
+        leave(&second, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(fake.calls(), fake.sets());
+        *fake.serve.lock().unwrap() = Some("{}".into());
+        let next = PocketRuntime::with_timing(fake.clone(), fast());
+        next.start(first_env.clone()).await.unwrap();
+        fake.with_route("http://127.0.0.1:3000/manual");
+        leave(&next, crate::shutdown::SHUTDOWN_BUDGET);
+        assert_eq!(fake.calls(), fake.sets());
+        assert!(load_settings(&first_env).enabled);
+    }
+
+    #[tokio::test]
+    async fn an_exit_timeout_keeps_the_record_and_cancels_the_pending_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = some_env(dir.path(), None);
+        let port = port_is_free_pick();
+        let fake = FakeTailscale::ready();
+        fake.with_route(&proxy_url(port));
+        let stored = StoredSettings { enabled: true, published_proxy: Some(proxy_url(port)), previous_proxy: None };
+        save_settings(&env, &stored).unwrap();
+        let runtime = PocketRuntime::with_timing(fake.clone(), fast());
+        runtime.lock().env = Some(env.clone());
+        let guard = runtime.transition.lock().await;
+        let started = Instant::now();
+        leave(&runtime, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(stored, load_settings(&env));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn exit_starts_unpublishing_after_layout_save_with_the_same_deadline() {
+        let window = include_str!("commands/window.rs");
+        let save = window.find("fill_in_unsaved_workspaces(&worker_app, deadline)").unwrap();
+        let off = window.find(".unpublish_for_exit(deadline)").unwrap();
+        let finish = window.find(".see_out_for_exit(deadline)").unwrap();
+        assert!(save < off && off < finish);
+    }
+
     // ---- item 2 and 6: shutdown in two steps, stop off the async threads ----
 
     #[tokio::test]
@@ -3910,17 +5708,31 @@ except KeyboardInterrupt:
 
     #[tokio::test]
     async fn closing_the_pipe_lets_the_server_finish_before_it_is_cut_off() {
+        check_graceful_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn closing_the_pipe_works_even_when_the_parent_ignores_sigint() {
+        check_graceful_shutdown(true).await;
+    }
+
+    async fn check_graceful_shutdown(ignore_interrupt: bool) {
         let Some(python) = stub_python() else { return };
         let dir = tempfile::tempdir().unwrap();
         let env = stub_env(dir.path(), python);
         let bundle = env.bundle.clone().unwrap();
         std::fs::write(&bundle.server_py, STUB_GRACEFUL).unwrap();
         write_support_files(&env, &bundle).unwrap();
+        if ignore_interrupt {
+            // Change only the child's disposition, never the test runner's.
+            let script = format!("import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n{LAUNCHER_PY}");
+            std::fs::write(env.launcher_path(), script).unwrap();
+        }
         let port = any_free_port().unwrap();
         let mut process = spawn_process(&env, &bundle, port).unwrap();
         assert!(wait_for_hello(port, 20).await);
         drop(process.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(4);
         while process.alive() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -4024,6 +5836,8 @@ except KeyboardInterrupt:
         let mut process = spawn_process(&env, &bundle, port).unwrap();
         let log = || std::fs::read_to_string(env.log_path()).unwrap_or_default();
         assert!(wait_for_hello(port, 60).await, "the real server never answered; log: {}", log());
+        let plain = format!("http://127.0.0.1:{port}/pocket");
+        assert!(hello_info(&plain).await.is_some_and(|info| info.denied));
         drop(process.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(20);
         while process.alive() && Instant::now() < deadline {

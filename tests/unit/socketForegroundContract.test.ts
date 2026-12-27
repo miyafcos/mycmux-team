@@ -13,7 +13,7 @@ vi.mock("../../src/lib/ipc", async (original) => ({
   getSessionStatusSnapshot: vi.fn(async () => ({ server_epoch: "epoch", seq: 1, sessions: [] })),
 }));
 
-vi.mock("../../src/components/terminal/XTermWrapper", () => ({ evictTerminalCache: vi.fn() }));
+vi.mock("../../src/components/terminal/XTermWrapper", () => ({ evictTerminalCache: vi.fn(), hasTerminalBuffer: () => false }));
 
 function workspace(id: string): Workspace {
   const tabs = ["first", "target", "declared"].map((suffix) => ({

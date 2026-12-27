@@ -12,7 +12,9 @@ import { useWorkspaceLayoutStore } from "../../stores/workspaceLayoutStore";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
 import { useOnlineSavepointStore } from "../../stores/onlineSavepointStore";
-import { deriveEffectiveStatus } from "../../lib/notificationStatus";
+import { SEAT_SECTION_TITLES, seatText, seatWords } from "../../lib/seatPresentation";
+import { useSessionStateTick } from "../../hooks/useSessionStateClock";
+import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import { capturePaneFocusReturn, focusController } from "../../lib/focusController";
 import { onlineStrings } from "./onlineStrings";
 import { cliAccountSessionErrorMessage } from "../../lib/cliAccounts";
@@ -53,6 +55,7 @@ import {
 } from "../../lib/savepointTransfer";
 import { useSavepointDragStore } from "../../stores/savepointDragStore";
 import { useSavepointPublish } from "../../hooks/useSavepointPublish";
+import { shownName } from "../../lib/autoNameOwnership";
 
 interface OnlinePanelProps {
   workspaceId: string;
@@ -165,17 +168,15 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
     }
     return map;
   }, [entries]);
-  const localSessionStatusCounts = useMemo(() => {
-    let working = 0;
-    let waiting = 0;
-    for (const session of openAgentSessions) {
-      if (session.status === "dormant") continue;
-      const status = deriveEffectiveStatus(metadataBySession[session.terminalSessionId]);
-      if (status === "working") working += 1;
-      else if (status === "waiting") waiting += 1;
-    }
-    return { working, waiting };
-  }, [openAgentSessions, metadataBySession]);
+  const seatBySession = useSessionAttentionStore((state) => state.seatBySession);
+  const now = Date.now();
+  const localStatuses = openAgentSessions.map(session => seatWords(seatBySession[session.terminalSessionId], now));
+  const localSessionStatusCounts = {
+    working: localStatuses.filter(words => words?.section === "running").length,
+    waiting: localStatuses.filter(words => words?.counted).length,
+  };
+  useSessionStateTick(view === "active" && !localSessionsCollapsed
+    && localStatuses.some(words => !words || words.details.length > 0));
 
   const toggleLocalSessionsCollapsed = useCallback(() => {
     setLocalSessionsCollapsed((current) => {
@@ -886,7 +887,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
           {localSessionStatusCounts.working > 0 && (
             <span
               style={styles.localFooterStatusGroup}
-              title={onlineStrings.panelLocalSessionsWorkingCountTitle(localSessionStatusCounts.working)}
+              title={onlineStrings.panelLocalSessionsCountTitle(SEAT_SECTION_TITLES.running, localSessionStatusCounts.working)}
             >
               <span style={styles.statusDotWorking} />
               {localSessionStatusCounts.working}
@@ -895,7 +896,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
           {localSessionStatusCounts.waiting > 0 && (
             <span
               style={styles.localFooterStatusGroup}
-              title={onlineStrings.panelLocalSessionsWaitingCountTitle(localSessionStatusCounts.waiting)}
+              title={onlineStrings.panelLocalSessionsCountTitle(SEAT_SECTION_TITLES.needsAnswer, localSessionStatusCounts.waiting)}
             >
               <span style={styles.statusDotWaiting} />
               {localSessionStatusCounts.waiting}
@@ -918,15 +919,14 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                   const publishState = identity ? localPublishBySession[identity] : undefined;
                   const publishing = publishState?.publishing === true;
                   const published = identity ? publishedSessionIds[identity] === true : false;
-                  const dormant = session.status === "dormant";
-                  const agentStatus = dormant
-                    ? "idle"
-                    : deriveEffectiveStatus(metadataBySession[session.terminalSessionId]);
+                  const detected = session.status === "running";
+                  const words = localStatuses[sessionIndex];
+                  const status = words && seatText(words);
                   const lastPublishedAt = identity
                     ? lastPublishedBySessionId.get(identity)
                     : undefined;
                   const lastLogLine = openAgentSessionLastLogLines[sessionIndex];
-                  const jumpable = !dormant && Boolean(session.tabId);
+                  const jumpable = detected && Boolean(session.tabId);
                   return (
                     <div
                       key={session.terminalSessionId}
@@ -934,12 +934,12 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                       style={{
                         ...styles.localSessionRow,
                         ...(published ? styles.localSessionRowPublished : {}),
-                        ...(dormant ? styles.localSessionRowDormant : {}),
+                        ...(words?.section === "dormant" ? styles.localSessionRowDormant : {}),
                         ...(jumpable ? styles.localSessionRowClickable : {}),
                       }}
                       title={jumpable
                         ? onlineStrings.panelLocalSessionsCardOpenHint
-                        : (dormant ? onlineStrings.panelLocalSessionsCardOpenUnavailable : undefined)}
+                        : (!detected ? onlineStrings.panelLocalSessionsCardOpenUnavailable : undefined)}
                       onClick={jumpable ? () => openLocalSession(session) : undefined}
                       role={jumpable ? "button" : undefined}
                       tabIndex={jumpable ? 0 : undefined}
@@ -954,23 +954,13 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                     >
                       <div style={styles.localSessionMain}>
                         <div style={styles.localSessionTitleLine}>
-                          {agentStatus === "working" && (
-                            <span title={onlineStrings.statusWorking} style={styles.statusDotWorking} />
-                          )}
-                          {agentStatus === "waiting" && (
-                            <span title={onlineStrings.statusWaiting} style={styles.statusDotWaiting} />
-                          )}
-                          {agentStatus === "idle" && !dormant && (
-                            <span title={onlineStrings.statusIdle} style={styles.statusDotIdle} />
+                          {status && (
+                            <span title={status} style={words?.counted ? styles.statusDotWaiting
+                              : words?.section === "running" ? styles.statusDotWorking : styles.statusDotIdle} />
                           )}
                           <strong style={styles.localSessionTitle} title={session.cwd}>
                             {session.title}
                           </strong>
-                          {dormant && (
-                            <span style={styles.dormantBadge} title={onlineStrings.badgeDormantHint}>
-                              {onlineStrings.badgeDormant}
-                            </span>
-                          )}
                           <span style={lastPublishedAt ? styles.savedChipPublished : styles.savedChip}>
                             {lastPublishedAt
                               ? `${onlineStrings.lastPublishedPrefix}${formatUpdatedAgo(lastPublishedAt)}`
@@ -978,9 +968,10 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                           </span>
                         </div>
                         <div style={styles.localSessionMetaLine}>
+                          {status && <span>{status}</span>}
                           {session.workspaceName && (
                             <span title={onlineStrings.workspaceTitle} style={styles.metaItem}>
-                              {session.workspaceName}
+                              {shownName(session.workspaceName)}
                             </span>
                           )}
                           <span title={session.cwd} style={styles.metaItem}>
@@ -1012,7 +1003,7 @@ export default function OnlinePanel({ workspaceId, paneId }: OnlinePanelProps) {
                         }}
                         disabled={!agentSessionId || publishing}
                         title={agentSessionId
-                          ? (dormant ? onlineStrings.badgeDormantHint : undefined)
+                          ? (!detected ? onlineStrings.badgeDormantHint : undefined)
                           : onlineStrings.panelSessionNoId}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -1195,8 +1186,8 @@ const styles: Record<string, React.CSSProperties> = {
   },
   toolbar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 },
   toolbarActions: { display: "flex", alignItems: "center", gap: 6, flexShrink: 0 },
-  heading: { minWidth: 0, margin: 0, fontSize: 18, fontWeight: 650 },
-  description: { color: "var(--cmux-text-secondary)", fontSize: 11, lineHeight: 1.6 },
+  heading: { minWidth: 0, margin: 0, fontSize: "var(--cmux-text-18)", fontWeight: 650 },
+  description: { color: "var(--cmux-text-secondary)", fontSize: "var(--cmux-text-11)", lineHeight: 1.6 },
   viewTabs: {
     display: "inline-flex",
     alignSelf: "flex-start",
@@ -1213,7 +1204,7 @@ const styles: Record<string, React.CSSProperties> = {
     color: "var(--cmux-text-secondary)",
     background: "transparent",
     cursor: "pointer",
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
   },
   viewButtonActive: {
     color: "var(--cmux-text)",
@@ -1225,7 +1216,7 @@ const styles: Record<string, React.CSSProperties> = {
     borderLeft: "2px solid var(--cmux-accent)",
     color: "var(--cmux-text-secondary)",
     background: "color-mix(in srgb, var(--cmux-accent) 7%, transparent)",
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     lineHeight: 1.55,
   },
   refreshButton: {
@@ -1271,8 +1262,8 @@ const styles: Record<string, React.CSSProperties> = {
     background: "color-mix(in srgb, var(--cmux-bg) 78%, var(--cmux-accent) 22%)",
     boxShadow: "0 0 0 3px color-mix(in srgb, var(--cmux-accent) 20%, transparent), 0 12px 32px color-mix(in srgb, black 42%, transparent)",
   },
-  transferDropTitle: { fontSize: 12.5, fontWeight: 750 },
-  transferDropHint: { color: "var(--cmux-text-secondary)", fontSize: 11 },
+  transferDropTitle: { fontSize: "var(--cmux-text-12-5)", fontWeight: 750 },
+  transferDropHint: { color: "var(--cmux-text-secondary)", fontSize: "var(--cmux-text-11)" },
   search: {
     width: "100%",
     boxSizing: "border-box",
@@ -1283,8 +1274,8 @@ const styles: Record<string, React.CSSProperties> = {
     background: "var(--cmux-surface)",
     outline: "none",
   },
-  error: { color: "var(--cmux-red)", fontSize: 12 },
-  notice: { color: "var(--cmux-yellow)", fontSize: 12 },
+  error: { color: "var(--cmux-red)", fontSize: "var(--cmux-text-12)" },
+  notice: { color: "var(--cmux-yellow)", fontSize: "var(--cmux-text-12)" },
   list: { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 },
   localFooter: {
     flexShrink: 0,
@@ -1307,18 +1298,18 @@ const styles: Record<string, React.CSSProperties> = {
     background: "transparent",
     color: "var(--cmux-text-secondary)",
     cursor: "pointer",
-    fontSize: 12,
+    fontSize: "var(--cmux-text-12)",
     fontWeight: 600,
     textAlign: "left",
   },
-  localFooterChevron: { width: 10, flexShrink: 0, fontSize: 10, color: "var(--cmux-text-dim)" },
+  localFooterChevron: { width: 10, flexShrink: 0, fontSize: "var(--cmux-text-10)", color: "var(--cmux-text-dim)" },
   localFooterTitle: { flexShrink: 0 },
   localFooterStatusGroup: {
     display: "flex",
     alignItems: "center",
     gap: 4,
     color: "var(--cmux-text-dim)",
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontVariantNumeric: "tabular-nums",
   },
   localFooterBody: {
@@ -1331,7 +1322,7 @@ const styles: Record<string, React.CSSProperties> = {
     overflowY: "auto",
   },
   localSessionsCount: {
-    fontSize: 10,
+    fontSize: "var(--cmux-text-10)",
     fontWeight: 700,
     padding: "1px 7px",
     borderRadius: 9,
@@ -1339,8 +1330,8 @@ const styles: Record<string, React.CSSProperties> = {
     background: "color-mix(in srgb, var(--cmux-accent) 16%, transparent)",
     fontVariantNumeric: "tabular-nums",
   },
-  localSessionsHint: { color: "var(--cmux-text-dim)", fontSize: 11, fontWeight: 400 },
-  localSessionsEmpty: { padding: "12px 2px 3px", color: "var(--cmux-text-dim)", fontSize: 11 },
+  localSessionsHint: { color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)", fontWeight: 400 },
+  localSessionsEmpty: { padding: "12px 2px 3px", color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)" },
   localSessionsList: { display: "grid", gap: 8 },
   localSessionRow: {
     display: "grid",
@@ -1364,7 +1355,7 @@ const styles: Record<string, React.CSSProperties> = {
   localSessionRowClickable: { cursor: "pointer" },
   localSessionMain: { display: "grid", gap: 4, minWidth: 0 },
   localSessionTitleLine: { display: "flex", alignItems: "center", gap: 7, minWidth: 0 },
-  localSessionTitle: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12.5, fontWeight: 600 },
+  localSessionTitle: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: "var(--cmux-text-12-5)", fontWeight: 600 },
   localSessionMetaLine: {
     display: "flex",
     flexWrap: "wrap",
@@ -1372,7 +1363,7 @@ const styles: Record<string, React.CSSProperties> = {
     columnGap: 10,
     rowGap: 3,
     color: "var(--cmux-text-dim)",
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
   },
   localSessionLogLine: {
     minWidth: 0,
@@ -1381,7 +1372,7 @@ const styles: Record<string, React.CSSProperties> = {
     whiteSpace: "nowrap",
     color: "var(--cmux-text-dim)",
     fontFamily: "var(--cmux-font-mono)",
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
   },
   metaItem: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 },
   metaItemMono: {
@@ -1389,8 +1380,8 @@ const styles: Record<string, React.CSSProperties> = {
     fontVariantNumeric: "tabular-nums",
     whiteSpace: "nowrap",
   },
-  savedChip: { marginLeft: "auto", flexShrink: 0, color: "var(--cmux-text-dim)", fontSize: 11, whiteSpace: "nowrap" },
-  savedChipPublished: { marginLeft: "auto", flexShrink: 0, color: "var(--cmux-accent-text)", fontSize: 11, whiteSpace: "nowrap" },
+  savedChip: { marginLeft: "auto", flexShrink: 0, color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
+  savedChipPublished: { marginLeft: "auto", flexShrink: 0, color: "var(--cmux-accent-text)", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
   statusDotWorking: {
     width: 7,
     height: 7,
@@ -1416,16 +1407,7 @@ const styles: Record<string, React.CSSProperties> = {
     opacity: 0.6,
     flexShrink: 0,
   },
-  dormantBadge: {
-    flexShrink: 0,
-    padding: "1px 6px",
-    borderRadius: 8,
-    fontSize: 11,
-    letterSpacing: "0.02em",
-    color: "var(--cmux-text-dim)",
-    border: "1px solid var(--cmux-border)",
-  },
-  localPublishButton: { border: 0, borderRadius: 7, padding: "6px 10px", color: "white", background: "var(--cmux-accent)", cursor: "pointer", fontSize: 11, whiteSpace: "nowrap" },
+  localPublishButton: { border: 0, borderRadius: 7, padding: "6px 10px", color: "white", background: "var(--cmux-accent)", cursor: "pointer", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
   localPublishButtonDisabled: { opacity: 0.55, cursor: "default" },
   localPublishProgress: { gridColumn: "1 / -1" },
   empty: { padding: 28, textAlign: "center", color: "var(--cmux-text-dim)" },
@@ -1459,30 +1441,30 @@ const styles: Record<string, React.CSSProperties> = {
     touchAction: "none",
   },
   cardIdentity: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 1 },
-  project: { minWidth: 0, fontSize: 12.5, fontWeight: 650, lineHeight: 1.2 },
-  owner: { minWidth: 0, color: "var(--cmux-text-dim)", fontSize: 11, lineHeight: 1.2 },
+  project: { minWidth: 0, fontSize: "var(--cmux-text-12-5)", fontWeight: 650, lineHeight: 1.2 },
+  owner: { minWidth: 0, color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)", lineHeight: 1.2 },
   machine: { color: "inherit", fontSize: "inherit" },
   updated: {
     flexShrink: 0,
     alignSelf: "flex-start",
     color: "var(--cmux-text-dim)",
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     lineHeight: 1.2,
     whiteSpace: "nowrap",
     fontVariantNumeric: "tabular-nums",
   },
-  summary: { marginTop: 5, fontSize: 11.5, lineHeight: 1.35, color: "var(--cmux-text-secondary)" },
+  summary: { marginTop: 5, fontSize: "var(--cmux-text-11-5)", lineHeight: 1.35, color: "var(--cmux-text-secondary)" },
   cardFooter: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, marginTop: 6 },
   metaRow: { flex: 1, minWidth: 0, display: "flex", flexWrap: "nowrap", alignItems: "center", gap: 5, overflow: "hidden" },
-  recordCurrentBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: 11, color: "var(--cmux-accent-text)", border: "1px solid currentColor" },
-  recordClosedBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: 11, color: "var(--cmux-text-dim)", border: "1px solid currentColor" },
-  recordFinalBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: 11, color: "var(--cmux-yellow)", border: "1px solid currentColor", fontWeight: 600 },
-  warningBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: 11, color: "var(--cmux-yellow)", border: "1px solid currentColor" },
-  receivedBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: 11, color: "var(--cmux-accent-text)", border: "1px solid currentColor" },
+  recordCurrentBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: "var(--cmux-text-11)", color: "var(--cmux-accent-text)", border: "1px solid currentColor" },
+  recordClosedBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-dim)", border: "1px solid currentColor" },
+  recordFinalBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: "var(--cmux-text-11)", color: "var(--cmux-yellow)", border: "1px solid currentColor", fontWeight: 600 },
+  warningBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: "var(--cmux-text-11)", color: "var(--cmux-yellow)", border: "1px solid currentColor" },
+  receivedBadge: { flexShrink: 0, padding: "1px 5px", borderRadius: 9, fontSize: "var(--cmux-text-11)", color: "var(--cmux-accent-text)", border: "1px solid currentColor" },
   openHereBadge: {
     padding: "1px 5px",
     borderRadius: 9,
-    fontSize: 11,
+    fontSize: "var(--cmux-text-11)",
     color: "var(--cmux-accent-text)",
     border: "1px solid currentColor",
     boxShadow: "0 0 8px color-mix(in srgb, var(--cmux-accent) 30%, transparent)",
@@ -1505,12 +1487,12 @@ const styles: Record<string, React.CSSProperties> = {
   dangerIconButton: { color: "var(--cmux-red)" },
   expandedPanel: { marginTop: 7, paddingTop: 7, borderTop: "1px solid var(--cmux-border)" },
   expandedMetaRow: { display: "flex", alignItems: "center", gap: 9, minWidth: 0, overflow: "hidden" },
-  sessionId: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--cmux-text-dim)", fontSize: 11 },
-  fileCount: { flexShrink: 0, color: "var(--cmux-text-dim)", fontSize: 11, whiteSpace: "nowrap" },
+  sessionId: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)" },
+  fileCount: { flexShrink: 0, color: "var(--cmux-text-dim)", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
   deleteButtonArmed: { borderColor: "var(--cmux-red)", background: "color-mix(in srgb, var(--cmux-red) 12%, transparent)" },
-  deleteActionButton: { minWidth: 0, border: "1px solid var(--cmux-red)", borderRadius: 7, padding: "6px 8px", color: "var(--cmux-red)", background: "transparent", cursor: "pointer", fontSize: 11, whiteSpace: "nowrap" },
+  deleteActionButton: { minWidth: 0, border: "1px solid var(--cmux-red)", borderRadius: 7, padding: "6px 8px", color: "var(--cmux-red)", background: "transparent", cursor: "pointer", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
   actions: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 7 },
   trashActions: { display: "grid", gridTemplateColumns: "minmax(68px, 0.7fr) minmax(0, 1.3fr)", gap: 6, marginTop: 7 },
-  primaryButton: { minWidth: 0, border: 0, borderRadius: 7, padding: "6px 9px", color: "white", background: "var(--cmux-accent)", cursor: "pointer", fontSize: 11, whiteSpace: "nowrap" },
-  secondaryButton: { minWidth: 0, border: "1px solid var(--cmux-border)", borderRadius: 7, padding: "6px 9px", color: "var(--cmux-text)", background: "transparent", cursor: "pointer", fontSize: 11, whiteSpace: "nowrap" },
+  primaryButton: { minWidth: 0, border: 0, borderRadius: 7, padding: "6px 9px", color: "white", background: "var(--cmux-accent)", cursor: "pointer", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
+  secondaryButton: { minWidth: 0, border: "1px solid var(--cmux-border)", borderRadius: 7, padding: "6px 9px", color: "var(--cmux-text)", background: "transparent", cursor: "pointer", fontSize: "var(--cmux-text-11)", whiteSpace: "nowrap" },
 };

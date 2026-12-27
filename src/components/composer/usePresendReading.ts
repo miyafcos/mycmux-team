@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { v4 as uuid } from "uuid";
+import { aiFeatureSetFrom, aiSetKey, presendDestination } from "../../lib/aiFeature";
 import type { ComposerTarget } from "../../lib/composerSend";
 import { cancelPresendReading, requestPresendReading } from "../../lib/presendReadingClient";
 import { codexRestoreNoticeEpoch, codexRestoreNoticeRevision } from "../../lib/codexRestoreLifecycle";
@@ -42,7 +43,10 @@ export function usePresendReading(
   const featureEnabled = useSettingsStore(state => state.presendReadingEnabled);
   const aiEnabled = useAiSettingsStore(state => state.aiEnabled);
   const enabled = featureEnabled && aiEnabled;
-  const provider = useSettingsStore(state => state.presendReadingProvider);
+  const savedProvider = useSettingsStore(state => state.presendReadingProvider);
+  const provider = useAiSettingsStore(state => presendDestination(state, savedProvider));
+  // A new model or effort restarts the read; an answer of the old set is dropped.
+  const setKey = useAiSettingsStore(state => aiSetKey(aiFeatureSetFrom(state, "presend")));
   const tabEnabled = useSyncExternalStore(subscribePresendTabs, () => presendTab(sessionId)?.enabled ?? true);
   const pause = useSyncExternalStore(subscribePresendTabs, () => presendTab(sessionId)?.paused);
   const preferenceUpdate = useRef(0);
@@ -55,13 +59,14 @@ export function usePresendReading(
   visibleRef.current = visible;
   const [value, setValue] = useState<{ identity: PresendRevision; result: PresendReading } | null>(null);
   const [pending, setPending] = useState(false);
+  const [refused, setRefused] = useState<PresendRevision | null>(null);
   const revision = useRef(0);
   const localEdit = useRef<{
     sessionId: string; draft: string; ptyRevision: number; generation: number | null;
     editedAtMs: number; conversation: PresendConversation | null;
   } | null>(null);
-  const identity = useRef<PresendRevision>({ sessionId, draft, target, revision: 0, provider, ptyRevision, conversationKey });
-  identity.current = { sessionId, draft, target, revision: revision.current, provider, ptyRevision, conversationKey };
+  const identity = useRef<PresendRevision>({ sessionId, draft, target, revision: 0, provider, setKey, ptyRevision, conversationKey });
+  identity.current = { sessionId, draft, target, revision: revision.current, provider, setKey, ptyRevision, conversationKey };
 
   useEffect(() => {
     if (!enabled || !visible) return;
@@ -94,10 +99,12 @@ export function usePresendReading(
   }, [sessionId, ptyRevision]);
 
   useEffect(() => {
-    const current: PresendRevision = { sessionId, draft, target, provider, ptyRevision, conversationKey, revision: ++revision.current };
+    const current: PresendRevision = { sessionId, draft, target, provider, setKey, ptyRevision, conversationKey, revision: ++revision.current };
     identity.current = current;
-    setValue(null);
-    setPending(false);
+    // A no-op reset after every controlled input can still queue another render.
+    if (value !== null) setValue(null);
+    if (refused !== null) setRefused(null);
+    if (pending) setPending(false);
     const existing = presendTab(sessionId);
     const edit = localEdit.current;
     if (!draft || (edit?.sessionId === sessionId && edit.ptyRevision !== ptyRevision)) existing?.attempted.clear();
@@ -117,10 +124,13 @@ export function usePresendReading(
     let finished = false;
     const isCurrent = Object.assign(() => {
       const settings = useSettingsStore.getState();
+      const ai = useAiSettingsStore.getState();
       const live = usePaneMetadataStore.getState().volatileMetadata[sessionId];
-      return !disposed && visibleRef.current && !composingRef.current && useAiSettingsStore.getState().aiEnabled
+      return !disposed && visibleRef.current && !composingRef.current && ai.aiEnabled
         && settings.presendReadingEnabled && settings.paneComposerEnabled
-        && presendTab(sessionId) === tab && tab.enabled && settings.presendReadingProvider === provider
+        && presendTab(sessionId) === tab && tab.enabled
+        && presendDestination(ai, settings.presendReadingProvider) === provider
+        && aiSetKey(aiFeatureSetFrom(ai, "presend")) === setKey
         && codexRestoreNoticeRevision(sessionId) === ptyRevision
         && !isShell(sessionId, live) && keyForConversation(conversationOf(live)) === conversationKey
         && (useComposerStore.getState().draftBySession[sessionId] ?? "") === draft
@@ -152,6 +162,9 @@ export function usePresendReading(
         const reading = result && "reading" in result ? result : null;
         attempted = result !== null && ("reading" in result || result.disposition === "attempted" || result.attempted === true);
         if (isCurrent() && reading) setValue({ identity: current, result: reading });
+        else if (isCurrent() && result && "disposition" in result && result.disposition === "model_unavailable") {
+          setRefused(current);
+        }
       }).catch(() => undefined).finally(() => {
         finished = true;
         ledger.pending.delete(attemptKey);
@@ -170,7 +183,7 @@ export function usePresendReading(
       clearTimeout(timer);
       if (requestId && !finished) cancelPresendReading(requestId);
     };
-  }, [sessionId, draft, target, enabled, provider, tabEnabled, composing, ptyRevision, conversationKey, visible]);
+  }, [sessionId, draft, target, enabled, provider, setKey, tabEnabled, composing, ptyRevision, conversationKey, visible]);
 
   const canRead = visible && enabled && tabEnabled && target !== "shell";
   const valid = canRead && !composing && value && samePresendRevision(value.identity, identity.current);
@@ -178,6 +191,7 @@ export function usePresendReading(
     enabled, tabEnabled, pause, pending: canRead && !composing && pending,
     waitingForAgent: tabEnabled && target === "shell",
     reading: valid ? value.result : null,
+    unavailable: canRead && !composing && refused !== null && samePresendRevision(refused, identity.current),
     recordEdit: (draft: string) => {
       const blocked = blockedComposition.current;
       if (!canRead || (blocked && (composingRef.current || blocked.committedDraft === draft))) {

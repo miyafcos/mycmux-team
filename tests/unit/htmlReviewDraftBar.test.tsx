@@ -105,6 +105,14 @@ describe("review draft UI", () => {
     expect(container.textContent).not.toContain(s.copied);
     expect(container.querySelector("img")).not.toBeNull();
   });
+  it("does not search for the Enter that accepts a conversion on a Mac", async () => {
+    await click(s.open);
+    const press = (keyCode: number) => act(async () => { container.querySelector("input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode, bubbles: true })); });
+    await press(229);
+    expect(mocks.searchHtmlReviewTargets).not.toHaveBeenCalled();
+    await press(13);
+    expect(mocks.searchHtmlReviewTargets).toHaveBeenCalledOnce();
+  });
   it("rejects a broken preview image before copying", async () => {
     await prepareCapture();
     await act(async () => container.querySelector("img")!.dispatchEvent(new Event("error")));

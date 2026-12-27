@@ -1,0 +1,11 @@
+{"t":0,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":1000,"src":"child","made":true,"id":"child_1"}
+{"t":1500,"src":"child","made":true,"id":"child_2"}
+{"t":5000,"src":"hook","made":true,"event":"PermissionRequest","agent_id":"child_1"}
+{"t":8000,"src":"hook","made":true,"event":"PermissionRequest","agent_id":"child_2"}
+{"t":12000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:12.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_001"}}}
+{"t":20000,"src":"child_answer","made":true,"id":"child_1","at":20000}
+{"t":22000,"src":"child","made":true,"id":"child_1","end":true}
+{"t":30000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:30.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"x"}}}
+{"t":40000,"src":"child_answer","made":true,"id":"child_2","at":40000}
+{"t":40000,"src":"child","made":true,"id":"child_2","end":true}

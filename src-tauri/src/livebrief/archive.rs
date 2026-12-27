@@ -4,10 +4,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, ReadDir};
 use crate::transcript_io::TranscriptFile;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use crate::commands::terminal::list_record_metadata;
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant, SystemTime};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use crsm_core::preview::claude_paste_parts as paste_parts;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -49,7 +51,15 @@ pub struct Item {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_image_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wrapped_paste: Option<bool>,
+    /// A tool result whose call ran and failed. One call can have two such rows: count its `call_id` once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    /// On the AI's own text only: true when it stopped there, false when work went on, absent when unrecorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_end: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ImageItem { pub id: String, pub mime: String, pub index: usize }
@@ -101,6 +111,54 @@ enum Token {
     Body { generation: String, start: u64, end: u64, slot: u32, raw: bool, hash: String, #[serde(default,skip_serializing_if="Option::is_none")] part: Option<(u64,u64)> },
 }
 
+// Only the day itself may be a junction. A linked year, month, account
+// directory or individual rollout is not an alternate record root.
+fn codex_day(root: &Path, dir: &Path) -> bool {
+    let Ok(relative) = dir.strip_prefix(root) else { return false; };
+    let mut parts = relative.iter().map(|s| s.to_str().unwrap_or_default());
+    let (Some(year), Some(month), Some(day), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false; };
+    if [year.len(), month.len(), day.len()] != [4, 2, 2]
+        || ![year, month, day].iter().all(|s| s.bytes().all(|b| b.is_ascii_digit())) { return false; }
+    chrono::NaiveDate::parse_from_str(&format!("{year}-{month}-{day}"), "%Y-%m-%d").is_ok()
+}
+
+pub(super) fn codex_day_target(root: &Path, dir: &Path) -> Option<PathBuf> {
+    if !codex_day(root, dir) || crate::agent_home_roots::account_record_path(root) { return None; }
+    let month = dir.parent()?;
+    let actual_month = month.canonicalize().ok()?;
+    if dunce::simplified(&actual_month) != dunce::simplified(month) { return None; }
+    let target = dir.canonicalize().ok()?;
+    (!actual_month.starts_with(&target) && !crate::agent_home_roots::account_record_path(&target)
+        && target.is_dir()).then_some(target)
+}
+
+pub(super) fn allowed_record(root: &Path, path: &Path, kind: &str) -> bool {
+    if !crate::agent_home_roots::record_path_allowed(path)
+        || !list_record_metadata(path).is_some_and(|m| m.is_file()) { return false; }
+    let Ok(actual) = path.canonicalize() else { return false; };
+    if actual.starts_with(root) && (kind != "codex" || actual == path || !path.starts_with(root)) { return true; }
+    kind == "codex" && path.parent().and_then(|dir| codex_day_target(root, dir))
+        .is_some_and(|day| actual.parent() == Some(day.as_path()))
+}
+
+// Root selection runs on the blocking thread. Use the same bounded walker as
+// the reader, including duplicate rollouts and compressed/plain pairs.
+pub(super) fn codex_history_paths(root: &Path, id: &str) -> Result<Vec<PathBuf>, String> {
+    let mut scan = match Discovery::new(root.to_owned()) {
+        Ok(scan) => scan,
+        Err(e) if e == "recordMissing" => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    loop {
+        match scan.step("codex", id, &mut Budget::new()) {
+            Ok(None) => continue,
+            Ok(Some(path)) => return Ok(vec![path]),
+            Err(e) if e == "recordMissing" && scan.stack.is_empty() => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 struct Discovery { root: PathBuf, stack: Vec<ReadDir>, candidate: Option<PathBuf> }
 impl Discovery {
     fn new(root: PathBuf) -> Result<Self, String> {
@@ -112,26 +170,35 @@ impl Discovery {
     fn step(&mut self, kind: &str, id: &str, budget: &mut Budget) -> Result<Option<PathBuf>, String> {
         let mut entries = 0usize;
         while budget.available() && entries < 2048 {
-            let Some(dir) = self.stack.last_mut() else { return self.candidate.clone().map(Some).ok_or("recordMissing".into()); };
+            let Some(dir) = self.stack.last_mut() else {
+                let path = self.candidate.as_ref().ok_or("recordMissing")?;
+                return Ok(Some(path.clone()));
+            };
             let Some(entry) = dir.next() else { self.stack.pop(); continue; };
             let entry = entry.map_err(io_error)?; entries += 1;
             let ty = entry.file_type().map_err(io_error)?;
-            // Never follow directory/file symlinks, including within the root.
-            if ty.is_symlink() || !crate::agent_home_roots::record_path_allowed(&entry.path()) { continue; }
-            if ty.is_dir() {
+            let path = entry.path();
+            if !crate::agent_home_roots::record_path_allowed(&path) { continue; }
+            if ty.is_dir() || ty.is_symlink() {
+                if kind == "codex" {
+                    if self.stack.len() == 4 && path.parent().is_some_and(|dir| codex_day(&self.root, dir)) { continue; }
+                    if !list_record_metadata(&path).is_some_and(|m| m.is_dir())
+                        && codex_day_target(&self.root, &path).is_none() { continue; }
+                } else if ty.is_symlink() { continue; }
                 if self.stack.len() >= 64 { return Err("ambiguousSource".into()); }
-                self.stack.push(std::fs::read_dir(entry.path()).map_err(io_error)?);
+                self.stack.push(std::fs::read_dir(path).map_err(io_error)?);
             } else if ty.is_file() {
                 let name = entry.file_name(); let name = name.to_string_lossy();
-                let matches = if kind == "codex" { name.strip_suffix(".jsonl").is_some_and(|stem| stem.strip_suffix(id).is_some_and(|prefix| prefix.ends_with('-'))) }
-                    else { name == format!("{id}.jsonl") };
-                if matches {
-                    let path = entry.path().canonicalize().map_err(io_error)?;
-                    if !path.starts_with(&self.root) { return Err("identityMismatch".into()); }
-                    // Ambiguous copies are deliberately refused, even if identical.
-                    if self.candidate.is_some() { return Err("ambiguousSource".into()); }
-                    self.candidate = Some(path);
-                }
+                let plain = if kind == "codex" {
+                    let rollout = name.strip_suffix(".zst").unwrap_or(&name);
+                    if !rollout.starts_with("rollout-") || !rollout.strip_suffix(".jsonl")
+                        .and_then(|s| s.strip_suffix(id)).is_some_and(|prefix| prefix.ends_with('-')) { continue; }
+                    if !list_record_metadata(&path).is_some_and(|meta| meta.is_file()) { continue; }
+                    if rollout.len() == name.len() { path } else { path.with_extension("") }
+                } else if name == format!("{id}.jsonl") { path } else { continue; };
+                // Two encodings of one rollout are not two conversations.
+                if self.candidate.as_ref().is_some_and(|old| old != &plain) { return Err("ambiguousSource".into()); }
+                self.candidate = Some(plain);
             }
         }
         Ok(None)
@@ -153,11 +220,13 @@ struct ImageCheck { span: Span, at: u64, hash: Sha256, line: archive_images::Lin
 struct RawCheck {
     span: Span, at: u64, hash: Sha256, probe: IdentityProbe,
     world: Option<world_state::Probe>,
+    image: Option<archive_images::Line>,
 }
 impl RawCheck {
     fn new(span: Span, probe: IdentityProbe, codex: bool) -> Self {
         let oversized = span.end - span.start > STRUCTURED_BYTES as u64;
-        Self { span, at: span.start, hash: Sha256::new(), probe, world: (codex && oversized).then(world_state::Probe::default) }
+        Self { span, at: span.start, hash: Sha256::new(), probe, world: (codex && oversized).then(world_state::Probe::default),
+            image: (codex && oversized).then(archive_images::Line::codex) }
     }
     fn read_block(&mut self, file: &mut TranscriptFile, budget: &mut Budget) -> Result<bool, String> {
         let header = self.world.is_some() && self.at == self.span.start;
@@ -168,7 +237,11 @@ impl RawCheck {
         if header && !world_state::is_world_state_header(&bytes) {
             self.world = None;
         }
-        if let Some(world) = &mut self.world { world.feed(&bytes); }
+        if let Some(world) = &mut self.world {
+            self.image = None;
+            world.feed(&bytes);
+        }
+        if self.image.as_mut().is_some_and(|line| !line.feed(&bytes)) { self.image = None; }
         self.hash.update(&bytes);
         self.probe.feed(&bytes);
         self.at += len as u64;
@@ -195,9 +268,13 @@ impl WorldStates {
         while budget.available() {
             if let Some(check) = &mut self.pending {
                 if !check.read_block(&mut o.file, budget)? { break; }
-                if check.world.is_some() && check.at < check.span.end { continue; }
+                if (check.world.is_some() || check.image.is_some()) && check.at < check.span.end { continue; }
                 let mut check = self.pending.take().unwrap();
                 check.probe.finish();
+                if let Some(record) = check.image.take().and_then(archive_images::Line::finish) {
+                    validate_span(&o.source, check.span, &hex::encode(check.hash.finalize()))?;
+                    return Ok(ContextRow::Record(check.span, Some(record.value)));
+                }
                 if !check.known_world() { return Ok(ContextRow::Record(check.span, None)); }
                 validate_span(&o.source, check.span, &hex::encode(check.hash.finalize()))?;
                 self.remember(check.span);
@@ -307,8 +384,6 @@ impl ArchiveState {
         };
         let mut reader = Reader { id: Uuid::new_v4().to_string(), owner: owner.into(), descriptor, secret: Uuid::new_v4().to_string(), cache_key: key, root: root.clone(), used: Instant::now(), closed: Arc::new(AtomicBool::new(false)), discovery: None, opened: None, fence_search: None, tail_search: None, job: None, last: None, body_check: None, verified_body: None };
         if let Some(path) = cached {
-            let canonical_root = root.canonicalize().map_err(io_error)?;
-            if !crate::agent_home_roots::record_path_allowed(&path) || std::fs::symlink_metadata(&path).map_err(io_error)?.file_type().is_symlink() || !path.canonicalize().map_err(io_error)?.starts_with(canonical_root) { return Err("identityMismatch".into()); }
             reader.attach(self, path)?;
         } else { reader.discovery = Some(Discovery::new(root)?); }
         let reader_id = reader.id.clone();
@@ -415,6 +490,7 @@ impl Reader {
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| "cursorExpired".to_string())?).map_err(|_| "cursorExpired".into())
     }
     fn attach(&mut self, state: &ArchiveState, path: PathBuf) -> Result<(), String> {
+        if !allowed_record(&self.root, &path, &self.descriptor.expected_agent_kind) { return Err("identityMismatch".into()); }
         let mut file = TranscriptFile::open("archive", &path).map_err(io_error)?;
         let identity = file_identity(file.as_file())?;
         let metadata = file.metadata().map_err(io_error)?;
@@ -439,6 +515,11 @@ impl Reader {
         if let Some(o) = &self.opened { let generation=o.source.generation.clone(); let fence=o.fence; let anchor=o.anchor.clone(); self.validate(&generation,fence,&anchor)?; }
         if let Some(discovery) = &mut self.discovery {
             if let Some(path) = discovery.step(&self.descriptor.expected_agent_kind, &self.descriptor.expected_agent_session_id, &mut budget)? {
+                // Count compressed records during root selection, but wait for Codex
+                // to expand the exact rollout before reading a single byte.
+                if self.descriptor.expected_agent_kind == "codex" && !path.try_exists().map_err(io_error)? {
+                    return Err(if path.with_extension("jsonl.zst").is_file() { "readError" } else { "recordMissing" }.into());
+                }
                 self.attach(state, path.clone())?; self.discovery = None;
                 let mut r = state.registry.lock().unwrap_or_else(|p| p.into_inner());
                 if r.paths.len() >= 64 { r.paths.pop_front(); }
@@ -476,7 +557,7 @@ impl Reader {
         if generation != o.source.generation { return Err("cursorExpired".into()); }
         if o.source.invalid.load(Ordering::SeqCst) { return Err("sourceChanged".into()); }
         let metadata = o.file.metadata().map_err(io_error)?;
-        if !o.path.canonicalize().map_err(io_error)?.starts_with(&self.root) || std::fs::symlink_metadata(&o.path).map_err(io_error)?.file_type().is_symlink() { o.source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); }
+        if !allowed_record(&self.root, &o.path, &self.descriptor.expected_agent_kind) { o.source.invalid.store(true, Ordering::SeqCst); return Err("sourceChanged".into()); }
         let path_file = File::open(&o.path).map_err(io_error)?;
         let changed = metadata.len() < fence || metadata.len() < o.length || file_identity(&path_file)? != o.identity
             || (metadata.len() == o.length && metadata.modified().ok() != o.modified)
@@ -561,6 +642,10 @@ impl Reader {
                     let known = raw.known_world();
                     let raw = job.raw.take().unwrap(); let hash = hex::encode(raw.hash.finalize());
                     validate_span(&self.opened.as_ref().unwrap().source, raw.span, &hash)?;
+                    if let Some(record) = raw.image.and_then(archive_images::Line::finish) {
+                        self.project_record(job, raw.span, record, &hash)?;
+                        continue;
+                    }
                     if known {
                         job.states.remember(raw.span);
                     } else if !raw.probe.sidechain {
@@ -573,7 +658,7 @@ impl Reader {
                             if job.direction == Direction::Older { parts.reverse(); }
                             for (part, draft) in parts {
                                 let safe_part=Span{start:raw.span.start+part.start,end:raw.span.start+part.end};
-                                if !self.add(job, raw.span, &draft, &hash, part.end-part.start>PREVIEW_BYTES as u64, Some(safe_part), &[])? {job.done=true;return Ok(());}
+                                if !self.add(job, raw.span, &draft, &hash, part.end-part.start>PREVIEW_BYTES as u64, Some(safe_part), &[], None)? {job.done=true;return Ok(());}
                                 job.position.slot=Some(draft.slot);job.position.raw_part=Some((safe_part.start,safe_part.end));
                                 if job.items.len()>=job.limit {job.done=true;return Ok(());}
                             }
@@ -588,8 +673,8 @@ impl Reader {
                                 else if item == Some("message") && probe.codex_role.as_deref() == Some("user") && probe.codex_image { ("attachment", RECORDED_IMAGE, None) }
                                 else if item == Some("image_generation_call") { ("toolCall", "大きいツール呼び出し（元の記録を表示）", Some("image_generation".into())) }
                                 else { ("source", "大きい記録・読み取れない記録（元の記録を表示）", None) };
-                            let draft = Draft { slot: 0, kind, text: text.into(), timestamp: None, call_id: None, tool, target: None, aliases: Vec::new(), user_form: None, legacy_index: None };
-                            if !self.add(job, raw.span, &draft, &hash, true, None, &[])? { job.done = true; return Ok(()); }
+                            let draft = Draft { slot: 0, kind, text: text.into(), timestamp: None, call_id: None, tool, target: None, aliases: Vec::new(), user_form: None, legacy_index: None, failed: false, turn_end: None };
+                            if !self.add(job, raw.span, &draft, &hash, true, None, &[], None)? { job.done = true; return Ok(()); }
                         }
                     }
                     self.finish_record(job, raw.span);
@@ -618,11 +703,16 @@ impl Reader {
         }
         Ok(())
     }
-    fn project_record(&self, job: &mut Job, span: Span, record: Compact, hash: &str) -> Result<(), String> {
+    fn project_record(&mut self, job: &mut Job, span: Span, record: Compact, hash: &str) -> Result<(), String> {
         let Compact { value, pictures } = record;
         check_identity(&self.descriptor.expected_agent_kind, &self.descriptor.expected_agent_session_id, &value)?;
         validate_span(&self.opened.as_ref().unwrap().source, span, hash)?;
         let mut drafts = project(&self.descriptor.expected_agent_kind, &value);
+        if self.descriptor.expected_agent_kind == "codex" && (span.end - span.start > MAX_IMAGE_LINE
+            || drafts.iter().filter(|d| d.kind == "attachment").count() > archive_images::MAX_FIELDS) {
+            let mut seen = false;
+            drafts.retain(|d| d.kind != "attachment" || !std::mem::replace(&mut seen, true));
+        }
         if !pictures.is_empty() {
             // Keep a single user row across page boundaries. Never turn a filtered
             // prompt into an image-only user message.
@@ -630,7 +720,7 @@ impl Reader {
                 blocks.iter().all(|b| b["type"] != "text" || b["text"].as_str().is_none_or(|t| t.trim().is_empty()))) {
                 let timestamp = value["timestamp"].as_str().and_then(super::adapter::parse_timestamp);
                 drafts.insert(0, Draft { slot: 0, kind: "user", text: String::new(), timestamp, call_id: None,
-                    tool: None, target: None, aliases: Vec::new(), user_form: None, legacy_index: None });
+                    tool: None, target: None, aliases: Vec::new(), user_form: None, legacy_index: None, failed: false, turn_end: None });
             }
             if drafts.iter().any(|d| d.kind == "user") {
                 drafts.retain(|d| d.kind != "attachment" || !pictures.iter().any(|p| p.slot == d.slot));
@@ -640,17 +730,24 @@ impl Reader {
         for draft in drafts {
             if job.position.slot.is_some_and(|slot| if job.direction == Direction::Older { draft.slot >= slot } else { draft.slot <= slot }) { continue; }
             let images = if draft.kind == "user" { pictures.as_slice() } else { &[] };
-            if !self.add(job, span, &draft, hash, draft.kind == "diagnostic", None, images)? { job.done = true; return Ok(()); }
+            let raw = draft.kind == "diagnostic" || (draft.kind == "attachment"
+                && self.descriptor.expected_agent_kind == "codex" && span.end - span.start > STRUCTURED_BYTES as u64);
+            let input = draft.user_form.map(|_| &value["payload"]);
+            if !self.add(job, span, &draft, hash, raw, None, images, input)? { job.done = true; return Ok(()); }
             job.position.slot = Some(draft.slot); job.position.raw_part = None;
             if job.items.len() >= job.limit { job.done = true; return Ok(()); }
         }
         self.finish_record(job, span);
         Ok(())
     }
-    fn add(&self, job: &mut Job, span: Span, draft: &Draft, hash: &str, raw: bool, part: Option<Span>, pictures: &[Picture]) -> Result<bool, String> {
+    fn add(&mut self, job: &mut Job, span: Span, draft: &Draft, hash: &str, raw: bool, part: Option<Span>, pictures: &[Picture], input: Option<&serde_json::Value>) -> Result<bool, String> {
+        let codex_image_count = input.map(super::adapter::codex_input_images).filter(|n| *n > 0);
+        let caption = completed_caption(self.opened.as_mut().unwrap(), span.end, job.fence,
+            &self.descriptor.expected_agent_session_id, draft, input.filter(|_| codex_image_count.is_some()))?;
+        let text = caption.as_deref().unwrap_or(&draft.text);
         let generation = &self.opened.as_ref().unwrap().source.generation;
         let occurrence_id = format!("{}:{}:{}:{}:{}", self.descriptor.expected_agent_kind, self.descriptor.expected_agent_session_id, generation, span.start, draft.slot);
-        let body_ref = (raw || draft.text.len() > PREVIEW_BYTES).then(|| self.encode(Token::Body { generation: generation.clone(), start: span.start, end: span.end, slot: draft.slot, raw, hash: hash.into(), part: part.map(|p|(p.start,p.end)) }));
+        let body_ref = (raw || text.len() > PREVIEW_BYTES).then(|| self.encode(Token::Body { generation: generation.clone(), start: span.start, end: span.end, slot: draft.slot, raw, hash: hash.into(), part: part.map(|p|(p.start,p.end)) }));
         let images = pictures.iter().map(|picture| {
             let reference = self.encode(Token::Image {
                 generation: generation.clone(), start: span.start, end: span.end, hash: hash.into(),
@@ -658,9 +755,9 @@ impl Reader {
             });
             ImageItem { id: format!("{}:{reference}", self.id), mime: picture.mime.clone(), index: picture.index }
         }).collect();
-        let wrapped_paste = (draft.kind == "user" && draft.text.len() > PREVIEW_BYTES && wrapped_paste(&draft.text)).then_some(true);
-        let preview = text_page(&draft.text, 0, PREVIEW_BYTES, wrapped_paste.is_some());
-        let item = Item { wrapped_paste, images, occurrence_id, source_start: span.start.to_string(), source_end: span.end.to_string(), slot: draft.slot, kind: draft.kind.into(), timestamp: draft.timestamp,
+        let wrapped_paste = (draft.kind == "user" && draft.user_form.is_none() && text.len() > PREVIEW_BYTES && wrapped_paste(text)).then_some(true);
+        let preview = text_page(text, 0, PREVIEW_BYTES, wrapped_paste.is_some());
+        let item = Item { failed: draft.failed, turn_end: draft.turn_end, wrapped_paste, images, codex_image_count, occurrence_id, source_start: span.start.to_string(), source_end: span.end.to_string(), slot: draft.slot, kind: draft.kind.into(), timestamp: draft.timestamp,
             text: preview.into(), body_ref, call_id: draft.call_id.as_ref().map(|s| prefix(s,256).into()), tool: draft.tool.as_ref().map(|s| prefix(s,256).into()), target: draft.target.as_ref().map(|s| prefix(s,1024).into()),
             aliases: draft.aliases.iter().filter(|s| s.len() <= 256).take(4).cloned().chain(draft.legacy_index.map(|n|format!("{}:{}:{n}",span.start,span.end))).collect() };
         let size = serde_json::to_vec(&item).map_err(|_| "sourceChanged".to_string())?.len();
@@ -733,7 +830,26 @@ impl Reader {
             if let Some(v) = value {
                 check_identity("codex", &self.descriptor.expected_agent_session_id, &v)?;
                 let paired = c.context.apply(&v, &project("codex", &v));
-                for selected in &mut job.items { if selected.digest.is_some() && selected.item.source_start == span.start.to_string() { selected.suppressed = paired; } }
+                let start = span.start.to_string();
+                if let Some(selected) = job.items.iter_mut().find(|row| row.digest.is_some() && row.item.source_start == start) {
+                    selected.suppressed = paired;
+                    // Only a proven adjacent pair can share its caption and image references.
+                    let mirror = selected.item.codex_image_count.filter(|_| paired && v["type"] == "response_item")
+                        .and_then(|n| selected.digest.clone().map(|digest| (n, digest)))
+                        .filter(|(_, digest)| c.context.counts.get(digest) == Some(&0));
+                    if let Some((count, digest)) = mirror {
+                        let images = std::mem::take(&mut selected.item.images);
+                        let text = std::mem::take(&mut selected.item.text);
+                        let body = selected.item.body_ref.take();
+                        if let Some(prior) = job.items.iter_mut().find(|row| !row.suppressed
+                            && row.item.source_end == start && row.digest.as_ref() == Some(&digest)) {
+                            prior.item.codex_image_count = Some(count);
+                            prior.item.images = images;
+                            prior.item.text = text;
+                            prior.item.body_ref = body;
+                        }
+                    }
+                }
             } else { c.context.turn = None; for n in c.context.counts.values_mut() { *n = 0; } }
             if c.replay.boundary >= end { c.ready = true; }
         }
@@ -841,9 +957,9 @@ impl ArchiveState {
         let kind = r.descriptor.expected_agent_kind.clone();
         let o = r.opened.as_mut().unwrap();
         let v = if end - start > STRUCTURED_BYTES as u64 {
-            if end - start > MAX_IMAGE_LINE { return Err("cursorExpired".into()); }
+            if kind != "codex" && end - start > MAX_IMAGE_LINE { return Err("cursorExpired".into()); }
             // A long user text can have both a body cursor and embedded images.
-            let mut line = archive_images::Line::default();
+            let mut line = if kind == "codex" { archive_images::Line::codex() } else { archive_images::Line::default() };
             let mut digest = Sha256::new();
             let mut at = start;
             while at < end {
@@ -862,19 +978,73 @@ impl ArchiveState {
         };
         check_identity(&r.descriptor.expected_agent_kind, &r.descriptor.expected_agent_session_id, &v)?;
         let draft = project(&r.descriptor.expected_agent_kind, &v).into_iter().find(|d| d.slot == slot).ok_or("cursorExpired".to_string())?;
-        let text = &draft.text;
+        let input = draft.user_form.map(|_| &v["payload"]).filter(|p| super::adapter::codex_input_images(p) > 0);
+        let id = r.descriptor.expected_agent_session_id.clone();
+        let caption = completed_caption(r.opened.as_mut().unwrap(), end, fence, &id, &draft, input)?;
+        let text = caption.as_deref().unwrap_or(&draft.text);
         if offset > text.len() || !text.is_char_boundary(offset) { return Err("cursorExpired".into()); }
-        let chunk = text_page(text, offset, BODY_BYTES, draft.kind == "user" && wrapped_paste(text));
+        let chunk = text_page(text, offset, BODY_BYTES, draft.kind == "user" && draft.user_form.is_none() && wrapped_paste(text));
         let next = offset + chunk.len();
         Ok(BodyPage { text: chunk.into(), cursor: (next < text.len()).then(|| next.to_string()), source_text: false, validation_pending: false })
     }
+}
+
+// Read at most one complete neighbour, even if this page ends at the prompt.
+// Keep the original digest for event/message pairing and for source validation.
+fn completed_caption(o: &mut Opened, end: u64, fence: u64, id: &str, draft: &Draft, input: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+    use std::io::{BufRead, BufReader};
+    let Some(source) = input else { return Ok(None); };
+    let has_marker = |v: &serde_json::Value| v.as_str().is_some_and(|s| s.contains("[Image #"));
+    if end >= fence || !(has_marker(&source["message"]) || source["content"].as_array()
+        .is_some_and(|parts| parts.iter().any(|part| has_marker(&part["text"])))) { return Ok(None); }
+    let mut raw = Vec::new();
+    o.file.seek(SeekFrom::Start(end)).map_err(io_error)?;
+    let limit = (fence - end).min(STRUCTURED_BYTES as u64);
+    BufReader::new((&mut o.file).take(limit)).read_until(b'\n', &mut raw).map_err(io_error)?;
+    if !raw.ends_with(b"\n") { return Ok(None); }
+    let Ok(next) = bounded_value(&raw) else { return Ok(None); };
+    if next["payload"]["thread_id"].as_str().is_some_and(|thread| thread != id) { return Ok(None); }
+    let text = super::adapter::codex_completed_caption(&next, &draft.text, source);
+    if text.is_some() {
+        validate_span(&o.source, Span { start: end, end: end + raw.len() as u64 }, &sha256_hex(&raw))?;
+    }
+    Ok(text)
+}
+
+// Borrow only image URLs from the actual user blocks. The viewer receives
+// a signed range, never a local path or a second copy of the encoded image.
+fn codex_pictures(raw: &[u8], value: &serde_json::Value) -> Vec<Picture> {
+    #[derive(Deserialize)]
+    struct Record<'a> { #[serde(borrow)] payload: Payload<'a> }
+    #[derive(Deserialize)]
+    struct Payload<'a> { #[serde(borrow)] content: Vec<Part<'a>> }
+    #[derive(Deserialize)]
+    struct Part<'a> { #[serde(borrow)] image_url: Option<&'a str> }
+
+    let payload = &value["payload"];
+    if value["type"] != "response_item" || payload["type"] != "message" || payload["role"] != "user"
+        || value["isSidechain"] == true || !(1..=archive_images::MAX_FIELDS).contains(&super::adapter::codex_input_images(payload)) {
+        return Vec::new();
+    }
+    let Ok(record) = serde_json::from_slice::<Record<'_>>(raw) else { return Vec::new(); };
+    record.payload.content.iter().enumerate()
+        .filter(|(slot, _)| payload["content"][*slot]["type"] == "input_image")
+        .enumerate().filter_map(|(index, (slot, part))| {
+            let (mime, encoded) = part.image_url?.strip_prefix("data:")?.split_once(";base64,")?;
+            crate::commands::dashboard_attachment::decode_image(mime, encoded).ok()?;
+            let start = (encoded.as_ptr() as usize - raw.as_ptr() as usize) as u64;
+            Some(Picture { slot: slot as u32 + 1, index, mime: mime.into(),
+                data: Span { start, end: start + encoded.len() as u64 } })
+        }).collect()
 }
 
 fn small_record(kind: &str, raw: &[u8]) -> Option<Compact> {
     if kind != "codex" && std::str::from_utf8(raw).is_ok_and(|text| text.contains(r#""data""#) && text.contains(r#""image""#)) {
         if let Some(record) = archive_images::compact(raw) { return Some(record); }
     }
-    bounded_value(raw).ok().map(|value| Compact { value, pictures: Vec::new() })
+    let value = bounded_value(raw).ok()?;
+    let pictures = if kind == "codex" { codex_pictures(raw, &value) } else { Vec::new() };
+    Some(Compact { value, pictures })
 }
 
 // Do not split a verified closing tag across the preview or two body pages.
@@ -898,31 +1068,17 @@ fn text_page(text: &str, offset: usize, limit: usize, wrapped: bool) -> &str {
 fn wrapped_paste(text: &str) -> bool {
     let mut rest = text;
     while let Some(marker) = rest.strip_prefix("[Image #") {
-        let Some((number, tail)) = marker.split_once(']') else { return false; };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { return false; }
-        if !tail.starts_with([' ', '\n']) && !tail.starts_with("\r\n") { return false; }
+        let Some((number, tail)) = marker.split_once(']') else { break; };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) { break; }
+        if !tail.starts_with([' ', '\n']) && !tail.starts_with("\r\n") { break; }
         rest = tail.strip_prefix(' ').unwrap_or(tail);
     }
-    pasted_body(rest).is_some()
+    paste_parts(rest).is_some()
 }
 
-// Recognize one complete Claude paste. Keep the record and the inner text
-// byte-for-byte intact, including spaces and empty lines in the body.
-pub(super) fn pasted_body(text: &str) -> Option<&str> {
-    fn after_newline(s: &str) -> Option<&str> {
-        s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
-    }
-    let text = after_newline(text).and_then(after_newline).unwrap_or(text);
-    let open = text.strip_prefix("<pasted_content id=\"")?;
-    let (id, rest) = open.split_once("\">")?;
-    if id.is_empty() || id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>')) {
-        return None;
-    }
-    let body = after_newline(rest)?;
-    let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-    let (body, closing) = body.rsplit_once("\n</pasted_content id=\"")?;
-    if closing.strip_suffix("\">")? != id { return None; }
-    Some(body.strip_suffix('\r').unwrap_or(body))
+pub(super) fn pasted_body(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (prefix, body) = paste_parts(text)?;
+    Some(if prefix.is_empty() { body.into() } else { format!("{prefix}{body}").into() })
 }
 
 fn prefix(text: &str, bytes: usize) -> &str { let mut end = text.len().min(bytes); while !text.is_char_boundary(end) { end -= 1; } &text[..end] }
@@ -1008,7 +1164,7 @@ impl IdentityProbe {
         if self.after_slot.is_some_and(|s| if self.direction==Some(Direction::Older){slot>=s}else{slot<=s}) {self.block_bytes.clear();return;}
         let attachment=matches!(self.block_kind.as_deref(),Some("image"|"document"));
         let mut draft = bounded_value(&self.block_bytes).ok().and_then(|block|project("claude",&serde_json::json!({"type":"user","message":{"content":[block]}})).into_iter().next())
-            .unwrap_or(Draft {slot,kind:if attachment {"attachment"} else {"toolResult"},text:if attachment {"大きい添付資料（元の記録を表示）"} else {"大きいツール結果（元の記録を表示）"}.into(),timestamp:None,call_id:None,tool:None,target:None,aliases:Vec::new(),user_form:None,legacy_index:None});
+            .unwrap_or(Draft {slot,kind:if attachment {"attachment"} else {"toolResult"},text:if attachment {"大きい添付資料（元の記録を表示）"} else {"大きいツール結果（元の記録を表示）"}.into(),timestamp:None,call_id:None,tool:None,target:None,aliases:Vec::new(),user_form:None,legacy_index:None,failed:false,turn_end:None});
         draft.slot=slot;draft.text=prefix(&draft.text,PREVIEW_BYTES).into();
         draft.call_id=draft.call_id.map(|s|prefix(&s,256).into());draft.tool=draft.tool.map(|s|prefix(&s,256).into());draft.target=draft.target.map(|s|prefix(&s,1024).into());draft.aliases.clear();
         let bytes=draft.text.len()+1024;
@@ -1126,6 +1282,70 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn codex_linked_day_reads_the_resumed_rollout_and_rechecks_the_link() {
+        use std::os::unix::fs::symlink;
+        let archive = ArchiveState::default();
+        let (storage, file) = fixture("codex", &[json!({"type":"event_msg","payload":{"type":"user_message","message":"earlier request"}})]);
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("sessions");
+        let month = root.join("2026/01");
+        std::fs::create_dir_all(&month).unwrap();
+        let day = month.join("01");
+        symlink(storage.path(), &day).unwrap();
+        std::fs::write(file.with_extension("jsonl.zst"), [0x28, 0xb5, 0x2f, 0xfd]).unwrap();
+        std::fs::write(storage.path().join(format!("other-{ID}.jsonl")), b"other").unwrap();
+        symlink(&file, storage.path().join(format!("rollout-link-{ID}.jsonl"))).unwrap();
+        symlink(&root, storage.path().join("cycle")).unwrap();
+        let nested = storage.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::copy(&file, nested.join(file.file_name().unwrap())).unwrap();
+        for owner in ["first", "cached"] {
+            let page = drain(&archive, owner, archive.open(owner, descriptor("codex"), root.clone()).unwrap());
+            assert_eq!(page.items[0].text, "earlier request");
+            assert!(!archive.heartbeat(owner, &page.reader_id).unwrap().has_new_bytes);
+            if owner == "cached" {
+                std::fs::rename(&day, month.join("old")).unwrap();
+                symlink(&nested, &day).unwrap();
+                assert_eq!(archive.heartbeat(owner, &page.reader_id).err().as_deref(), Some("sourceChanged"));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_compressed_rollout_waits_for_the_exact_resumed_file() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-time-{ID}.jsonl"));
+        std::fs::write(path.with_extension("jsonl.zst"), [0x28, 0xb5, 0x2f, 0xfd]).unwrap();
+        std::fs::write(day.join(format!("rollout-other-{ID}.jsonl.zst.tmp")), b"other").unwrap();
+        let archive = ArchiveState::default();
+        let open = || archive.open("resumed", descriptor("codex"), home.path().into());
+        assert_eq!(open().unwrap_err(), "readError");
+        let (_dir, source) = fixture("codex", &[json!({"type":"event_msg","payload":{"type":"user_message","message":"resumed"}})]);
+        std::fs::copy(source, &path).unwrap();
+        assert_eq!(drain(&archive, "resumed", open().unwrap()).items[0].text, "resumed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_only_follows_calendar_days_in_the_global_store() {
+        use std::os::unix::fs::symlink;
+        let (storage, _) = fixture("codex", &[]);
+        for (store, linked) in [("sessions", "2026/02/29"), ("sessions", "other/01/01"),
+            ("sessions", "2026/01"), ("cli_account_homes/codex/codex-A/sessions", "2026/01/01")] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(store);
+            let link = root.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(storage.path(), &link).unwrap();
+            let mut search = Discovery::new(root).unwrap();
+            assert_eq!(search.step("codex", ID, &mut Budget::new()).unwrap_err(), "recordMissing");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fix2b1_archive_global_discovery_keeps_the_legacy_root_and_nested_link_policy() {
         use crate::agent_home_roots::link_tests::{Fixture,LinkMode,MODES,PROMPT};
         for mode in MODES {
@@ -1228,6 +1448,34 @@ mod tests {
         let foreign = archive.lease("test", &b.reader_id).unwrap();
         assert!(original.lock().unwrap().decode(token).is_ok());
         assert!(foreign.lock().unwrap().decode(token).is_err());
+    }
+
+    #[test]
+    fn trailing_claude_paste_joins_the_prefix_and_verifies_the_clipped_body() {
+        for nl in ["\n", "\r\n"] {
+            let prefix = "先に入力した文。";
+            let body = format!("  途中{nl}{}  ", "文".repeat(4500));
+            let open = format!("<pasted_content id=\"8b25\">{nl}");
+            let end = format!("{nl}</pasted_content id=\"8b25\">{nl}");
+            let full = format!("{prefix}{nl}{nl}{open}{body}{end}");
+            assert_eq!(pasted_body(&full).unwrap(), format!("{prefix}{body}"));
+            assert!(wrapped_paste(&full));
+            for literal in [full.replacen("8b25", "8b26", 1), format!("{prefix}{open}{body}{end}"),
+                format!("{prefix}{nl}{open}{body}{end}"), format!("{full}と書く")] {
+                assert!(pasted_body(&literal).is_none());
+            }
+            let message = illustrated(&full, vec![]);
+            let (_, shown) = crsm_core::preview::extract_claude_visible_text(&message).unwrap();
+            assert_eq!(shown, crsm_core::preview::trim_preview(&format!("{prefix}{body}"), 1200));
+            let (dir, _) = fixture("claude", &[message]);
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "paste", archive.open("paste", descriptor("claude"), dir.path().into()).unwrap());
+            let item = &page.items[0];
+            assert_eq!(item.wrapped_paste, Some(true));
+            assert!(full.starts_with(&item.text));
+            let chunk = archive.body("paste", &page.reader_id, item.body_ref.as_ref().unwrap(), None).unwrap();
+            assert_eq!(chunk.text, full);
+        }
     }
 
     #[test]
@@ -1574,6 +1822,124 @@ mod tests {
     }
 
     #[test]
+    fn codex_image_pair_keeps_one_prompt_across_large_records() {
+        for count in [1, 17] {
+            let mut content = vec![json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"}); count];
+            content[0]["image_url"] = json!(format!("data:image/png;base64,{}", "A".repeat(STRUCTURED_BYTES)));
+            content.push(json!({"type":"input_text","text":"look"}));
+            let (dir, _) = fixture("codex", &[
+                json!({"type":"turn_context","payload":{"turn_id":"turn"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"look"}}),
+            ]);
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "synthetic", archive.open("synthetic", descriptor("codex"), dir.path().into()).unwrap());
+            assert_eq!(page.items[0].codex_image_count, Some(count));
+            assert_eq!(page.items.iter().map(|i| (i.kind.as_str(), i.text.as_str())).collect::<Vec<_>>(),
+                [("user", "look"), ("attachment", RECORDED_IMAGE)]);
+        }
+    }
+
+    #[test]
+    fn codex_image_suffix_uses_the_adjacent_completion_in_preview_and_body() {
+        for count in [1, 3] {
+            let caption = format!("[Image #1] は自分の文。{}終わり。", "あ".repeat(if count == 1 { 0 } else { 4000 }));
+            let mut text = caption.clone();
+            let mut elements = Vec::new();
+            let mut content = Vec::new();
+            for n in 1..=count {
+                if n > 1 { text.push(' '); }
+                let start = text.len();
+                text.push_str(&format!("[Image #{n}]"));
+                elements.push(json!({"byte_range":{"start":start,"end":text.len()}}));
+                content.push(json!({"type":"input_text","text":format!("<image name=[Image #{n}] path=/tmp/example.png>")}));
+                content.push(json!({"type":"input_image","image_url":format!("data:image/png;base64,{PIXEL}")}));
+                content.push(json!({"type":"input_text","text":"</image>"}));
+            }
+            content.push(json!({"type":"input_text","text":text}));
+            let input = json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}});
+            let done = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":ID,
+                "item":{"type":"UserMessage","content":[{"type":"text","text":text,"text_elements":elements}]}}});
+            let (dir, _) = fixture("codex", &[input, done]);
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "images", archive.open("images", descriptor("codex"), dir.path().into()).unwrap());
+            let mut users = page.items.iter().filter(|i| i.kind == "user");
+            let user = users.next().unwrap();
+            assert!(users.next().is_none());
+            assert_eq!(user.text, prefix(&caption, PREVIEW_BYTES));
+            assert_eq!(user.codex_image_count, Some(count));
+            assert_eq!(user.images.len(), count);
+            assert_eq!(archive.image("images", &descriptor("codex"), &user.images[0].id).unwrap(),
+                base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap());
+            if count == 3 {
+                let part = archive.body("images", &page.reader_id, user.body_ref.as_ref().unwrap(), None).unwrap();
+                assert_eq!(part.text, caption);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_image_completion_stays_with_the_visible_event_of_a_pair() {
+        let text = "写真[Image #1]";
+        let (dir, _) = fixture("codex", &[
+            json!({"type":"turn_context","payload":{"turn_id":"turn"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":text}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_image","image_url":format!("data:image/png;base64,{PIXEL}")},
+                {"type":"input_text","text":text}]}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[
+                {"type":"text","text":text,"text_elements":[{"byte_range":{"start":"写真".len(),"end":text.len()}}]}]}}}),
+        ]);
+        let archive = ArchiveState::default();
+        let page = drain(&archive, "pair", archive.open("pair", descriptor("codex"), dir.path().into()).unwrap());
+        let users = page.items.iter().filter(|item| item.kind == "user").collect::<Vec<_>>();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].text, "写真");
+        assert_eq!(users[0].images.len(), 1);
+    }
+
+    #[test]
+    fn codex_image_only_mirrors_keep_one_user_row_and_the_attachments() {
+        for (count, markers) in [(1, "[Image #1]"), (3, "[Image #2] [Image #3][Image #4]")] {
+            let event = json!({"type":"event_msg","payload":{"type":"user_message",
+                "message":markers,"local_images":vec!["/tmp/sample.png"; count]}});
+            let content = vec![json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"}); count];
+            let message = json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}});
+            for (first, second) in [(&event, &message), (&message, &event)] {
+                let (dir, _) = fixture("codex", &[json!({"type":"turn_context","payload":{"turn_id":"turn"}}),
+                    first.clone(), second.clone()]);
+                let archive = ArchiveState::default();
+                let page = drain(&archive, "synthetic", archive.open("synthetic", descriptor("codex"), dir.path().into()).unwrap());
+                assert_eq!(page.items.len(), 1 + count);
+                let user = &page.items[0];
+                assert_eq!((user.kind.as_str(), user.text.as_str(), user.codex_image_count), ("user", "", Some(count)));
+                assert!(user.body_ref.is_none());
+                assert!(page.items[1..].iter().all(|item| item.kind == "attachment" && item.text == RECORDED_IMAGE));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_image_numbered_event_pairs_with_tagged_message_in_either_order() {
+        let event = json!({"type":"event_msg","payload":{"type":"user_message",
+            "message":"[Image #7] describe </image>","local_images":["/tmp/sample.png"]}});
+        let message = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<image name=[Image #7] path=/tmp/sample.png>"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{}", "A".repeat(STRUCTURED_BYTES))},
+            {"type":"input_text","text":"</image>"},{"type":"input_text","text":"describe </image>"}]}});
+        let plain = json!({"type":"event_msg","payload":{"type":"user_message","message":"describe </image>"}});
+        for (first, second) in [(&event, &message), (&message, &event), (&plain, &message)] {
+            let (dir, _) = fixture("codex", &[json!({"type":"turn_context","payload":{"turn_id":"turn"}}),
+                first.clone(), second.clone()]);
+            let archive = ArchiveState::default();
+            let page = drain(&archive, "synthetic", archive.open("synthetic", descriptor("codex"), dir.path().into()).unwrap());
+            assert_eq!(page.items[0].codex_image_count, Some(1));
+            assert_eq!(page.items.iter().map(|i| (i.kind.as_str(), i.text.as_str())).collect::<Vec<_>>(),
+                [("user", "describe </image>"), ("attachment", RECORDED_IMAGE)]);
+        }
+    }
+
+    #[test]
     fn oversized_codex_pictures_stay_readable_rows() {
         let data = format!("data:image/png;base64,{}", "A".repeat(STRUCTURED_BYTES + 64));
         let message = |role: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[
@@ -1587,8 +1953,13 @@ mod tests {
             let (dir, _) = fixture("codex", &[value]);
             let archive = ArchiveState::default();
             let page = drain(&archive, "synthetic", archive.open("synthetic", descriptor("codex"), dir.path().into()).unwrap());
-            assert_eq!(page.items.len(), 1, "{kind}");
-            let item = &page.items[0];
+            if kind == "attachment" {
+                assert_eq!(page.items.len(), 2);
+                assert_eq!((page.items[0].kind.as_str(), page.items[0].text.as_str()), ("user", "look"));
+            } else {
+                assert_eq!(page.items.len(), 1, "{kind}");
+            }
+            let item = page.items.last().unwrap();
             assert_eq!((item.kind.as_str(), item.text.as_str(), item.tool.as_deref()), (kind, text, tool));
             assert!(item.body_ref.is_some());
         }
@@ -1606,11 +1977,22 @@ mod tests {
     #[test]
     fn locator_rejects_ambiguous_files_and_unsafe_ids_without_newest_fallback() {
         let archive = ArchiveState::default();
+        // Discovery and header checks can span multiple time slices.
+        let assert_rejected = |owner: &str, kind: &str, root: PathBuf, expected: &str| {
+            let mut result = archive.open(owner, descriptor(kind), root);
+            for _ in 0..100 {
+                let Ok(page) = result else { break };
+                assert!(page.items.is_empty());
+                let cursor = page.scan_continuation.expect("record was accepted");
+                result = archive.page(owner, PageRequest { reader_id: page.reader_id, cursor, limit: None });
+            }
+            assert_eq!(result.unwrap_err(), expected);
+        };
         assert!(!safe_id("claude","../wrong")); assert!(!safe_id("claude","a*")); assert!(!safe_id("codex","not-a-uuid"));
         let (dir,path)=fixture("claude",&[]); std::fs::create_dir(dir.path().join("other")).unwrap(); std::fs::copy(path,dir.path().join("other").join(format!("{ID}.jsonl"))).unwrap();
-        assert_eq!(archive.open("ambiguous",descriptor("claude"),dir.path().into()).unwrap_err(),"ambiguousSource");
+        assert_rejected("ambiguous", "claude", dir.path().into(), "ambiguousSource");
         let (dir,path)=fixture("codex",&[]); std::fs::write(path,format!("{}\n",json!({"type":"session_meta","payload":{"id":"child","session_id":ID}}))).unwrap();
-        assert_eq!(archive.open("codex-foreign",descriptor("codex"),dir.path().into()).unwrap_err(),"identityMismatch");
+        assert_rejected("codex-foreign", "codex", dir.path().into(), "identityMismatch");
     }    #[test]
     fn giant_body_verifies_full_record_in_slices_and_refuses_changed_middle() {
         let archive = ArchiveState::default();
@@ -1979,4 +2361,28 @@ mod tests {
     #[test]
     fn review_f2_root_array_filters_injection_and_keeps_independent_blocks(){check_injected_text_shape("root-array");}
 
+    #[test]
+    fn turn_end_reaches_the_page_and_is_left_out_when_unknown() {
+        for kind in ["claude", "codex"] {
+            for big in [false, true] {
+                let text = "x".repeat(if big { STRUCTURED_BYTES + 1024 } else { PREVIEW_BYTES + 1024 });
+                let (person, reply) = if kind == "codex" {(
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"Go on."}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer",
+                        "content":[{"type":"output_text","text":text}]}}),
+                )} else {(
+                    json!({"type":"user","message":{"content":"Go on."}}),
+                    json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":text}]}}),
+                )};
+                let archive = ArchiveState::default();
+                let (dir, _) = fixture(kind, &[person, reply]);
+                let page = drain(&archive, "turns", archive.open("turns", descriptor(kind), dir.path().into()).unwrap());
+                let rows = page.items.iter().map(|item| serde_json::to_value(item).unwrap()).collect::<Vec<_>>();
+                // A record too large to parse is shown as its source and claims nothing.
+                let expected = if big { ("source", None) } else { ("assistant", Some(json!(true))) };
+                assert_eq!(rows.iter().map(|row| (row["kind"].as_str().unwrap(), row.get("turnEnd").cloned())).collect::<Vec<_>>(),
+                    vec![("user", None), expected], "{kind} big={big}");
+            }
+        }
+    }
 }

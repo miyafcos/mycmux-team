@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use super::resolve_launch_cwd;
 use crate::commands::session_mapping::is_agent_session_kind;
 use crate::pty::path_norm::{claude_project_key, normalize_cwd_key};
+use crate::session_list::OpenCheck;
 use crate::util::ids::is_uuid_like;
 
 /// Path of the Claude Code transcript for `session_id` under `cwd`.
@@ -97,18 +98,31 @@ static CODEX_SESSION_INDEX: OnceLock<Mutex<Option<CodexSessionIndex>>> = OnceLoc
 /// Windows Instant epoch is boot time.
 static CODEX_SESSION_INDEX_LAST_DIAGNOSTIC: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
+fn codex_entry_is_dir(entry: &std::fs::DirEntry, follow: impl FnOnce() -> bool) -> bool {
+    match entry.file_type() {
+        Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+        _ => follow(),
+    }
+}
+
 fn index_codex_sessions_dir(
     dir: &Path,
     candidates: &mut HashMap<String, Vec<PathBuf>>,
     file_count: &mut usize,
+    mut visited: Option<&mut std::collections::HashSet<PathBuf>>,
 ) {
+    // A linked date folder can point back into the same list tree.
+    if let Some(seen) = visited.as_deref_mut() {
+        let Ok(target) = dir.canonicalize() else { return; };
+        if !seen.insert(target) { return; }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            index_codex_sessions_dir(&path, candidates, file_count);
+        if codex_entry_is_dir(&entry, || path.is_dir()) {
+            index_codex_sessions_dir(&path, candidates, file_count, visited.as_deref_mut());
             continue;
         }
         if let Some(session_id) = codex_session_id_from_path(&path) {
@@ -129,13 +143,151 @@ fn index_codex_sessions_dir(
 fn build_codex_session_index(sessions_dir: &Path) -> CodexSessionIndex {
     let mut candidates = HashMap::new();
     let mut file_count = 0;
-    index_codex_sessions_dir(sessions_dir, &mut candidates, &mut file_count);
+    index_codex_sessions_dir(sessions_dir, &mut candidates, &mut file_count, None);
     CodexSessionIndex {
         sessions_dir: sessions_dir.to_path_buf(),
         built_at: Instant::now(),
         candidates,
         file_count,
     }
+}
+
+// Keep the full list scan independent of the short-lived restore cache.
+pub(crate) fn codex_list_candidates(sessions_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut candidates = HashMap::new();
+    let mut visited = std::collections::HashSet::new();
+    index_codex_sessions_dir(sessions_dir, &mut candidates, &mut 0, Some(&mut visited));
+    candidates
+}
+
+#[derive(Debug)]
+pub(crate) struct ListSession {
+    pub cwd: String,
+    pub codex_home: Option<PathBuf>,
+}
+
+impl ListSession {
+    pub(crate) fn new(cwd: &str) -> Self {
+        Self { cwd: cwd.to_owned(), codex_home: None }
+    }
+}
+
+pub(crate) fn check_list_session(
+    kind: &str, id: &str, cwd: &str, source: Option<&Path>,
+) -> Result<ListSession, OpenCheck> {
+    // A trial must not start a second CLI on a conversation the installed app has open.
+    if crate::livebrief::reads_live_records() { return Err(OpenCheck::MissingRecord); }
+    let root = match kind {
+        "codex" => return check_codex_list_session(
+            id, cwd, source, crate::ailog::codex_root().as_deref(),
+            crate::session_list::codex_state::configured_home(),
+        ),
+        "claude" | "claude-codex" => crate::test_profile::agent_projects_dir(kind),
+        "grok" => crate::ailog::grok_root(),
+        _ => None,
+    }.ok_or(OpenCheck::MissingRecord)?;
+    check_list_session_in(kind, id, cwd, &root)
+}
+
+// The row can select one of the two known stores, never supply a new home.
+pub(crate) fn check_codex_list_session(
+    id: &str, cwd: &str, source: Option<&Path>, default_root: Option<&Path>, configured: Option<&Path>,
+) -> Result<ListSession, OpenCheck> {
+    if let Some(path) = source {
+        if codex_session_id_from_path(path).as_deref() != Some(id)
+            || path.components().any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(OpenCheck::MissingRecord);
+        }
+        if !default_root.is_some_and(|root| path.starts_with(root)) {
+            let home = configured.ok_or(OpenCheck::MissingRecord)?;
+            let root = home.join("sessions");
+            if !path.starts_with(&root) {
+                return Err(OpenCheck::MissingRecord);
+            }
+            let mut verified = check_list_session_in("codex", id, cwd, &root)?;
+            verified.codex_home = Some(home.to_owned());
+            return Ok(verified);
+        }
+    }
+    check_list_session_in("codex", id, cwd, default_root.ok_or(OpenCheck::MissingRecord)?)
+}
+
+pub(crate) fn list_record_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return None; }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+pub(crate) fn check_list_session_in(kind: &str, id: &str, cwd: &str, root: &Path) -> Result<ListSession, OpenCheck> {
+    use crate::session_list::OpenCheck::{AmbiguousRecord, MissingFolder, MissingRecord};
+    if !is_uuid_like(id) { return Err(MissingRecord); }
+    if !matches!(kind, "claude" | "claude-codex")
+        && (!Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir())
+    {
+        return Err(MissingFolder);
+    }
+    if kind == "codex" {
+        // A new duplicate or a moved file must be visible even within the restore cache TTL.
+        let paths = codex_list_candidates(root).remove(id).ok_or(MissingRecord)?;
+        let [plain] = paths.as_slice() else { return Err(AmbiguousRecord); };
+        let path = if plain.try_exists().map_err(|_| MissingRecord)? {
+            plain.clone()
+        } else {
+            plain.with_extension("jsonl.zst")
+        };
+        if list_record_metadata(&path).is_some_and(|meta| meta.is_file())
+            && codex_session_file_matches(&path, id)
+        {
+            return Ok(ListSession::new(cwd));
+        }
+        return Err(MissingRecord);
+    }
+
+    if kind == "grok" && !list_record_metadata(root).is_some_and(|meta| meta.is_dir()) {
+        return Err(MissingRecord);
+    }
+    let mut found = None;
+    for entry in std::fs::read_dir(root).map_err(|_| MissingRecord)? {
+        let bucket = entry.map_err(|_| MissingRecord)?.path();
+        if !list_record_metadata(&bucket).is_some_and(|meta| meta.is_dir()) { continue; }
+        let path = match kind {
+            "claude" | "claude-codex" => bucket.join(format!("{id}.jsonl")),
+            "grok" => {
+                let session = bucket.join(id);
+                if !list_record_metadata(&session).is_some_and(|meta| meta.is_dir()) { continue; }
+                session.join("chat_history.jsonl")
+            }
+            _ => return Err(MissingRecord),
+        };
+        if !list_record_metadata(&path).is_some_and(|meta| meta.is_file()) { continue; }
+        if found.replace(path).is_some() { return Err(AmbiguousRecord); }
+    }
+    let path = found.ok_or(MissingRecord)?;
+    let mut file = crate::transcript_io::TranscriptFile::open("agent_restore", &path)
+        .map_err(|_| MissingRecord)?;
+    if kind == "grok" {
+        file.read_exact(&mut [0]).map_err(|_| MissingRecord)?;
+        return Ok(ListSession::new(cwd));
+    }
+
+    // Both launchers locate Claude records by filename and use the first matching project cwd.
+    let project = path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+        .ok_or(MissingRecord)?;
+    for line in std::io::BufReader::new(file.take(TRANSCRIPT_TAIL_LIMIT)).lines().map_while(Result::ok) {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line.trim_start_matches('\u{feff}')) else { continue; };
+        let Some(original) = row.get("cwd").and_then(|value| value.as_str()) else { continue; };
+        if !claude_project_key(original).eq_ignore_ascii_case(project) { continue; }
+        if !Path::new(original).is_absolute() || !Path::new(original).is_dir() {
+            return Err(MissingFolder);
+        }
+        return Ok(ListSession::new(original));
+    }
+    Err(MissingRecord)
 }
 
 fn should_report_codex_session_index() -> bool {
@@ -275,7 +427,7 @@ pub(crate) struct ClaudeRestoreProjects {
 
 impl ClaudeRestoreProjects {
     pub(crate) fn current() -> Option<Self> {
-        let production = !crate::test_profile::is_active();
+        let production = !crate::test_profile::has_own_records();
         if production
             && ["CLAUDE_CONFIG_DIR", "CLAUDE_CODEX_HOME"]
                 .iter()
@@ -421,27 +573,228 @@ fn wrapper_transcript_absent(root: &Path, filename: &str) -> std::io::Result<boo
     Ok(true)
 }
 
-/// Grok stores one directory per session under a percent-encoded cwd key:
-/// `~/.grok/sessions/C%3A%5CUsers%5C.../<session-id>/chat_history.jsonl`.
-/// The cwd key is not worth reproducing byte for byte (encoding of drive letters
-/// and separators is Grok's business), so this scans the cwd buckets instead and
-/// accepts the session as soon as one of them holds a directory with that id.
-fn grok_session_exists(session_id: &str) -> bool {
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
-    let sessions_dir = home.join(".grok").join("sessions");
-    grok_session_exists_in_dir(&sessions_dir, session_id)
+pub(super) enum GrokSessions {
+    Default(PathBuf),
+    Account(PathBuf),
 }
 
-fn grok_session_exists_in_dir(sessions_dir: &Path, session_id: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
-        return false;
+pub(super) fn grok_sessions_dir(
+    context: Option<&crate::cli_accounts::account_homes::AccountLaunchContext>,
+) -> Option<GrokSessions> {
+    match context {
+        Some(account) => Some(GrokSessions::Account(account.home().join("sessions"))),
+        None => crate::ailog::grok_root().map(GrokSessions::Default),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GrokHistory {
+    Unavailable,
+    Empty,
+    Recorded,
+}
+
+impl GrokSessions {
+    fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        if matches!(self, Self::Default(_)) {
+            return path.metadata();
+        }
+        // An account must never follow a link into another store.
+        let meta = path.symlink_metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        if meta.is_symlink() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(meta)
+    }
+
+    fn buckets(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let (Self::Default(root) | Self::Account(root)) = self;
+        let entries = self.metadata(root).ok()
+            .filter(|m| m.is_dir())
+            .and_then(|_| std::fs::read_dir(root).ok());
+        entries.into_iter().flatten().filter_map(move |entry| {
+            let path = entry.ok()?.path();
+            self.metadata(&path).ok()?.is_dir().then_some(path)
+        })
+    }
+
+    fn absent(path: &Path) -> bool {
+        path.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    // The normal search skips unreadable buckets. Never discard a saved id on that evidence.
+    fn session_absent(&self, id: &str) -> bool {
+        if !is_uuid_like(id) { return false; }
+        let (Self::Default(root) | Self::Account(root)) = self;
+        if Self::absent(root) { return true; }
+        if !self.metadata(root).is_ok_and(|meta| meta.is_dir()) { return false; }
+        let Ok(mut entries) = std::fs::read_dir(root) else { return false };
+        entries.all(|entry| {
+            let Ok(entry) = entry else { return false };
+            let bucket = entry.path();
+            self.metadata(&bucket).is_ok_and(|meta| !meta.is_dir() || Self::absent(&bucket.join(id)))
+        })
+    }
+
+    fn history(&self, session: &Path) -> GrokHistory {
+        if !self.metadata(session).is_ok_and(|m| m.is_dir()) {
+            return GrokHistory::Unavailable;
+        }
+        let file = session.join("chat_history.jsonl");
+        match self.metadata(&file) {
+            Ok(m) if m.is_file() && m.len() > 0 => GrokHistory::Recorded,
+            Ok(m) if m.is_file() => GrokHistory::Empty,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Self::absent(&file) => GrokHistory::Empty,
+            _ => GrokHistory::Unavailable,
+        }
+    }
+
+    fn session_by_id(&self, id: &str) -> Result<PathBuf, &'static str> {
+        if !is_uuid_like(id) { return Err("grok_record_not_found"); }
+        let mut matches = self.buckets().map(|bucket| bucket.join(id))
+            .filter(|path| self.metadata(path).is_ok_and(|meta| meta.is_dir()));
+        let session = matches.next().ok_or("grok_record_not_found")?;
+        if matches.next().is_some() { return Err("grok_record_ambiguous"); }
+        Ok(session)
+    }
+
+    fn history_by_id(&self, id: &str) -> GrokHistory {
+        self.session_by_id(id).map_or(GrokHistory::Unavailable, |session| self.history(&session))
+    }
+
+    fn summary(&self, session: &Path) -> Option<serde_json::Value> {
+        let file = session.join("summary.json");
+        if !self.metadata(&file).ok()?.is_file() { return None; }
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+    }
+
+    // Missing history can also mean a previously used file was lost.
+    pub(super) fn confirm_unsent(&self, id: &str, sent: Option<bool>) -> Result<(), &'static str> {
+        let session = match self.session_by_id(id) {
+            Err("grok_record_not_found") if sent == Some(false) && self.session_absent(id) => return Ok(()),
+            other => other?,
+        };
+        if sent == Some(true) || self.history(&session) != GrokHistory::Empty {
+            return Err("grok_record_not_found");
+        }
+        if sent == Some(false) && Self::absent(&session.join("summary.json")) {
+            return Ok(());
+        }
+        self.summary(&session).filter(|summary| {
+            summary["info"]["id"].as_str() == Some(id) && summary["num_chat_messages"].as_u64() == Some(0)
+        }).map(|_| ()).ok_or("grok_record_not_found")
+    }
+
+    fn activity(
+        &self, session: &Path, id: &str, same_cwd: &mut impl FnMut(&str) -> bool,
+    ) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        if !is_uuid_like(id) || self.history(session) != GrokHistory::Recorded {
+            return None;
+        }
+        let summary = self.summary(session)?;
+        // A parent id also identifies the source of an interactive fork or restore.
+        match summary.get("session_kind") {
+            Some(kind) if matches!(kind.as_str(), Some("interactive" | "tui")) => {}
+            // Grok omits the kind on interactive records with chat messages.
+            None if summary.get("num_chat_messages")?.as_u64()? > 0 => {}
+            _ => return None,
+        }
+        let info = summary.get("info")?;
+        if info.get("id")?.as_str()? != id || !same_cwd(info.get("cwd")?.as_str()?) {
+            return None;
+        }
+        let at = summary.get("last_active_at").and_then(|value| value.as_str())
+            .or_else(|| summary.get("updated_at")?.as_str())?;
+        chrono::DateTime::parse_from_rfc3339(at).ok()
+    }
+}
+
+fn grok_session_exists(id: &str) -> bool {
+    grok_sessions_dir(None).is_some_and(|store| store.history_by_id(id) == GrokHistory::Recorded)
+}
+
+pub(super) fn fresh_grok_id(store: Option<&GrokSessions>, preferred: Option<&str>) -> String {
+    let mut candidate = preferred.filter(|id| is_uuid_like(id)).map(str::to_string);
+    loop {
+        let id = candidate.take().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // An abandoned directory still occupies its id, even without a conversation.
+        if !store.is_some_and(|s| s.buckets().any(|bucket| bucket.join(&id).symlink_metadata().is_ok())) {
+            return id;
+        }
+    }
+}
+
+fn grok_cwd(cwd: &str) -> String {
+    use crate::pty::path_norm::{normalize_agent_cwd, posix_drive_to_windows, strip_extended_length_prefix};
+    let path = strip_extended_length_prefix(&posix_drive_to_windows(cwd));
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return if path.is_empty() { String::new() } else { "/".into() };
+    }
+    // Trimming a drive root before canonicalizing would resolve a drive-relative path.
+    if trimmed.len() == 2 && trimmed.ends_with(':') && path.len() > trimmed.len() {
+        return normalize_agent_cwd(&format!(r"{trimmed}\."));
+    }
+    normalize_agent_cwd(&path)
+}
+
+fn grok_drive_or_share(cwd: &str) -> Option<String> {
+    use crate::pty::path_norm::{posix_drive_to_windows, strip_extended_length_prefix};
+    let path = strip_extended_length_prefix(&posix_drive_to_windows(cwd));
+    #[cfg(windows)]
+    let path = path.replace('/', "\\");
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        let mut parts = unc.split(['\\', '/']);
+        return Some(format!(r"\\{}\{}", parts.next()?, parts.next()?).to_lowercase());
+    }
+    path.get(..2).filter(|s| s.ends_with(':')).map(str::to_ascii_uppercase)
+}
+
+pub(super) fn recent_grok_sessions(store: &GrokSessions, cwd: &str) -> Vec<Vec<String>> {
+    recent_grok_sessions_with(store, cwd, grok_cwd)
+}
+
+fn recent_grok_sessions_with(
+    store: &GrokSessions, cwd: &str, mut resolve: impl FnMut(&str) -> String,
+) -> Vec<Vec<String>> {
+    if cwd.is_empty() { return Vec::new(); }
+    let mut target = None;
+    let mut matches = HashMap::new();
+    let mut same_cwd = |recorded: &str| {
+        if recorded == cwd { return true; }
+        *matches.entry(recorded.to_owned()).or_insert_with(|| {
+            let (resolved, roots) = target.get_or_insert_with(|| {
+                let path = resolve(cwd);
+                let roots = [grok_drive_or_share(cwd), grok_drive_or_share(&path)];
+                (path, roots)
+            });
+            if recorded == resolved.as_str() { return true; }
+            // Probing an unrelated mapped drive or share can block until it times out.
+            let root = grok_drive_or_share(recorded);
+            if root.is_some() && !roots.contains(&root) { return false; }
+            resolve(recorded) == *resolved
+        })
     };
-    entries.flatten().any(|entry| {
-        let bucket = entry.path();
-        bucket.is_dir() && bucket.join(session_id).is_dir()
-    })
+    let mut sessions = std::collections::BTreeMap::new();
+    // Long folder keys are shortened, and a mapped drive can resolve to a UNC path.
+    for bucket in store.buckets() {
+        let Ok(entries) = std::fs::read_dir(bucket) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(id) = entry.file_name().into_string() else { continue; };
+            if let Some(at) = store.activity(&entry.path(), &id, &mut same_cwd) {
+                sessions.entry(at).or_insert_with(Vec::new).push(id);
+            }
+        }
+    }
+    // Keep ties intact until tabs, running PTYs and pending launches have been excluded.
+    sessions.into_values().rev().collect()
 }
 
 fn claude_session_exists(cwd: Option<&str>, session_id: &str) -> bool {
@@ -755,17 +1108,7 @@ fn validate_home_restore(
 }
 
 fn private_grok_session_exists(root: &Path, id: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(root) else { return false; };
-    entries.flatten().any(|entry| {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) { return false; }
-        std::fs::symlink_metadata(entry.path().join(id)).is_ok_and(|meta| {
-            #[cfg(windows)] {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 { return false; }
-            }
-            meta.is_dir() && !meta.file_type().is_symlink()
-        })
-    })
+    GrokSessions::Account(root.to_owned()).history_by_id(id) == GrokHistory::Recorded
 }
 
 fn private_codex_session_exists(root: &Path, id: &str) -> bool {
@@ -1375,6 +1718,127 @@ mod tests {
 
 
 #[cfg(test)]
+mod list_resume_tests {
+    use super::*;
+
+    const ID: &str = "019bc371-82cf-7d82-ad0b-96d026aaca73";
+    const OTHER: &str = "019bc371-82cf-7d82-ad0b-96d026aaca74";
+
+    #[test]
+    fn list_resume_uses_directory_entries_without_probing_every_regular_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let date = temp.path().join("date");
+        std::fs::create_dir(&date).unwrap();
+        for n in 0..32 {
+            std::fs::write(temp.path().join(format!("rollout-{n}.jsonl")), "").unwrap();
+        }
+        let mut visited = 0;
+        for entry in std::fs::read_dir(temp.path()).unwrap() {
+            let entry = entry.unwrap();
+            let directory = codex_entry_is_dir(&entry, || panic!("unexpected metadata lookup"));
+            assert_eq!(directory, entry.path() == date);
+            visited += 1;
+        }
+        assert_eq!(visited, 33);
+    }
+
+    #[test]
+    fn list_resume_rejects_missing_original_folders_and_invalid_ids_for_every_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let project = dir.path().join(claude_project_key(missing.to_str().unwrap()));
+        std::fs::create_dir(&project).unwrap();
+        let record = serde_json::json!({"cwd": missing});
+        std::fs::write(project.join(format!("{ID}.jsonl")), record.to_string()).unwrap();
+        for kind in ["claude", "claude-codex", "codex", "grok"] {
+            let result = check_list_session_in(kind, ID, missing.to_str().unwrap(), dir.path());
+            assert!(matches!(result, Err(crate::session_list::OpenCheck::MissingFolder)));
+            let result = check_list_session_in(kind, "../other", dir.path().to_str().unwrap(), dir.path());
+            assert!(matches!(result, Err(crate::session_list::OpenCheck::MissingRecord)));
+        }
+    }
+
+    #[test]
+    fn list_resume_uses_the_first_claude_project_folder_after_a_directory_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("start");
+        let later = dir.path().join("later");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&later).unwrap();
+        let start = original.to_str().unwrap();
+        let project = dir.path().join(claude_project_key(start));
+        std::fs::create_dir(&project).unwrap();
+        let first = serde_json::json!({"cwd": original});
+        let last = serde_json::json!({"cwd": later});
+        std::fs::write(project.join(format!("{ID}.jsonl")), format!("{first}\n{last}\n")).unwrap();
+        for kind in ["claude", "claude-codex"] {
+            assert_eq!(check_list_session_in(kind, ID, later.to_str().unwrap(), dir.path()).unwrap().cwd, start);
+        }
+        std::fs::rename(&later, dir.path().join("moved")).unwrap();
+        for kind in ["claude", "claude-codex"] {
+            assert_eq!(check_list_session_in(kind, ID, later.to_str().unwrap(), dir.path()).unwrap().cwd, start);
+        }
+    }
+
+    #[test]
+    fn list_resume_validates_the_claude_file_the_launcher_will_open() {
+        use crate::session_list::OpenCheck;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let project = dir.path().join(claude_project_key(cwd));
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join(format!("{ID}.jsonl"));
+        let check = |kind| check_list_session_in(kind, ID, cwd, dir.path());
+        std::fs::write(&path, "unreadable").unwrap();
+        assert!(matches!(check("claude"), Err(OpenCheck::MissingRecord)));
+        let record = serde_json::json!({ "cwd": cwd, "sessionId": OTHER });
+        std::fs::write(&path, record.to_string()).unwrap();
+        for kind in ["claude", "claude-codex"] {
+            check(kind).unwrap();
+        }
+        let duplicate = dir.path().join("other-project");
+        std::fs::create_dir(&duplicate).unwrap();
+        std::fs::copy(&path, duplicate.join(format!("{ID}.jsonl"))).unwrap();
+        assert!(matches!(check("claude"), Err(OpenCheck::AmbiguousRecord)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_resume_never_follows_a_link_to_another_grok_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("linked");
+        let root = dir.path().join("store");
+        let session = root.join("bucket").join(ID);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("chat_history.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        assert!(check_list_session_in("grok", ID, cwd, &root).is_ok());
+        assert!(matches!(check_list_session_in("grok", ID, cwd, &link), Err(OpenCheck::MissingRecord)));
+    }
+
+    #[test]
+    fn list_resume_requires_one_readable_grok_history() {
+        use crate::session_list::OpenCheck;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let session = root.join("first").join(ID);
+        std::fs::create_dir_all(&session).unwrap();
+        let check = || check_list_session_in("grok", ID, root.to_str().unwrap(), root);
+        assert!(matches!(check(), Err(OpenCheck::MissingRecord)));
+        let history = session.join("chat_history.jsonl");
+        std::fs::write(&history, "").unwrap();
+        assert!(matches!(check(), Err(OpenCheck::MissingRecord)));
+        std::fs::write(&history, "{}\n").unwrap();
+        check().unwrap();
+        let second = root.join("second").join(ID);
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("chat_history.jsonl"), "{}\n").unwrap();
+        assert!(matches!(check(), Err(OpenCheck::AmbiguousRecord)));
+    }
+}
+
+#[cfg(test)]
 mod compressed_codex_tests {
     use super::*;
     use crate::cli_accounts::{account_homes, CliProvider};
@@ -1389,6 +1853,74 @@ mod compressed_codex_tests {
 
     fn write_plain(path: &Path, id: &str) {
         std::fs::write(path, format!("{{\"payload\":{{\"id\":\"{id}\"}}}}\n")).unwrap();
+    }
+
+    #[test]
+    fn list_resume_checks_only_the_store_that_provided_the_codex_row() {
+        let user = tempfile::tempdir().unwrap();
+        let default_root = user.path().join(".codex/sessions");
+        let configured = user.path().join("other home");
+        let custom_root = configured.join("sessions");
+        std::fs::create_dir_all(&default_root).unwrap();
+        std::fs::create_dir_all(&custom_root).unwrap();
+        let recent = rollout(&default_root).with_extension("");
+        let old = rollout(&custom_root);
+        write_plain(&recent, ID);
+        let check = |source: Option<&Path>| check_codex_list_session(
+            ID, user.path().to_str().unwrap(), source, Some(&default_root), Some(&configured),
+        );
+        assert_eq!(check(Some(&recent)).unwrap().codex_home, None);
+        assert_eq!(check(None).unwrap().codex_home, None);
+        assert!(matches!(check(Some(&old)), Err(OpenCheck::MissingRecord)));
+        std::fs::write(&old, MAGIC).unwrap();
+        assert_eq!(check(Some(&old)).unwrap().codex_home.as_deref(), Some(configured.as_path()));
+        assert_eq!(check(Some(&recent)).unwrap().codex_home, None);
+        assert!(matches!(check(Some(&rollout(user.path()))), Err(OpenCheck::MissingRecord)));
+        assert!(matches!(check(Some(&rollout(&custom_root.join("..")))), Err(OpenCheck::MissingRecord)));
+        let wrong_id = custom_root.join(format!("rollout-{OTHER}.jsonl"));
+        assert!(matches!(check(Some(&wrong_id)), Err(OpenCheck::MissingRecord)));
+        std::fs::rename(&recent, default_root.join("gone")).unwrap();
+        assert!(matches!(check(Some(&recent)), Err(OpenCheck::MissingRecord)));
+    }
+
+    #[test]
+    fn list_resume_accepts_one_logical_rollout_and_rejects_a_second_path() {
+        use crate::session_list::OpenCheck;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.to_str().unwrap();
+        let check = || check_list_session_in("codex", ID, cwd, root);
+        let packed = rollout(root);
+        let plain = packed.with_extension("");
+        std::fs::write(&packed, MAGIC).unwrap();
+        assert!(check().is_ok());
+        assert!(!plain.exists());
+        write_plain(&plain, ID);
+        assert!(check().is_ok());
+        write_plain(&plain, OTHER);
+        assert!(matches!(check(), Err(OpenCheck::MissingRecord)));
+        write_plain(&plain, ID);
+        let second = root.join("other");
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(rollout(&second), MAGIC).unwrap();
+        assert!(matches!(check(), Err(OpenCheck::AmbiguousRecord)));
+        assert!(codex_session_exists_in_dir(root, ID));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_resume_follows_a_linked_date_folder_without_rewriting_the_rollout() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let date = home.path().join("2026/01");
+        std::fs::create_dir_all(&date).unwrap();
+        std::os::unix::fs::symlink(storage.path(), date.join("15")).unwrap();
+        std::os::unix::fs::symlink(home.path(), storage.path().join("cycle")).unwrap();
+        let path = rollout(storage.path());
+        std::fs::write(&path, MAGIC).unwrap();
+        check_list_session_in("codex", ID, home.path().to_str().unwrap(), home.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), MAGIC);
+        assert!(!path.with_extension("").exists());
     }
 
     #[test]
@@ -1492,6 +2024,322 @@ mod compressed_codex_tests {
 }
 
 #[cfg(test)]
+mod grok_tests {
+    use super::*;
+    use crate::cli_accounts::{account_homes, CliProvider};
+    use std::fs;
+
+    const FIRST: &str = "b50cc180-00e4-438c-a190-6905859854ea";
+    const SECOND: &str = "fd5bf330-bca9-4424-b950-cd57fe07f5a3";
+    const CWD: &str = r"C:\work folder";
+
+    fn record(root: &Path, id: &str, second: u8) -> PathBuf {
+        record_in(&root.join("C%3A%5Cwork%20folder"), CWD, id, second)
+    }
+
+    fn record_in(bucket: &Path, cwd: &str, id: &str, second: u8) -> PathBuf {
+        let session = bucket.join(id);
+        fs::create_dir_all(&session).unwrap();
+        let summary = serde_json::json!({
+            "info": {"cwd": cwd, "id": id},
+            "last_active_at": format!("2026-01-01T01:02:{second:02}.400544Z"),
+            "num_chat_messages": 2
+        });
+        fs::write(session.join("summary.json"), summary.to_string()).unwrap();
+        fs::write(session.join("chat_history.jsonl"), "{}\n").unwrap();
+        session
+    }
+
+    #[test]
+    fn grok_recent_uses_the_selected_home_and_only_identifiable_interactive_history() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let context = account_homes::test_context(CliProvider::Grok, home.path().into());
+        let root = home.path().join("sessions");
+        record(&other.path().join("sessions"), FIRST, 59);
+        record(&root, SECOND, 20);
+        record(&root, FIRST, 10);
+        for kind in ["headless", "subagent", "unknown"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let file = record(&root, &id, 30).join("summary.json");
+            let mut summary: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            summary["session_kind"] = kind.into();
+            fs::write(file, summary.to_string()).unwrap();
+        }
+        let broken = record(&root, &uuid::Uuid::new_v4().to_string(), 40);
+        fs::write(broken.join("summary.json"), "{").unwrap();
+        let empty = record(&root, &uuid::Uuid::new_v4().to_string(), 50);
+        fs::write(empty.join("chat_history.jsonl"), "").unwrap();
+        let store = grok_sessions_dir(Some(&context)).unwrap();
+        assert!(matches!(&store, GrokSessions::Account(dir) if dir == &root));
+        assert_eq!(recent_grok_sessions(&store, "C:/work folder/").concat(), [SECOND, FIRST]);
+        assert!(recent_grok_sessions(&store, r"C:\another folder").is_empty());
+    }
+
+    #[test]
+    fn grok_latest_requires_one_free_conversation_at_the_newest_time() {
+        use super::super::{claim_recent_grok, Conversation, LaunchClaim};
+        let home = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Account(home.path().to_owned());
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        record(home.path(), &first, 30);
+        record(home.path(), &second, 30);
+        record(home.path(), FIRST, 10);
+        let candidates = recent_grok_sessions(&store, CWD);
+        let mut env = HashMap::from([("MYCMUX_LAUNCH_TARGET".into(), "grok-resume".into())]);
+        assert!(claim_recent_grok(candidates.clone(), &mut env, "latest", Vec::new).unwrap().is_none());
+        assert_eq!(env["MYCMUX_LAUNCH_TARGET"], "grok");
+        assert!(!env.contains_key("MYCMUX_SESSION_ID"));
+        let _pending = LaunchClaim::acquire(Conversation::new("grok", &first).unwrap(), "other", Vec::new).unwrap();
+        let _claim = claim_recent_grok(candidates, &mut env, "latest", Vec::new).unwrap().unwrap();
+        assert_eq!(env["MYCMUX_SESSION_ID"], second);
+    }
+
+    #[test]
+    fn grok_recent_keeps_interactive_forks_but_not_subagents() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        let child = "7d4a2491-62a9-4ac1-b5aa-55129a7e23d6";
+        let fork = "0bcb9edf-bacd-4916-b903-a7949290c5c1";
+        for (id, second, kind) in [
+            (FIRST, 10, Some("interactive")),
+            (SECOND, 20, Some("interactive")),
+            (fork, 30, None),
+            (child, 40, Some("subagent")),
+        ] {
+            let folder = root.path().join("%2Fwork%2Fdemo%20one").join(id);
+            fs::create_dir_all(&folder).unwrap();
+            let mut summary = serde_json::json!({
+                "info": {"cwd": "/work/demo one", "id": id},
+                "updated_at": format!("2026-01-01T01:02:{second:02}Z"),
+                "num_chat_messages": 2
+            });
+            if let Some(kind) = kind { summary["session_kind"] = kind.into(); }
+            if id != FIRST { summary["parent_session_id"] = FIRST.into(); }
+            fs::write(folder.join("summary.json"), summary.to_string()).unwrap();
+            fs::write(folder.join("chat_history.jsonl"), "{}\n").unwrap();
+        }
+        assert_eq!(recent_grok_sessions(&store, "/work/demo one").concat(), [fork, SECOND, FIRST]);
+    }
+
+    #[test]
+    fn grok_recent_matches_shortened_and_alternate_buckets_by_recorded_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        let cwd = format!(r"C:\{}", "あ".repeat(32));
+        assert!(crate::pocket_server::percent_encode(&cwd).len() > 255);
+        let short = root.path().join("work-a92fd3c1");
+        record_in(&short, &cwd, SECOND, 20);
+        fs::write(short.join(".cwd"), &cwd).unwrap();
+        record_in(&root.path().join("other-key"), &cwd, FIRST, 10);
+        record(root.path(), &uuid::Uuid::new_v4().to_string(), 30);
+        assert_eq!(recent_grok_sessions(&store, &cwd).concat(), [SECOND, FIRST]);
+    }
+
+    #[test]
+    fn grok_recent_skips_exact_cwds_and_resolves_each_alias_once_per_search() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        record(root.path(), FIRST, 10);
+        record(root.path(), SECOND, 20);
+        assert_eq!(recent_grok_sessions_with(&store, CWD, |_| panic!("exact match")).concat(), [SECOND, FIRST]);
+
+        for same_folder in [true, false] {
+            let mut calls = Vec::new();
+            let ids = recent_grok_sessions_with(&store, r"C:\alias", |path| {
+                calls.push(path.to_owned());
+                if same_folder { r"C:\real".into() } else { path.to_owned() }
+            });
+            assert_eq!(calls, [r"C:\alias", CWD]);
+            if same_folder { assert_eq!(ids.concat(), [SECOND, FIRST]); } else { assert!(ids.is_empty()); }
+        }
+    }
+
+    #[test]
+    fn grok_recent_skips_unrelated_drives_and_shares_but_accepts_the_resolved_share() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        let bucket = root.path().join("history");
+        for cwd in [r"\\offline\share\a", r"\\offline\share\b", r"\\offline\share\c",
+                    r"\\online\other\work", r"Z:\work"] {
+            record_in(&bucket, cwd, &uuid::Uuid::new_v4().to_string(), 30);
+        }
+        record_in(&bucket, r"\\?\UNC\ONLINE\share\alias", FIRST, 10);
+        record_in(&bucket, r"M:\work", SECOND, 20);
+        let ids = recent_grok_sessions_with(&store, "/m/work", |path| match path {
+            "/m/work" | r"M:\work" | r"\\?\UNC\ONLINE\share\alias" => r"\\online\share\work".into(),
+            _ => panic!("unexpected lookup of another volume"),
+        });
+        assert_eq!(ids.concat(), [SECOND, FIRST]);
+    }
+
+    #[test]
+    fn grok_recent_matches_drive_and_posix_roots_but_not_an_empty_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        record_in(&root.path().join("C%3A%5C"), r"C:\", FIRST, 10);
+        record_in(&root.path().join("%2F"), "/", SECOND, 20);
+        assert_eq!(recent_grok_sessions(&store, "C:/").concat(), [FIRST]);
+        assert_eq!(recent_grok_sessions(&store, "/").concat(), [SECOND]);
+        assert!(recent_grok_sessions(&store, "").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_recent_matches_a_canonical_cwd_even_if_the_key_used_an_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let alias = work.path().join("alias");
+        let real = work.path().join("real");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let key = crate::pocket_server::percent_encode(alias.to_str().unwrap());
+        record_in(&root.path().join(key), alias.to_str().unwrap(), FIRST, 10);
+        let store = GrokSessions::Default(root.path().to_owned());
+        assert_eq!(recent_grok_sessions(&store, real.to_str().unwrap()).concat(), [FIRST]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_only_follows_store_links_in_the_default_home() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let session = record(data.path(), FIRST, 10);
+        let bucket = session.parent().unwrap();
+        let root_link = links.path().join("sessions");
+        symlink(data.path(), &root_link).unwrap();
+        let with_bucket_link = links.path().join("by-folder");
+        fs::create_dir(&with_bucket_link).unwrap();
+        symlink(bucket, with_bucket_link.join("linked")).unwrap();
+        let with_session_link = links.path().join("by-id");
+        fs::create_dir_all(with_session_link.join("folder")).unwrap();
+        symlink(&session, with_session_link.join("folder").join(FIRST)).unwrap();
+        for root in [root_link, with_bucket_link, with_session_link] {
+            let store = GrokSessions::Default(root.clone());
+            assert_eq!(store.history_by_id(FIRST), GrokHistory::Recorded);
+            assert_eq!(recent_grok_sessions(&store, CWD).concat(), [FIRST]);
+            assert_ne!(fresh_grok_id(Some(&store), Some(FIRST)), FIRST);
+            assert!(!private_grok_session_exists(&root, FIRST));
+            assert!(recent_grok_sessions(&GrokSessions::Account(root), CWD).is_empty());
+        }
+    }
+
+    #[test]
+    fn grok_empty_directories_block_new_ids_but_are_not_restorable() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("sessions");
+        let store = GrokSessions::Account(root.clone());
+        let session = root.join("other").join(FIRST);
+        fs::create_dir_all(&session).unwrap();
+        assert!(!private_grok_session_exists(&root, FIRST));
+        assert_eq!(store.history_by_id(FIRST), GrokHistory::Empty);
+        assert_ne!(store.history_by_id(SECOND), GrokHistory::Empty);
+        assert_eq!(store.history_by_id("invalid"), GrokHistory::Unavailable);
+        let id = fresh_grok_id(Some(&store), Some(FIRST));
+        assert!(is_uuid_like(&id));
+        assert_ne!(id, FIRST);
+        assert_eq!(fresh_grok_id(Some(&store), Some(SECOND)), SECOND);
+        assert!(recent_grok_sessions(&store, CWD).is_empty());
+        fs::write(session.join("chat_history.jsonl"), "").unwrap();
+        assert_eq!(store.history_by_id(FIRST), GrokHistory::Empty);
+        record(&root, SECOND, 20);
+        assert_ne!(store.history_by_id(SECOND), GrokHistory::Empty);
+        assert!(private_grok_session_exists(&root, SECOND));
+        assert_ne!(fresh_grok_id(Some(&store), Some(SECOND)), SECOND);
+    }
+
+    #[test]
+    fn grok_requires_one_unused_session_before_replacing_a_saved_id() {
+        let root = tempfile::tempdir().unwrap();
+        for store in [GrokSessions::Default(root.path().to_owned()), GrokSessions::Account(root.path().to_owned())] {
+            let home = tempfile::tempdir_in(root.path()).unwrap();
+            let session = record_in(home.path(), CWD, FIRST, 10);
+            fs::write(session.join("chat_history.jsonl"), "").unwrap();
+            assert_eq!(store.confirm_unsent(SECOND, None), Err("grok_record_not_found"));
+            assert_eq!(store.confirm_unsent(FIRST, None), Err("grok_record_not_found"));
+            let summary = serde_json::json!({"info":{"id":FIRST}, "num_chat_messages":0});
+            fs::write(session.join("summary.json"), summary.to_string()).unwrap();
+            assert_eq!(store.confirm_unsent(FIRST, Some(true)), Err("grok_record_not_found"));
+            assert_eq!(store.confirm_unsent(FIRST, None), Ok(()));
+            let other = tempfile::tempdir_in(root.path()).unwrap();
+            record_in(other.path(), CWD, FIRST, 11);
+            assert_eq!(store.confirm_unsent(FIRST, None), Err("grok_record_ambiguous"));
+            assert_ne!(store.history_by_id(FIRST), GrokHistory::Recorded);
+        }
+    }
+
+    #[test]
+    fn grok_can_replace_a_missing_record_only_when_the_send_log_covers_the_tab() {
+        for account in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join("sessions");
+            let store = if account { GrokSessions::Account(root.clone()) } else { GrokSessions::Default(root.clone()) };
+            let mut log = crate::human_sent::HumanSent::default();
+            log.since = 100;
+            let ids = [Some(FIRST), Some("pty"), Some("tab")];
+            let check = |log: &crate::human_sent::HumanSent, at| store.confirm_unsent(FIRST, log.sent_to_any(&ids, at));
+            let missing = Err("grok_record_not_found");
+            assert_eq!(check(&log, Some(100)), Ok(()));
+            let session = root.join("bucket").join(FIRST);
+            fs::create_dir_all(session.parent().unwrap()).unwrap();
+            for empty_dir in [false, true] {
+                if empty_dir { fs::create_dir(&session).unwrap(); }
+                assert_eq!(check(&log, Some(100)), Ok(()));
+                assert_eq!(check(&log, Some(99)), missing);
+                assert_eq!(check(&log, None), missing);
+                for id in ids.iter().flatten() {
+                    log.sent.insert(id.to_string(), 101);
+                    assert_eq!(check(&log, Some(100)), missing);
+                    log.sent.clear();
+                }
+            }
+            fs::write(session.join("summary.json"), "{").unwrap();
+            assert_eq!(check(&log, Some(100)), missing);
+            fs::write(session.join("summary.json"), serde_json::json!({
+                "info": {"id": FIRST}, "num_chat_messages": 2
+            }).to_string()).unwrap();
+            assert_eq!(check(&log, Some(100)), missing);
+            fs::create_dir_all(root.join("another").join(FIRST)).unwrap();
+            assert_eq!(check(&log, Some(100)), Err("grok_record_ambiguous"));
+        }
+    }
+
+    #[test]
+    fn grok_distinguishes_missing_or_zero_length_history_from_an_unavailable_session() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GrokSessions::Default(root.path().to_owned());
+        let first = root.path().join("folder").join(FIRST);
+        fs::create_dir_all(&first).unwrap();
+        assert_eq!(store.history_by_id(FIRST), GrokHistory::Empty);
+        assert_ne!(store.history_by_id(SECOND), GrokHistory::Empty);
+        fs::create_dir(first.join("chat_history.jsonl")).unwrap();
+        assert_eq!(store.history_by_id(FIRST), GrokHistory::Unavailable);
+        let second = record(root.path(), SECOND, 20);
+        assert_ne!(store.history_by_id(SECOND), GrokHistory::Empty);
+        fs::write(second.join("chat_history.jsonl"), "").unwrap();
+        assert_eq!(store.history_by_id(SECOND), GrokHistory::Empty);
+    }
+
+    #[test]
+    fn grok_recent_never_substitutes_another_id_or_cwd_from_a_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let session = record(root.path(), FIRST, 20);
+        for info in [
+            serde_json::json!({"cwd": CWD, "id": SECOND}),
+            serde_json::json!({"cwd": "/elsewhere", "id": FIRST}),
+        ] {
+            let summary = serde_json::json!({
+                "info": info, "updated_at": "2026-01-01T01:02:03Z", "session_kind": "interactive"
+            });
+            fs::write(session.join("summary.json"), summary.to_string()).unwrap();
+            assert!(recent_grok_sessions(&GrokSessions::Default(root.path().to_owned()), CWD).is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
 mod account_homes_restore_tests {
     use super::*;
     use crate::cli_accounts::{CliProvider, account_homes};
@@ -1506,7 +2354,11 @@ mod account_homes_restore_tests {
             let kind=account_homes::provider_name(provider).unwrap();
             if provider==CliProvider::Codex {
                 std::fs::write(root.join(format!("rollout-fixture-{ID}.jsonl")),format!("{{\"payload\":{{\"id\":\"{ID}\"}}}}\n")).unwrap();
-            } else { std::fs::create_dir_all(root.join("encoded-cwd").join(ID)).unwrap(); }
+            } else {
+                let session = root.join("encoded-cwd").join(ID);
+                std::fs::create_dir_all(&session).unwrap();
+                std::fs::write(session.join("chat_history.jsonl"), "{}\n").unwrap();
+            }
             let context=account_homes::test_context(provider,home.path().into());
             let global=Cell::new(0);
             assert!(validate_home_restore(&request(kind),Some(&context),|| {global.set(global.get()+1); Err("must not inspect global".into())}).is_ok());
@@ -1542,6 +2394,7 @@ mod account_homes_grok_restore_link_test {
         let root=tempfile::tempdir().unwrap(); let outside=tempfile::tempdir().unwrap();
         let id="11111111-1111-4111-8111-111111111111";
         std::fs::create_dir(outside.path().join(id)).unwrap();
+        std::fs::write(outside.path().join(id).join("chat_history.jsonl"), "{}\n").unwrap();
         std::os::unix::fs::symlink(outside.path(),root.path().join("linked-bucket")).unwrap();
         assert!(!private_grok_session_exists(root.path(),id));
         std::fs::create_dir(root.path().join("ordinary-bucket")).unwrap();

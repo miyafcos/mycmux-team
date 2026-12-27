@@ -46,6 +46,10 @@ import { appearanceStrings } from "../../src/lib/appearanceStrings";
 import { DEFAULT_THEME_BACKGROUND, isDefaultThemeBackground } from "../../src/lib/themeTweaks";
 import { keybindingStrings } from "../../src/components/layout/keybindingStrings";
 import TitleBar from "../../src/components/layout/TitleBar";
+import { titleBarStrings } from "../../src/components/layout/titleBarStrings";
+import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
+import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
+import { DEFAULT_JEV_SETTINGS } from "../../src/stores/jevSettingsStore";
 import { launcherTabStrings } from "../../src/components/settings/tabs/launcherTabStrings";
 import { useAgentServiceDetectionStore } from "../../src/stores/agentServiceDetectionStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
@@ -115,9 +119,7 @@ beforeEach(() => {
       return { url: "", qr_svg: "", reachable: false };
     }
     if (command === "list_pets" || command === "list_quarantined_pets") return [];
-    if (command === "get_jev_settings") {
-      return { enabled: false, has_api_key: false, model: "deepseek/deepseek-v3.2" };
-    }
+    if (command === "get_jev_settings") return DEFAULT_JEV_SETTINGS;
     if (command === "claude_skills_status") {
       return {
         pack_version: "1.0.0",
@@ -176,6 +178,66 @@ async function render(node: ReactNode) {
   });
 }
 
+function pressTitleButton(title: string) {
+  const button = [...host.querySelectorAll("button")].find(item => item.title === title)!;
+  // jsdom's click does not perform the browser's mousedown focus transfer.
+  if (button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }))) button.focus();
+  button.click();
+}
+
+it.each(["terminal", "composer", "new input"])("returns from the settings gear to the %s after Escape", async mode => {
+  vi.useFakeTimers();
+  try {
+    await render(<TitleBar onOpenOnlinePanel={vi.fn()} />);
+    const field = document.body.appendChild(document.createElement("textarea"));
+    if (mode === "composer") field.dataset.composerSession = "original";
+    else field.className = "xterm-helper-textarea";
+    field.focus();
+    await act(async () => pressTitleButton(titleBarStrings.settings));
+    expect(document.activeElement?.closest('[role="dialog"]')).toBeTruthy();
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    const expected = mode === "new input" ? document.body.appendChild(document.createElement("input")) : field;
+    if (mode === "new input") expected.focus();
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(document.activeElement).toBe(expected);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["original", "another"])("restores a composer after dashboard return only to the same session (%s)", async destination => {
+  const previous = useUiStore.getState();
+  const foreground = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    useDashboardViewStore.getState().close();
+    useUiStore.getState().setActivePaneId("original");
+    await render(<TitleBar onOpenOnlinePanel={vi.fn()} />);
+    const field = document.body.appendChild(document.createElement("textarea"));
+    field.dataset.composerSession = "original";
+    const terminal = document.body.appendChild(document.createElement("textarea"));
+    terminal.className = "xterm-helper-textarea";
+    field.focus();
+    await act(async () => pressTitleButton(dashboardStrings.buttonTitle));
+    expect(useDashboardViewStore.getState().open).toBe(true);
+    // DashboardView clears the selection on entry and restores a visible terminal on exit.
+    useUiStore.getState().setActivePaneId(null);
+    await act(async () => {
+      useDashboardViewStore.getState().close();
+      useUiStore.getState().setActivePaneId(destination);
+      terminal.focus();
+    });
+    expect(document.activeElement).toBe(destination === "original" ? field : terminal);
+  } finally {
+    foreground.mockRestore();
+    await act(async () => {
+      useDashboardViewStore.getState().close();
+      useUiStore.setState(previous);
+    });
+  }
+});
+
 function navButtons(): HTMLButtonElement[] {
   return [...document.querySelectorAll<HTMLButtonElement>(".cmux-settings-nav-item")];
 }
@@ -203,6 +265,9 @@ async function clickNav(label: string) {
     target.click();
   });
 }
+
+const devTrialsButton = (scope: ParentNode) => [...scope.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+  .find((button) => button.closest(".cmux-set-row")?.textContent?.includes("接続の確認と開発者向けの機能"))!;
 
 describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォーカス・接続試験・外観リセット・辞書接続", () => {
   it("lists the dialog's sections and tabs in the README", () => {
@@ -252,16 +317,15 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       {
         label: "エージェントと AI",
         tabs: [
-          ["launcher", "ランチャーと再開"],
-          ["ai", "AI"],
-          ["automation", "自動化"],
+          ["launcher", "起動メニューと再開"],
           ["usage", "アカウント・使用量"],
+          ["features", "作業の補助と自動化"],
         ],
       },
       {
         label: "連携とシステム",
         tabs: [
-          ["integrations", "エージェント連携とスキル"],
+          ["integrations", "スキル"],
           ["savepoints", "セーブポイント"],
           ["pocket", "スマホから使う"],
           ["appInfo", "アプリ情報"],
@@ -272,19 +336,18 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     await render(<SettingsDialog onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
 
     const expectedScreens: Array<[ActiveSettingsTabId, string, string]> = [
-      ["appearance", "外観", "かんたん設定"],
-      ["pet", "キャラ", "キャラなし (既定)"],
-      ["tabsAndInput", "タブと入力", "名前の自動設定（AIを使わない）"],
-      ["notifications", "通知", "右下の通知"],
+      ["appearance", "外観", "文字サイズ"],
+      ["pet", "キャラ", "キャラを出す"],
+      ["tabsAndInput", "タブと入力", "タブの下に入力欄を出す"],
+      ["notifications", "通知", "右下のお知らせ"],
       ["keybindings", "キーボードショートカット", keybindingStrings.title],
-      ["launcher", "ランチャーと再開", "使うサービス（すべての場所）"],
-      ["ai", "AI", "AI機能を有効にする"],
-      ["automation", "自動化", "委譲の見守り"],
-      ["usage", "アカウント・使用量", "アカウント別の使用量"],
-      ["integrations", "エージェント連携とスキル", "Claude Code スキル"],
-      ["savepoints", "セーブポイント", "このPCの保存先"],
+      ["launcher", "起動メニューと再開", "前の配置に戻す"],
+      ["usage", "アカウント・使用量", "OpenRouter の API キー"],
+      ["features", "作業の補助と自動化", "右下のお知らせ"],
+      ["integrations", "スキル", "Claude Code のスキル"],
+      ["savepoints", "セーブポイント", "保存先"],
       ["pocket", "スマホから使う", "Tailscale"],
-      ["appInfo", "アプリ情報", "同梱フォントのライセンス"],
+      ["appInfo", "アプリ情報", "フォントのライセンス"],
     ];
 
     expect(navButtons().map((btn) => btn.textContent?.trim())).toEqual(
@@ -301,15 +364,24 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       expect(body.textContent).toContain(bodyMarker);
 
       if (expectedId === "savepoints") {
-        // S1R-014: 旧保存先の非自動取込と共有範囲（選んだ1件だけ）が残り、手順リスト ul は無い
-        expect(body.textContent).toContain("/projects/legacy-savepoints");
-        expect(body.textContent).toContain("自動では取り込みません");
-        expect(body.textContent).toContain("選んだ1件だけ");
+        // S1R-014: Each explanation must accompany the directory it describes.
+        const rows = [...body.querySelectorAll(".cmux-set-row")];
+        const storageRow = (name: string) => rows.find(
+          (row) => row.querySelector(".cmux-set-name")?.textContent === name,
+        );
+        const current = storageRow("保存先");
+        expect(current?.querySelector("code")?.textContent).toBe("/projects/sample-savepoints");
+        expect(current?.querySelector(".cmux-set-note")?.textContent).toBe(
+          "この PC の中だけに残る (人へ渡すのは、選んで渡した物だけ)",
+        );
+        const legacy = storageRow("前の保存先");
+        expect(legacy?.querySelector("code")?.textContent).toBe("/projects/legacy-savepoints");
+        expect(legacy?.querySelector(".cmux-set-note")?.textContent).toBe("前の記録はそのまま残る");
         expect(body.querySelector("ul")).toBeNull();
       }
       if (expectedId === "pocket") {
         // 未配信時の本文固有要素（更新ボタン）を検査
-        expect([...body.querySelectorAll("button")].map((b) => b.textContent)).toContain("更新");
+        expect([...body.querySelectorAll("button")].map((b) => b.textContent)).toContain("確かめ直す");
       }
     }
 
@@ -328,28 +400,29 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     await clickNav("スマホから使う");
     expect(settingsBody().querySelector('svg[data-testid="pocket-qr"]')).not.toBeNull();
     expect([...settingsBody().querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-      "URLをコピー",
-      "更新",
+      "URL をコピー",
+      "確かめ直す",
     ]);
   });
 
   it("S1R-008: 旧ID (resume / agentServices) を含む全 SettingsTabId が実際の TitleBar 経由で正しい画面本文を開く", async () => {
     const expectedById: Record<SettingsTabId, [ActiveSettingsTabId, string, string]> = {
-      appearance: ["appearance", "外観", "かんたん設定"],
-      pet: ["pet", "キャラ", "キャラなし (既定)"],
-      tabsAndInput: ["tabsAndInput", "タブと入力", "名前の自動設定（AIを使わない）"],
-      notifications: ["notifications", "通知", "右下の通知"],
+      appearance: ["appearance", "外観", "文字サイズ"],
+      pet: ["pet", "キャラ", "キャラを出す"],
+      tabsAndInput: ["tabsAndInput", "タブと入力", "タブの下に入力欄を出す"],
+      notifications: ["notifications", "通知", "右下のお知らせ"],
       keybindings: ["keybindings", "キーボードショートカット", keybindingStrings.title],
-      launcher: ["launcher", "ランチャーと再開", "使うサービス（すべての場所）"],
-      resume: ["launcher", "ランチャーと再開", "再開する種類の絞り込み"],
-      agentServices: ["launcher", "ランチャーと再開", "使うサービス（すべての場所）"],
-      ai: ["ai", "AI", "AI機能を有効にする"],
-      automation: ["automation", "自動化", "委譲の見守り"],
-      usage: ["usage", "アカウント・使用量", "アカウント別の使用量"],
-      integrations: ["integrations", "エージェント連携とスキル", "Claude Code スキル"],
-      savepoints: ["savepoints", "セーブポイント", "このPCの保存先"],
+      launcher: ["launcher", "起動メニューと再開", "起動メニューに出す物"],
+      resume: ["launcher", "起動メニューと再開", "一覧に出す会話"],
+      agentServices: ["usage", "アカウント・使用量", "使うサービス"],
+      ai: ["features", "作業の補助と自動化", "AI 連携"],
+      automation: ["features", "作業の補助と自動化", "右下のお知らせ"],
+      features: ["features", "作業の補助と自動化", "右下のお知らせ"],
+      usage: ["usage", "アカウント・使用量", "OpenRouter の API キー"],
+      integrations: ["integrations", "スキル", "Claude Code のスキル"],
+      savepoints: ["savepoints", "セーブポイント", "保存先"],
       pocket: ["pocket", "スマホから使う", "Tailscale"],
-      appInfo: ["appInfo", "アプリ情報", "同梱フォントのライセンス"],
+      appInfo: ["appInfo", "アプリ情報", "フォントのライセンス"],
     };
 
     expect(resolveSettingsTabId(undefined)).toBe("appearance");
@@ -372,7 +445,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     }
   });
 
-  it("S1R-006・013: 外観の「背景を初期化」はアクセント色を保って背景だけ戻し、描画方式と画面名の辞書が1か所に結線されている", async () => {
+  it("S1R-006・013: 外観の「背景だけ」はアクセント色を保って背景だけ戻し、描画方式と画面名の辞書が1か所に結線されている", async () => {
     const appearanceSource = readFileSync(
       resolve(process.cwd(), "src/components/settings/tabs/AppearanceTab.tsx"),
       "utf8",
@@ -386,7 +459,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       expect(appearanceSource).not.toContain(appearanceStrings[key]);
     }
     expect(settingsDialogSource).toContain("launcherTabStrings.tabLabel");
-    expect(launcherTabStrings.tabLabel).toBe("ランチャーと再開");
+    expect(launcherTabStrings.tabLabel).toBe("起動メニューと再開");
 
     useSettingsStore.setState({ appearanceAdvancedOpen: true });
     useThemeStore.getState().setThemeTweakColor("chrome.accent", "#ff5500");
@@ -402,32 +475,18 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     await render(<SettingsDialog initialTab="appearance" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
 
     const body = settingsBody();
-    expect(body.querySelectorAll('[role="radiogroup"][aria-label="背景の見え方"]')).toHaveLength(1);
-    const backgroundSection = [...body.querySelectorAll("section")].find((sec) =>
-      sec.textContent?.startsWith("背景"),
-    );
-    expect(backgroundSection).toBeDefined();
-    expect([...backgroundSection!.querySelectorAll("button")].map((b) => b.textContent)).not.toContain("リセット");
+    expect(body.querySelectorAll('[role="group"][aria-label="文字の後ろの濃さ"]')).toHaveLength(1);
+    const resetRow = [...body.querySelectorAll(".cmux-set-row")].find(
+      (row) => row.querySelector(".cmux-set-name")?.textContent === "初めに戻す",
+    )!;
+    const [resetBgBtn, resetAllBtn] = [...resetRow.querySelectorAll<HTMLButtonElement>("button")];
+    expect([resetBgBtn.textContent, resetAllBtn.textContent]).toEqual(["背景だけ", "色と背景"]);
+    expect(resetBgBtn.disabled).toBe(false);
+    expect(resetAllBtn.disabled).toBe(false);
 
-    const resetBgBtn = [...body.querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent?.trim() === "背景を初期化",
-    );
-    const resetAllBtn = [...body.querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent?.trim() === "色と背景をすべて戻す",
-    );
-    expect(resetBgBtn).toBeDefined();
-    expect(resetAllBtn).toBeDefined();
-    expect(resetBgBtn!.closest("section")).toBe(backgroundSection);
-    expect(resetBgBtn!.closest(".bg-heading")).not.toBeNull();
-    expect(resetAllBtn!.closest("section")).not.toBe(backgroundSection);
-    expect(resetAllBtn!.closest("section")!.textContent).toContain("選んだテーマの微調整");
-    expect(body.querySelectorAll(".bg-heading button")).toHaveLength(1);
-    expect(resetBgBtn!.disabled).toBe(false);
-    expect(resetAllBtn!.disabled).toBe(false);
-
-    // 「背景を初期化」で背景は初期値に戻り、アクセント色はそのまま残る
+    // 「背景だけ」で背景は初期値に戻り、アクセント色はそのまま残る
     await act(async () => {
-      resetBgBtn!.click();
+      resetBgBtn.click();
     });
     expect(useThemeStore.getState().themeTweaks.colors["chrome.accent"]).toBe("#ff5500");
     expect(useThemeStore.getState().themeTweaks.background).toMatchObject({
@@ -438,23 +497,23 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     });
     expect(isDefaultThemeBackground(useThemeStore.getState().themeTweaks.background)).toBe(true);
     expect(useThemeStore.getState().themeTweaks.background).not.toHaveProperty("backgroundCustomized");
-    expect(resetBgBtn!.disabled).toBe(true);
-    expect(resetAllBtn!.disabled).toBe(false);
+    expect(resetBgBtn.disabled).toBe(true);
+    expect(resetAllBtn.disabled).toBe(false);
 
-    // 「色と背景をすべて戻す」でアクセント色も戻る
+    // 「色と背景」でアクセント色も戻る
     await act(async () => {
-      resetAllBtn!.click();
+      resetAllBtn.click();
     });
     expect(useThemeStore.getState().themeTweaks.colors["chrome.accent"]).toBeUndefined();
-    expect(resetAllBtn!.disabled).toBe(true);
+    expect(resetAllBtn.disabled).toBe(true);
   });
 
-  it("S1R-007: 「通知 → 自動化」と「AI → タブと入力」の画面間リンクでフォーカスが行き先の該当箇所へ移り、次の Tab で関連設定へ進む", async () => {
+  it("S1R-007: 「通知」の画面間リンクでフォーカスが行き先の右下のお知らせのスイッチへ移る", async () => {
     await render(<SettingsDialog initialTab="notifications" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
     expect(activeNavLabel()).toBe("通知");
 
     const toAutomation = [...settingsBody().querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent === "「自動化」を開く",
+      (btn) => btn.textContent === "開く",
     )!;
     toAutomation.focus();
     expect(document.activeElement).toBe(toAutomation);
@@ -462,41 +521,14 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       toAutomation.click();
     });
 
-    expect(activeNavLabel()).toBe("自動化");
+    expect(activeNavLabel()).toBe("作業の補助と自動化");
     expect(document.activeElement).not.toBe(document.body);
     expect(settingsBody().contains(document.activeElement)).toBe(true);
     expect(document.activeElement?.id).toBe("cmux-delegation-watch-notify-heading");
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-    });
-    expect(document.activeElement?.getAttribute("aria-label")).not.toBe("設定を閉じる");
-    expect(document.activeElement?.closest("label")?.textContent).toContain("見守りの通知を出す");
-
-    await clickNav("AI");
-    expect(activeNavLabel()).toBe("AI");
-    const toTabsAndInput = [...settingsBody().querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent === "「タブと入力」を開く",
-    )!;
-    toTabsAndInput.focus();
-    expect(document.activeElement).toBe(toTabsAndInput);
-    await act(async () => {
-      toTabsAndInput.click();
-    });
-
-    expect(activeNavLabel()).toBe("タブと入力");
-    expect(document.activeElement).not.toBe(document.body);
-    expect(settingsBody().contains(document.activeElement)).toBe(true);
-    expect(document.activeElement?.id).toBe("cmux-presend-reading-heading");
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-    });
-    expect(document.activeElement?.getAttribute("aria-label")).not.toBe("設定を閉じる");
-    expect(document.activeElement?.closest("label")?.textContent).toContain("送信前に補助 AI の読みを表示する");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("右下のお知らせ");
   });
 
-  it("S1R-003: 「開発・接続試験」は初回展開で読み込み、同じ画面内で畳んでも DSH 停止を呼ばず下書きを保ち、別画面へ離れると停止する", async () => {
+  it("S1R-003: 「接続の確認と開発者向けの機能」は初回展開で読み込み、同じ画面内で畳んでも DSH 停止を呼ばず下書きを保ち、別画面へ離れると停止する", async () => {
     const ownedRun = {
       runId: "synthetic-run-1",
       generation: 1,
@@ -549,16 +581,11 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     expect(countCalls("dsh_acp_status")).toBe(0);
     expect(countCalls("codex_app_server_status")).toBe(0);
 
-    const devTrials = [...settingsBody().querySelectorAll("details")].find((el) =>
-      el.querySelector("summary")?.textContent?.includes("開発・接続試験"),
-    )!;
-    expect(devTrials.open).toBe(false);
+    const devTrials = devTrialsButton(settingsBody());
+    expect(devTrials.getAttribute("aria-expanded")).toBe("false");
 
     const setOpen = async (open: boolean) => {
-      await act(async () => {
-        devTrials.open = open;
-        devTrials.dispatchEvent(new Event("toggle"));
-      });
+      if ((devTrials.getAttribute("aria-expanded") === "true") !== open) await act(async () => devTrials.click());
     };
 
     // 1. 初回展開で初めて状態取得が走り、自窓から明示接続すると所有権を得る
@@ -726,24 +753,16 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     });
 
     try {
-      // 窓Bだけ先に開いて「開発・接続試験」を展開→折りたたむ (開始操作0回)
+      // 窓Bだけ先に開いて「接続の確認と開発者向けの機能」を展開→折りたたむ (開始操作0回)
       document.body.replaceChildren(portalB, hostB);
       await act(async () => {
         rootB.render(<SettingsDialog initialTab="appInfo" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
       });
       const dialogB = document.querySelectorAll<HTMLElement>('.cmux-overlay-panel[role="dialog"]')[0]!;
       expect(dialogB).toBeDefined();
-      const detailsB = [...dialogB.querySelectorAll("details")].find((el) =>
-        el.querySelector("summary")?.textContent?.includes("開発・接続試験"),
-      )!;
-      await act(async () => {
-        detailsB.open = true;
-        detailsB.dispatchEvent(new Event("toggle"));
-      });
-      await act(async () => {
-        detailsB.open = false;
-        detailsB.dispatchEvent(new Event("toggle"));
-      });
+      const devTrialsB = devTrialsButton(dialogB);
+      await act(async () => devTrialsB.click());
+      await act(async () => devTrialsB.click());
       expect(stopCalls).toHaveLength(0);
 
       // 次に窓Aもマウントして DSH 接続を開始する
@@ -753,13 +772,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       });
       const dialogA = document.querySelectorAll<HTMLElement>('.cmux-overlay-panel[role="dialog"]')[1]!;
       expect(dialogA).toBeDefined();
-      const detailsA = [...dialogA.querySelectorAll("details")].find((el) =>
-        el.querySelector("summary")?.textContent?.includes("開発・接続試験"),
-      )!;
-      await act(async () => {
-        detailsA.open = true;
-        detailsA.dispatchEvent(new Event("toggle"));
-      });
+      await act(async () => devTrialsButton(dialogA).click());
       const cwdA = dialogA.querySelector<HTMLInputElement>('input[aria-label="dsh 作業フォルダ"]')!;
       await act(async () => {
         const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -778,13 +791,10 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1500);
       });
-      expect(detailsB.open).toBe(false);
+      expect(devTrialsB.getAttribute("aria-expanded")).toBe("false");
 
       // S1F2R-003: 観察のみの窓Bを開いても「別のウィンドウで接続中」と表示され、停止ボタンからは窓Aの接続を止められない
-      await act(async () => {
-        detailsB.open = true;
-        detailsB.dispatchEvent(new Event("toggle"));
-      });
+      await act(async () => devTrialsB.click());
       expect(dialogB.textContent).toContain("接続：別のウィンドウで接続中");
       expect(dialogA.textContent).toContain("接続：接続中");
       const stopBtnB = [...dialogB.querySelectorAll<HTMLButtonElement>("button")].find(
@@ -837,7 +847,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     await act(async () => {
       useUiStore.getState().requestSettingsTab("launcher");
     });
-    expect(activeNavLabel()).toBe("ランチャーと再開");
+    expect(activeNavLabel()).toBe("起動メニューと再開");
     expect(settingsBody().getAttribute("data-settings-tab-body")).toBe("launcher");
 
     await clickNav("通知");
@@ -848,7 +858,7 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
       useUiStore.getState().requestSettingsTab("launcher");
     });
     expect(useUiStore.getState().requestedSettingsTab).toBeNull();
-    expect(activeNavLabel()).toBe("ランチャーと再開");
+    expect(activeNavLabel()).toBe("起動メニューと再開");
     expect(settingsBody().getAttribute("data-settings-tab-body")).toBe("launcher");
 
     // 旧ID (resume) と手動移動の組み合わせでも再度ランチャーと再開へ切り替わる
@@ -857,32 +867,47 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     await act(async () => {
       useUiStore.getState().requestSettingsTab("resume");
     });
-    expect(activeNavLabel()).toBe("ランチャーと再開");
+    expect(activeNavLabel()).toBe("起動メニューと再開");
     expect(settingsBody().getAttribute("data-settings-tab-body")).toBe("launcher");
   });
 
   it("S1FR-007: 移動した設定項目（エージェント連携hook・Claudeスキル・進捗診断チェック・自動命名）が移動先に1回ずつ存在し旧位置に残らない", async () => {
+    // 連携を変えられるのは普段の版だけ (試用版の表示は agentIntegrationsSection.test.tsx)
+    const baseInvoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string, ...args: unknown[]) => (
+      command === "get_test_profile" ? null : baseInvoke(command, ...args)
+    ));
     await render(<SettingsDialog initialTab="integrations" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
 
-    // 1. エージェント連携とスキル: 両セクションがアクセシブル名付きで1個ずつ描画され、内部コントロールも揃う
+    // 1. スキルには連携を残さず、アカウント・使用量にだけサービス表と連携の操作を出す
     let body = settingsBody();
-    const hooksSections = body.querySelectorAll('section[aria-label="エージェント連携"]');
-    const skillsSections = body.querySelectorAll('section[aria-label="Claude Code スキル"]');
-    expect(hooksSections).toHaveLength(1);
+    const skillsSections = body.querySelectorAll('section[aria-label="Claude Code のスキル"]');
     expect(skillsSections).toHaveLength(1);
-    expect(hooksSections[0].querySelectorAll('[role="group"]')).toHaveLength(3);
-    expect([...skillsSections[0].querySelectorAll("button")].map((b) => b.textContent)).toContain("導入");
+    expect([...skillsSections[0].querySelectorAll("button")].map((b) => b.textContent)).toContain("入れる");
+    expect(body.querySelector('section[aria-label="エージェント連携"]')).toBeNull();
 
-    // 2. AI 画面（旧位置）には移動済みの連携・スキル・接続試験・自動命名が一切残らない
-    await clickNav("AI");
+    await clickNav("アカウント・使用量");
+    body = settingsBody();
+    expect(body.querySelectorAll('[role="group"][aria-label="アカウント別の使用量"]')).toHaveLength(1);
+    const hooksSections = body.querySelectorAll('section[aria-label="エージェント連携"]');
+    expect(hooksSections).toHaveLength(1);
+    expect(hooksSections[0].querySelectorAll('[role="group"]')).toHaveLength(3);
+    expect(body.querySelector('section[aria-label="Claude Code のスキル"]')).toBeNull();
+
+    await clickNav("起動メニューと再開");
+    expect(settingsBody().querySelector('section[aria-label="エージェント連携"]')).toBeNull();
+    expect(settingsBody().textContent).not.toContain("使うサービス");
+
+    // 2. 作業の補助と自動化には移動済みの連携・スキル・接続試験が残らず、名前の自動付けは 1 回だけ出る
+    await clickNav("作業の補助と自動化");
     body = settingsBody();
     expect(body.querySelector('section[aria-label="エージェント連携"]')).toBeNull();
-    expect(body.querySelector('section[aria-label="Claude Code スキル"]')).toBeNull();
+    expect(body.querySelector('section[aria-label="Claude Code のスキル"]')).toBeNull();
     expect(body.querySelector('section[aria-label="Codex の接続試験"]')).toBeNull();
     expect(body.textContent).not.toContain("DeepSeek Harness の接続試験");
-    expect(body.textContent).not.toContain("名前の自動設定（AIを使わない）");
+    expect(body.querySelectorAll('[role="switch"][aria-label="タブの名前を自動で付ける"]')).toHaveLength(1);
 
-    // 3. 通知・タブと入力（旧位置）には進捗診断チェックが無く、タブと入力には自動命名2件が1回ずつ出る
+    // 3. 通知・タブと入力（旧位置）には進捗診断チェックが無く、タブと入力に自動命名は残らない
     await clickNav("通知");
     expect(settingsBody().textContent).not.toContain("端末の表示の進み具合を診断用に記録する");
     await clickNav("タブと入力");
@@ -893,18 +918,12 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
         label.textContent?.includes("タブの自動命名")
         || label.textContent?.includes("ワークスペース名を中身から自動で付ける"),
     );
-    expect(autoNamingCheckboxes).toHaveLength(2);
+    expect(autoNamingCheckboxes).toHaveLength(0);
 
-    // 4. アプリ情報 > 開発・接続試験に診断チェックが1個だけあり、操作でストアが更新される
+    // 4. アプリ情報 > 接続の確認と開発者向けの機能に診断チェックが1個だけあり、操作でストアが更新される
     await clickNav("アプリ情報");
     body = settingsBody();
-    const devTrials = [...body.querySelectorAll("details")].find((el) =>
-      el.querySelector("summary")?.textContent?.includes("開発・接続試験"),
-    )!;
-    await act(async () => {
-      devTrials.open = true;
-      devTrials.dispatchEvent(new Event("toggle"));
-    });
+    await act(async () => devTrialsButton(body).click());
     const diagLabels = [...body.querySelectorAll("label")].filter((label) =>
       label.textContent?.includes("端末の表示の進み具合を診断用に記録する"),
     );
@@ -918,53 +937,25 @@ describe("SPEC-S1 / S1F: 設定ダイアログのナビゲーション・フォ�
     expect(body.querySelectorAll('section[aria-label="Codex の接続試験"]')).toHaveLength(1);
   });
 
-  it("S1FR-009: 主設定がオフのときも画面間リンクは実際の見出し要素へフォーカスし、次の Tab で前提設定を有効にする操作へ進める", async () => {
-    useSettingsStore.setState({ dispatchWatchdogEnabled: false });
-    useAiSettingsStore.setState({ aiEnabled: false });
-
+  it("S1FR-009: 通知の「開く」から、オフの見守りと通知を一緒にオンにできる", async () => {
+    useSettingsStore.setState({ dispatchWatchdogEnabled: false, dispatchWatchdogNotify: false });
     await render(<SettingsDialog initialTab="notifications" onClose={vi.fn()} onOpenOnlinePanel={vi.fn()} />);
 
-    // 1. 通知 → 自動化 (見守り主設定オフ)
-    const toAutomation = [...settingsBody().querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent === "「自動化」を開く",
+    const toFeatures = [...settingsBody().querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent === "開く",
     )!;
     await act(async () => {
-      toAutomation.click();
+      toFeatures.click();
     });
-    expect(activeNavLabel()).toBe("自動化");
+    expect(activeNavLabel()).toBe("作業の補助と自動化");
     expect(document.activeElement?.id).toBe("cmux-delegation-watch-notify-heading");
-    expect(document.activeElement?.matches("h1,h2,h3,h4,h5,h6,[role='heading']")).toBe(true);
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    const notice = document.activeElement as HTMLButtonElement;
+    expect(notice.getAttribute("aria-label")).toBe("右下のお知らせ");
+    expect(notice.getAttribute("aria-checked")).toBe("false");
+    await act(async () => notice.click());
+    expect(notice.getAttribute("aria-checked")).toBe("true");
+    expect(useSettingsStore.getState()).toMatchObject({
+      dispatchWatchdogEnabled: true, dispatchWatchdogNotify: true, notificationsEnabled: true,
     });
-    expect(document.activeElement?.textContent).toBe("「見守りを有効にする」へ移動");
-    await act(async () => {
-      (document.activeElement as HTMLButtonElement).click();
-    });
-    expect(document.activeElement?.closest("label")?.textContent).toContain("見守りを有効にする");
-
-    // 2. AI → タブと入力 (AI主設定オフ)
-    await clickNav("AI");
-    const toTabsAndInput = [...settingsBody().querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent === "「タブと入力」を開く",
-    )!;
-    await act(async () => {
-      toTabsAndInput.click();
-    });
-    expect(activeNavLabel()).toBe("タブと入力");
-    expect(document.activeElement?.id).toBe("cmux-presend-reading-heading");
-    expect(document.activeElement?.matches("h1,h2,h3,h4,h5,h6,[role='heading']")).toBe(true);
-
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-    });
-    expect(document.activeElement?.getAttribute("aria-label")).not.toBe("設定を閉じる");
-    expect(document.activeElement?.textContent).toBe("「AI」を開く");
-    await act(async () => {
-      (document.activeElement as HTMLButtonElement).click();
-    });
-    expect(activeNavLabel()).toBe("AI");
-    expect(document.activeElement?.closest("label")?.textContent).toContain("AI機能を有効にする");
   });
 });

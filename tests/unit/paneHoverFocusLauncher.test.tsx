@@ -9,10 +9,13 @@ import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
 import { launcherStrings } from "../../src/components/workspace/launcherStrings";
+import { clearLauncherDraft } from "../../src/lib/launcherDrafts";
 
 const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 beforeEach(() => {
   setup();
+  // What one test typed stays with its tab, and every test uses the same tab ids.
+  clearLauncherDraft("t-b");
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   useLauncherDirsStore.setState({ view: null, loading: false });
   mocks.invoke.mockImplementation((name: string) => Promise.resolve(name === "get_test_profile" ? null

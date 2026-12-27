@@ -3,6 +3,7 @@ import { webcrypto } from "node:crypto";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sampleSeat } from "../helpers/sampleSeat";
 import traceJson from "../fixtures/canonicalQuietFeed.json";
 import type {
   PtyMetadataSnapshot,
@@ -24,6 +25,7 @@ vi.mock("../../src/lib/ipc", async (original) => ({
   getPtyMetadataSnapshot: transport.metadata,
   getSessionOutputSnapshot: transport.output,
   getAvailableMemoryMiB: transport.memory,
+  getAgentDormancyWork: async () => "clear",
   getWindowFragments: transport.fragments,
   getSessionScrollback: transport.scrollback,
   saveAgentDormancyRecord: transport.save,
@@ -56,7 +58,7 @@ interface QuietFeedTrace {
   steps: TraceStep[];
 }
 
-// Real request-3 serde output at 1f1bf857a, raw SHA256 25bc6992bc689ea8...
+// Recorded by the Rust quiet driver at 9432183bb with hook details removed by the store.
 // Only its random server_epoch was normalized. No UI state or clock is repaired here.
 const trace = traceJson as QuietFeedTrace;
 const blockers = ["input-peer", "approval-peer", "error-peer", "rate-limit-peer"];
@@ -241,7 +243,7 @@ describe("actual quiet worker feed into unchanged frontend consumers", () => {
         }
       }
       if (step.at >= trace.origin_ms + 360_003 && step.at <= trace.origin_ms + 360_004) {
-        expect(useSessionAttentionStore.getState().attentionBySession["quiet-agent"]).toMatchObject({ uiState: "waiting", kind: "approval", sessionEpoch: 1 });
+        expect(useSessionAttentionStore.getState().attentionBySession["quiet-agent"]).toMatchObject({ uiState: "waiting", kind: "approval", detail: null, sessionEpoch: 1 });
       }
       if (step.frames.length) {
         const current = useSessionAttentionStore.getState();
@@ -279,12 +281,23 @@ describe("actual quiet worker feed into unchanged frontend consumers", () => {
   it("mounts dormancy, naturally observes five idle minutes, and proposes only the quiet resumable agent under strong pressure", async () => {
     disconnect = await connectSessionAttentionStore();
     host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+    // The recorded trace predates seats. Supply the corresponding backend values for dormancy only.
+    const setSeats = () => {
+      const { attentionBySession } = useSessionAttentionStore.getState();
+      useSessionAttentionStore.setState({ seatBySession: Object.fromEntries(Object.entries(attentionBySession).map(([id, a]) => [
+        id, sampleSeat(a.kind === "done" ? "ended" : a.kind === "rate_limited" ? "limit"
+          : a.kind === "error" ? "error" : a.uiState === "waiting" ? "needs_answer" : a.uiState === "done" ? "ended" : a.uiState,
+          { unread: a.kind === "done" }),
+      ])) });
+    };
+    setSeats();
     const initialSweep = nextDormancySweep();
     await act(async () => root!.render(<DormancyHarness />));
     await initialSweep;
     expect(transport.scrollback).not.toHaveBeenCalled();
     for (const step of trace.steps) {
       await act(async () => replay(step));
+      setSeats();
       // The existing review action samples at captured checkpoints, without
       // changing the normal timer or seeding an artificially old observation.
       await reviewDormancy();

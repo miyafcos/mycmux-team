@@ -30,12 +30,24 @@ describe("resolveTabMark", () => {
     for (const presetId of Object.keys(WEB_PRESET_MARKS)) {
       const row = items.find((item) => item.target === `web-${presetId}`);
       expect(row, `no launcher row for ${presetId}`).toBeDefined();
-      expect(resolveTabMark(webTab(presetId))?.kind, presetId).toBe(row?.iconKind);
+      const mark = resolveTabMark(webTab(presetId));
+      expect(mark?.icon ?? mark?.kind, presetId).toBe(row?.iconKind);
     }
   });
 
-  it("labels a web tab by its vendor, not by the mark it borrows", () => {
-    // The ChatGPT preset draws the Codex mark; the badge must still say ChatGPT.
+  it("draws each vendor's own mark instead of a sibling product's", () => {
+    const draw = (kind: string) => renderToStaticMarkup(createElement(AgentKindIcon, { kind, chip: false }))
+      .match(/ d="[^"]*"/g);
+    const icons = Object.fromEntries(launchItems().map((item) => [item.target, item.iconKind]));
+    // The start of each vendor's path in the icon set the marks are taken from.
+    expect(draw(icons["web-chatgpt"])?.[0]).toMatch(/^ d="M9\.205 8\.658v-2\.26c0-\.19\.072-\.333/);
+    expect(draw(icons["web-dots"])).toEqual(draw(icons["web-chatgpt"]));
+    expect(draw(icons["web-claude"])?.[0]).toMatch(/^ d="M4\.709 15\.955l4\.72-2\.647\.08-\.23/);
+    expect(draw(icons["web-notebooklm"])?.[0]).toMatch(/^ d="M11\.999 3\.14C5\.372/);
+  });
+
+  it("keeps a web tab in its family and labels it by its vendor", () => {
+    // A ChatGPT tab is grouped and coloured with Codex; the badge must still say ChatGPT.
     expect(resolveTabMark(webTab("chatgpt"))).toMatchObject({ kind: "codex", label: "ChatGPT" });
     expect(resolveTabMark(webTab("notebooklm"))?.label).toBe("NotebookLM");
   });
@@ -47,7 +59,7 @@ describe("resolveTabMark", () => {
 
   it("draws a mark for every web preset", () => {
     for (const [presetId, mark] of Object.entries(WEB_PRESET_MARKS)) {
-      const markup = renderToStaticMarkup(createElement(AgentKindIcon, { kind: mark.kind, chip: false }));
+      const markup = renderToStaticMarkup(createElement(AgentKindIcon, { kind: mark.icon ?? mark.kind, chip: false }));
       expect(markup, `${presetId} draws nothing`).toContain("<svg");
     }
   });

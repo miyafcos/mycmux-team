@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLiveTailController, LIVE_TAIL_HISTORY_LIMIT, LIVE_TAIL_READ_TIMEOUT_MS, type LiveTailTarget } from "../../src/stores/liveTailStore";
+import { __resetPtyReadGenerationsForTests } from "../../src/lib/ptyReadGeneration";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { setLiveTailSeat } from "../fixtures/liveTailList";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const start = 1_800_000_000_000;
 const target = (id: string, status: LiveTailTarget["status"] = "working"): LiveTailTarget => ({
@@ -18,7 +22,9 @@ beforeEach(() => {
   outputs.mockReset().mockImplementation(async () => Object.fromEntries(targets.map((t) => [t.sessionId, Date.now()])));
   controller = createLiveTailController({ listTargets: async () => targets, readTail: read, loadOutputs: outputs });
 });
-afterEach(() => { controller.dispose(); vi.useRealTimers(); });
+afterEach(() => {
+  controller.dispose(); useSessionAttentionStore.getState().resetForTests(); __resetPtyReadGenerationsForTests(); vi.useRealTimers();
+});
 
 describe("live-tail demand and bounded observations", () => {
   it("does not read without a consumer and ticks at 2s with a sidebar consumer", async () => {
@@ -61,9 +67,17 @@ describe("live-tail demand and bounded observations", () => {
       .toEqual([{ id: "working", kind: "idle", readable: true }, { id: "waiting", kind: "idle", readable: true }, { id: "idle", kind: "idle", readable: false }]);
   });
   it("keeps waiting attention independent of the screen fact", async () => {
-    targets = [target("waiting", "waiting")];
+    targets = [target("waiting", "idle")];
+    setLiveTailSeat("waiting", sampleSeat("needs_answer"));
     read.mockResolvedValue(["* Cooked for 3s \u00b7 done 01:00"]);
     expect((await controller.getForApi()).tabs[0]).toMatchObject({ waitingForReply: true, fact: { kind: "idle" } });
+  });
+  it("drops a cached question in the API as soon as the reply is cut off", async () => {
+    targets = [target("waiting", "waiting")];
+    setLiveTailSeat("waiting", sampleSeat("needs_answer"));
+    expect((await controller.getForApi()).tabs[0].waitingForReply).toBe(true);
+    setLiveTailSeat("waiting", sampleSeat("cut"));
+    expect(controller.snapshot().tabs[0].waitingForReply).toBe(false);
   });
   it("bounds histories and removes closed sessions", async () => {
     controller.acquireConsumer("sidebar");

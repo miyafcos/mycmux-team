@@ -3,6 +3,7 @@ import { useAiSettingsStore } from "../stores/aiSettingsStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { usePaneMetadataStore } from "../stores/paneMetadataStore";
 import { useWorkspaceListStore } from "../stores/workspaceListStore";
+import { aiFeatureSetFrom, aiSetKey, presendDestination } from "./aiFeature";
 import { MAX_SEND_CHARS } from "./composerSend";
 import { scrubPresendCredentials, scrubPresendReadingInput } from "./scrubCredentials";
 import { getLiveEvents, LIVE_EVENT_DETAIL_LIMIT } from "./livebrief";
@@ -18,11 +19,18 @@ function canRead(): boolean {
   return settings.presendReadingEnabled && settings.paneComposerEnabled && useAiSettingsStore.getState().aiEnabled;
 }
 
+/** What the native reader is set up for: the service, and the model and effort on it. */
+function presendChoice(ai: ReturnType<typeof useAiSettingsStore.getState>) {
+  const provider = presendDestination(ai, useSettingsStore.getState().presendReadingProvider);
+  return { provider, key: `${ai.aiEnabled}:${provider}:${aiSetKey(aiFeatureSetFrom(ai, "presend"))}` };
+}
+
 function syncConfiguration(force = false): Promise<unknown> {
   const settings = useSettingsStore.getState();
-  const enabled = settings.presendReadingEnabled && settings.paneComposerEnabled && useAiSettingsStore.getState().aiEnabled;
-  const provider = settings.presendReadingProvider;
-  const key = `${enabled}:${provider}`;
+  const ai = useAiSettingsStore.getState();
+  const enabled = settings.presendReadingEnabled && settings.paneComposerEnabled && ai.aiEnabled;
+  const { provider, key: choice } = presendChoice(ai);
+  const key = `${enabled}:${choice}`;
   if (force || key !== configuration) {
     configuration = key;
     configured = configured.catch(() => undefined).then(() => invoke("configure_presend_reading", { enabled, provider }))
@@ -45,7 +53,7 @@ useSettingsStore.subscribe((state, previous) => {
 });
 
 useAiSettingsStore.subscribe((state, previous) => {
-  if (state.aiEnabled === previous.aiEnabled) return;
+  if (presendChoice(state).key === presendChoice(previous).key) return;
   if (!useSettingsStore.getState().presendReadingEnabled && !configuration) return;
   void syncConfiguration().catch(() => undefined);
 });

@@ -1,5 +1,6 @@
 import { discardArtifactDrafts, hasDirtyArtifactDrafts } from "./artifactDraftStore";
 import { isPreparingLayoutQuit } from "../lib/layoutQuit";
+import { restoreLayoutLaunch } from "../lib/layoutRecovery";
 import { isAutomaticNameTarget } from "../lib/autoNamePolicy";
 import { create } from "zustand";
 import { lostLastWorkspaceTab } from "../lib/workspaceRemoval";
@@ -12,6 +13,7 @@ import { buildSpawnLaunchEnv } from "../lib/spawnLaunchEnv";
 import type { PaneConfig } from "../lib/ipc";
 import { delegationId, delegationTimestamp } from "../lib/delegationMetadata";
 import { agentIdForSessionKind } from "../lib/agentSessionConfig";
+import { markSessionStarted } from "../lib/agentDormancy";
 import { getGridTemplate } from "../lib/gridTemplates";
 import { getDefaultAgent } from "../lib/agents";
 import { sameArtifactPath, sourceKindFromPath, sourceKindLabel } from "../lib/artifactSourceKind";
@@ -68,7 +70,7 @@ function makeTab(
   paneId: string,
   agentId: string,
   type: PaneTab["type"] = "terminal",
-  options?: Partial<Pick<PaneTab, "id" | "sessionId" | "label" | "labelSource" | "displayName" | "displayNameSource" | "presetId" | "cwd" | "lastProcess" | "claudeSessionId" | "agentKind" | "agentSessionId" | "agentAccountId" | "suppressedAgentSessions" | "launchEnv" | "initialPrompt" | "commandArgv" | "ephemeral" | "terminalSnapshot" | "turnMarks" | "htmlPath" | "sourcePath" | "sourceKind" | "previewPath" | "sourceMtimeMs" | "isDirty" | "reloadCounter" | "lifecycle" | "origin" | "delegatedByTabId" | "delegatedByAgentSessionId" | "delegatedAt" | "declaredPrompt" | "declaredTarget">>,
+  options?: Partial<Pick<PaneTab, "id" | "sessionId" | "label" | "labelSource" | "launchLabel" | "displayName" | "displayNameSource" | "presetId" | "cwd" | "lastProcess" | "claudeSessionId" | "agentKind" | "agentSessionId" | "agentAccountId" | "suppressedAgentSessions" | "launchEnv" | "initialPrompt" | "commandArgv" | "ephemeral" | "terminalSnapshot" | "turnMarks" | "htmlPath" | "sourcePath" | "sourceKind" | "previewPath" | "sourceMtimeMs" | "isDirty" | "reloadCounter" | "lifecycle" | "origin" | "delegatedByTabId" | "delegatedByAgentSessionId" | "delegatedAt" | "declaredPrompt" | "declaredTarget">>,
 ): PaneTab {
   const tabId = options?.id ?? uuid();
   return {
@@ -77,6 +79,7 @@ function makeTab(
     agentId,
     label: options?.label,
     labelSource: options?.labelSource,
+    launchLabel: options?.launchLabel ?? (options?.labelSource === "launch" ? options.label : undefined),
     displayName: options?.displayName,
     displayNameSource: options?.displayNameSource,
     type,
@@ -128,6 +131,21 @@ function restoreLaunchEnv(env: PaneConfig["launch_env"]): Record<string, string>
   const { MYCMUX_LAUNCH_MODEL: _removed, ...restored } = env;
   useToastStore.getState().pushToast(launcherStrings.restoredAgyModelUnavailable(model), "info");
   return restored;
+}
+
+// At launch a tab without an env falls back to the active tab's pane mirror.
+// Block that fallback only in memory, keeping any shared shell settings.
+function restoredTabDefaults(pane: PaneConfig): PaneConfig["launch_env"] {
+  if (!pane.launch_env?.MYCMUX_CODEX_LIST_SOURCE && !pane.tabs?.some(({ launch_env: env }) =>
+    env?.MYCMUX_RESUME === "grok" || env?.MYCMUX_LAUNCH_TARGET === "grok-resume" || env?.MYCMUX_LAUNCH_TARGET === "shell"
+  )) return pane.launch_env;
+  const defaults = { ...pane.launch_env };
+  delete defaults.MYCMUX_CODEX_LIST_SOURCE;
+  if (defaults.MYCMUX_RESUME === "grok") delete defaults.MYCMUX_RESUME;
+  if (defaults.MYCMUX_LAUNCH_TARGET === "grok-resume" || defaults.MYCMUX_LAUNCH_TARGET === "shell") {
+    delete defaults.MYCMUX_LAUNCH_TARGET;
+  }
+  return defaults;
 }
 
 function restoreSuppressedAgentSessions(
@@ -263,6 +281,44 @@ function insertPaneIdIntoColumns(
   if (rowIdx === -1) return null;
   next[colIdx].splice(direction === "up" ? rowIdx : rowIdx + 1, 0, insertedPaneId);
   return next;
+}
+
+export interface ClosedTabPlace {
+  workspaceId?: string;
+  workspaceName?: string;
+  paneId?: string;
+  tabId?: string;
+  paneTabIds?: string[];
+  wasActive?: boolean;
+  /** Where to go when the entry names no workspace. */
+  fallbackWorkspaceId?: string | null;
+  /** The panes made by earlier calls of the same undo. */
+  made: { panes: Set<string> };
+}
+
+export type RestoredTabOptions = Pick<PaneTab, "agentId" | "label" | "labelSource" | "launchLabel" | "displayName" | "displayNameSource"
+  | "cwd" | "lastProcess" | "agentKind" | "agentSessionId" | "agentAccountId" | "launchEnv" | "origin"
+  | "delegatedByTabId" | "delegatedByAgentSessionId" | "delegatedAt">;
+
+export interface RestoredTab {
+  workspaceId: string;
+  paneId: string;
+  tabId: string;
+  sessionId: string;
+}
+
+/** After its nearest earlier neighbour still there, else before its nearest later one. */
+function restoredTabIndex(tabs: PaneTab[], order: readonly string[], tabId: string | undefined): number {
+  const own = tabId ? order.indexOf(tabId) : -1;
+  if (own < 0) return tabs.length;
+  const at = (id: string) => tabs.findIndex(tab => tab.id === id);
+  for (let index = own - 1; index >= 0; index -= 1) {
+    if (at(order[index]) >= 0) return at(order[index]) + 1;
+  }
+  for (let index = own + 1; index < order.length; index += 1) {
+    if (at(order[index]) >= 0) return at(order[index]);
+  }
+  return tabs.length;
 }
 
 function makePaneFromTab(paneId: string, tab: PaneTab): Pane {
@@ -591,7 +647,7 @@ interface WorkspaceLayoutState {
     afterPaneId: string,
     direction: "right" | "down",
     options: TerminalLaunchOptions,
-  ) => void;
+  ) => string | void;
   
   // Tab operations
   addTabToPane: (workspaceId: string, paneId: string, agentId?: string, type?: PaneTab["type"], options?: { preserveFocus?: boolean }) => void;
@@ -750,6 +806,12 @@ interface WorkspaceLayoutState {
     savedSplitColumns: number[][] | null,
     gridTemplateId: GridTemplateId,
   ) => BuildPanesResult;
+
+  /**
+   * Put a closed tab back where it was without changing what is on screen: its
+   * pane, else its workspace, else a new workspace.
+   */
+  restoreClosedTab: (place: ClosedTabPlace, tab: RestoredTabOptions) => RestoredTab;
 }
 
 export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
@@ -766,6 +828,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
     );
     const panes = configs.map((pc, configIndex): Pane | null => {
       const paneId = pc.pane_id ?? uuid();
+      const tabDefaults = restoredTabDefaults(pc);
       const tabs = pc.tabs && pc.tabs.length > 0
           ? pc.tabs.map((tabConfig) => {
             const restoredTabType = tabConfig.type as PaneTab["type"] | null | undefined;
@@ -799,6 +862,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
                 labelSource: restoredTabType === "online"
                   ? undefined
                   : tabConfig.label_source ?? undefined,
+                launchLabel: tabConfig.launch_label ?? undefined,
                 displayName: tabConfig.display_name ?? undefined,
                 displayNameSource: tabConfig.display_name_source ?? undefined,
                 presetId: tabConfig.preset_id ?? undefined,
@@ -815,7 +879,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
                 suppressedAgentSessions: isDeclaredRestoredTab || isWebRestoredTab
                   ? undefined
                   : restoreSuppressedAgentSessions(tabConfig.suppressed_agent_sessions),
-                launchEnv: isWebRestoredTab ? undefined : restoreLaunchEnv(tabConfig.launch_env ?? pc.launch_env),
+                launchEnv: isWebRestoredTab ? undefined : restoreLaunchEnv(tabConfig.launch_env ?? tabDefaults),
                 terminalSnapshot: isDeclaredRestoredTab || isWebRestoredTab ? undefined : tabConfig.terminal_snapshot ?? undefined,
                 turnMarks: isDeclaredRestoredTab || isWebRestoredTab ? undefined : tabConfig.turn_marks ?? undefined,
                 lifecycle: tabConfig.lifecycle ?? undefined,
@@ -830,6 +894,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
               },
             );
             occupiedSessionIds.add(tab.sessionId);
+            restoreLayoutLaunch(tab, tabConfig.pending_layout_check);
             if (!isDeclaredRestoredTab && !isWebRestoredTab
               && (restoredTabType === undefined || restoredTabType === null || restoredTabType === "terminal")
               && !tab.launchEnv?.MYCMUX_HANDOFF
@@ -857,6 +922,10 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       const partition = partitionTabsForRestore(tabs);
       if (partition.quarantined.length > 0) {
         console.warn(`[restore] quarantined ${partition.quarantined.length} tab(s) with an unknown lifecycle`);
+      }
+      // A restored terminal tab ran before, even though nothing has attached to it yet.
+      for (const tab of partition.restorable) {
+        if (!tab.type || tab.type === "terminal") markSessionStarted(tab.sessionId);
       }
       const quarantinedIds = new Set(partition.quarantined.map((tab) => tab.id));
       const hydratedTabs = tabs.filter((tab) => !quarantinedIds.has(tab.id));
@@ -927,6 +996,54 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       panes,
       splitColumns: normalizeReadableSplitColumns(splitColumns),
     };
+  },
+
+  restoreClosedTab: (place, options) => {
+    const list = useWorkspaceListStore.getState();
+    const panes = list.workspaces.flatMap(workspace => workspace.panes.map(pane => ({ workspace, pane })));
+    const home = panes.find(({ pane }) => pane.id === place.paneId);
+    const wantedId = place.workspaceId ?? place.fallbackWorkspaceId ?? undefined;
+    const workspace = home?.workspace ?? (wantedId ? list.getWorkspace(wantedId) : undefined);
+    const workspaceId = workspace?.id ?? wantedId ?? uuid();
+    const paneId = home?.pane.id ?? (place.paneId && !panes.some(({ pane }) => pane.id === place.paneId) ? place.paneId : uuid());
+    const tabId = place.tabId && !panes.some(({ pane }) => pane.tabs.some(tab => tab.id === place.tabId))
+      ? place.tabId : uuid();
+    // A new terminal identity: nothing of the stopped one is picked up again.
+    const tab = makeTab(workspaceId, paneId, options.agentId, "terminal", {
+      ...options, id: tabId, sessionId: makeSessionId(workspaceId, `${paneId}-${uuid()}`),
+    });
+    const restored: RestoredTab = { workspaceId, paneId, tabId, sessionId: tab.sessionId };
+
+    if (home) {
+      const tabs = [...home.pane.tabs];
+      tabs.splice(restoredTabIndex(tabs, place.paneTabIds ?? [], place.tabId), 0, tab);
+      let pane = withPinnedTabFirst({ ...home.pane, tabs });
+      // Only a pane this undo made follows what the closed pane was showing.
+      if (place.wasActive && place.made.panes.has(pane.id)) pane = applyActiveTabFields(pane, tab);
+      list._updateWorkspacePanes(workspaceId, home.workspace.panes.map(other => other.id === pane.id ? pane : other));
+      return restored;
+    }
+
+    const pane = makePaneFromTab(paneId, tab);
+    place.made.panes.add(paneId);
+    if (!workspace) {
+      list.createWorkspace(place.workspaceName ?? "Workspace", "1x1", [pane], [[paneId]], { id: workspaceId, activate: false });
+      return restored;
+    }
+    const activeSessionId = useUiStore.getState().activePaneId;
+    const remembered = workspace.id === list.activeWorkspaceId ? activeSessionId : list.lastActivePaneByWorkspace[workspace.id];
+    const anchor = workspace.panes.find(other => other.tabs.some(candidate => candidate.sessionId === remembered))
+      ?? workspace.panes[workspace.panes.length - 1];
+    const columns = cloneSplitColumns(workspace);
+    const nextColumns = (anchor && insertPaneIdIntoColumns(columns, anchor.id, paneId, "right")) ?? [...columns, [paneId]];
+    list._updateWorkspacePanes(
+      workspace.id,
+      [...workspace.panes, pane],
+      normalizeWorkspaceSplitColumns(nextColumns),
+      true,
+      anchor && splitInsertHint(columns, anchor.id, paneId, "right"),
+    );
+    return restored;
   },
 
   removePaneFromWorkspace: (workspaceId, paneId) => {
@@ -1047,6 +1164,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
       applyStructuralActivation(newPane.sessionId);
       useUiStore.getState().setZoomedPaneId(null);
     }
+    return newPane.sessionId;
   },
 
   openOnlinePanel: (workspaceId, sourcePaneId) => {
@@ -1867,6 +1985,7 @@ export const useWorkspaceLayoutStore = create<WorkspaceLayoutState>(() => ({
         didChange = true;
         return {
           ...tab,
+          launchLabel: tab.launchLabel ?? (tab.labelSource === "launch" ? tab.label : undefined),
           label: normalizedLabel,
           labelSource: nextLabelSource,
         };

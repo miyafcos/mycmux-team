@@ -338,7 +338,7 @@ it.each(["markdown", "office", "html"] as const)("L3 returns focused %s edit con
     content.focus();
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(content, "Dirty edit");
     await act(async () => content.dispatchEvent(new Event("input", { bubbles: true })));
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(await import("../../src/lib/appConfirmation"), "confirm").mockResolvedValue(true);
   }
   expect(document.activeElement).toBe(content);
   const cancel = pane().querySelector<HTMLButtonElement>(`button[aria-label='${editorStrings.discardEdits}']`)!;

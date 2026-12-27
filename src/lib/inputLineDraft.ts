@@ -38,6 +38,8 @@ function isPrintable(character: string): boolean {
 }
 
 export function applyInputToDraft(draft: InputLineDraft, data: string): InputLineDraft {
+  // A standalone Esc in an empty editor is not a cursor or history edit.
+  if (data === "\x1b" && !draft.text && !draft.pending && !draft.inPaste) return draft;
   const state: VtInputScanState = { pending: draft.pending, inPaste: draft.inPaste };
   const tokens = scanVtInput(data, state);
   let { text, clean } = draft;
@@ -95,9 +97,12 @@ export function restorableText(draft: InputLineDraft): string | null {
 }
 
 const draftsBySession = new Map<string, InputLineDraft>();
+/** Lines set aside by sends under way, oldest first. Typing goes on into them: a refused send leaves its line in the terminal. */
+const heldBySession = new Map<string, Array<{ draft: InputLineDraft }>>();
 
 export function observeSessionInput(sessionId: string, data: string): void {
   draftsBySession.set(sessionId, applyInputToDraft(draftsBySession.get(sessionId) ?? EMPTY_DRAFT, data));
+  heldBySession.get(sessionId)?.forEach(held => { held.draft = applyInputToDraft(held.draft, data); });
 }
 
 export function sessionDraft(sessionId: string): InputLineDraft {
@@ -108,6 +113,30 @@ export function resetSessionDraft(sessionId: string): void {
   draftsBySession.set(sessionId, EMPTY_DRAFT);
 }
 
+/** Starts a new record for a send. `settle(false)` puts the old line back, with everything typed since. */
+export function holdSessionDraft(sessionId: string): { before: InputLineDraft; settle: (sent: boolean) => void } {
+  const before = sessionDraft(sessionId);
+  const mine = { draft: before };
+  const held = heldBySession.get(sessionId) ?? [];
+  held.push(mine);
+  heldBySession.set(sessionId, held);
+  resetSessionDraft(sessionId);
+  return {
+    before,
+    settle: (sent) => {
+      const at = held.indexOf(mine);
+      if (at < 0 || heldBySession.get(sessionId) !== held) return;
+      held.splice(at, 1);
+      if (!held.length) heldBySession.delete(sessionId);
+      if (sent) return;
+      // The next send under way set this same line aside. Without one, it is the line being typed now.
+      if (held[at]) held[at].draft = mine.draft;
+      else draftsBySession.set(sessionId, mine.draft);
+    },
+  };
+}
+
 export function forgetSessionDraft(sessionId: string): void {
   draftsBySession.delete(sessionId);
+  heldBySession.delete(sessionId);
 }

@@ -3,15 +3,17 @@
 import { act, Profiler, type ProfilerOnRenderCallback } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ChatColumn } from "../../src/components/dashboard/ChatColumn";
-import type { DashboardCardModel } from "../../src/components/dashboard/dashboardModel";
-import { readSessionStatusSignals } from "../../src/lib/sessionStatusSignals";
-import { useSettingsStore } from "../../src/stores/settingsStore";
 import { ChatTranscript } from "../../src/components/dashboard/ChatTranscript";
+import { ConversationTail } from "../../src/components/dashboard/ConversationTail";
+import { SeatWorkLine } from "../../src/components/dashboard/SeatWorkLine";
 import * as ui from "../../src/components/dashboard/DashboardUi";
 import * as model from "../../src/components/dashboard/chatModel";
 import * as linked from "../../src/components/dashboard/DashboardLinkedText";
 import type { SemanticEventEnvelope } from "../../src/lib/livebrief";
+import type { Seat, SeatKind } from "../../src/lib/seat";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { useSettingsStore } from "../../src/stores/settingsStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const originalHistory = useSettingsStore.getState().conversationHistoryMode;
 let host: HTMLDivElement;
@@ -23,6 +25,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
   vi.setSystemTime(start);
   useSettingsStore.setState({ conversationHistoryMode: "legacy" });
+  useSessionAttentionStore.setState({ seatBySession: {} });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -32,6 +35,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   useSettingsStore.setState({ conversationHistoryMode: originalHistory });
+  useSessionAttentionStore.setState({ seatBySession: {} });
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -45,225 +49,120 @@ const events: SemanticEventEnvelope[] = [{
   eventId: "old", sourceRevision: 1, sourceByteStart: 0, sourceByteEnd: 1,
   occurredAt: start - 7_200_000, kind: { type: "userMessage", kind: "taskStart", text: "old request", digest: "old request" },
 }];
-const thinking = () => host.querySelector(".cmux-dashboard-thinking")?.textContent;
+const line = () => host.querySelector(".cmux-dashboard-thinking")?.textContent;
 
-it("starts only on an observed idle-to-work change, never from an old message or output", () => {
-  function show(displayState: "idle" | "running" | "done" | "unknown" | "needsHuman", tabId = "tab", visible = true) {
-    act(() => root.render(<ChatTranscript compact tabId={tabId} sessionId="session" events={events}
-      displayState={displayState} lastOutputAt={start - 3_600_000} archiveVisible={visible} />));
-  }
-  show("running");
-  tick(2_000);
-  expect(thinking()).toBe("考え中…");
-  show("idle");
-  show("running");
-  expect(thinking()).toBe("考え中 0秒");
-  tick(9_000);
-  show("running");
-  expect(thinking()).toBe("考え中 9秒");
-  show("running", "tab", false);
-  tick(56_000);
-  expect(thinking()).toBe("考え中 9秒");
-  show("running");
-  expect(thinking()).toBe("考え中 1分05秒");
-  show("needsHuman");
-  expect(thinking()).toBeUndefined();
-  tick(120_000);
-  show("running");
-  tick(2_000);
-  expect(thinking()).toBe("考え中 1分07秒");
-  show("done");
-  expect(thinking()).toBeUndefined();
-  expect(host.textContent).not.toContain("かかった時間");
-  show("running");
-  expect(thinking()).toBe("考え中 0秒");
-  show("running", "other");
-  expect(thinking()).toBe("考え中…");
-  show("unknown");
-  show("running");
-  expect(thinking()).toBe("考え中…");
+function tell(kind: SeatKind, over: Partial<Seat> = {}, session = "session") {
+  act(() => useSessionAttentionStore.setState(state => ({
+    seatBySession: { ...state.seatBySession, [session]: sampleSeat(kind, over) },
+  })));
+}
+const replying = (began: number | null, over: Partial<Seat> = {}) => ({ turn_active: true, turn_started_at: began, ...over });
+const asked = (since: number) => ({ kind: "input" as const, since, count: 1, blocking: true });
+const left = (shown: number | null, agents = 0): Seat["work"] => ({
+  count: shown, shown, kinds: agents ? [{ kind: "subagent", count: agents }] : [],
 });
-
-function showColumn(turnStartedAt: number | null, {
-  agentKind = "codex", tab = "seat", turnState = "active", waiting = false, sent, background = false,
-}: {
-  agentKind?: "codex" | "claude"; tab?: string; turnState?: "active" | "complete" | "idle";
-  waiting?: boolean; sent?: number; background?: boolean;
-} = {}) {
-  const now = Date.now();
-  const sessionId = "session-" + tab;
-  const card = {
-    tab: { id: tab, sessionId, agentKind, type: "terminal" }, workspace: { name: "test" },
-    label: tab, paneIndex: 0, tabIndex: 0, agentKind, telemetryHealth: "live", now, dashboardSentAt: sent,
-    statusSignals: readSessionStatusSignals({ health: "fresh" }),
-    brief: {
-      ptySessionId: sessionId, agentKind, telemetryHealth: "live", lastSuccessfulReadAt: now,
-      operationalState: waiting ? "needsHuman" : "running", lastEventAt: turnStartedAt,
-      autonomy: { turnState, turnStartedAt, openToolCount: 0, armedBackgroundCount: background ? 1 : 0 },
-    },
-  } as DashboardCardModel;
-  const commits: (string | undefined)[] = [];
-  act(() => root.render(<Profiler id="column" onRender={() => { commits.push(thinking()); }}>
-    <ChatColumn key={tab} card={card} events={events} now={now} active pinned={false} dragging={false}
-      dropPreview={false} motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null}
-      onActivate={vi.fn()} onTogglePin={vi.fn()} onClose={vi.fn()} onFocusComposer={vi.fn()}
-      onJump={vi.fn()} onReorderKeyDown={vi.fn()} />
-  </Profiler>));
-  return commits;
+function open(agentKind = "claude") {
+  act(() => root.render(<SeatWorkLine sessionId="session" agentKind={agentKind} />));
 }
 
-it.each(["claude", "codex"] as const)("recovers the active %s turn after opening, switching seats or reopening", agentKind => {
-  const at = start - 65_000;
-  showColumn(at, { agentKind });
-  expect(thinking()).toBe("考え中 1分05秒");
-  showColumn(start, { tab: "other", agentKind });
-  expect(thinking()).toBe("考え中 0秒");
-  tick(4_000);
-  showColumn(at, { agentKind });
-  expect(thinking()).toBe("考え中 1分09秒");
-  act(() => root.render(null));
-  tick(3_000);
-  showColumn(at, { agentKind });
-  expect(thinking()).toBe("考え中 1分12秒");
+it("counts the seconds from the start of the reply, also when opened in the middle, and stops at its end", () => {
+  tell("working", replying(start - 185_000, { work: told(2) }));
+  open();
+  expect(line()).toBe("作業中 3分05秒・実行中の処理 2 件");
+  tick(1_000);
+  expect(line()).toBe("作業中 3分06秒・実行中の処理 2 件");
+  tell("ended", { turn_ended_at: Date.now() });
+  expect(line()).toBeUndefined();
+  tick(60_000);
+  expect(line()).toBeUndefined();
 });
 
-it("preserves observed waits across a transient completion of the same turn", () => {
-  const at = start - 9_000;
-  showColumn(at);
-  showColumn(at, { waiting: true });
-  expect(thinking()).toBeUndefined();
+it("keeps the running reply beside an open Codex question until the reply ends", () => {
+  const ask = { ...asked(start), blocking: false };
+  tell("needs_answer", replying(start, { ask, work: left(null) }));
+  open("codex");
+  expect(line()).toBe("要回答 · 作業中");
+  tell("needs_answer", replying(start, { ask, work: left(null, 1) }));
+  expect(line()).toBe("要回答 · 作業中 · 処理を実行中");
+  tell("needs_answer", { ask, turn_ended_at: start, work: left(null) });
+  expect(line()).toBe("要回答");
+});
+
+it("keeps ticking in seconds past an hour of work, excluding a recorded wait", () => {
+  tell("working", replying(start - 3_659_000, { turn_waited_ms: 60_000 }));
+  open("grok");
+  expect(line()).toBe("作業中 59分59秒");
+  tick(1_000);
+  expect(line()).toBe("作業中 1時間00分00秒");
+  tick(1_000);
+  expect(line()).toBe("作業中 1時間00分01秒");
+});
+
+it("says that an answer is awaited without a time and leaves the waits the backend counted out", () => {
+  const began = start - 10_000;
+  tell("working", replying(began));
+  open();
+  expect(line()).toBe("作業中 10秒");
+  tell("needs_answer", replying(began, { ask: asked(Date.now()), work: told(1) }));
+  expect(line()).toBe("要回答・実行中の処理 1 件");
   tick(90_000);
-  showColumn(at);
-  expect(thinking()).toBe("考え中 9秒");
-  showColumn(at, { turnState: "complete" });
-  expect(thinking()).toBeUndefined();
+  tell("working", replying(began, { turn_waited_ms: 90_000 }));
+  expect(line()).toBe("作業中 10秒");
+  // The screen was loaded again: nothing here had to see the wait.
+  act(() => root.render(null));
+  open();
   tick(2_000);
-  showColumn(at);
-  expect(thinking()).toBe("考え中 11秒");
-  showColumn(Date.now());
-  expect(thinking()).toBe("考え中 0秒");
+  expect(line()).toBe("作業中 12秒");
+  tell("working", replying(Date.now()));
+  expect(line()).toBe("作業中 0秒");
 });
 
-it("subtracts only time seen waiting, including before closing the column", () => {
-  const at = start - 15_000;
-  const tab = "paused";
-  showColumn(at, { tab });
-  showColumn(at, { tab, waiting: true });
-  tick(4_000);
-  act(() => root.render(null));
-  tick(7_000);
-  showColumn(at, { tab, waiting: true });
-  expect(thinking()).toBeUndefined();
+it.each([
+  ["claude", told(2), "作業中 0秒・実行中の処理 2 件"],
+  ["claude-codex", told(1, 1), "作業中 0秒・実行中の処理 2 件"],
+  ["claude", told(0), "作業中 0秒"],
+  ["codex", left(null, 1), "作業中 0秒・処理を実行中"],
+  ["codex", left(null), "作業中 0秒"],
+  ["grok", left(null, 1), "作業中 0秒"],
+  ["gemini", left(3), "作業中 0秒"],
+] as const)("adds the work left of %s only as far as its records say", (agentKind, work, text) => {
+  tell("working", replying(start, { work }));
+  open(agentKind);
+  expect(line()).toBe(text);
+});
+
+/** While a reply runs or waits the backend sends no number for Claude, only the kinds that are left. */
+function told(agents: number, commands = 0): Seat["work"] {
+  const kinds = [{ kind: "subagent" as const, count: agents }, { kind: "command" as const, count: commands }];
+  return { count: null, shown: null, kinds: kinds.filter(item => item.count > 0) };
+}
+
+it("counts the kinds beside a question, and says only that work runs when a finished reply left no number", () => {
+  tell("needs_answer", replying(start, { ask: asked(start), work: told(0) }));
+  open();
+  expect(line()).toBe("要回答");
+  tell("needs_answer", replying(start, { ask: asked(start), work: told(0, 2) }));
+  expect(line()).toBe("要回答・実行中の処理 2 件");
+  tell("background", { turn_ended_at: start, work: told(0) });
+  expect(line()).toBe("処理を実行中");
+});
+
+it("shows no seconds without a start, and only the work once the reply is over", () => {
+  tell("working", replying(null));
+  open("gemini");
+  expect(line()).toBe("作業中");
+  tell("background", { turn_ended_at: start, work: left(2) });
+  open();
+  expect(line()).toBe("実行中の処理 2 件");
   tick(5_000);
-  showColumn(at, { tab });
-  expect(thinking()).toBe("考え中 22秒");
-  act(() => root.render(null));
-  tick(3_000);
-  showColumn(at, { tab });
-  expect(thinking()).toBe("考え中 25秒");
-  showColumn(at, { tab: "no-wait" });
-  expect(thinking()).toBe("考え中 34秒");
-});
-
-it("continues the same 65-second turn on an additional instruction, including after reopening", () => {
-  const at = start - 65_000;
-  const tab = "steer";
-  showColumn(at, { tab });
-  expect(thinking()).toBe("考え中 1分05秒");
-  const commits = showColumn(at, { tab, sent: start });
-  expect(thinking()).toBe("考え中 1分05秒");
-  expect(commits).not.toContain("考え中 0秒");
-  tick(3_000);
-  showColumn(at, { tab, sent: Date.now() });
-  expect(thinking()).toBe("考え中 1分08秒");
-  act(() => root.render(null));
-  tick(1_000);
-  showColumn(at, { tab, sent: start + 3_000 });
-  expect(thinking()).toBe("考え中 1分09秒");
-  showColumn(start + 3_000, { tab, sent: start + 3_000 });
-  expect(thinking()).toBe("考え中 1秒");
-});
-
-it("subtracts only the wait when an answer is sent during a pending question", () => {
-  const at = start - 65_000;
-  const tab = "question";
-  showColumn(at, { tab });
-  showColumn(at, { tab, waiting: true });
-  tick(12_000);
-  const sent = Date.now();
-  showColumn(at, { tab, waiting: true, sent });
-  expect(thinking()).toBeUndefined();
-  tick(3_000);
-  showColumn(at, { tab, sent });
-  expect(thinking()).toBe("考え中 1分05秒");
-  tick(2_000);
-  expect(thinking()).toBe("考え中 1分07秒");
-});
-
-it("keeps the observed start on an addition without a record", () => {
-  showColumn(null, { turnState: "idle" });
-  showColumn(null);
-  tick(65_000);
-  showColumn(null, { sent: Date.now() });
-  expect(thinking()).toBe("考え中 1分05秒");
-});
-
-it.each(["idle", "done", "stopped", "error"] as const)("starts at zero from the first commit after %s", state => {
-  const show = (displayState: typeof state | "running", sent?: number) => {
-    const commits: (string | undefined)[] = [];
-    act(() => root.render(<Profiler id="column" onRender={() => { commits.push(thinking()); }}>
-      <ChatTranscript compact sessionId={state} events={events} displayState={displayState}
-        turnStartedAt={start - 65_000} dashboardSentAt={sent} />
-    </Profiler>));
-    return commits;
-  };
-  show("running");
-  expect(thinking()).toBe("考え中 1分05秒");
-  show(state);
-  expect(thinking()).toBeUndefined();
-  const commits = show("running", start);
-  expect(commits.length).toBeGreaterThan(0);
-  expect(commits.every(text => text === "考え中 0秒")).toBe(true);
-  tick(1_000);
-  show("running", start);
-  expect(thinking()).toBe("考え中 1秒");
-});
-
-it("never commits the previous clock on a fresh send, even before the new turn replaces the old brief", () => {
-  const old = start - 65_000;
-  showColumn(old);
-  expect(thinking()).toBe("考え中 1分05秒");
-  showColumn(old, { turnState: "complete" });
-  expect(showColumn(old, { sent: start })).not.toContain("考え中 1分05秒");
-  expect(thinking()).toBe("考え中 0秒");
-  tick(3_000);
-  expect(thinking()).toBe("考え中 3秒");
-  showColumn(start + 1_000, { sent: start });
-  expect(thinking()).toBe("考え中 2秒");
-  showColumn(start + 1_000, { turnState: "idle", sent: start });
-  expect(thinking()).toBeUndefined();
-  const sent = Date.now();
-  const commits = showColumn(start + 1_000, { sent });
-  expect(commits.length).toBeGreaterThan(0);
-  expect(commits.every(text => text === "考え中 0秒")).toBe(true);
-  tick(1_000);
-  showColumn(start + 1_000, { sent });
-  expect(thinking()).toBe("考え中 1秒");
-});
-
-it("rejects invalid or inactive record times and falls back to an observed start only", () => {
-  for (const at of [null, NaN, -1, start + 1_000, start / 1_000, start * 1_000]) {
-    showColumn(at);
-    expect(thinking()).toBe("考え中…");
+  expect(line()).toBe("実行中の処理 2 件");
+  open("grok");
+  expect(line()).toBeUndefined();
+  for (const quiet of [{ dormant: true }, { done_marked: true }]) {
+    tell("working", replying(start, quiet));
+    open();
+    expect(line()).toBeUndefined();
   }
-  showColumn(start - 60_000, { turnState: "complete", background: true });
-  expect(thinking()).toBe("考え中…");
-  showColumn(null, { turnState: "idle" });
-  showColumn(start / 1_000);
-  tick(2_000);
-  expect(thinking()).toBe("考え中 2秒");
-  showColumn(start - 10_000);
-  expect(thinking()).toBe("考え中 12秒");
 });
 
 it("updates only three clocks per second across six ordinary columns", () => {
@@ -274,15 +173,14 @@ it("updates only three clocks per second across six ordinary columns", () => {
   const render: ProfilerOnRenderCallback = (_, phase, duration) => {
     if (phase === "update") updates.push(duration);
   };
-  const show = (active: number) => act(() => root.render(<>
+  for (let index = 0; index < 3; index++) tell("working", replying(start), String(index));
+  act(() => root.render(<>
     {Array.from({ length: 6 }, (_, index) =>
       <Profiler key={index} id={String(index)} onRender={render}>
-        <ChatTranscript compact tabId={String(index)} events={events} displayState={index < active ? "running" : "idle"}
-          turnStartedAt={index < active ? start : undefined} />
+        <ChatTranscript compact tabId={String(index)} sessionId={String(index)} agentKind="claude" events={events}
+          tail={<ConversationTail sessionId={String(index)} agentKind="claude" />} />
       </Profiler>)}
   </>));
-  show(0);
-  show(3);
   expect(host.querySelectorAll(".cmux-dashboard-thinking")).toHaveLength(3);
   expect(host.querySelectorAll(".cmux-dashboard-msg")).toHaveLength(6);
   expect(scope).toHaveBeenCalled();
@@ -292,11 +190,8 @@ it("updates only three clocks per second across six ordinary columns", () => {
   rows.mockClear();
   bubbles.mockClear();
   updates.length = 0;
-  const ms: number[] = [];
   for (let second = 1; second <= 5; second++) {
-    const before = performance.now();
     tick(1_000);
-    ms.push(performance.now() - before);
     expect(Array.from(host.querySelectorAll("[data-reply-elapsed]"), node => node.textContent))
       .toEqual(Array(3).fill(" " + second + "秒"));
     expect(updates).toHaveLength(3 * second);
@@ -304,6 +199,4 @@ it("updates only three clocks per second across six ordinary columns", () => {
   expect(scope).not.toHaveBeenCalled();
   expect(rows).not.toHaveBeenCalled();
   expect(bubbles).not.toHaveBeenCalled();
-  console.info("reply elapsed six columns", JSON.stringify({ seconds: ms.length, parentRenders: 0, rowRenders: 0,
-    clockRenders: updates.length, wallTimeMs: ms, renderTimeMs: updates }));
 });

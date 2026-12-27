@@ -53,34 +53,23 @@ describe("pane focus setting", () => {
     expect(useSettingsStore.getState().notificationsEnabled).toBe(false);
   });
 
-  it("S04 renders a live native radio group independent of notifications", async () => {
+  it("renders two live buttons independent of notifications", async () => {
     const { useSettingsStore } = await import("../../src/stores/settingsStore");
     const { TabsAndInputTab } = await import("../../src/components/settings/tabs/TabsAndInputTab");
     useSettingsStore.getState().setNotificationsEnabled(false);
     const host = document.createElement("div"); document.body.append(host);
     const root = createRoot(host);
     await act(async () => { root.render(createElement(TabsAndInputTab)); });
-    const fieldset = host.querySelector("fieldset")!;
-    expect(fieldset.querySelector("legend")?.textContent).toBe("タブのフォーカス");
-    const radios = [...fieldset.querySelectorAll<HTMLInputElement>("input[type=radio]")];
-    expect(radios).toHaveLength(2);
-    expect(radios.map((r) => r.closest("label")!.textContent)).toEqual([
-      "クリックで切り替える (標準)", "マウスを乗せたら切り替える",
-    ]);
-    expect(radios[0].name).toBe(radios[1].name);
-    expect(radios.every((r) => !r.disabled && r.tabIndex === 0 && !r.hasAttribute("onkeydown"))).toBe(true);
-    radios[0].focus();
-    for (const key of ["Tab", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"]) {
-      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
-      expect(radios[0].dispatchEvent(event)).toBe(true);
-      expect(event.defaultPrevented).toBe(false); // Native group navigation remains available.
-    }
-    expect(document.getElementById(fieldset.getAttribute("aria-describedby")!)!.textContent).toContain("端末に戻るときは、端末をクリック");
-    await act(async () => { radios[1].click(); });
+    const group = host.querySelector('[role="group"][aria-label="入力先の選び方"]')!;
+    const buttons = [...group.querySelectorAll("button")];
+    expect(buttons.map((button) => button.textContent)).toEqual(["クリック", "マウスを乗せる"]);
+    expect(buttons.every((button) => !button.disabled && button.tabIndex === 0)).toBe(true);
+    expect(group.closest(".cmux-set-row")!.textContent).toContain("打った文字が入るタブ");
+    await act(async () => { buttons[1].click(); });
     expect(useSettingsStore.getState().paneFocusMode).toBe("hover");
-    expect(radios[1].checked).toBe(true);
+    expect(buttons[1].getAttribute("aria-pressed")).toBe("true");
     await act(async () => { useSettingsStore.getState().setPaneFocusMode("click"); });
-    expect(radios[0].checked).toBe(true);
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
     await act(async () => { root.unmount(); });
   });
 });

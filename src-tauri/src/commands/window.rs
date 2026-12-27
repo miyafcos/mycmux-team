@@ -1,17 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::POINT;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 #[cfg(target_os = "windows")]
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP,
-    SWP_SHOWWINDOW, SW_SHOWNORMAL,
-};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+use crate::db::storage::WindowFrameConfig;
 use crate::AppState;
 
 /// Whether a window rectangle overlaps any monitor at all.
@@ -90,52 +88,46 @@ fn recenter_window_if_offscreen(window: &tauri::Window) {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn ensure_window_bounds(window: &tauri::WebviewWindow) {
-    if let Ok(hwnd) = window.hwnd() {
-        let native_hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-        let mut rect = RECT::default();
-        let actual_rect = unsafe { GetWindowRect(native_hwnd, &mut rect) };
+// The window-state plugin discards the position when the old display is
+// gone. Keep enough information to distinguish it from a minimized record.
+fn saved_main_frame(app: &AppHandle, scale: f64) -> Option<WindowFrameConfig> {
+    let path = app.path().app_config_dir().ok()?.join(crate::test_profile::window_state_filename());
+    let states: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    main_frame_from_state(&states[crate::window_registry::MAIN_WINDOW_LABEL], scale)
+}
 
-        if actual_rect.is_ok() {
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
+fn main_frame_from_state(main: &serde_json::Value, scale: f64) -> Option<WindowFrameConfig> {
+    if main["maximized"].as_bool()? || main["fullscreen"].as_bool()? { return None; }
+    Some(WindowFrameConfig {
+        x: main["x"].as_f64()? / scale, y: main["y"].as_f64()? / scale,
+        width: main["width"].as_f64()? / scale, height: main["height"].as_f64()? / scale,
+    })
+}
 
-            if width < 400 || height < 300 {
-                unsafe {
-                    let _ = ShowWindow(native_hwnd, SW_SHOWNORMAL);
-                    let _ = SetWindowPos(native_hwnd, HWND_TOP, 120, 80, 1400, 900, SWP_SHOWWINDOW);
-                    let _ = SetForegroundWindow(native_hwnd);
-                }
-            }
+pub(crate) fn prepare_main_window_frame(webview: &tauri::WebviewWindow) {
+    let window = webview.as_ref().window();
+    #[cfg(target_os = "windows")]
+    let _ = crate::tearout::watch_normal_insets(&window);
+    ensure_window_bounds(&window);
+}
 
-            if let Ok(monitors) = window.available_monitors() {
-                let overlaps_monitor = monitors.iter().any(|monitor| {
-                    let position = monitor.position();
-                    let size = monitor.size();
-                    let monitor_left = position.x;
-                    let monitor_top = position.y;
-                    let monitor_right =
-                        monitor_left.saturating_add(i32::try_from(size.width).unwrap_or(i32::MAX));
-                    let monitor_bottom =
-                        monitor_top.saturating_add(i32::try_from(size.height).unwrap_or(i32::MAX));
-
-                    rect.left < monitor_right
-                        && rect.right > monitor_left
-                        && rect.top < monitor_bottom
-                        && rect.bottom > monitor_top
-                });
-
-                if !monitors.is_empty() && !overlaps_monitor {
-                    unsafe {
-                        let _ = ShowWindow(native_hwnd, SW_SHOWNORMAL);
-                        let _ =
-                            SetWindowPos(native_hwnd, HWND_TOP, 120, 80, 1400, 900, SWP_SHOWWINDOW);
-                        let _ = SetForegroundWindow(native_hwnd);
-                    }
-                }
-            }
-        }
+fn ensure_window_bounds(window: &tauri::Window) {
+    if window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false) { return; }
+    let (Ok(position), Ok(size), Ok(scale)) =
+        (window.outer_position(), window.inner_size(), window.scale_factor()) else { return; };
+    let position = position.to_logical::<f64>(scale);
+    let size = size.to_logical::<f64>(scale);
+    let current = WindowFrameConfig { x: position.x, y: position.y, width: size.width, height: size.height };
+    let app = window.app_handle();
+    let saved = saved_main_frame(app, scale).unwrap_or(current);
+    let (frame, work) = fit_window(window, saved, SavedWindowKind::Main, &work_areas(app));
+    if (frame.width, frame.height) != (size.width, size.height) {
+        let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+    }
+    let (x, y) = clamp_saved_window_origin(&frame, work);
+    if (x, y) != (position.x, position.y) {
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
     }
 }
 
@@ -145,7 +137,13 @@ fn ensure_window_bounds(window: &tauri::WebviewWindow) {
 // all these need.
 #[tauri::command]
 pub fn claim_leader(window: tauri::Window, state: State<'_, AppState>) -> bool {
-    state.window_registry.claim_leader(window.label())
+    let spare = crate::tearout::idle_spare_label(window.app_handle());
+    may_lead(window.label(), spare.as_deref()) && state.window_registry.claim_leader(window.label())
+}
+
+/// The idle spare takes no part in a quit, and the leader is the one that saves the layout then.
+fn may_lead(label: &str, idle_spare: Option<&str>) -> bool {
+    idle_spare != Some(label)
 }
 
 /// Address settings edits to the same single window that owns persistence.
@@ -366,8 +364,6 @@ pub fn reveal_main_window(app: AppHandle) -> Result<(), String> {
     app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window("main") {
             let _ = window.show();
-            #[cfg(target_os = "windows")]
-            ensure_window_bounds(&window);
             recenter_if_offscreen(&window);
         }
     })
@@ -435,7 +431,9 @@ pub fn is_valid_child_window_label(label: &str) -> bool {
 /// first paint), short enough that a broken window is not invisible for long.
 const CHILD_WINDOW_REVEAL_FALLBACK_MS: u64 = 6000;
 
-fn schedule_child_window_reveal_fallback(app: AppHandle, label: String, native_restore: bool) {
+fn schedule_child_window_reveal_fallback(
+    app: AppHandle, label: String, restored: bool, native_restore: bool,
+) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(
             CHILD_WINDOW_REVEAL_FALLBACK_MS,
@@ -462,7 +460,7 @@ fn schedule_child_window_reveal_fallback(app: AppHandle, label: String, native_r
         }
         #[cfg(not(target_os = "windows"))]
         let _ = native_restore;
-        let _ = window.show();
+        tauri::async_runtime::spawn(crate::tearout::reveal_ordinary_child(window, !restored));
     });
 }
 
@@ -538,7 +536,9 @@ impl ChildWindowLabelReservations {
 
     pub(crate) fn quit_targets(&self, live: impl FnOnce() -> Vec<String>) -> (HashSet<String>, bool) {
         let reserved = self.reserved.lock().unwrap_or_else(|error| error.into_inner());
+        // Quit accumulates participants across polls, including any failed build we let through.
         let windows = live().into_iter()
+            .filter(|label| !reserved.contains(label))
             .filter(|label| label == "main" || is_valid_child_window_label(label))
             .collect();
         (windows, !reserved.is_empty())
@@ -630,9 +630,59 @@ impl Drop for ChildWindowLabelReservation {
     }
 }
 
+/// Labels whose window failed to be created. The runtime only logs that failure: `build` still
+/// succeeds, Tauri keeps the label for the rest of the run and no Destroyed event ever follows.
+static UNBUILT_WINDOWS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn unbuilt_windows() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    UNBUILT_WINDOWS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Main thread only: elsewhere this waits for the event loop.
+fn has_native_window(window: &tauri::Window) -> bool {
+    window.scale_factor().is_ok()
+}
+
+/// Call on the main thread right after `build`, which has run the creation by then.
+pub(crate) fn require_native_window(window: &tauri::Window) -> Result<(), String> {
+    if has_native_window(window) {
+        return Ok(());
+    }
+    unbuilt_windows().insert(window.label().to_owned());
+    Err(format!("the native window {} was not created", window.label()))
+}
+
+fn without_unbuilt(labels: impl Iterator<Item = String>, unbuilt: &BTreeSet<String>) -> Vec<String> {
+    labels.filter(|label| !unbuilt.contains(label)).collect()
+}
+
 /// Every OS window counts, including windows with web panes or previews.
 pub(crate) fn all_window_labels(app: &AppHandle) -> Vec<String> {
-    app.windows().keys().cloned().collect()
+    without_unbuilt(app.windows().into_keys(), &unbuilt_windows())
+}
+
+#[tauri::command]
+pub fn live_window_labels(window: tauri::Window) -> Vec<String> {
+    all_window_labels(window.app_handle())
+}
+
+#[tauri::command]
+pub fn window_input_composition(window: tauri::Window, active: bool) {
+    #[cfg(windows)]
+    window.state::<crate::tearout::TearoutState>().set_composing(window.label(), active);
+    #[cfg(not(windows))]
+    let _ = (window, active);
+}
+
+pub(crate) fn window_exists(app: &AppHandle, label: &str) -> bool {
+    app.get_window(label).is_some() && !unbuilt_windows().contains(label)
+}
+
+/// Tauri refuses a label it still lists, so a failed one is skipped, also when it was asked for by name.
+fn resolve_window_label(app: &AppHandle, label: Option<String>) -> Result<ResolvedChildWindow, String> {
+    let label = label.filter(|label| !unbuilt_windows().contains(label));
+    app.state::<AppState>().window_registry.child_window_labels
+        .resolve(|| app.windows().into_keys().collect(), label)
 }
 
 /// Resolve the label a new child window should take: the caller's request
@@ -641,9 +691,7 @@ pub fn resolve_child_window_label(
     app: &AppHandle,
     label: Option<String>,
 ) -> Result<ResolvedChildWindow, String> {
-    let state = app.state::<AppState>();
-    let resolved = state.window_registry.child_window_labels
-        .resolve(|| all_window_labels(app), label)?;
+    let resolved = resolve_window_label(app, label)?;
     // Only explicit labels can resolve to an existing window. UI calls happen
     // after the reservation lock is released to avoid event-loop reentrancy.
     if let ResolvedChildWindow::Existing(label) = &resolved {
@@ -660,50 +708,181 @@ pub(crate) fn reserve_child_window_label(
     app: &AppHandle,
     label: Option<String>,
 ) -> Result<ResolvedChildWindow, String> {
-    app.state::<AppState>().window_registry.child_window_labels
-        .resolve(|| all_window_labels(app), label)
+    resolve_window_label(app, label)
 }
 
-/// A completely offscreen saved window may have no current monitor. Always
-/// pick a connected monitor before restoring its logical outer origin.
-fn clamp_saved_window_origin<R: tauri::Runtime>(
-    window: &tauri::Window<R>, x: f64, y: f64, width: f64, height: f64,
-) -> (f64, f64) {
-    let monitor = window.app_handle().monitor_from_point(x, y).ok().flatten()
-        .or_else(|| window.current_monitor().ok().flatten())
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .or_else(|| window.available_monitors().ok()?.into_iter().next());
-    let Some(monitor) = monitor else { return (x, y); };
-    let scale = monitor.scale_factor();
-    let position = monitor.position().to_logical::<f64>(scale);
-    let size = monitor.size().to_logical::<f64>(scale);
-    clamp_window_origin((position.x, position.y, size.width, size.height), (x, y), (width, height))
+type WorkArea = (f64, f64, f64, f64);
+
+#[derive(Clone, Copy)]
+enum SavedWindowKind {
+    Main,
+    Child,
+    Native,
+}
+
+impl SavedWindowKind {
+    fn child(native: bool) -> Self {
+        if native { Self::Native } else { Self::Child }
+    }
+
+    fn minimum(self) -> (f64, f64) {
+        match self {
+            Self::Main => (400.0, 300.0),
+            Self::Child => (CHILD_WINDOW_MIN_WIDTH, CHILD_WINDOW_MIN_HEIGHT),
+            Self::Native => (240.0, 160.0),
+        }
+    }
+}
+
+// Keep the primary first for a monitor that has been disconnected.
+fn work_areas(app: &AppHandle) -> Vec<WorkArea> {
+    let mut monitors = app.available_monitors().unwrap_or_default();
+    if let Ok(Some(primary)) = app.primary_monitor() {
+        monitors.retain(|m| m.position() != primary.position());
+        monitors.insert(0, primary);
+    }
+    monitors.into_iter().filter_map(|monitor| {
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let pos = work.position.to_logical::<f64>(scale);
+        let size = work.size.to_logical::<f64>(scale);
+        (size.width > 0.0 && size.height > 0.0).then_some((pos.x, pos.y, size.width, size.height))
+    }).collect()
+}
+
+// Win32 parks iconic windows at (-32000, -32000) in physical pixels.
+// The saved coordinates have already been divided by the old display scale.
+pub(super) fn minimized_origin(x: f64, y: f64) -> bool {
+    (-32001.0..=-8000.0).contains(&x) && (x - y).abs() <= 1.0
+}
+
+#[derive(Clone, Copy, Default)]
+struct FrameInsets {
+    outer: (f64, f64),
+    shadow_origin: Option<(f64, f64)>,
+}
+
+impl FrameInsets {
+    fn measured(width: u32, height: u32, scale: f64, windows_shadow: bool) -> Self {
+        // In tao's borderless Windows frame the sides and bottom are equal.
+        // Compute the remaining top inset in physical pixels before scaling.
+        let side = width / 2;
+        Self {
+            outer: (width as f64 / scale, height as f64 / scale),
+            shadow_origin: windows_shadow.then_some((
+                side as f64 / scale, height.saturating_sub(side) as f64 / scale,
+            )),
+        }
+    }
+}
+
+fn frame_insets(window: &tauri::Window) -> FrameInsets {
+    let (Ok(outer), Ok(inner), Ok(scale)) = (window.outer_size(), window.inner_size(), window.scale_factor())
+        else { return FrameInsets::default(); };
+    FrameInsets::measured(
+        outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height), scale,
+        cfg!(target_os = "windows") && !window.is_decorated().unwrap_or(true),
+    )
+}
+
+// The saved origin is outer, but the saved size is the client's.
+fn fit_saved_size(
+    mut frame: WindowFrameConfig, kind: SavedWindowKind, areas: &[WorkArea], insets: FrameInsets,
+) -> (WindowFrameConfig, Option<WorkArea>) {
+    let minimum = kind.minimum();
+    let (left, top) = insets.shadow_origin.unwrap_or_default();
+    let (visible_x, visible_y) = (frame.x + left, frame.y + top);
+    let screen = areas.iter().copied().find(|&(x, y, w, h)|
+        visible_x >= x && visible_y >= y && visible_x < x + w && visible_y < y + h);
+    let invalid = !frame.width.is_finite() || !frame.height.is_finite()
+        || frame.width < minimum.0 || frame.height < minimum.1
+        || !frame.x.is_finite() || !frame.y.is_finite()
+        || (screen.is_none() && minimized_origin(frame.x, frame.y));
+    if invalid {
+        (frame.width, frame.height) = match kind {
+            SavedWindowKind::Native => (720.0, 520.0),
+            _ => (CHILD_WINDOW_DEFAULT_WIDTH, CHILD_WINDOW_DEFAULT_HEIGHT),
+        };
+        let (x, y, ..) = areas.first().copied().unwrap_or_default();
+        frame.x = x + 120.0;
+        frame.y = y + 80.0;
+    }
+    // The invisible top-left resize border can land on another monitor.
+    if !invalid && areas.iter().any(|&(x, y, w, h)| {
+        frame.x < x && frame.y < y && frame.x >= x - 8.0 && frame.y >= y - 8.0
+            && (frame.x + frame.width + insets.outer.0 - (x + w)).abs() <= 8.0
+            && (frame.y + frame.height + insets.outer.1 - (y + h)).abs() <= 8.0
+    }) {
+        return (frame, None);
+    }
+    let overlap = |&(x, y, w, h): &WorkArea| {
+        let width = (visible_x + frame.width).min(x + w) - visible_x.max(x);
+        let height = (visible_y + frame.height).min(y + h) - visible_y.max(y);
+        width.max(0.0) * height.max(0.0)
+    };
+    let target = if invalid {
+        areas.first().copied()
+    } else {
+        screen.or_else(|| areas.iter().filter(|a| overlap(a) > 0.0)
+            .max_by(|a, b| overlap(a).total_cmp(&overlap(b))).copied())
+            .or_else(|| areas.first().copied())
+    };
+    let Some((x, y, w, h)) = target else { return (frame, None); };
+    let available = if insets.shadow_origin.is_some() { (w, h) }
+        else { ((w - insets.outer.0).max(1.0), (h - insets.outer.1).max(1.0)) };
+    frame.width = frame.width.min(available.0);
+    frame.height = frame.height.min(available.1);
+    // Keep set_position in outer coordinates, including at the right and bottom edges.
+    (frame, Some((x - left, y - top, available.0, available.1)))
+}
+
+fn clamp_saved_window_origin(frame: &WindowFrameConfig, work: Option<WorkArea>) -> (f64, f64) {
+    let origin = (frame.x, frame.y);
+    work.map_or(origin, |area| clamp_window_origin(area, origin, (frame.width, frame.height)))
+}
+
+fn fit_window(
+    window: &tauri::Window, frame: WindowFrameConfig, kind: SavedWindowKind, areas: &[WorkArea],
+) -> (WindowFrameConfig, Option<WorkArea>) {
+    let (frame, work) = fit_saved_size(frame, kind, areas, frame_insets(window));
+    let (w, h) = kind.minimum();
+    if frame.width < w || frame.height < h {
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(frame.width.min(w), frame.height.min(h))));
+    }
+    (frame, work)
+}
+
+fn child_frame(x: Option<f64>, y: Option<f64>, width: Option<f64>, height: Option<f64>) -> WindowFrameConfig {
+    WindowFrameConfig {
+        x: x.unwrap_or(120.0), y: y.unwrap_or(80.0),
+        width: width.unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH),
+        height: height.unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT),
+    }
 }
 
 /// Reused native spares need the saved inner size as well as the outer origin.
 pub(crate) fn restore_child_window_frame(
     app: &AppHandle, label: &str, x: Option<f64>, y: Option<f64>,
-    width: Option<f64>, height: Option<f64>, decorated: Option<bool>, maximized: Option<bool>,
+    width: Option<f64>, height: Option<f64>, decorated: Option<bool>, native: bool, maximized: Option<bool>,
 ) {
     let Some(window) = app.get_window(label) else { return; };
+    if maximized.is_none() {
+        if let Some(decorated) = decorated {
+            let _ = window.set_decorations(decorated);
+        }
+    }
+    let (frame, work) = fit_window(&window, child_frame(x, y, width, height),
+        SavedWindowKind::child(native), &work_areas(app));
+    if maximized.is_none() {
+        let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+    }
+    let (x, y) = clamp_saved_window_origin(&frame, work);
     #[cfg(target_os = "windows")]
     if let Some(maximized) = maximized {
-        let _ = crate::tearout::restore_native_frame(&window, x.unwrap_or(120.0), y.unwrap_or(80.0),
-            width.unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH), height.unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT), maximized);
+        let _ = crate::tearout::restore_native_frame(&window, x, y, frame.width, frame.height, maximized);
         return;
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = maximized;
-
-    if let Some(decorated) = decorated {
-        let _ = window.set_decorations(decorated);
-    }
-    let size = (width.unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH), height.unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT));
-    let _ = window.set_size(tauri::LogicalSize::new(size.0, size.1));
-    if let (Some(x), Some(y)) = (x, y) {
-        let (x, y) = clamp_saved_window_origin(&window, x, y, size.0, size.1);
-        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
-    }
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
     let _ = window.show();
 }
 
@@ -749,6 +928,13 @@ pub fn spawn_child_window(
             ) {
                 return;
             }
+            let areas = restored_decoration.map(|_| work_areas(&app_handle));
+            let initial = areas.as_ref().map(|areas| {
+                let (mut frame, work) = fit_saved_size(child_frame(x, y, width, height),
+                    SavedWindowKind::child(restored_native), areas, FrameInsets::default());
+                (frame.x, frame.y) = clamp_saved_window_origin(&frame, work);
+                frame
+            });
             let mut builder = tauri::WebviewWindowBuilder::new(
                 &app_handle,
                 &build_label,
@@ -766,8 +952,8 @@ pub fn spawn_child_window(
             .visible(false)
             .min_inner_size(CHILD_WINDOW_MIN_WIDTH, CHILD_WINDOW_MIN_HEIGHT)
             .inner_size(
-                width.unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH),
-                height.unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT),
+                initial.as_ref().map(|frame| frame.width).or(width).unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH),
+                initial.as_ref().map(|frame| frame.height).or(height).unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT),
             );
 
             // Saved ownership only: live/new child construction keeps its defaults.
@@ -792,15 +978,19 @@ pub fn spawn_child_window(
             #[cfg(target_os = "macos")]
             {
                 builder = builder
+                    .focused(false)
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
                     .hidden_title(true);
             }
 
-            if let (Some(x), Some(y)) = (x, y) {
+            if let Some(frame) = &initial {
+                builder = builder.position(frame.x, frame.y);
+            } else if let (Some(x), Some(y)) = (x, y) {
                 builder = builder.position(x, y);
             }
 
             if let Some((id, _)) = reservation.workspace_creation.as_ref() {
+                app_handle.state::<crate::tearout::TearoutState>().wait_for_receiver(&build_label, id);
                 let js_id = serde_json::Value::String(id.clone()).to_string();
                 builder = builder.initialization_script(format!(
                     "window.__MYCMUX_WORKSPACE_CREATION_ID__ = {js_id};"
@@ -812,7 +1002,7 @@ pub fn spawn_child_window(
                 "window.__MYCMUX_LAYOUT_PUBLICATION_ID__ = {publication_id:?};"
             ));
             let creation_start = std::time::Instant::now();
-            let built = builder.build();
+            let built = crate::tearout::build_hidden_window(&app_handle, builder);
             crate::watchdog::record_webview_creation(
                 &build_label, &build_label, creation_start.elapsed(), built.is_ok(),
             );
@@ -829,18 +1019,23 @@ pub fn spawn_child_window(
                     // The builder applies them before that is settled, which on a
                     // 150% display produced a window of the wrong size in the wrong
                     // place: 720x520 asked, 585x696 measured (2026-09-12).
-                    let size = (
-                        width.unwrap_or(CHILD_WINDOW_DEFAULT_WIDTH),
-                        height.unwrap_or(CHILD_WINDOW_DEFAULT_HEIGHT),
-                    );
-                    let _ = window.set_size(tauri::LogicalSize::new(size.0, size.1));
-                    if let (Some(x), Some(y)) = (x, y) {
-                        let (x, y) = if restored_decoration.is_some() {
-                            clamp_saved_window_origin(&window.as_ref().window(), x, y, size.0, size.1)
-                        } else {
-                            clamp_to_monitor(&window.as_ref().window(), x, y, size.0, size.1)
-                        };
+                    let raw = child_frame(x, y, width, height);
+                    if let Some(areas) = areas {
+                        let (frame, work) = fit_window(&window.as_ref().window(), raw,
+                            SavedWindowKind::child(restored_native), &areas);
+                        let _ = window.set_size(tauri::LogicalSize::new(frame.width, frame.height));
+                        let (x, y) = clamp_saved_window_origin(&frame, work);
                         let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+                    } else {
+                        let _ = window.set_size(tauri::LogicalSize::new(raw.width, raw.height));
+                        if let (Some(x), Some(y)) = (x, y) {
+                            let (x, y) = clamp_to_monitor(&window.as_ref().window(), x, y, raw.width, raw.height);
+                            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    if !restored_native {
+                        let _ = crate::tearout::watch_normal_insets(&window.as_ref().window());
                     }
                     #[cfg(target_os = "windows")]
                     if restored_decoration.is_some() && restored_native {
@@ -861,13 +1056,14 @@ pub fn spawn_child_window(
                     // a window nobody can see. Reveal it from Rust if the frontend
                     // has not done so itself.
                     schedule_child_window_reveal_fallback(
-                        app_handle.clone(), build_label.clone(),
+                        app_handle.clone(), build_label.clone(), restored_decoration.is_some(),
                         restored_decoration.is_some() && restored_native,
                     );
 
 
                 }
                 Err(err) => {
+                    app_handle.state::<crate::tearout::TearoutState>().forget_receiver(&build_label);
                     state.window_registry.unregister_fragment_publisher(&build_label);
                     crate::diag_warn!("window", "failed to open child window {build_label}: {err}");
                 }
@@ -930,6 +1126,12 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
     let exiting = matches!(&event, tauri::RunEvent::Exit);
     let _trial_exit;
     let (live_windows, code) = match event {
+        tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
+            if super::quit::close_after_browser_exit(app) {
+                api.prevent_close();
+            }
+            return;
+        }
         tauri::RunEvent::ExitRequested { code, api, .. } => {
             #[cfg(feature = "e2e")]
             if app.try_state::<crate::agent_wire_probe::RunLoopTrace>()
@@ -937,7 +1139,8 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
             {
                 return;
             }
-            let live_windows = all_window_labels(app).len();
+            // A label without a window must not keep the process alive with nothing on the screen.
+            let live_windows = app.windows().values().filter(|window| has_native_window(window)).count();
             if code.is_none() && live_windows != 0 {
                 api.prevent_exit();
                 return;
@@ -987,9 +1190,12 @@ pub fn handle_app_run_event(app: &AppHandle, event: tauri::RunEvent) {
             // The phone server: only its pipe is closed here (it starts finishing by
             // itself); it is waited for at the very end, within what is left of the budget.
             worker_app.state::<Arc<crate::pocket_server::PocketRuntime>>().close_pipe_for_exit();
+            let wait_for_marks = crate::session_state::seat_worker::save_at_exit(deadline);
             #[cfg(target_os = "macos")]
             crate::settings_flush::flush_at_exit(&worker_app, deadline);
             crate::commands::quit::fill_in_unsaved_workspaces(&worker_app, deadline);
+            wait_for_marks();
+            worker_app.state::<Arc<crate::pocket_server::PocketRuntime>>().unpublish_for_exit(deadline);
             crate::db::storage::record_run_closed(&worker_app);
             if std::time::Instant::now() < deadline {
                 if let Some(dir) = state.scrollback_dir.get() {
@@ -1107,11 +1313,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_that_was_never_created_is_left_out_of_every_list() {
+        let labels = || ["main", "mycmux-w1", "mycmux-w2"].into_iter().map(str::to_owned);
+        let none = BTreeSet::new();
+        assert_eq!(without_unbuilt(labels(), &none).len(), 3);
+        let unbuilt = BTreeSet::from(["mycmux-w1".to_owned()]);
+        assert_eq!(without_unbuilt(labels(), &unbuilt), ["main", "mycmux-w2"]);
+        // Tauri still lists the failed label, so it is never handed out again.
+        let used = ["main", "mycmux-w1"].map(str::to_owned);
+        assert_eq!(next_child_window_label(&used), "mycmux-w2");
+    }
+
+    #[test]
+    fn quit_waits_for_construction_without_ever_adding_a_failed_window() {
+        let reservations = ChildWindowLabelReservations::default();
+        let label = "mycmux-w1".to_owned();
+        let main = HashSet::from(["main".to_owned()]);
+        let registered = || vec!["main".to_owned(), label.clone()];
+        for succeeds in [false, true] {
+            let reservation = reserve(&reservations, &[], Some(&label));
+            let (mut waiting, pending) = reservations.quit_targets(registered);
+            assert!(pending);
+            assert_eq!(waiting, main);
+            drop(reservation);
+            let (ready, pending) = reservations.quit_targets(|| {
+                if succeeds { registered() } else { vec!["main".to_owned()] }
+            });
+            waiting.extend(ready);
+            assert!(!pending);
+            assert_eq!(waiting.contains(&label), succeeds);
+        }
+    }
+
+    #[test]
     fn primary_focus_requires_the_calling_windows_primary_webview() {
         assert!(!may_focus_primary("mycmux-w2", "mycmux-w2", "main"));
         assert!(!may_focus_primary("web-pane-browser", "main", "main"));
         assert!(!may_focus_primary("main", "mycmux-w2", "main"));
         assert!(may_focus_primary("main", "main", "main"));
+    }
+
+    #[test]
+    fn the_idle_spare_never_becomes_the_window_that_saves_the_layout() {
+        assert!(!may_lead("mycmux-w3", Some("mycmux-w3")));
+        assert!(may_lead("mycmux-w2", Some("mycmux-w3")));
+        // Taken by a tear-out, it is a window like any other.
+        assert!(may_lead("mycmux-w3", None));
     }
 
     #[test]
@@ -1282,6 +1529,154 @@ mod tests {
             clamp_window_origin((1707.0, 0.0, 1707.0, 1067.0), (3500.0, 10.0), size),
             (2694.0, 10.0),
         );
+    }
+
+    fn frame(x: f64, y: f64, width: f64, height: f64) -> WindowFrameConfig {
+        WindowFrameConfig { x, y, width, height }
+    }
+
+    fn fitted(
+        saved: WindowFrameConfig, kind: SavedWindowKind, areas: &[WorkArea], border: (f64, f64),
+    ) -> WindowFrameConfig {
+        fitted_with_insets(saved, kind, areas, FrameInsets { outer: border, shadow_origin: None })
+    }
+
+    fn fitted_with_insets(
+        saved: WindowFrameConfig, kind: SavedWindowKind, areas: &[WorkArea], insets: FrameInsets,
+    ) -> WindowFrameConfig {
+        let (mut restored, work) = fit_saved_size(saved, kind, areas, insets);
+        (restored.x, restored.y) = clamp_saved_window_origin(&restored, work);
+        restored
+    }
+
+    #[test]
+    fn every_saved_window_keeps_its_exact_frame_inside_either_work_area() {
+        let displays = [(0.0, 30.0, 1440.0, 840.0), (-1920.0, 0.0, 1920.0, 1032.0)];
+        for kind in [SavedWindowKind::Main, SavedWindowKind::Child, SavedWindowKind::Native] {
+            for saved in [frame(80.0, 40.0, 920.0, 610.0), frame(-1420.5, 30.5, 820.5, 400.5),
+                          frame(0.0, 30.0, 1424.0, 808.0)] {
+                assert_eq!(fitted(saved.clone(), kind, &displays, (16.0, 32.0)), saved);
+            }
+        }
+        let small = frame(70.0, 80.0, 300.0, 200.0);
+        assert_eq!(fitted(small.clone(), SavedWindowKind::Native, &displays, (0.0, 0.0)), small);
+    }
+
+    #[test]
+    fn work_area_excludes_the_taskbar_and_the_outer_window_frame() {
+        let displays = [(40.0, 24.0, 1200.0, 720.0)];
+        for kind in [SavedWindowKind::Main, SavedWindowKind::Child, SavedWindowKind::Native] {
+            let large = frame(120.0, 80.0, 1900.0, 1024.0);
+            assert_eq!(fitted(large, kind, &displays, (16.0, 32.0)), frame(40.0, 24.0, 1184.0, 688.0));
+            let partial = frame(600.0, 500.0, 720.0, 520.0);
+            assert_eq!(fitted(partial, kind, &displays, (0.0, 0.0)), frame(520.0, 224.0, 720.0, 520.0));
+            let tiny_screen = [(0.0, 20.0, 520.0, 300.0)];
+            assert_eq!(fitted(frame(0.0, 20.0, 850.0, 600.0), kind, &tiny_screen, (16.0, 32.0)),
+                frame(0.0, 20.0, 504.0, 268.0));
+            assert_eq!(fitted(frame(0.0, 0.0, 850.0, 600.0), kind, &tiny_screen, (0.0, 0.0)),
+                frame(0.0, 20.0, 520.0, 300.0));
+        }
+    }
+
+    #[test]
+    fn an_invisible_maximized_border_does_not_move_or_resize_the_window() {
+        let displays = [(0.0, 0.0, 1920.0, 1032.0)];
+        for (saved, border) in [
+            (frame(-8.0, -8.0, 1920.0, 1032.0), (16.0, 16.0)),
+            (frame(-8.0, -8.0, 1920.0, 1032.0), (0.0, 0.0)),
+            (frame(-8.0, -8.0, 1936.0, 1048.0), (0.0, 0.0)),
+        ] {
+            assert_eq!(fitted(saved.clone(), SavedWindowKind::Child, &displays, border), saved);
+        }
+        let adjacent = [(-1440.0, -40.0, 1440.0, 920.0), displays[0]];
+        let saved = frame(-8.0, -8.0, 1920.0, 1032.0);
+        assert_eq!(fitted(saved.clone(), SavedWindowKind::Child, &adjacent, (16.0, 16.0)), saved);
+        assert_eq!(fitted_with_insets(saved.clone(), SavedWindowKind::Child, &adjacent,
+            FrameInsets::measured(16, 9, 1.0, true)), saved);
+    }
+
+    #[test]
+    fn windows_snap_and_bottom_edges_keep_their_exact_outer_origin_and_inner_size() {
+        // Only the invisible border is on the monitor to the left.
+        let areas = [(-1440.0, -40.0, 1440.0, 920.0), (0.0, 0.0, 1920.0, 1032.0)];
+        for kind in [SavedWindowKind::Main, SavedWindowKind::Child, SavedWindowKind::Native] {
+            for (height, y) in [(9, -1.0), (8, 0.0)] {
+                let shadow = FrameInsets::measured(16, height, 1.0, true);
+                for saved in [
+                    frame(-8.0, y, 960.0, 1032.0),
+                    frame(952.0, y, 960.0, 1032.0),
+                    frame(400.0, 432.0 + y, 900.0, 600.0),
+                ] {
+                    assert_eq!(fitted_with_insets(saved.clone(), kind, &areas, shadow), saved);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_measured_shadow_can_extend_beyond_the_work_area() {
+        let areas = [(0.0, 0.0, 1920.0, 1032.0)];
+        let shadow = FrameInsets::measured(16, 9, 1.0, true);
+        let child = SavedWindowKind::Child;
+        let saved = frame(-8.0, -8.0, 900.0, 600.0);
+        assert_eq!(fitted_with_insets(saved.clone(), child, &areas, shadow), frame(-8.0, -1.0, 900.0, 600.0));
+        assert_eq!(fitted(saved, child, &areas, (0.0, 0.0)), frame(0.0, 0.0, 900.0, 600.0));
+        assert_eq!(fitted_with_insets(frame(1020.0, 432.0, 900.0, 600.0), child, &areas, shadow),
+            frame(1012.0, 431.0, 900.0, 600.0));
+        assert_eq!(fitted_with_insets(frame(60.0, 50.0, 2500.0, 1300.0), child, &areas, shadow),
+            frame(-8.0, -1.0, 1920.0, 1032.0));
+        let scaled = FrameInsets::measured(26, 15, 1.5, true);
+        let saved = frame(-13.0 / 1.5, -2.0 / 1.5, 960.0, 1032.0);
+        assert_eq!(fitted_with_insets(saved.clone(), child, &areas, scaled), saved);
+    }
+
+    #[test]
+    fn old_icon_positions_and_tiny_frames_use_defaults_on_the_primary() {
+        let areas = [(40.0, 20.0, 1600.0, 1000.0), (-1920.0, 0.0, 1920.0, 1032.0)];
+        for kind in [SavedWindowKind::Main, SavedWindowKind::Child, SavedWindowKind::Native] {
+            for bad in [
+                frame(-32000.0, -32000.0, 960.0, 600.0),
+                frame(-32000.0 / 1.5, -32000.0 / 1.5, 960.0, 600.0),
+                frame(-900.0, 40.0, 160.0, 28.0),
+                frame(-900.0, 40.0, 860.0, kind.minimum().1 - 1.0),
+                frame(-900.0, 40.0, kind.minimum().0 - 1.0, 590.0),
+            ] {
+                let expected = match kind {
+                    SavedWindowKind::Native => frame(160.0, 100.0, 720.0, 520.0),
+                    _ => frame(160.0, 100.0, 1200.0, 800.0),
+                };
+                assert_eq!(fitted(bad, kind, &areas, (0.0, 0.0)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unplugged_monitor_reuses_the_size_on_the_primary_unless_too_large() {
+        let areas = [(0.0, 32.0, 1366.0, 700.0), (-1920.0, 0.0, 1920.0, 1032.0)];
+        for kind in [SavedWindowKind::Main, SavedWindowKind::Child, SavedWindowKind::Native] {
+            assert_eq!(fitted(frame(2020.0, 90.0, 816.0, 600.0), kind, &areas, (0.0, 0.0)),
+                frame(550.0, 90.0, 816.0, 600.0));
+            assert_eq!(fitted(frame(2020.0, 90.0, 1800.0, 960.0), kind, &areas, (0.0, 0.0)),
+                frame(0.0, 32.0, 1366.0, 700.0));
+        }
+    }
+
+    #[test]
+    fn main_state_uses_physical_coordinates_and_leaves_maximization_to_the_plugin() {
+        let mut state = serde_json::json!({
+            "x": 220, "y": 160, "width": 1620, "height": 1300, "maximized": false, "fullscreen": false,
+        });
+        assert_eq!(main_frame_from_state(&state, 2.0), Some(frame(110.0, 80.0, 810.0, 650.0)));
+        state["x"] = (-32000).into();
+        state["y"] = (-32000).into();
+        let saved = main_frame_from_state(&state, 2.0).unwrap();
+        assert_eq!(fitted(saved, SavedWindowKind::Main, &[(0.0, 20.0, 1440.0, 850.0)], (0.0, 0.0)),
+            frame(120.0, 70.0, 1200.0, 800.0));
+        state["maximized"] = true.into();
+        assert_eq!(main_frame_from_state(&state, 2.0), None);
+        state["maximized"] = false.into();
+        state["fullscreen"] = true.into();
+        assert_eq!(main_frame_from_state(&state, 2.0), None);
     }
 
     #[test]

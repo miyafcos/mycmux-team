@@ -16,12 +16,13 @@ const source = readFileSync("src/components/terminal/XTermWrapper.tsx", "utf8");
 const start = source.indexOf("const attachTerminalKeyHandler = ");
 const end = source.indexOf("const publishScreenScanEvidence = ", start);
 if (start < 0 || end <= start) throw new Error("Production key handler registration not found");
-const compiled = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }, reportDiagnostics: true });
+const sequence = source.slice(source.indexOf("function getShiftEnterSequence("), source.indexOf("function ensureConfigLoaded("));
+const compiled = ts.transpileModule(sequence + source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }, reportDiagnostics: true });
 if (compiled.diagnostics?.some(d => d.category === ts.DiagnosticCategory.Error)) throw new Error("Production key handler did not compile");
 const originalMode = useSettingsStore.getState().conversationHistoryMode;
 const originalOverrides = useKeybindingStore.getState().overrides;
 afterEach(() => { vi.restoreAllMocks(); useSettingsStore.setState({ conversationHistoryMode: originalMode }); useKeybindingStore.getState().hydrateOverrides(originalOverrides); });
-function fixture(mode: ConversationHistoryMode, facts: { viewportY?: number; composing?: boolean; dragging?: boolean; search?: boolean; turns?: boolean } = {}) {
+function fixture(mode: ConversationHistoryMode, facts: { viewportY?: number; composing?: boolean; dragging?: boolean; search?: boolean; turns?: boolean; command?: string; mac?: boolean; blocked?: boolean } = {}) {
   useSettingsStore.setState({ conversationHistoryMode: mode });
   useKeybindingStore.getState().resetAll();
   const arbiter = new ConversationHistoryArbiter(), open = vi.fn(() => true), zoom = vi.fn(), search = vi.fn(), write = vi.fn();
@@ -40,9 +41,9 @@ function fixture(mode: ConversationHistoryMode, facts: { viewportY?: number; com
   const boundary = vi.fn((_term: typeof term, interaction: { composing: boolean; dragging: boolean }, overlay: boolean) =>
     arbiter.boundary(useSettingsStore.getState().conversationHistoryMode, active, { ...safety, ...interaction, overlay }, open));
   const context = {
-    sessionId: "key-pty", IS_MAC: false, recordPerf: vi.fn(), shouldAcceptTerminalInput: () => true,
+    sessionId: "key-pty", IS_MAC: facts.mac ?? false, recordPerf: vi.fn(), shouldAcceptTerminalInput: () => !facts.blocked,
     usePaneMetadataStore: { getState: () => ({ volatileMetadata: {} }) }, enqueueSessionWrite: write,
-    getShiftEnterSequence: () => "\n", launchParamsRef: { current: { command: "claude" } },
+    noteTypedInput: vi.fn(), launchParamsRef: { current: { command: facts.command ?? "claude" } },
     isPlainTerminalInputEvent, useSettingsStore, useKeybindingStore, openSearch: search, onZoomToggle: zoom,
     isImeComposing: facts.composing ?? false, historyDragging: facts.dragging ?? false,
     searchOpenRef: { current: facts.search ?? false }, turnListOpenRef: { current: facts.turns ?? false },
@@ -57,6 +58,37 @@ function key(patch: KeyboardEventInit = {}) {
   const event = new KeyboardEvent("keydown", { key: "PageUp", shiftKey: true, bubbles: true, cancelable: true, ...patch });
   const stop = vi.spyOn(event, "stopPropagation"); return { event, stop };
 }
+describe("terminal newline delivery", () => {
+  it.each(["claude", "codex", "claude-codex", "grok", "gemini", "pwsh"])("writes only the existing newline for %s, even if keypress follows", command => {
+    for (const mac of [false, true]) {
+      const { handler, write } = fixture("legacy", { command, mac });
+      const init = { key: "Enter", shiftKey: true, cancelable: true };
+      for (const type of ["keydown", "keypress"]) {
+        const event = new KeyboardEvent(type, init);
+        expect(handler(event)).toBe(false);
+        expect(event.defaultPrevented).toBe(true);
+      }
+      expect(write.mock.calls).toEqual([["key-pty", command === "codex" ? "\x1b[13;2u" : "\x1b[200~\n\x1b[201~"]]);
+      expect(handler(new KeyboardEvent("keyup", init))).toBe(true);
+      expect(handler(new KeyboardEvent("keydown", { key: "Enter" }))).toBe(true);
+    }
+  });
+
+  it("never leaks Enter from a rejected newline and leaves IME confirmation to xterm", () => {
+    const { handler, write } = fixture("legacy", { blocked: true });
+    for (const type of ["keydown", "keypress"]) {
+      const init = { key: "Enter", shiftKey: true, cancelable: true };
+      const rejected = new KeyboardEvent(type, init);
+      expect(handler(rejected)).toBe(false);
+      expect(rejected.defaultPrevented).toBe(true);
+      const composing = new KeyboardEvent(type, { ...init, isComposing: true });
+      expect(handler(composing)).toBe(true);
+      expect(composing.defaultPrevented).toBe(false);
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+});
+
 describe("production terminal plain-key history boundary review", () => {
   for (const mode of ["agent-wheel", "legacy"] as const) {
     it.each([0, 3])(`keeps a user-assigned Shift+PageUp out of shortcuts in ${mode}, viewport=%s`, viewportY => {

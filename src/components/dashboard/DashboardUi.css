@@ -15,7 +15,7 @@
 .cmux-dashboard-count b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .cmux-dashboard-status-mark { color: var(--cmux-text-tertiary); }
 .cmux-dashboard-status-mark:is(.is-running, .is-sending) { color: var(--status-working); }
-.cmux-dashboard-status-mark:is(.is-needsHuman, .is-needsReview, .is-delegated) { color: var(--status-waiting); }
+.cmux-dashboard-status-mark:is(.is-needsHuman, .is-needsReview) { color: var(--status-waiting); }
 .cmux-dashboard-status-mark:is(.is-done, .is-acknowledged, .is-sent) { color: var(--status-done); }
 .cmux-dashboard-status-mark:is(.is-error, .is-failed) { color: var(--status-error); }
 .cmux-dashboard-status-mark.is-noUpdate { color: var(--cmux-status-stall); }
@@ -100,12 +100,6 @@
 
 .cmux-attention-card-head-main,
 .cmux-dashboard-qcard-hint { --cmux-dash-icon-size: var(--cmux-dash-icon-md); }
-.cmux-dashboard-view .cmux-archive-tool > summary::before,
-.cmux-dashboard-view .cmux-dashboard-toolfold > summary::before {
-  width: var(--cmux-dash-icon-action); height: var(--cmux-dash-icon-action);
-  flex-basis: var(--cmux-dash-icon-action);
-}
-
 .cmux-dashboard-contract-head:empty { display: none; }
 
 .cmux-dashboard-legacy-ui :is(.cmux-dashboard-glyph, .cmux-dashboard-status-mark, .cmux-dashboard-count) { font-size: var(--cmux-font-size-xs); }

@@ -2,14 +2,13 @@ import type { PaneTab } from "../types";
 import { NAMING_ACTION_WORDS, interpretNamingText, isNamingAck, isNamingContinuation, isNamingCancellation, isNamingNewContext, isNamingCorrection, isNamingTaskDirective, isNamingUncertainTask, type NamingTask } from "./autoNameLanguage";
 import type { GroupingScan } from "../components/layout/tabGrouping";
 import type { PaneIdentityResult, ProjectRegistration } from "./paneIdentity";
-import { isAutomaticNameTarget, preferredTabName } from "./autoNameOwnership";
-export { isAutomaticNameTarget } from "./autoNameOwnership";
+import { isAutomaticNameTarget, preferredTabName, UNKNOWN_AUTO_NAME } from "./autoNameOwnership";
+export { isAutomaticNameTarget, UNKNOWN_AUTO_NAME } from "./autoNameOwnership";
 import { buildAutoNameEvidence, namingBinding, type NamingInputSource, type AutoNameEvidence, type AutoNameScan } from "./autoNameMaterial";
 
 import type { AutoNameReason } from "./autoNameStatus";
 import { sha256Hex } from "./persistentLayoutProjection";
 
-export const UNKNOWN_AUTO_NAME = "作業内容未取得";
 type Segmenter = new (locale: string, options: { granularity: "grapheme" | "word" }) => { segment(text: string): Iterable<{ segment: string }> };
 const SegmenterClass = (Intl as unknown as { Segmenter?: Segmenter }).Segmenter;
 const graphemeSegmenter = SegmenterClass ? new SegmenterClass("ja", { granularity: "grapheme" }) : undefined;

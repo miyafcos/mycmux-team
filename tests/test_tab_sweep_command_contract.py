@@ -71,16 +71,14 @@ def test_tab_sweep_ui_contract_covers_all_entry_points_and_safety_copy() -> None
     # The AI proposes checkboxes; closing waits for the person's selection.
     assert 'manualCloseCandidateTabIds' in panel
     assert 'closeCandidateTabIds' not in panel
-    # The shortcut comes from the live binding now, so the sentence is split
-    # around it. Both halves still have to be present: the point of the check is
-    # that the panel tells the operator the close is undoable.
-    assert "閉じたタブの記録は {reopenTabShortcut} で復元できます。会話は再開できます。" in panel
-    assert "SWEEP_RESTORE_LIMIT_TEXT" in panel
-    assert "取り消すとタブの記録を復元します。実行中だった処理の状態は戻りません。" in sweep
+    # The shortcut comes from the live binding. The point of the check is that
+    # the panel tells the operator the close is undoable, and what is not.
+    assert "sweepReopenNote(reopenTabShortcut)" in panel
+    assert "閉じたタブは ${shortcut} で開き直せます。動いていた処理は戻りません。" in sweep
     # The model is a user setting now, so the disclosure is built in
     # tabSweep.ts. What must not regress is that it still says exactly what
     # leaves the machine.
-    assert "入力待ちの候補（手動では作業中でも無名タブを含む）のID・名前・作業フォルダ・画面末尾${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。" in sweep
+    assert "判定では、候補の名前・作業フォルダ・画面の最後の${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。" in sweep
     assert 'formatSweepAiNote("judge"' in panel
     assert "掃除できるタブはありません" in panel
 
@@ -94,7 +92,7 @@ def test_tab_sweep_ui_contract_covers_all_entry_points_and_safety_copy() -> None
     assert "③ ロック中" not in panel
     assert "lockedExpanded" not in panel
     assert "タブ名の案: " in panel
-    assert "判定ボタンは完了候補にチェックを足し、タブ名を提案するだけです。今のチェックは外さず、タブも閉じません。" in panel
+    assert "今のチェックは外さず、タブも閉じません。" in panel
 
     assert "lastMeaningfulTailLine" in panel
     assert "shortenCwdFromStart" in panel
@@ -159,7 +157,9 @@ def test_material_names_are_local_and_do_not_use_the_judge() -> None:
         "src-tauri/src/agent_titles/material.rs",
         "src-tauri/src/agent_titles/material_batch.rs",
     }
-    naming_modules.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "src/lib").glob("auto*Nam*.ts"))
+    # The names an AI gives (0.91.5) are asked for in files of their own.
+    naming_modules.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "src/lib").glob("auto*Nam*.ts")
+                          if not path.name.startswith("autoNameAi"))
     for relative in sorted(naming_modules):
         source = read(relative)
         for banned in ("run_tab_sweep_judge", "abort_tab_sweep_judge", "buildNamingPrompt", "parseNamingOutput", "readPaneTail", "aiEnabled", "toast"):
@@ -207,7 +207,7 @@ def test_auto_display_names_preserve_control_labels_and_do_not_close_tabs() -> N
     assert "autoPaneNamingEnabled" in auto
     assert "autoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
     assert "setAutoPaneNamingEnabled" in read("src/stores/settingsStore.ts")
-    assert "aiSettingsStrings.features.autoPaneNaming.disclosure" in read("src/components/settings/tabs/TabsAndInputTab.tsx")
+    assert "setAutoPaneNamingEnabled" in read("src/components/settings/tabs/AutomationTab.tsx")
 
 
 def test_grouping_mode_is_wired_without_closing_tabs() -> None:

@@ -66,6 +66,16 @@ describe("archive discovery over multiple scan slices", () => {
     expect(opened).toBe(7 * columns); // subsequent waits bounded at 30s
   });
 
+  it("remembers why an automatic retry is reading again", async () => {
+    const view = reader();
+    await wait(1000);
+    expect(view.snapshot).toMatchObject({ status: "error", error: "recordMissing" });
+    view.reopen(undefined, true);
+    expect(view.snapshot).toMatchObject({ status: "opening", error: null, retrying: "recordMissing" });
+    view.reopen();
+    expect(view.snapshot).toMatchObject({ status: "opening", error: null, retrying: null });
+  });
+
   it.each(["visible", "binding", "sent", "live"])("discovers an arriving record promptly after %s", async reason => {
     const d = descriptor();
     const view = reader(d);
@@ -320,6 +330,62 @@ describe("bounded archive consumers",()=>{
     await a.load("older");expect(a.snapshot.items).toHaveLength(200);expect(b.snapshot.items).toHaveLength(100);expect(a.snapshot.following).toBe(false);expect(b.snapshot.following).toBe(true);
     a.dispose();expect(mocks.invoke.mock.calls.filter(([c])=>c==="close_transcript_history")).toHaveLength(0);
     b.dispose();await Promise.resolve();expect(mocks.invoke.mock.calls.filter(([c])=>c==="close_transcript_history")).toHaveLength(1);
+  });
+  it("reads past pages of tool work without giving up the newest one, and announces only what is drawn", async () => {
+    vi.useFakeTimers();
+    const r = reader();
+    r.setDashboardColumn(true);
+    r.setDrawnRows(item => item.kind !== "toolCall");
+    await vi.advanceTimersByTimeAsync(10);
+    const work = (from: number, to: number) => page(from, to).items.map(item => ({ ...item, kind: "toolCall" as const }));
+    let added: ReturnType<typeof work> = [];
+    mocks.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "refresh_transcript_history_tail") {
+        const from = Number(args.afterCursor.split("-")[1]);
+        return page(from, from + added.length, { items: added, snapshotEnd: String((from + added.length) * 100), reachedFence: true });
+      }
+      if (command !== "read_transcript_history_page") return { hasNewBytes: false };
+      const end = Number(args.request.cursor.split("-")[1]);
+      return page(end - 100, end, { items: work(end - 100, end) });
+    });
+    for (let count = 0; count < 7; count++) await r.load("older");
+    expect(r.snapshot.pages).toHaveLength(8);
+    expect(r.snapshot.items.at(-1)?.text).toBe("message 999");
+    expect(r.snapshot.reachedFence).toBe(true);
+
+    added = work(1000, 1002);
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(r.snapshot.items.at(-1)?.text).toBe("message 1001");
+    expect(r.snapshot.newTail).toBe(false);
+    added = page(1002, 1003).items;
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(r.snapshot.newTail).toBe(true);
+  });
+  it("reads what was added to tell a reply from tool work once the newest page has left the window", async () => {
+    vi.useFakeTimers();
+    const r = reader();
+    r.setDashboardColumn(true);
+    r.setDrawnRows(item => item.kind !== "toolCall");
+    await vi.advanceTimersByTimeAsync(10);
+    let kind: ArchiveItem["kind"] = "toolCall", end = 1000;
+    mocks.invoke.mockImplementation(async (command: string, args) => {
+      if (command === "refresh_transcript_history_tail") {
+        const from = Number(args.afterCursor.split("-")[1]);
+        return page(from, end, { items: page(from, end).items.map(item => ({ ...item, kind })), snapshotEnd: String(end * 100), reachedFence: true });
+      }
+      if (command !== "read_transcript_history_page") return { hasNewBytes: true };
+      const from = Number(args.request.cursor.split("-")[1]);
+      return page(from - 100, from);
+    });
+    for (let count = 0; count < 6; count++) await r.load("older");
+    expect(r.snapshot.reachedFence).toBe(false);
+    end = 1002;
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(r.snapshot.newTail).toBe(false);
+    kind = "assistant";
+    end = 1003;
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(r.snapshot.newTail).toBe(true);
   });
   it("evicts after five pages and can reload the evicted newer interval",async()=>{
     const r=reader();await settled(r);

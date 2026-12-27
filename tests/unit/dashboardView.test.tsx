@@ -9,11 +9,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   windowLabel: "main",
+  hasTerminalBuffer: true,
   syncDashboardEvents: vi.fn(),
   stopEventPolling: vi.fn(),
   onSessionStatusChanged: vi.fn(() => Promise.resolve(() => {})),
   handleSocketCommand: vi.fn(),
+  readPaneTail: vi.fn(async (): Promise<string[]> => []),
   observeActiveSession: vi.fn(),
+  observeAheadSessions: vi.fn(),
   submitAskQuestionChoice: vi.fn(async () => ({ ok: true, stopReason: null, keysSent: [] })),
   submitAskQuestionReview: vi.fn(async () => ({ ok: true, stopReason: null, keysSent: [] })),
   isAskQuestionBusy: vi.fn(() => false),
@@ -34,7 +37,7 @@ vi.mock("../../src/lib/focusController", async () => {
   const actual = await vi.importActual<typeof import("../../src/lib/focusController")>("../../src/lib/focusController");
   return {
     ...actual,
-    focusController: { request: vi.fn(), focusSessionSoon: vi.fn() },
+    focusController: { ...actual.focusController, request: vi.fn(), focusSessionSoon: vi.fn() },
   };
 });
 
@@ -49,22 +52,23 @@ const panelProbe = vi.hoisted(() => ({
     nextActions: [{ label: "P1", prompt: "P1 prompt" }, { label: "P2", prompt: "P2 prompt" }, { label: "P3", prompt: "P3 prompt" }] },
 }));
 
-vi.mock("../../src/components/dashboard/dashboardModel", async () => {
-  const actual = await vi.importActual<typeof import("../../src/components/dashboard/dashboardModel")>("../../src/components/dashboard/dashboardModel");
-  return { ...actual, resolveDisplayState: (card: Parameters<typeof actual.resolveDisplayState>[0]) => panelProbe.on && card.tab.sessionId === "s-first" ? "done" as const : actual.resolveDisplayState(card) };
-});
-
 vi.mock("../../src/lib/backgroundAiScheduler", async () => {
   const actual = await vi.importActual<typeof import("../../src/lib/backgroundAiScheduler")>("../../src/lib/backgroundAiScheduler");
   return { ...actual, observeActiveSession: mocks.observeActiveSession,
+    observeAheadSessions: mocks.observeAheadSessions.mockImplementation(actual.observeAheadSessions),
     nextActionRequestKey: (...args: Parameters<typeof actual.nextActionRequestKey>) => panelProbe.on ? "PANEL-PROBE-KEY" : actual.nextActionRequestKey(...args),
-    useBackgroundAiSuggestion: (sessionId: string | null) => panelProbe.on && sessionId === "s-first" ? panelProbe.ready : actual.useBackgroundAiSuggestion(sessionId) };
+    useBackgroundAiSuggestion(sessionId: string | null) {
+      // Keep hook order stable when the panel fixture changes before unmount.
+      const suggestion = actual.useBackgroundAiSuggestion(sessionId);
+      return panelProbe.on && sessionId === "s-first" ? panelProbe.ready : suggestion;
+    },
+  };
 });
 
 vi.mock("../../src/components/terminal/XTermWrapper", () => ({
   getTerminalWriteCounter: () => 0,
   hasMountedTerminal: () => true,
-  hasTerminalBuffer: () => true,
+  hasTerminalBuffer: () => mocks.hasTerminalBuffer,
 }));
 
 vi.mock("../../src/components/dashboard/WatchStatusRow", () => ({
@@ -97,9 +101,18 @@ vi.mock("../../src/components/dashboard/askQuestionRouting", async () => {
 vi.mock("@tauri-apps/api/core",async original=>({...await original<typeof import("@tauri-apps/api/core")>(),invoke:mocks.invoke}));
 
 vi.mock("../../src/lib/windowContext", async original => ({ ...await original<object>(), windowLabel: () => mocks.windowLabel }));
+// Which children are finished is judged elsewhere; a test here names them.
+const foldProbe = vi.hoisted(() => ({ ids: null as ReadonlySet<string> | null }));
+vi.mock("../../src/components/dashboard/useDashboardTabOrder", async original => {
+  const actual = await original<typeof import("../../src/components/dashboard/useDashboardTabOrder")>();
+  return { ...actual, useFoldedChildren: (...args: Parameters<typeof actual.useFoldedChildren>) => {
+    const real = actual.useFoldedChildren(...args);
+    return foldProbe.ids ?? real;
+  } };
+});
 import { clampDashboardChatDropIndicatorOffset, DashboardView } from "../../src/components/dashboard/DashboardView";
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
-import { useInterventionFeedbackStore } from "../../src/components/dashboard/interventionRouting";
+import { ANSWER_SETTLES_MS, useInterventionFeedbackStore } from "../../src/components/dashboard/interventionRouting";
 import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import {
   DASHBOARD_CHAT_COLUMN_LIMIT_DEFAULT,
@@ -118,7 +131,8 @@ import { resolveTheme } from "../../src/lib/theme/resolveTheme";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
-import { __resetReportInboxStoreForTests } from "../../src/stores/reportInboxStore";
+import { __resetReportInboxStoreForTests, useReportInboxStore } from "../../src/stores/reportInboxStore";
+import { getTabDisplayLabel } from "../../src/lib/tabDisplayLabel";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useRecentInputStore } from "../../src/stores/recentInputStore";
 import { usePaneDragStore } from "../../src/stores/paneDragStore";
@@ -136,6 +150,8 @@ import * as ownerNavigation from "../../src/lib/agentResumeOwner";
 import { useToastStore, __resetToastStoreForTests } from "../../src/stores/toastStore";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { mountDetachedDashboardHost } from "../../src/lib/dashboardHost";
+import { publishSeat } from "../helpers/followSeats";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const NOW = Date.parse("2026-08-14T12:00:00.000Z");
 
@@ -221,6 +237,7 @@ function seedDashboard(input: {
   chatColumnTabIds?: string[];
   activeChatColumn?: number;
   attention?: Record<string, SessionAttention>;
+  seats?: Record<string, ReturnType<typeof sampleSeat>>;
   briefs?: LiveSessionBrief[];
 }): void {
   useWorkspaceListStore.setState({ workspaces: [input.workspace], activeWorkspaceId: input.workspace.id });
@@ -228,6 +245,7 @@ function seedDashboard(input: {
   usePaneMetadataStore.setState({ metadata: {}, lastLog: {}, lastLogAt });
   useSessionAttentionStore.setState({
     attentionBySession: input.attention ?? {},
+    seatBySession: input.seats ?? {},
     seenAttentionByTab: new Map(),
   });
   useStallStore.getState().replaceEntries({});
@@ -315,6 +333,7 @@ let root: Root;
 
 beforeEach(() => {
   mocks.windowLabel = "main";
+  mocks.hasTerminalBuffer = true;
   usePeerWindowTabsStore.setState({ index: [], completedReads: 0, pollers: 0, reading: false, requestSequence: 0, handledRequestSequence: 0 });
   useSettingsStore.setState({conversationHistoryMode:"agent-wheel"});
   mocks.mappings.mockImplementation(async(ids:string[])=>Object.fromEntries(ids.map(id=>[id,{agent_kind:"codex",session_id:`exact-${id}`}])));
@@ -332,6 +351,7 @@ beforeEach(() => {
   mocks.stopEventPolling.mockClear();
   mocks.onSessionStatusChanged.mockClear();
   mocks.observeActiveSession.mockClear();
+  mocks.observeAheadSessions.mockClear();
   mocks.attentionCards.mockClear();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -354,7 +374,7 @@ afterEach(async () => {
     sessionListCollapsed: false,
   });
   useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null });
-  usePaneMetadataStore.setState({ metadata: {}, lastLog: {}, lastLogAt: {} });
+  usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {}, lastLog: {}, lastLogAt: {} });
   useSessionAttentionStore.getState().resetForTests();
   useAskQuestionStore.getState().resetForTests();
   useStallStore.getState().replaceEntries({});
@@ -389,6 +409,7 @@ describe("dashboard project and activity switch", () => {
   const region = () => container.querySelector<HTMLElement>(".cmux-dashboard-view")!;
   function ask(...tabs: PaneTab[]) {
     useSessionAttentionStore.setState({
+      seatBySession: Object.fromEntries(tabs.map(t => [t.sessionId, sampleSeat("needs_answer", { since: NOW - 30_000 })])),
       attentionBySession: Object.fromEntries(tabs.map((t, i) => [t.sessionId, inputAttention(t.sessionId, i + 1)])),
       statusSignalsBySession: Object.fromEntries(tabs.map(t => [t.sessionId,
         { activity: "idle", health: "fresh", lastMonitorAt: NOW, lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 1000 }])),
@@ -398,7 +419,67 @@ describe("dashboard project and activity switch", () => {
     const view = { doc: { entries: [{ section: "books", label: "白樺", path: "D:/shirakaba" }] } };
     useLauncherDirsStore.setState({ view: view as NonNullable<ReturnType<typeof useLauncherDirsStore.getState>["view"]> });
   }
-  afterEach(() => { useLauncherDirsStore.setState({ view: null }); });
+  afterEach(() => { useLauncherDirsStore.setState({ view: null }); foldProbe.ids = null; });
+
+  const line = () => container.querySelector<HTMLButtonElement>(".cmux-dash-list-finished")!;
+  async function press(key: string, shiftKey = false) {
+    const event = new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event;
+  }
+
+  it("shows where to choose a conversation only while no column is open", async () => {
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id, chatColumnTabIds: [] });
+    useDashboardViewStore.setState({ selectedTabId: null });
+    await renderDashboard();
+    const hint = () => container.querySelector(".cmux-dashboard-chat-columns-empty");
+    expect(hint()?.textContent).toBe("左の一覧から会話を選ぶと、ここに出ます");
+    await act(async () => rowButton(first.id).click());
+    expect(container.querySelector("[data-dashboard-chat-column]")).not.toBeNull();
+    expect(hint()).toBeNull();
+  });
+
+  it("reaches the finished children line with Up and Down while an answer is waiting", async () => {
+    foldProbe.ids = new Set([third.id]);
+    seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
+    ask(second);
+    await renderDashboard();
+    await act(async () => rowButton(first.id).focus());
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(rowButton(second.id));
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(line());
+    // Enter, Space and Tab are left to the button; jsdom does not click for them.
+    for (const key of ["Enter", " ", "Tab"]) expect((await press(key)).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(line());
+    await act(async () => line().click());
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(rowButton(third.id));
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(line());
+    await press("k");
+    expect(document.activeElement).toBe(rowButton(second.id));
+    await press("j");
+    expect(document.activeElement).toBe(line());
+  });
+
+  it("holds the fold under the mouse, not while the search field keeps the focus", async () => {
+    foldProbe.ids = new Set([third.id]);
+    seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
+    await renderDashboard();
+    await act(async () => list().querySelector("input")!.focus());
+    await act(async () => { list().dispatchEvent(new MouseEvent("pointerover", { bubbles: true })); });
+    foldProbe.ids = new Set();
+    await act(async () => ask(second));
+    expect(row(third.id)).toBeNull();
+    await act(async () => { list().dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: region() })); });
+    expect(row(third.id)).not.toBeNull();
+    expect(line()).toBeNull();
+    foldProbe.ids = new Set([second.id]);
+    await act(async () => ask(third));
+    expect(row(second.id)).toBeNull();
+    expect(line().textContent).toBe(dashboardStrings.finishedChildren(1));
+  });
 
   it.each(["region", "search"])("releases the activity list and live polling order after a mouse click from %s", async start => {
     seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
@@ -488,6 +569,8 @@ describe("dashboard project and activity switch", () => {
       })],
     });
     ask(second);
+    publishSeat(worker.sessionId, sampleSeat("working", { turn_active: true,
+      work: { count: 1, shown: 1, kinds: [{ kind: "command", count: 1 }] } }));
     const close = vi.fn();
     await renderDashboard(close);
     expect(row(second.id).dataset.dashboardState).toBe("needsHuman");
@@ -571,6 +654,68 @@ describe("dashboard project and activity switch", () => {
     expect(column.querySelector(".cmux-dashboard-composer")).toBeNull();
   });
 
+  it.each([false, true])("shows shell output or a neutral message without an empty information box (output: %s)", async hasOutput => {
+    const shell: PaneTab = { id: "shell", sessionId: "s-shell", type: "terminal", agentId: "shell" };
+    seedDashboard({ workspace: workspace([shell]), selectedTabId: shell.id,
+      seats: { [shell.sessionId]: sampleSeat("working") },
+      briefs: [brief({ ptySessionId: shell.sessionId, agentKind: "", agentSessionId: "", telemetryHealth: "unlinked",
+        task: null, activityText: null, pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })] });
+    mocks.readPaneTail.mockResolvedValueOnce(hasOutput ? ["echo abc", "abc"] : []);
+    await renderDashboard();
+    const column = container.querySelector('[data-dashboard-chat-column="shell"]')!;
+    expect(column.querySelector(".cmux-dashboard-telemetry-fallback, [data-dashboard-chat-empty=unavailable]")).toBeNull();
+    expect(column.textContent).toContain(hasOutput ? "echo abc" : "この端末には会話がありません");
+    expect(column.querySelector(".cmux-dashboard-thinking")?.textContent).toContain("作業中");
+    expect(column.querySelector("textarea")).not.toBeNull();
+  });
+
+  it("does not report a dead terminal on a launcher in a three-column dashboard", async () => {
+    const launcher: PaneTab = { id: "pick", sessionId: "s-pick", type: "launcher", agentId: "shell-starter" };
+    seedDashboard({ workspace: workspace([first, second, launcher]), selectedTabId: first.id,
+      chatColumnTabIds: [first.id, second.id, launcher.id],
+      seats: { [first.sessionId]: sampleSeat("stopped"), [launcher.sessionId]: sampleSeat("unknown") } });
+    useStallStore.getState().replaceEntries({
+      [launcher.sessionId]: { sessionId: launcher.sessionId, reason: "pty_dead", since: NOW },
+    });
+    await renderDashboard();
+    expect(container.querySelectorAll("[data-dashboard-chat-column]")).toHaveLength(3);
+    const header = container.querySelector('[data-dashboard-chat-column="pick"] header')!;
+    expect(header.textContent).toContain("未起動");
+    expect(header.querySelector(".cmux-dashboard-chat-header-stall")).toBeNull();
+    expect(container.querySelector('[data-dashboard-chat-column="list-first"] header')?.textContent).toContain("終了済み");
+  });
+
+  it("keeps the interrupted state and puts the long dormancy explanation in the title", async () => {
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id,
+      seats: { [first.sessionId]: sampleSeat("cut", { since: NOW - 60_000 }) } });
+    usePaneMetadataStore.setState({ volatileMetadata: { [first.sessionId]: { ptyAlive: false } } });
+    await renderDashboard();
+    const status = row(first.id).querySelector(".cmux-dash-row-status")!;
+    expect(status.textContent).toContain("途中で停止");
+    const dormant = status.querySelector<HTMLElement>('[data-dashboard-status="dormant"]')!;
+    expect(dormant.textContent).toBe("休止中");
+    expect(dormant.title).toContain("会話は続きから再開できます");
+  });
+
+  it("keeps unopened shell and agent rows together when the backend sends unknown seats", async () => {
+    const shell: PaneTab = { id: "list-shell", sessionId: "s-list-shell", agentId: "shell", type: "terminal" };
+    mocks.hasTerminalBuffer = false;
+    seedDashboard({ workspace: workspace([first, second, shell]), selectedTabId: first.id, seats: {
+      [first.sessionId]: sampleSeat("unknown"),
+      [second.sessionId]: sampleSeat("unknown"),
+      [shell.sessionId]: sampleSeat("unknown"),
+    } });
+    usePaneMetadataStore.setState({ lastLogAt: { [first.sessionId]: NOW } });
+    await renderDashboard();
+    await toggle();
+    expect(headings()).toEqual(["状態確認不能", "未起動"]);
+    expect(rowButton(first.id).title).toContain("状態確認不能");
+    for (const item of [second, shell]) {
+      expect(rowButton(item.id).title).toContain("未起動");
+      expect(row(item.id).closest(".cmux-dash-list-section")?.getAttribute("aria-label")).toBe("未起動");
+    }
+  });
+
   it("offers only two orders, returns by either button and reopens in project mode", async () => {
     seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
     ask(second);
@@ -651,7 +796,43 @@ describe("dashboard project and activity switch", () => {
     expect(await scenario(true)).toEqual(control);
   });
 
-  it("moves keyboard focus through the displayed activity rows and keeps the heading frozen", async () => {
+  it("navigates past a launcher in both directions and focuses its search on click", async () => {
+    const launcher: PaneTab = { id: "launch", sessionId: "s-launch", type: "launcher", agentId: "shell-starter" };
+    const workspaces = [first, launcher, second].map(tab => {
+      const place = workspace([tab]);
+      const paneId = "pane-" + tab.id;
+      return { ...place, id: "ws-" + tab.id, name: tab.label ?? "Launcher",
+        panes: [{ ...place.panes[0], id: paneId }], splitColumns: [[paneId]] };
+    });
+    seedDashboard({ workspace: workspaces[0], selectedTabId: first.id });
+    useWorkspaceListStore.setState({ workspaces });
+    await renderDashboard();
+    expect(order()).toEqual([first.id, launcher.id, second.id]);
+    const clickRow = async (id: string) => {
+      await act(async () => {
+        const button = rowButton(id);
+        button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+        button.click();
+      });
+    };
+    const search = () => container.querySelector<HTMLInputElement>("[data-dashboard-launcher] input");
+    await clickRow(first.id);
+    await press("ArrowDown");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(launcher.id);
+    expect(search()).not.toBeNull();
+    expect(document.activeElement).toBe(region());
+    await press("ArrowDown");
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
+    await act(async () => rowButton(second.id).focus());
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(rowButton(launcher.id));
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(rowButton(first.id));
+    await clickRow(launcher.id);
+    expect(document.activeElement).toBe(search());
+  });
+
+  it("moves keyboard focus through the updated activity rows without changing the selection on reorder", async () => {
     seedDashboard({ workspace: workspace([first, second, third]), selectedTabId: first.id });
     ask(third);
     await renderDashboard();
@@ -659,15 +840,15 @@ describe("dashboard project and activity switch", () => {
     expect(order()).toEqual([third.id, first.id, second.id]);
     await act(async () => rowButton(first.id).focus());
     await act(async () => ask(second));
-    expect(order()).toEqual([third.id, first.id, second.id]);
+    expect(order()).toEqual([second.id, first.id, third.id]);
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(first.id);
+    expect(document.activeElement).toBe(rowButton(first.id));
     await act(async () => { rowButton(first.id).dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true })); });
-    expect(useDashboardViewStore.getState().selectedTabId).toBe(third.id);
-    expect(document.activeElement).toBe(rowButton(third.id));
-    await act(async () => { rowButton(third.id).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
     expect(useDashboardViewStore.getState().selectedTabId).toBe(second.id);
     expect(document.activeElement).toBe(rowButton(second.id));
-    await act(async () => region().focus());
-    expect(order()[0]).toBe(second.id);
+    await act(async () => { rowButton(second.id).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+    expect(useDashboardViewStore.getState().selectedTabId).toBe(third.id);
+    expect(document.activeElement).toBe(rowButton(third.id));
   });
 
   it("restores the top row by ID and offset after a manual insertion, or follows the newly selected seat", async () => {
@@ -694,7 +875,7 @@ describe("dashboard project and activity switch", () => {
     } finally { geometry.mockRestore(); }
   });
 
-  it.each(["pointer", "row focus", "search focus", "row drag"])("holds sections during %s while the answer mark updates", async gesture => {
+  it.each(["pointer", "row drag"])("holds sections during %s while the answer mark updates", async gesture => {
     seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id });
     await renderDashboard();
     await toggle();
@@ -702,8 +883,6 @@ describe("dashboard project and activity switch", () => {
     const node = row(second.id);
     await act(async () => {
       if (gesture === "pointer") list().dispatchEvent(new Event("pointerover", { bubbles: true }));
-      if (gesture === "row focus") rowButton(second.id).focus();
-      if (gesture === "search focus") list().querySelector("input")!.focus();
       if (gesture === "row drag") {
         stubElementFromPoint(null);
         node.dispatchEvent(pointer("pointerdown", 77, 10, 10));
@@ -722,6 +901,26 @@ describe("dashboard project and activity switch", () => {
     });
     expect(headings()[0]).toBe("要回答");
     expect(order()).toEqual([second.id, first.id]);
+  });
+
+  it.each(["row", "search"])("moves the selected tab on pointer leave while keeping %s focus", async target => {
+    seedDashboard({ workspace: workspace([first, second], second.id), selectedTabId: second.id });
+    await renderDashboard();
+    await toggle();
+    const focused = () => target === "row" ? rowButton(second.id) : list().querySelector("input")!;
+    await act(async () => {
+      list().dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+      focused().focus();
+    });
+    await act(async () => ask(second));
+    expect(order()).toEqual([first.id, second.id]);
+    expect(row(second.id).dataset.dashboardState).toBe("needsHuman");
+    expect(list().querySelector("[data-attention-nav] span")?.textContent).toBe("1");
+    await act(async () => { list().dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: region() })); });
+    expect(headings()[0]).toBe("要回答");
+    expect(order()).toEqual([second.id, first.id]);
+    expect(row(second.id).dataset.dashboardActive).toBe("true");
+    expect(document.activeElement).toBe(focused());
   });
 
   it("drops a closed tab, appends newcomers and uses exactly those rows for arrow navigation", async () => {
@@ -928,6 +1127,7 @@ describe("terminal activity timestamps", () => {
     const item = { ...tab("new-tab", "new-pty", "New"), agentId: kind, agentKind: kind === "codex" ? kind : undefined };
     const sid = item.sessionId;
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      seats: live ? { [sid]: sampleSeat("needs_answer") } : {},
       briefs: live ? [brief({ ptySessionId: sid, lastEventAt: at, lastSuccessfulReadAt: at, updatedAt: at })] : [] });
     usePaneMetadataStore.setState({ lastLogAt: { [sid]: at }, volatileMetadata: {
       [sid]: { ptyAlive: true, liveAgentKind: item.agentKind ?? null, backendLastOutputAt: at },
@@ -969,6 +1169,7 @@ describe("terminal activity timestamps", () => {
     expect(row.querySelector(".cmux-dash-row-elapsed")?.textContent).toBe(dashboardStrings.elapsed(minutes));
     expect(heading.title).toContain(dashboardStrings.elapsed(minutes));
     expect(column.textContent).toContain(dashboardStrings.stallSince(minutes));
+    expect(column.querySelector(".cmux-dashboard-telemetry-fallback, [data-dashboard-chat-empty=unavailable]")).toBeNull();
     expect(column.querySelector(".cmux-dashboard-chat-header-stall")?.textContent).toBe(dashboardStrings.stallNoOutput);
     expect(chip.querySelector(".cmux-minimap-age")?.textContent).toBe(minutes === 0 ? "0秒" : "5分");
   });
@@ -979,7 +1180,7 @@ describe("dashboard before the first instruction", () => {
   const sid = item.sessionId;
   const started = NOW - 5 * 60_000;
   beforeEach(() => {
-    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, briefs: [brief({
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, seats: { [sid]: sampleSeat("idle") }, briefs: [brief({
       ptySessionId: sid, agentKind: "claude", task: null, activityText: null,
       pendingInputKind: null, pendingPrompt: null, pendingOptions: [], promptEventId: null, promptHash: null,
       operationalState: "running", telemetryHealth: "unavailable", telemetryDetail: "recordNotFound",
@@ -1018,19 +1219,30 @@ describe("dashboard before the first instruction", () => {
       expect.objectContaining({ sessionId: sid, noUpdateMinutes: null }));
   });
 
+  function expectMissingRecord() {
+    const empty = container.querySelector('.cmux-dashboard-chat-empty[data-dashboard-chat-empty="unavailable"]');
+    expect(empty?.getAttribute("role")).toBe("status");
+    expect(empty?.querySelector("span")?.textContent).toBe("この会話の記録はまだ見つかりません");
+    const reopen = empty?.querySelector("button");
+    expect(reopen?.textContent).toBe("もう一度開く");
+    expect(reopen?.disabled).toBe(false);
+    expect(container.querySelector(".cmux-conversation-notice")).toBeNull();
+  }
+
   it("keeps the column quiet until a terminal submission and still reports a missing record", async () => {
     await renderDashboard();
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    const emptyText = () => container.querySelector("[data-dashboard-chat-empty]")?.textContent;
-    expect(emptyText()).toBe("");
+    expect(container.querySelector('[data-dashboard-chat-empty="empty"]')?.textContent).toBe("");
+    expect(container.querySelector("[data-dashboard-chat-empty] button")).toBeNull();
     expect(container.querySelector(".cmux-dashboard-telemetry-fallback")).toBeNull();
     expect(container.querySelector(".cmux-archive-boundary")).toBeNull();
     await act(async () => useRecentInputStore.getState().recordCommittedText(sid, "見本の指示"));
-    expect(emptyText()).toBe("この会話の記録はまだ見つかりません");
+    expectMissingRecord();
     expect(container.querySelector(".cmux-archive-boundary")).toBeNull();
   });
 
   it("keeps a hook submission and the first instruction distinct from a new conversation", async () => {
+    publishSeat(sid, sampleSeat("working", { turn_active: true, turn_started_at: NOW }));
     useSessionAttentionStore.setState({ statusSignalsBySession: {
       [sid]: { activity: "idle", health: "fresh", lastMonitorAt: NOW, lastOutputAt: started, lastEvidenceAt: NOW,
         hookTurnActiveAt: NOW, processStartedAt: started },
@@ -1053,17 +1265,18 @@ describe("dashboard before the first instruction", () => {
     useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason: "silent", since: started } });
     try {
       await renderDashboard();
-      expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe("noUpdate");
+      expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe("idle");
       expect(container.querySelector(".cmux-dashboard-chat-header-stall")).not.toBeNull();
-      expect(container.querySelector("[data-dashboard-chat-empty]")?.textContent).toBe("この会話の記録はまだ見つかりません");
+      expectMissingRecord();
     } finally {
       await act(async () => useComposerStore.setState({ dashboardSentAtBySession: {} }));
     }
   });
 
-  it.each([["queued_input", "noUpdate"], ["pty_dead", "stopped"]] as const)("retains %s without history", async (reason, state) => {
+  it.each([["queued_input", "idle"], ["pty_dead", "stopped"]] as const)("retains %s without history", async (reason, state) => {
     useStallStore.getState().replaceEntries({ [sid]: { sessionId: sid, reason, since: started, detail: "見本の下書き" } });
     await renderDashboard();
+    if (state === "stopped") await act(async () => useSessionAttentionStore.setState({ seatBySession: { [sid]: sampleSeat("stopped") } }));
     expect(container.querySelector("[data-dashboard-row='tab-new']")?.getAttribute("data-dashboard-state")).toBe(state);
     expect(container.querySelector(".cmux-dashboard-chat-header-stall")).not.toBeNull();
   });
@@ -1222,6 +1435,7 @@ it("INTEG-4 subscribes to a delegated seat's retained dormant completion", async
     [child.sessionId]: { ptyAlive: false },
   } });
   await renderDashboard();
+  await act(async () => useSessionAttentionStore.setState({ seatBySession: { [child.sessionId]: sampleSeat("stopped") } }));
   const row = () => container.querySelector<HTMLElement>(`[data-dashboard-row="${child.id}"]`)!;
   expect(row().dataset.dashboardState).toBe("stopped");
   await act(async () => {
@@ -1229,8 +1443,9 @@ it("INTEG-4 subscribes to a delegated seat's retained dormant completion", async
       ptySessionId: child.sessionId, agentKind: "codex", agentSessionId: "11111111-1111-4111-8111-111111111111",
       ptyGeneration: 7, savedAt: NOW, bytes: 256,
     }, attention.attentionId)).toBe(true);
+    publishSeat(child.sessionId, sampleSeat("ended", { child: true, dormant: true, unread: true }));
   });
-  expect(row().dataset.dashboardState).toBe("done");
+  expect(row().querySelector('[data-dashboard-status="dormant"]')?.getAttribute("aria-label")).toBe("休止");
 });
 
 describe("clampDashboardChatDropIndicatorOffset", () => {
@@ -1264,6 +1479,7 @@ describe("DashboardView page layout contract", () => {
     const saved = tab("saved-overlay", "s-saved-overlay", "Saved");
     const question = tab("overlay-question", "s-overlay-question", "Question");
     seedDashboard({ workspace: workspace([saved, question]), selectedTabId: saved.id,
+      seats: { [question.sessionId]: sampleSeat("needs_answer") },
       briefs: [brief({ ptySessionId: question.sessionId, agentSessionId: "exact-s-overlay-question" })] });
     useDashboardViewStore.setState({ pinnedChatColumnTabIds: [saved.id], yourTurnTabId: question.id });
     const styles = document.createElement("style");
@@ -1323,12 +1539,13 @@ describe("DashboardView split3 selection", () => {
     expect(input(second.id).getAttribute("aria-description")).toBe("送信先：Second target");
   });
 
-  it("toggles the per-card manual done mark and clears the attention seen state together", async () => {
+  it("tells the backend about the per-card done mark and shows what comes back", async () => {
     const target = tab("tab-manual-done", "s-manual-done", "Manual done target");
     const attention = inputAttention(target.sessionId, 1);
     seedDashboard({
       workspace: workspace([target]),
       selectedTabId: target.id,
+      seats: { [target.sessionId]: sampleSeat("needs_answer") },
       attention: { [target.sessionId]: attention },
     });
     await renderDashboard();
@@ -1339,14 +1556,15 @@ describe("DashboardView split3 selection", () => {
 
     expect(useSessionAttentionStore.getState().doneMarkByTab.get(target.id)).toBe(NOW);
     expect(useSessionAttentionStore.getState().seenAttentionByTab.get(target.id)).toBe(attention.attentionId);
-    expect(container.querySelector(`[data-dashboard-manual-done='${target.id}']`)?.querySelector("[role=img]")?.getAttribute("aria-label"))
-      .toBe(dashboardStrings.manualDoneBadge);
+    expect(mocks.invoke).toHaveBeenCalledWith("seat_set_done", { sessionId: target.sessionId, at: NOW, brought: false, tabId: target.id });
+    await act(async () => useSessionAttentionStore.setState({ seatBySession: { [target.sessionId]: sampleSeat("ended", { done_marked: true }) } }));
+    expect(container.querySelector(`[data-dashboard-chat-column='${target.id}'] .cmux-dashboard-chat-header`)?.textContent).toContain("完了");
     expect(container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`)?.getAttribute("aria-label"))
       .toBe(dashboardStrings.unmarkDoneButton);
 
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-dashboard-manual-done-toggle='${target.id}']`)?.click());
     expect(useSessionAttentionStore.getState().doneMarkByTab.has(target.id)).toBe(false);
-    expect(container.querySelector(`[data-dashboard-manual-done='${target.id}']`)).toBeNull();
+    expect(mocks.invoke).toHaveBeenCalledWith("seat_set_done", { sessionId: target.sessionId, at: null, brought: false, tabId: target.id });
   });
 
   it("keeps j/k navigation in the frozen rendered project order when attention changes", async () => {
@@ -1366,6 +1584,7 @@ describe("DashboardView split3 selection", () => {
     });
     await act(async () => {
       useSessionAttentionStore.setState({
+        seatBySession: { [cardB.sessionId]: sampleSeat("needs_answer") },
         attentionBySession: { [cardB.sessionId]: inputAttention(cardB.sessionId, 2) },
         statusSignalsBySession: { [cardB.sessionId]: { activity: "idle", health: "fresh", lastMonitorAt: NOW,
           lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 1000 } },
@@ -1373,6 +1592,7 @@ describe("DashboardView split3 selection", () => {
     });
     await act(async () => {
       useSessionAttentionStore.setState({
+        seatBySession: { [cardA.sessionId]: sampleSeat("needs_answer"), [cardB.sessionId]: sampleSeat("needs_answer") },
         attentionBySession: {
           [cardB.sessionId]: inputAttention(cardB.sessionId, 2),
           [cardA.sessionId]: inputAttention(cardA.sessionId, 1),
@@ -1404,6 +1624,7 @@ describe("DashboardView split3 selection", () => {
     seedDashboard({
       workspace: workspace([active, done], active.id),
       selectedTabId: active.id,
+      seats: { [done.sessionId]: sampleSeat("ended", { review: true }) },
       attention: { [done.sessionId]: doneAttention(done.sessionId) },
     });
     await renderDashboard();
@@ -1429,7 +1650,8 @@ describe("DashboardView split3 selection", () => {
 
   it("keeps the split3 center as the only question anchor", async () => {
     const asking = tab("tab-ask", "s-ask", "Asking");
-    seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id, briefs: [brief()] });
+    seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id,
+      seats: { [asking.sessionId]: sampleSeat("needs_answer") }, briefs: [brief()] });
     await renderDashboard();
 
     const anchors = container.querySelectorAll("#dashboard-question-s-ask");
@@ -1509,6 +1731,7 @@ describe("DashboardView split3 selection", () => {
     seedDashboard({
       workspace: workspace([unavailable]),
       selectedTabId: unavailable.id,
+      seats: { [unavailable.sessionId]: sampleSeat("unknown") },
       briefs: [brief({ ptySessionId: unavailable.sessionId, telemetryHealth: "unavailable" })],
       attention: { [unavailable.sessionId]: inputAttention(unavailable.sessionId, 1) },
     });
@@ -1524,9 +1747,32 @@ describe("DashboardView split3 selection", () => {
     expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent === "端末" || button.textContent === "チャット")).toBe(false);
   });
 
+  it("skips question polling for a stopped column and resumes it when the terminal comes back", async () => {
+    const item = { ...tab("tab-asleep", "s-asleep", "Asleep"), agentKind: "claude" as const, agentId: "claude" };
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      seats: { [item.sessionId]: sampleSeat("stopped") } });
+    const terminal = await import("../../src/components/terminal/XTermWrapper");
+    const questions = await import("../../src/stores/askQuestionStore");
+    const mounted = vi.spyOn(terminal, "hasMountedTerminal").mockReturnValue(false);
+    const read = vi.spyOn(questions, "refreshAskQuestionFromTail").mockResolvedValue(undefined);
+    try {
+      await renderDashboard();
+      await act(async () => vi.advanceTimersByTimeAsync(6_000));
+      expect(read).not.toHaveBeenCalled();
+      await act(async () => useSessionAttentionStore.setState({
+        seatBySession: { [item.sessionId]: sampleSeat("needs_answer") },
+      }));
+      expect(read).toHaveBeenCalledWith(item.sessionId);
+    } finally {
+      read.mockRestore();
+      mounted.mockRestore();
+    }
+  });
+
   it("keeps a first terminal warning quiet when an instruction arrives before the archive", async () => {
     const item = { ...tab("tab-starting", "s-starting", "Starting"), agentKind: "claude" as const, agentId: "claude" };
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      seats: { [item.sessionId]: sampleSeat("idle") },
       briefs: [brief({ ptySessionId: item.sessionId, agentKind: "claude", telemetryHealth: "unlinked", pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })] });
     usePaneMetadataStore.setState({ volatileMetadata: { [item.sessionId]: { ptyAlive: true, liveAgentKind: "claude", liveAgentStartedAt: NOW } } });
     useAskQuestionStore.getState().clearScreen(item.sessionId, "read_failure");
@@ -1550,14 +1796,76 @@ describe("DashboardView split3 selection", () => {
   it("shows a known prompt without enabling answer controls after a first read failure", async () => {
     const item = { ...tab("tab-pending", "s-pending", "Pending"), agentKind: "claude" as const, agentId: "claude" };
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id,
+      seats: { [item.sessionId]: sampleSeat("needs_answer") },
       briefs: [brief({ ptySessionId: item.sessionId, agentKind: "claude", pendingPrompt: "続けますか？", pendingInputKind: "choice" })] });
     useAskQuestionStore.getState().clearScreen(item.sessionId, "read_failure");
     await renderDashboard();
-    const card = container.querySelector(`[data-ask-question-session="${item.sessionId}"]`);
-    expect(card?.textContent).toContain("続けますか？");
-    expect(card?.querySelector("button")).toBeNull();
-    expect(card?.textContent).not.toContain("端末の準備を確認できません");
+    await act(async () => vi.advanceTimersByTimeAsync(1_600));
+    const asked = container.querySelector(".cmux-conversation-ask")!;
+    expect(asked.textContent).toBe("続けますか？端末で答える");
+    expect(asked.childElementCount).toBe(1);
     expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  describe("reading the reply in a column", () => {
+    const sid = "s-read";
+    const opened = () => mocks.invoke.mock.calls.filter(([cmd]) => cmd === "seat_opened");
+    const pass = () => act(async () => vi.advanceTimersByTimeAsync(1_250));
+
+    async function showColumn(agentKind: "grok" | "codex") {
+      const item = { ...tab("tab-read", sid, "Reply"), agentId: agentKind, agentKind };
+      seedDashboard({
+        workspace: workspace([item]), selectedTabId: item.id, attention: { [sid]: doneAttention(sid) },
+        briefs: [brief({ ptySessionId: sid, agentKind, pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })],
+      });
+      useSessionAttentionStore.setState({ seatBySession: { [sid]: sampleSeat("ended", { unread: true, turn_ended_at: NOW }) } });
+      localStorage.setItem("mycmux:front-window", "main");
+      localStorage.setItem("mycmux:last-input-at", String(NOW));
+      await renderDashboard();
+      return container.querySelector("[data-dashboard-chat-column='tab-read']")!;
+    }
+
+    it.each([["grok", "agent-wheel"], ["codex", "legacy"]] as const)(
+      "keeps the empty %s column unread until a reply appears (%s)", async (kind, mode) => {
+        useSettingsStore.setState({ conversationHistoryMode: mode });
+        const column = await showColumn(kind);
+        expect(column.querySelector("[data-dashboard-chat-empty=empty]")).not.toBeNull();
+        await pass();
+        expect(opened()).toHaveLength(0);
+        await act(async () => useLiveBriefStore.getState().applyEvents(sid, [{
+          eventId: "reply", sourceRevision: 1, occurredAt: NOW, sourceByteStart: 0, sourceByteEnd: 80,
+          kind: { type: "agentMessage", text: "The reply is here" },
+        }], NOW));
+        expect(column.querySelector("[data-dashboard-event='reply']")?.textContent).toContain("The reply is here");
+        await pass();
+        expect(opened()).toEqual([["seat_opened", {
+          sessionIds: [sid], replies: [{ turn_ended_at: NOW, attention_id: doneAttention(sid).attentionId }],
+        }]]);
+      },
+    );
+
+    it("also identifies the reply when marking notifications read from the list", async () => {
+      await showColumn("grok");
+      const button = container.querySelector<HTMLButtonElement>(`[aria-label="${dashboardStrings.clearDoneButton(1)}"]`)!;
+      await act(async () => button.click());
+      expect(opened()).toEqual([["seat_opened", {
+        sessionIds: [sid], replies: [{ turn_ended_at: NOW, attention_id: doneAttention(sid).attentionId }],
+      }]]);
+    });
+
+    it("keeps a column unread while the archive loads and when the read fails", async () => {
+      let fail!: () => void;
+      mocks.invoke.mockImplementation(async (cmd: string) => cmd === "open_transcript_history"
+        ? new Promise((_, reject) => { fail = () => reject("permissionDenied"); }) : null);
+      const column = await showColumn("codex");
+      expect(column.querySelector("[data-dashboard-chat-empty=loading]")).not.toBeNull();
+      await pass();
+      expect(opened()).toHaveLength(0);
+      await act(async () => fail());
+      expect(column.querySelector("[data-dashboard-chat-empty=unavailable]")).not.toBeNull();
+      await pass();
+      expect(opened()).toHaveLength(0);
+    });
   });
 
   it.each(["agent-wheel","legacy"] as const)("tells a transcript it could not read apart from one that is genuinely empty (%s)", async mode => {
@@ -1566,6 +1874,7 @@ describe("DashboardView split3 selection", () => {
     seedDashboard({
       workspace: workspace([unreadable]),
       selectedTabId: unreadable.id,
+      seats: { [unreadable.sessionId]: sampleSeat("unknown") },
       briefs: [brief({ ptySessionId: unreadable.sessionId, telemetryHealth: "unavailable", pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })],
     });
     await renderDashboard();
@@ -1585,6 +1894,7 @@ describe("DashboardView split3 selection", () => {
     seedDashboard({
       workspace: workspace([live]),
       selectedTabId: live.id,
+      seats: { [live.sessionId]: sampleSeat("idle") },
       briefs: [brief({ ptySessionId: live.sessionId, telemetryHealth: "live", pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running" })],
     });
     await renderDashboard();
@@ -1600,6 +1910,7 @@ describe("DashboardView split3 selection", () => {
     const item = tab("tab-empty", "s-empty", "Empty detail");
     seedDashboard({
       workspace: workspace([item]), selectedTabId: item.id,
+      seats: { [item.sessionId]: sampleSeat("needs_answer") },
       briefs: [brief({ ptySessionId: item.sessionId, pendingPrompt: null, pendingInputKind: null, pendingOptions: [], promptEventId: null, promptHash: null })],
     });
     const staleQuestion = {
@@ -1751,7 +2062,8 @@ describe("DashboardView split3 selection", () => {
 
   it("keeps status, elapsed time, and controls on the single chat header without the old detail band", async () => {
     const asking = tab("tab-header", "s-header", "Header session");
-    seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id, briefs: [brief({ ptySessionId: asking.sessionId })] });
+    seedDashboard({ workspace: workspace([asking]), selectedTabId: asking.id,
+      seats: { [asking.sessionId]: sampleSeat("needs_answer") }, briefs: [brief({ ptySessionId: asking.sessionId })] });
     await renderDashboard();
 
     const header = container.querySelector<HTMLElement>("[data-dashboard-chat-column][data-active='true'] > header");
@@ -1767,7 +2079,7 @@ describe("DashboardView split3 selection", () => {
 
 vi.mock("../../src/components/layout/socketCommands", async () => {
   const actual = await vi.importActual<typeof import("../../src/components/layout/socketCommands")>("../../src/components/layout/socketCommands");
-  return { ...actual, handleSocketCommand: mocks.handleSocketCommand };
+  return { ...actual, handleSocketCommand: mocks.handleSocketCommand, readPaneTail: mocks.readPaneTail };
 });
 
 describe("background work controls in the dashboard", () => {
@@ -1779,10 +2091,13 @@ describe("background work controls in the dashboard", () => {
   const rowBadge = () => sessionRow().querySelector<HTMLButtonElement>(badge)!;
   const search = () => container.querySelector<HTMLInputElement>(".cmux-dash-list-search input")!;
 
+  const withSubagent = () => sampleSeat("working", { turn_active: true,
+    work: { count: 1, shown: 1, kinds: [{ kind: "subagent", count: 1 }] } });
   async function show() {
     const close = vi.fn();
     seedDashboard({
       workspace: workspace([first, second]), selectedTabId: first.id, chatColumnTabIds: [first.id, second.id],
+      seats: { [first.sessionId]: withSubagent(), [second.sessionId]: withSubagent() },
       briefs: [first, second].map(item => brief({
         ptySessionId: item.sessionId, agentSessionId: item.agentSessionId, ptyInstanceId: item.id,
         pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running",
@@ -1889,8 +2204,11 @@ describe("background work controls in the dashboard", () => {
     expect(activity.getAttribute("aria-pressed")).toBe("true");
   }
 
-  function finish(sessionId: string) {
+  // An unopened reply is listed above the running ones, an opened one below them.
+  function finish(sessionId: string, review = true) {
     useSessionAttentionStore.setState({
+      seatBySession: { ...useSessionAttentionStore.getState().seatBySession, [sessionId]: sampleSeat("ended",
+        { review, work: { count: 1, shown: 1, kinds: [{ kind: "subagent", count: 1 }] } }) },
       attentionBySession: { [sessionId]: { ...doneAttention(sessionId), sessionEpoch: 1 } },
       statusSignalsBySession: { [sessionId]: { activity: "idle", health: "fresh",
         lastMonitorAt: NOW, lastEvidenceAt: NOW, lastOutputAt: NOW, processStartedAt: NOW - 60_000 } },
@@ -1909,9 +2227,9 @@ describe("background work controls in the dashboard", () => {
       vi.advanceTimersByTime(200);
       usePaneMetadataStore.setState({ lastLogAt: { [first.sessionId]: NOW - 5_000, [second.sessionId]: NOW } });
       // Activity order changes sections on a state change, not on output alone.
-      finish(first.sessionId);
+      finish(first.sessionId, false);
     });
-    expect(container.querySelector<HTMLElement>("[data-dashboard-row='tab-first']")!.dataset.dashboardState).toBe("done");
+    expect(container.querySelector<HTMLElement>("[data-dashboard-row='tab-first']")!.dataset.dashboardState).toBe("acknowledged");
     expect(popup()).not.toBeNull();
     expect(order()).toEqual([first.id, second.id]);
     await move(panel, container.querySelector<HTMLElement>(".cmux-dashboard-toolbar")!);
@@ -1961,11 +2279,17 @@ describe("background work controls in the dashboard", () => {
     await show();
     await click(rowBadge());
     const source = useLiveBriefStore.getState().briefsBySession[second.sessionId];
-    await act(async () => useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 2,
-      autonomy: { ...source.autonomy!, runningBackground: { command: 0, agent: 0, monitor: 0 } },
-    }]));
+    await act(async () => {
+      publishSeat(second.sessionId, sampleSeat("working", { turn_active: true }));
+      useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 2,
+        autonomy: { ...source.autonomy!, runningBackground: { command: 0, agent: 0, monitor: 0 } },
+      }]);
+    });
     expect(popup()).toBeNull();
-    await act(async () => useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 3 }]));
+    await act(async () => {
+      publishSeat(second.sessionId, withSubagent());
+      useLiveBriefStore.getState().applyBriefs([{ ...source, briefRevision: 3 }]);
+    });
     expect(rowBadge().getAttribute("aria-pressed")).toBe("false");
     expect(popup()).toBeNull();
   });
@@ -2039,6 +2363,8 @@ describe("DashboardView Q1 chat columns", () => {
     const second = { ...tab("tab-ask", "s-ask", "Second"), agentSessionId: "agent-ask" };
     seedDashboard({
       workspace: workspace([first, second]), selectedTabId: first.id, chatColumnTabIds: [first.id, second.id],
+      seats: { [second.sessionId]: sampleSeat("working", { turn_active: true,
+        work: { count: 1, shown: 1, kinds: [{ kind: "command", count: 1 }] } }) },
       briefs: [brief({
         pendingInputKind: null, pendingPrompt: null, pendingOptions: [], operationalState: "running",
         autonomy: {
@@ -2461,15 +2787,21 @@ describe("DashboardView Q1 chat columns", () => {
       const item = { ...tab("restore-column", "restore-pty", "Reading"), agentKind: kind };
       const sid = item.sessionId;
       seedDashboard({ workspace: workspace([item]), selectedTabId: item.id });
-      const observe = (liveAgentKind: string | null, known: boolean, ptyAlive = true) =>
-        usePaneMetadataStore.setState({ volatileMetadata: { [sid]: { ptyAlive, liveAgentKind, liveAgentObservationKnown: known } } });
-      observe(kind, true);
+      const { setLiveAgent, removeMetadata } = usePaneMetadataStore.getState();
+      // Only the owner handoff reconstructs the row. Monitor readings remember a CLI seen on this PTY.
+      const reattach = (ptyAlive: boolean) => usePaneMetadataStore.setState(state => ({
+        volatileMetadata: { ...state.volatileMetadata, [sid]: { ptyAlive, liveAgentKind: null, liveAgentObservationKnown: false } },
+      }));
+      setLiveAgent(sid, kind, true);
       mocks.mappings.mockResolvedValue({ [sid]: { agent_kind: kind, session_id: "same-conversation" } });
       const page = {
         readerId: sid, sourceGeneration: "g", snapshotEnd: "80",
+        // Four exchanges keep all eight rows visible instead of folding seven reports into one reply.
         items: Array.from({ length: 8 }, (_, i) => ({
           occurrenceId: "g:" + i, sourceStart: String(i * 10), sourceEnd: String(i * 10 + 10),
-          slot: 0, kind: "assistant", timestamp: NOW + i, text: "archived reply " + i,
+          slot: 0, timestamp: NOW + i,
+          ...(i % 2 === 0 ? { kind: "user", text: "instruction " + i }
+            : { kind: "assistant", text: "archived reply " + i, turnEnd: true }),
           bodyRef: null, callId: null, tool: null, target: null, aliases: [],
         })),
         olderCursor: null, newerCursor: "tail", latestCursor: "latest", scanContinuation: null,
@@ -2497,6 +2829,11 @@ describe("DashboardView Q1 chat columns", () => {
         const original = log()!;
         expect(original.textContent).toContain("archived reply 7");
         let extent = 600, top = 400;
+        const rows = original.querySelectorAll<HTMLElement>("[data-archive-row]");
+        expect(rows).toHaveLength(8);
+        rows.forEach((row, index) => {
+          row.getBoundingClientRect = () => new DOMRect(0, index * 75 - top, 480, 75);
+        });
         Object.defineProperties(original, {
           scrollHeight: { get: () => extent }, clientHeight: { get: () => 200 },
           scrollTop: { get: () => top, set: (v: number) => { top = Math.min(v, extent - 200); } },
@@ -2506,6 +2843,7 @@ describe("DashboardView Q1 chat columns", () => {
           original.scrollTop = 150;
           original.dispatchEvent(new Event("scroll"));
         });
+        expect(top).toBe(following ? 400 : 150);
         const resize = async (minimized: boolean) => act(async () => {
           setViewportWidth(minimized ? 147 : 1920);
           hidden.mockReturnValue(minimized);
@@ -2517,23 +2855,26 @@ describe("DashboardView Q1 chat columns", () => {
         expect(log()).toBe(original);
         // Native reattach invalidates the owner, then publishes it before
         // the process monitor knows the foreground agent again.
-        await act(async () => observe(null, false, false));
-        await act(async () => observe(null, false));
+        await act(async () => reattach(false));
+        await act(async () => reattach(true));
         extent += 80;
         await resize(false);
         expect(log()).toBe(original);
         expect(container.textContent).not.toContain("end of the full reply");
         expect(top).toBe(following ? 480 : 150);
-        await act(async () => observe(kind, true));
+        await act(async () => setLiveAgent(sid, kind, true));
         expect(log()).toBe(original);
         expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "open_transcript_history")).toHaveLength(1);
         expect(top).toBe(following ? 480 : 150);
-        await act(async () => observe(null, true));
+        await act(async () => setLiveAgent(sid, null, true));
+        expect(usePaneMetadataStore.getState().volatileMetadata[sid]).toMatchObject({
+          ptyAlive: true, liveAgentKind: null, liveAgentSeen: true,
+        });
         expect(log()).toBeNull();
         expect(container.textContent).toContain("end of the full reply");
       } finally {
         hidden.mockRestore();
-        await act(async () => usePaneMetadataStore.setState({ volatileMetadata: {} }));
+        await act(async () => removeMetadata(sid));
       }
     },
   );
@@ -3184,6 +3525,125 @@ describe("DashboardView multi-open columns", () => {
     expect(container.querySelector<HTMLElement>(`[data-dashboard-row='${first.id}']`)?.dataset.dashboardOpen).toBe("true");
   });
 
+  it("passes complete automatic titles to the draft checker for the active tab and read-ahead", async () => {
+    const [active, ahead] = ["active", "ahead"].map(name => ({
+      ...tab(name, "s-" + name, ""),
+      displayName: name.repeat(12) + " creds: {password: *toy}",
+      displayNameSource: "auto" as const,
+    }));
+    seedDashboard({ workspace: workspace([active, ahead]), selectedTabId: active.id });
+    for (const item of [active, ahead]) expect(getTabDisplayLabel(item)).not.toContain("toy");
+    await renderDashboard();
+    expect(mocks.observeActiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: active.sessionId, tabLabel: active.displayName,
+    }));
+    expect(mocks.observeAheadSessions).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ sessionId: ahead.sessionId, tabLabel: ahead.displayName }),
+    ]));
+  });
+
+  it("opens a stopped plan from the attention column and resumes its saved version", async () => {
+    const first = tab("tab-first", "s-first", "First");
+    const plan = { workOrderId: "previous", planVersion: 2, goal: "図をまとめる", sealedAt: NOW - 500 };
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "workorder_preview" && (args as { id?: string | null })?.id === null) return [plan];
+      if (command === "workorder_go") return { sealed: "alreadySealed", spawnRequestId: "previous:2:b:spawn" };
+      return invoke(command, args);
+    });
+    seedDashboard({ workspace: workspace([first]), selectedTabId: first.id });
+    await renderDashboard();
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-attention-nav='true']")!.click());
+
+    const column = container.querySelector<HTMLElement>("[data-dashboard-inbox-column='true']")!;
+    const resume = column.querySelector<HTMLButtonElement>('[aria-label="「図をまとめる」を再開"]')!;
+    expect(mocks.invoke.mock.calls.some(([name]) => name === "workorder_go")).toBe(false);
+    await act(async () => resume.click());
+    expect(mocks.invoke).toHaveBeenCalledWith("workorder_go", { id: plan.workOrderId, resumeVersion: plan.planVersion });
+    expect(mocks.invoke.mock.calls.some(([name]) => name === "workorder_create_draft")).toBe(false);
+    expect(column.textContent).toContain("次の作業の起動を依頼しました");
+  });
+
+  it("shows each received child report once and sends an inbox reply without an AI summary", async () => {
+    const first = tab("child-first", "s-child-first", "設計");
+    const second = tab("child-second", "s-child-second", "実装");
+    const aiEnabled = useAiSettingsStore.getState().aiEnabled;
+    const replyDraftSuggestionsEnabled = useSettingsStore.getState().replyDraftSuggestionsEnabled;
+    useAiSettingsStore.setState({ aiEnabled: true });
+    useSettingsStore.setState({ replyDraftSuggestionsEnabled: true });
+    useComposerStore.getState().clearDraft(DASHBOARD_INBOX_COLUMN_ID);
+    useComposerStore.getState().clearMentionTokens(DASHBOARD_INBOX_COLUMN_ID);
+    mocks.handleSocketCommand.mockClear().mockResolvedValue({ confirmed: true });
+    seedDashboard({ workspace: workspace([first, second]), selectedTabId: first.id,
+      chatColumnTabIds: [first.id, DASHBOARD_INBOX_COLUMN_ID], activeChatColumn: 1 });
+    try {
+      await renderDashboard();
+      const inbox = container.querySelector<HTMLElement>('[data-dashboard-chat-column="' + DASHBOARD_INBOX_COLUMN_ID + '"]')!;
+      const field = inbox.querySelector<HTMLTextAreaElement>("textarea.cmux-dashboard-composer-input")!;
+      const type = async (text: string) => act(async () => {
+        field.focus();
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
+        field.setSelectionRange(text.length, text.length);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const mention = async (label: string) => {
+        await type("@" + label);
+        await act(async () => {
+          field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        });
+      };
+      const send = async (text: string) => {
+        await type(text);
+        await act(async () => inbox.querySelector<HTMLButtonElement>(".cmux-dashboard-composer-send")!.click());
+      };
+      await mention("設計");
+      await mention("実装");
+      await send("確認してください");
+      expect(inbox.querySelector('[aria-label="報告"]')).toBeNull();
+      const reports = [first, second].map(child => brief({
+        ptySessionId: child.sessionId, operationalState: "ended", updatedAt: NOW + 1,
+      }));
+      await act(async () => {
+        useReportInboxStore.getState().ingestLiveBriefs(reports);
+        useReportInboxStore.getState().ingestLiveBriefs(reports);
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect([...inbox.querySelectorAll('[aria-label="報告"] li')].map(row => row.textContent)).toEqual([
+        expect.stringMatching(/設計.*応答が終わり/), expect.stringMatching(/実装.*応答が終わり/),
+      ]);
+      await mention("設計");
+      await mention("実装");
+      await send("もう一度確認してください");
+      expect(inbox.querySelectorAll('[aria-label="報告"] li')).toHaveLength(2);
+      const repeated = reports.map(report => ({
+        ...report, briefRevision: report.briefRevision + 1, lastEventAt: Date.now() + 1, updatedAt: Date.now() + 1,
+      }));
+      await act(async () => {
+        useReportInboxStore.getState().ingestLiveBriefs(repeated);
+        useReportInboxStore.getState().ingestLiveBriefs(repeated);
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect([...inbox.querySelectorAll('[aria-label="報告"] li strong')].map(row => row.textContent))
+        .toEqual(["設計", "実装", "設計", "実装"]);
+      await mention("実装");
+      await send("続けてください");
+      expect(mocks.handleSocketCommand.mock.calls.filter(([cmd]) => cmd === "pane.send_text")).toEqual([
+        ["pane.send_text", { sessionId: first.sessionId, text: "確認してください", enter: true }],
+        ["pane.send_text", { sessionId: second.sessionId, text: "確認してください", enter: true }],
+        ["pane.send_text", { sessionId: first.sessionId, text: "もう一度確認してください", enter: true }],
+        ["pane.send_text", { sessionId: second.sessionId, text: "もう一度確認してください", enter: true }],
+        ["pane.send_text", { sessionId: second.sessionId, text: "続けてください", enter: true }],
+      ]);
+      expect(field.value).toBe("");
+      expect(mocks.invoke).not.toHaveBeenCalledWith("run_next_action_judge", expect.objectContaining({ purpose: "report-summary" }));
+    } finally {
+      await act(async () => {
+        useSettingsStore.setState({ replyDraftSuggestionsEnabled });
+        useAiSettingsStore.setState({ aiEnabled });
+      });
+    }
+  });
+
   it("renders the attention column beside a chat column", async () => {
     const { DASHBOARD_INBOX_COLUMN_ID } = await import("../../src/stores/dashboardViewStore");
     const first = tab("tab-first", "s-first", "First");
@@ -3294,6 +3754,7 @@ describe("DashboardView compact minimap and independent side panels", () => {
     seedDashboard({
       workspace: workspace([first, second]), selectedTabId: second.id,
       chatColumnTabIds: [first.id, second.id], activeChatColumn: 1,
+      seats: { [first.sessionId]: sampleSeat("needs_answer") },
       attention: { [first.sessionId]: inputAttention(first.sessionId, 1) },
     });
     useSessionAttentionStore.setState({
@@ -3322,6 +3783,7 @@ describe("DashboardView compact minimap and independent side panels", () => {
     const second = tab("current", "other-session", "Current");
     const sid = first.sessionId;
     seedDashboard({ workspace: workspace([first, second]), selectedTabId: second.id, chatColumnTabIds: [first.id, second.id], activeChatColumn: 1,
+      seats: { [sid]: sampleSeat("needs_answer") },
       attention: { [sid]: { ...inputAttention(sid, 1), stateSince: NOW, sessionEpoch: 1 } },
       briefs: [brief({ ptySessionId: sid, telemetryHealth: "ended", telemetryDetail: "readFailed" })] });
     useSessionAttentionStore.setState({ statusSignalsBySession: { [sid]: { activity: "idle", health: "fresh", lastMonitorAt: NOW,
@@ -3339,6 +3801,7 @@ describe("DashboardView compact minimap and independent side panels", () => {
     const second = tab("map-selected", "map-current", "Selected");
     seedDashboard({
       workspace: workspace([first, second]), selectedTabId: second.id,
+      seats: { [first.sessionId]: sampleSeat("needs_answer") },
       attention: { [first.sessionId]: inputAttention(first.sessionId, 1) },
     });
     useSessionAttentionStore.setState({
@@ -3459,6 +3922,7 @@ describe("Enter in a dashboard question column", () => {
     mocks.handleSocketCommand.mockResolvedValue({ confirmed: true });
     useComposerStore.setState({ draftBySession: {}, commandKindBySession: {}, questionGuardBySession: {} });
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds: [item.id], activeChatColumn: 0,
+      seats: { [item.sessionId]: sampleSeat(ended ? "stopped" : "idle") },
       briefs: [brief({ ptySessionId: item.sessionId, operationalState: ended ? "ended" : "running",
         telemetryHealth: ended ? "ended" : "live", pendingPrompt: null, pendingInputKind: null, pendingOptions: [],
         promptEventId: null, promptHash: null })] });
@@ -3471,18 +3935,26 @@ describe("Enter in a dashboard question column", () => {
     await act(async () => field.focus());
     return field;
   };
-  const ask = async (id = "q") => act(async () => useLiveBriefStore.setState({ briefsBySession: {
-    [item.sessionId]: brief({ ptySessionId: item.sessionId, promptEventId: id, pendingInputKind: "freeText" }),
-  } }));
+  const ask = async (id = "q") => act(async () => {
+    publishSeat(item.sessionId, sampleSeat("needs_answer"));
+    useLiveBriefStore.setState({ briefsBySession: {
+      [item.sessionId]: brief({ ptySessionId: item.sessionId, promptEventId: id, pendingInputKind: "freeText" }),
+    } });
+  });
   const type = async (text: string) => act(async () => useComposerStore.getState().setDraft(item.sessionId, text));
   const other = async () => act(async () => {
-    container.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other")!.click();
+    const button = container.querySelector<HTMLButtonElement>(".cmux-dashboard-qcard-other");
+    // A question without an identity has no card. An answer may already have been begun for it.
+    if (button) button.click();
+    else useComposerStore.getState().beginAnswer(item.sessionId, useLiveBriefStore.getState().briefsBySession[item.sessionId]);
     vi.advanceTimersByTime(50);
   });
   const resolved = () => brief({ ptySessionId: item.sessionId, operationalState: "running", pendingInputKind: null,
     pendingPrompt: null, pendingOptions: [], promptEventId: null, promptHash: null, ptyInputRevision: 2, briefRevision: 2 });
-  const publish = async (next?: LiveSessionBrief) => act(async () =>
-    useLiveBriefStore.setState({ briefsBySession: next ? { [item.sessionId]: next } : {} }));
+  const publish = async (next?: LiveSessionBrief) => act(async () => {
+    publishSeat(item.sessionId, sampleSeat("idle"));
+    useLiveBriefStore.setState({ briefsBySession: next ? { [item.sessionId]: next } : {} });
+  });
   it("reopens a column without a warning and sends once after an empty answer and a switch", async () => {
     await setup();
     await ask();
@@ -3700,12 +4172,32 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     mocks.submitAskQuestionChoice.mockClear();
     mocks.submitAskQuestionReview.mockClear();
     mocks.isAskQuestionBusy.mockReturnValue(false);
+    // The dashboard reads the terminals it covers. These go on showing what each test puts there.
+    mocks.readPaneTail.mockRejectedValue(new Error("not drawn"));
+  });
+  afterEach(() => { mocks.readPaneTail.mockReset().mockResolvedValue([]); });
+
+  it.each(["stopped", "cut"] as const)("drops the question of a CLI that is gone (%s)", async (kind) => {
+    const item = askTab("gone", "ask-gone", "Request");
+    seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, seats: { [item.sessionId]: sampleSeat("needs_answer") } });
+    const terminal = await import("../../src/components/terminal/XTermWrapper");
+    const mounted = vi.spyOn(terminal, "hasMountedTerminal").mockReturnValue(true);
+    try {
+      ingestAskQuestionLines(item.sessionId, fixtures.single, NOW);
+      await renderDashboard();
+      expect(useAskQuestionStore.getState().bySession[item.sessionId].screen).not.toBeNull();
+      await act(async () => useSessionAttentionStore.setState({ seatBySession: { [item.sessionId]: sampleSeat(kind) } }));
+      expect(useAskQuestionStore.getState().bySession[item.sessionId].screen).toBeNull();
+    } finally {
+      mounted.mockRestore();
+    }
   });
 
   it("keeps a matching terminal question from submitting a draft during a read failure", async () => {
     const item = askTab("read-failure", "ask-read-failure", "Request");
     const sid = item.sessionId;
     seedDashboard({ workspace: workspace([item]), selectedTabId: item.id, chatColumnTabIds: [item.id], activeChatColumn: 0,
+      seats: { [sid]: sampleSeat("needs_answer") },
       attention: { [sid]: { ...inputAttention(sid, 1), stateSince: NOW, sessionEpoch: 1 } },
       briefs: [brief({ ptySessionId: sid, agentKind: "claude", operationalState: "ended", telemetryHealth: "ended",
         telemetryDetail: "readFailed", pendingInputKind: null, pendingPrompt: null, pendingOptions: [],
@@ -3745,6 +4237,46 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     const chip = container.querySelector(".cmux-dashboard-askchip");
     expect(chip?.textContent).toContain("Other session");
     expect(chip?.textContent).toContain("Which layout do you prefer?");
+  });
+
+  describe("a question that was just answered", () => {
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const answer = (item: PaneTab) => act(async () => useAskQuestionStore.getState().noteAnswered(item.sessionId, `input-${item.sessionId}`));
+    const seedAsking = (shown: PaneTab, asking: PaneTab[]) => seedDashboard({
+      workspace: workspace([...new Set([shown, ...asking])]), selectedTabId: shown.id,
+      seats: Object.fromEntries(asking.map(item => [item.sessionId, sampleSeat("needs_answer")])),
+      attention: Object.fromEntries(asking.map((item, index) => [item.sessionId, inputAttention(item.sessionId, index + 1)])),
+      briefs: asking.map(item => brief({ ptySessionId: item.sessionId, agentKind: "claude", pendingInputKind: "choice", pendingPrompt: "どちらにしますか？" })),
+    });
+
+    it("comes back when its own time is over, whatever was answered after it", async () => {
+      const first = askTab("tab-first", "s-first", "First session"), second = askTab("tab-second", "s-second", "Second session");
+      seedAsking(askTab("tab-shown", "s-shown", "Shown session"), [first, second]);
+      await renderDashboard();
+      const chips = () => [...container.querySelectorAll(".cmux-dashboard-askchip")].map(chip => chip.textContent!.includes("First") ? "first" : "second").sort();
+      expect(chips()).toEqual(["first", "second"]);
+      await answer(first);
+      await pass(4_000);
+      await answer(second);
+      expect(chips()).toEqual([]);
+      await pass(ANSWER_SETTLES_MS - 4_000);
+      expect(chips()).toEqual(["first"]);
+      await pass(4_000);
+      expect(chips()).toEqual(["first", "second"]);
+    });
+
+    it("is not asked again over the dashboard while the record is behind", async () => {
+      const asking = askTab("tab-turn", "s-turn", "Turn session");
+      seedAsking(asking, [asking]);
+      useDashboardViewStore.setState({ yourTurnTabId: asking.id });
+      await renderDashboard();
+      const prompt = () => container.querySelector(".cmux-your-turn-overlay .cmux-dashboard-qcard-prompt")?.textContent;
+      expect(prompt()).toBe("どちらにしますか？");
+      await answer(asking);
+      expect(prompt()).toBeUndefined();
+      await pass(ANSWER_SETTLES_MS);
+      expect(prompt()).toBe("どちらにしますか？");
+    });
   });
 
   it("keeps the Ask draft focused across a window switch and consumes Enter locally", async () => {
@@ -3794,6 +4326,7 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     seedDashboard({
       workspace: workspace([asking]),
       selectedTabId: asking.id,
+      seats: { [asking.sessionId]: sampleSeat("needs_answer") },
       attention: { [asking.sessionId]: inputAttention(asking.sessionId, 1) },
     });
     ingestAskQuestionLines(asking.sessionId, fixtures.single, NOW);
@@ -3833,6 +4366,12 @@ describe("DashboardView AskUserQuestion screen questions", () => {
     container.appendChild(card);
     button.focus();
 
+    await act(async () => {
+      for (const held of [{ repeat: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }]) {
+        button.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true, cancelable: true, ...held }));
+      }
+    });
+    expect(mocks.submitAskQuestionChoice).not.toHaveBeenCalled();
     await act(async () => {
       button.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true, cancelable: true }));
     });
@@ -3958,7 +4497,11 @@ describe("more panel inside the real dashboard root (N9 plan 1 round 3)", () => 
   // The panel is portalled into the dashboard root, outside the composer's data-livebrief-interactive
   // wrapper; its own marker keeps the root's document-level shortcuts from firing for it.
   beforeEach(() => { panelProbe.on = true; });
-  afterEach(() => { panelProbe.on = false; });
+  afterEach(async () => {
+    // The probe replaces a hook, so it may not change while the panel is drawn.
+    await act(async () => root.render(null));
+    panelProbe.on = false;
+  });
 
   async function openPanel(onClose: ReturnType<typeof vi.fn>) {
     const first = tab("tab-first", "s-first", "First");
@@ -3967,6 +4510,7 @@ describe("more panel inside the real dashboard root (N9 plan 1 round 3)", () => 
       workspace: workspace([first, second]),
       selectedTabId: first.id,
       chatColumnTabIds: [first.id],
+      seats: { "s-first": sampleSeat("ended", { review: true }), "s-second": sampleSeat("ended", { review: true }) },
       attention: { "s-first": doneAttention("s-first"), "s-second": doneAttention("s-second") },
     });
     useAiSettingsStore.setState({ aiEnabled: true } as never);

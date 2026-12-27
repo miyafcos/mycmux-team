@@ -1,7 +1,7 @@
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
 import { useWorkspaceListStore } from "./workspaceListStore";
-import { trustedLiveTailAttentionKey, trustedLiveTailStatus } from "../lib/liveTail/status";
+import { hasPreviousPtyAttention, liveTailStatus, trustedLiveTailAttentionKey, trustedLiveTailSeat } from "../lib/liveTail/status";
 import { hasWorkingScreenEvidence } from "../lib/agentDormancy";
 import { isolateSubscribers } from "../lib/isolatedStoreListeners";
 import { TERMINAL_IPC_TIMEOUT_MS } from "../lib/terminalDeadline";
@@ -107,7 +107,12 @@ function needsRevalidation(target: LiveTailTarget, entry?: LiveTailEntry): boole
 }
 
 function shouldRead(target: LiveTailTarget, entry?: LiveTailEntry): boolean {
-  return statusForLiveTailTarget(target) !== "idle" || needsRevalidation(target, entry);
+  if (statusForLiveTailTarget(target) !== "idle" || needsRevalidation(target, entry)) return true;
+  // Keep the error or limit visible even though there is no question to answer.
+  const seat = trustedLiveTailSeat(target.sessionId);
+  if (!seat || seat.dormant || seat.done_marked) return false;
+  // The previous seat still labels the row, but must not suppress the replacement's first screen.
+  return seat.needs_you || (!entry?.evidence.observations && hasPreviousPtyAttention(target.sessionId));
 }
 
 export function liveTailScreenRetained(target: LiveTailTarget, entry?: LiveTailEntry): boolean {
@@ -115,7 +120,7 @@ export function liveTailScreenRetained(target: LiveTailTarget, entry?: LiveTailE
 }
 
 export function statusForLiveTailTarget(target: LiveTailTarget): LiveTailTarget["status"] {
-  return trustedLiveTailStatus(target.sessionId) ?? (target.waitingForReply ? "waiting" : target.status);
+  return liveTailStatus(target.sessionId) ?? target.status;
 }
 
 export function factForLiveTailTarget(target: LiveTailTarget, entry?: LiveTailEntry): LiveTailFact {
@@ -137,8 +142,7 @@ export function factForLiveTailTarget(target: LiveTailTarget, entry?: LiveTailEn
 export function liveTailTargetsForView(targets: readonly LiveTailTarget[], entries: Readonly<Record<string, LiveTailEntry>>) {
   return targets.map(target => {
     const entry = entries[target.sessionId], fact = factForLiveTailTarget(target, entry);
-    const inputIdle = fact.kind === "idle" && statusForLiveTailTarget(target) !== "waiting"
-      && !(exceptional(entry) && liveTailAttentionChanged(target, entry));
+    const inputIdle = fact.kind === "idle" && !(exceptional(entry) && liveTailAttentionChanged(target, entry));
     return { target, entry, fact, inputIdle };
   });
 }
@@ -540,7 +544,7 @@ export function createLiveTailController(dependencies: LiveTailDependencies) {
     return { generatedAt: Date.now(), tabs: liveTailTargetsForView(state.targets, state.entries)
       .map(({ target: { status: _status, ...target }, entry, fact }) => {
         const observation = entry?.evidence.observation ?? emptyObservation();
-        return { ...target, waitingForReply: statusForLiveTailTarget({ ...target, status: _status }) === "waiting", fact,
+        return { ...target, waitingForReply: liveTailStatus(target.sessionId) === "waiting", fact,
           rows: observation.crop.rows, lastOutputAt: observation.lastOutputAt,
           readable: observation.crop.readable && fact.kind !== "unreadable", observedAt: observation.observedAt };
       }) };

@@ -89,6 +89,7 @@ import { OverlayShell } from "../../src/components/common/OverlayShell";
 import { GroupingStatusBar } from "../../src/components/dashboard/GroupingStatusBar";
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import { groupingBoundary } from "../../src/components/layout/groupingBoundary";
 import {
   type GroupingDragCancelReason,
@@ -542,6 +543,8 @@ function source(relativePath: string): string {
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
   localStorage.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.value = structuredClone(mockGroupingAnalysis);
   boundaryHarness.previews = [];
   boundaryHarness.prepared = [];
@@ -877,6 +880,7 @@ describe("C. DnD equals click equals popover", () => {
         resetStores();
         __resetGroupingPrecomputeForTests();
         localStorage.clear();
+        localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
       }
       results.push(await captureMovePath(kind));
     }

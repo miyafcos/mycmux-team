@@ -1,4 +1,4 @@
-use super::{chunk, message_text, records, Evidence, TitleRequest};
+use super::{chunk, handed_over, message_text, records, Evidence, TitleRequest};
 use std::path::{Path, PathBuf};
 #[path = "claude_location.rs"]
 mod claude_location;
@@ -12,13 +12,13 @@ pub(super) fn locate(request: &TitleRequest) -> Option<PathBuf> {
 pub(super) fn locate_codex_wrapper(request: &TitleRequest) -> Option<PathBuf> {
     locate_at(crate::ailog::claude_codex_root(), crate::ailog::claude_root(), request)
 }
-fn title(bytes: &[u8]) -> Option<String> {
+fn title(bytes: &[u8], ai_counts: bool) -> Option<String> {
     let mut custom = None;
     let mut ai = None;
     for record in records(bytes) {
         let (slot, field) = match record.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "custom-title" => (&mut custom, "customTitle"),
-            "ai-title" => (&mut ai, "aiTitle"),
+            "ai-title" if ai_counts => (&mut ai, "aiTitle"),
             _ => continue,
         };
         if let Some(text) = record
@@ -32,13 +32,15 @@ fn title(bytes: &[u8]) -> Option<String> {
     custom.or(ai)
 }
 pub(super) fn read(path: &Path) -> Evidence {
-    let session_title = title(&chunk(path, 2 * 1024 * 1024, true).unwrap_or_default())
-        .or_else(|| title(&chunk(path, 256 * 1024, false).unwrap_or_default()));
     let head = chunk(path, 512 * 1024, false).unwrap_or_default();
     let prompt = records(&head)
         .filter(|r| r["type"] == "user")
         .filter_map(|r| message_text(&r["message"]))
         .find(|s| !s.starts_with('<'));
+    // Claude makes its title from the first message alone, so here it would only name the prompt's file.
+    let ai_counts = !prompt.as_deref().is_some_and(handed_over);
+    let session_title = title(&chunk(path, 2 * 1024 * 1024, true).unwrap_or_default(), ai_counts)
+        .or_else(|| title(&chunk(path, 256 * 1024, false).unwrap_or_default(), ai_counts));
     Evidence {
         title: session_title,
         prompt,

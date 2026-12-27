@@ -96,13 +96,13 @@ const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; reado
   "cli_account.error.rename_failed":
     "原因: アカウント名を変更できませんでした。次にすること: 一覧を更新してから、もう一度お試しください。",
   "cli_account.error.orphan_not_found":
-    "原因: 未登録の保存情報が見つかりません。次にすること: 一覧を更新してから選び直してください。",
+    "原因: 一覧に無いログインの情報が見つかりません。次にすること: 一覧を更新してから選び直してください。",
   "cli_account.error.orphan_invalid":
-    "原因: 未登録の保存情報を読み取れませんでした。次にすること: 不要なら破棄し、必要ならCLIでログインし直して登録してください。",
+    "原因: 一覧に無いログインの情報を読み取れませんでした。次にすること: 不要なら「捨てる」を選び、必要ならCLIでログインし直して登録してください。",
   "cli_account.error.orphan_identity_already_registered":
     "原因: 同じアカウントはすでに登録されています。次にすること: 登録済み一覧を確認し、不要な未登録情報は破棄してください。",
   "cli_account.error.orphan_manage_failed":
-    "原因: 未登録の保存情報を処理できませんでした。次にすること: 保存先のアクセス権を確認して、もう一度お試しください。",
+    "原因: 一覧に無いログインの情報を処理できませんでした。次にすること: 保存先のアクセス権を確認して、もう一度お試しください。",
   "cli_account.error.claude_identity_unreadable":
     "原因: Claudeのログイン情報を読み取れませんでした。次にすること: Claudeでログイン状態を確認してください。",
   "cli_account.error.claude_identity_invalid":
@@ -113,6 +113,7 @@ const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; reado
     "原因: Codexのログイン情報を解析できませんでした。次にすること: Codexで再ログインしてください。",
   "cli_account.error.codex_credentials_store_unsupported":
     "原因: Codexの認証情報の保存先がファイル以外に設定されているため、切り替えできません。次にすること: Codexのconfig.tomlでcli_auth_credentials_storeを「file」に設定してから、もう一度お試しください。",
+  "CLI account switching is disabled while a test profile is active": "試用版ではアカウントを切り替えられません。",
   "cli_account.error.codex_config_unreadable":
     "原因: Codexの認証情報の保存先の設定を読み取れませんでした。次にすること: Codexのconfig.tomlの内容とアクセス権を確認して、もう一度お試しください。",
   "cli_account.error.codex_login_file_missing":
@@ -136,7 +137,7 @@ const CLI_ACCOUNT_MESSAGES: Record<string, string | { readonly ja: string; reado
   "cli_account.warning.active_snapshot_refreshed":
     "使用中アカウントの保存情報を更新しました。認証情報の切り替えは行っていません。",
   "cli_account.warning.unregistered_live_login_saved":
-    "切り替え前の未登録ログインを保存しました。設定画面の「未登録の保存情報」から登録または破棄できます。",
+    "切り替え前のログインを保存しました。設定の「アカウント・使用量」→「一覧に無いログイン」で「一覧に足す」か「捨てる」を選べます。",
   "cli_account.warning.restored_identity_mismatch":
     "反映後のログインが対象アカウントと一致しません。バックアップフォルダーを確認し、CLIでログイン状態を確認してください。",
   "cli_account.warning.switch_metadata_not_saved":
@@ -165,9 +166,10 @@ export function cliAccountMessage(value: unknown): string {
 /** Translate only account launch keys. Other terminal errors keep their existing presentation. */
 export function cliAccountLaunchErrorMessage(value: unknown): string | null {
   const raw = value instanceof Error ? value.message : typeof value === "string" ? value : "";
-  const key = raw === "launch_account_not_found" ? "cli_account.error.launch_account_not_found" : raw;
-  if (!/^cli_account\.error\.[a-z_]+$/.test(key)) return null;
-  return cliAccountMessage(key) + "\n設定のアカウントで、タブ用のトークンかログインを済ませてから、タブを開き直してください";
+  // A removed account has nothing to sign in to; its message already says what to do.
+  if (raw === "launch_account_not_found") return cliAccountMessage("cli_account.error.launch_account_not_found");
+  if (!/^cli_account\.error\.[a-z_]+$/.test(raw)) return null;
+  return cliAccountMessage(raw) + "\n設定のアカウントで、タブ用のトークンかログインを済ませてから、タブを開き直してください";
 }
 
 /** Only this backend refusal changes duplicate/publish/join presentation. */

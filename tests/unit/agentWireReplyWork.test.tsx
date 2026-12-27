@@ -50,7 +50,9 @@ it("puts one live clock below every visible message, and keeps all work behind t
   expect(log().lastElementChild).toBe(button().parentElement);
   expect(matches("article[data-trial-role=assistant]")).toEqual(["Codex確認します。", "Codex確認できました。"]);
   expect(shownSteps()).toHaveLength(0);
-  expect(matches(".trial-fold__count, .trial-fold__failed, .trial-fold__declined")).toEqual([]);
+  expect(matches(".trial-fold__count, .trial-fold__declined")).toEqual([]);
+  // The failures alone show while the record is closed.
+  expect(matches(".trial-fold__failed")).toEqual(["失敗 1 件"]);
   act(() => vi.advanceTimersByTime(1_000));
   expect(button().textContent).toBe("考え中 13秒");
   draw({ turnEnds: { a: "completed" }, turnTimes: { a: { start: t0, end: t0 + 200_000, pausedMs: 8000 } } });

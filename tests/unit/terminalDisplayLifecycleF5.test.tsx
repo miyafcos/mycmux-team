@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -128,11 +128,12 @@ vi.mock("../../src/components/dashboard/DashboardView", () => ({ DashboardView: 
 import { DetachedDashboardSurface } from "../../src/components/dashboard/DetachedDashboardSurface";
 import * as resync from "../../src/components/terminal/terminalResyncScheduler";
 import TerminalPane from "../../src/components/workspace/TerminalPane";
+import CrsmPalette, { __resetCrsmSessionCacheForTests } from "../../src/components/CommandPalette/CrsmPalette";
 import { terminalPaneStrings } from "../../src/components/workspace/terminalPaneStrings";
 import { useToastStore } from "../../src/stores/toastStore";
 import { sessionDraft, eraseSequenceFor, restorableText } from "../../src/lib/inputLineDraft";
 import { MAX_CACHED_TERMINALS, cacheOrDisposeOnUnmount, type CachedTerm } from "../../src/components/terminal/terminalCache";
-import { TerminalStreamHealth, terminalHealthMonitor } from "../../src/lib/terminalStreamHealth";
+import { TerminalHealthMonitor, TerminalStreamHealth, terminalHealthMonitor } from "../../src/lib/terminalStreamHealth";
 import { observePtyEpoch, ptyReadGeneration } from "../../src/lib/ptyReadGeneration";
 import { PtyRecorder, serializePtyRecording } from "../../src/lib/ptyReplay";
 import { expectTearoutAttachments } from "../../src/lib/tearout/sessionAttachment";
@@ -142,8 +143,15 @@ import XTermWrapper, { TERMINAL_SEARCH_EVENT } from "../../src/components/termin
 import { evictTerminalCache, liveTerms, termCache, isTerminalParsingCurrentOutput } from "../../src/components/terminal/terminalCache";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
+import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
+import { useNewWorkspace } from "../../src/components/setup/useNewWorkspace";
+import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
+import { prepareStartupSessionGate } from "../../src/lib/startupSessionGate";
 import { useUiStore } from "../../src/stores/uiStore";
+import { useThemeStore } from "../../src/stores/themeStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 
 let host: HTMLDivElement, root: Root, sequence = 0, sessionId: string;
@@ -174,8 +182,8 @@ function output(data: string): void {
 function deliverFrame(data: string, start: number, resync = false): void {
   mocks.channels.get(sessionId).onmessage(dataFrame(data, start, resync));
 }
-function dataFrame(data: string, start: number, resync = false): ArrayBuffer {
-  const bytes = new TextEncoder().encode(data);
+function dataFrame(data: string | Uint8Array, start: number, resync = false): ArrayBuffer {
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
   const frame = new ArrayBuffer(40 + bytes.length), view = new DataView(frame);
   new Uint8Array(frame).set([0x4d, 0x43, 0x58, 0x31]);
   view.setUint32(4, Number(resync), true);
@@ -207,6 +215,7 @@ beforeEach(() => {
   useToastStore.setState({ toasts: [] });
   mocks.holdCallbacks = false; mocks.channels.clear(); mocks.raw = "P\r\n"; mocks.offset = 0; mocks.producerEpoch = 1; mocks.alive = true;
   mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "human_sent_snapshot") return { since: 1, sent: {} };
     if (command === "get_session_output_snapshot") return { [sessionId]: mocks.backendAt };
     if (command === "get_codex_restore_epoch") return mocks.producerEpoch;
     if (command === "get_terminal_config") return { font_size: 14, shell: "synthetic-shell", background: "#000000", foreground: "#ffffff", ansi: [], windows_build_number: null };
@@ -229,6 +238,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount()); evictTerminalCache(sessionId); host.remove();
+  useSessionAttentionStore.getState().resetForTests();
   vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals();
 });
 
@@ -309,6 +319,51 @@ async function cacheAt(cols: number, rows: number, agentKind?: "codex") {
   expect(termCache.has(sessionId)).toBe(true);
   mocks.invoke.mockClear();
 }
+
+it("reads the current face and dragged size after both the session probe and the first config load", async () => {
+  const initial = useThemeStore.getState();
+  const base = mocks.invoke.getMockImplementation()!;
+  let finishProbe!: () => void, finishConfig!: () => void;
+  const probe = new Promise<void>(resolve => { finishProbe = resolve; });
+  const config = new Promise<void>(resolve => { finishConfig = resolve; });
+  mocks.invoke.mockImplementation(async (command, ...args) => {
+    if (command === "is_session_alive") await probe;
+    if (command === "get_terminal_config") await config;
+    return base(command, ...args);
+  });
+  try {
+    await renderWrapper();
+    expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "is_session_alive")).toBe(true);
+    expect(mocks.terminalInstances).toHaveLength(0);
+    await act(async () => {
+      initial.setFontFamily("monospace");
+      initial.previewDrag({ fontSize: 19 });
+    });
+    await act(async () => { finishProbe(); });
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === "get_terminal_config")).toBe(true));
+    const terminal = liveTerms.get(sessionId)!;
+    expect(terminal.options.fontFamily).toBe("monospace");
+    expect(terminal.options.fontSize).toBe(19);
+    await act(async () => {
+      initial.setFontFamily("serif");
+      initial.previewDrag({ fontSize: 21 });
+    });
+    await act(async () => { finishConfig(); });
+    expect(terminal.options.fontFamily).toBe("serif");
+    expect(terminal.options.fontSize).toBe(21);
+    expect(useThemeStore.getState().fontSize).toBe(initial.fontSize);
+    await act(async () => {
+      initial.setFontSize(21);
+      initial.previewDrag(null);
+    });
+    expect(terminal.options.fontSize).toBe(21);
+    expect(useThemeStore.getState().fontSize).toBe(21);
+  } finally {
+    finishProbe();
+    finishConfig();
+    await act(async () => { useThemeStore.setState(initial); });
+  }
+});
 
 it("R1 a terminal remounted from the cache after its pane changed size sends the new size once, after the attach, and never its old size", async () => {
   // A workspace that is not one of the two kept mounted is rebuilt when it is shown again. If its
@@ -814,6 +869,27 @@ it("a closing page hands off pending diagnostic totals", () => {
   expect(summaries).toContainEqual(expect.objectContaining({ numbers: { coalesced: 1, count_paint_failed: 1 } }));
 });
 
+it.each([
+  ["terminal_reconnect_suppressed:60000", 60_000, false],
+  ["terminal_reconnect_suppressed:42000:700000", 42_000, true],
+] as const)("only announces a new ten-minute pause on a suppressed channel repair (%s)", async (error, delay, notice) => {
+  await mount();
+  const at = controlHealthTime();
+  const defer = vi.spyOn(terminalHealthMonitor, "deferReconnects").mockImplementation(() => {});
+  const invoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, ...args) => {
+    if (command === "create_session") throw error;
+    return invoke(command, ...args);
+  });
+  await terminalHealthMonitor.poll();
+  mocks.backendAt = at(100);
+  at(11_000);
+  await terminalHealthMonitor.poll();
+  await vi.waitFor(() => expect(defer).toHaveBeenCalledWith(delay));
+  const messages = feedback().filter(text => text === "端末とのつなぎ直しを止めました。「つなぎ直す」を押してください");
+  expect(messages).toHaveLength(notice ? 1 : 0);
+});
+
 it("channel recovery without channel ownership is aborted, with no diagnostic ring read", async () => {
   await mount();
   let now = Date.now();
@@ -898,9 +974,332 @@ function pauseCommand(name: string) {
   return { release, wait: () => vi.waitFor(() => expect(started).toHaveBeenCalled()) };
 }
 
+it.each([false, true])("focuses the new history pane only after attach unless another field was chosen (%s)", async interrupted => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  __resetCrsmSessionCacheForTests();
+  const row = {
+    id: "history-1", kind: "claude", label: "History", cwd: "/synthetic", preview: "draft",
+    last_activity: "2026-10-16T00:00:00Z", has_user_messages: true, source: "claude-live",
+    transcript_path: "/synthetic/record.jsonl", source_path: "", files_modified: [], incomplete_tasks: [],
+  };
+  const invoke = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === "crsm_list_sessions") return { sessions: [row], cacheAgeMs: 0, cacheTtlMs: 60000, refreshing: false };
+    if (command === "get_window_tab_index") return [];
+    if (command === "session_open_check") return { ...args, status: "ready", account_id: null };
+    return invoke(command, args);
+  });
+  function History() {
+    const [open, setOpen] = useState(true);
+    const pane = useWorkspaceListStore(state => state.getActiveWorkspace()!.panes[1]);
+    return <>
+      <div data-cmux-app-screen="">
+        <input />
+        {pane && <TerminalPane pane={pane} workspaceId="w" />}
+      </div>
+      <CrsmPalette open={open} onClose={() => setOpen(false)} />
+    </>;
+  }
+  mocks.alive = false;
+  useDashboardViewStore.setState({ open: true });
+  useUiStore.setState({ activePaneId: null, lastActivePaneId: sessionId });
+  const gate = pauseCommand("create_session");
+  try {
+    await act(async () => root.render(<History />));
+    const search = host.querySelector<HTMLInputElement>("[data-history-palette] input")!;
+    expect(document.activeElement).toBe(search);
+    await act(async () => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const pane = useWorkspaceListStore.getState().getActiveWorkspace()!.panes[1];
+    expect(pane.agentSessionId).toBe(row.id);
+    sessionId = pane.sessionId;
+    expect(useDashboardViewStore.getState().open).toBe(false);
+    expect(useUiStore.getState().activePaneId).toBe(sessionId);
+    await gate.wait();
+    expect(document.activeElement).toBe(document.body);
+    const other = host.querySelector<HTMLInputElement>("[data-cmux-app-screen] input")!;
+    if (interrupted) other.focus();
+    await act(async () => { gate.release(); });
+    await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+    const term = liveTerms.get(sessionId)!;
+    expect(document.activeElement).toBe(interrupted ? other : term.textarea);
+    if (!interrupted) {
+      await act(async () => { term.input("a", true); });
+      await vi.waitFor(() => expect(sent()).toBe("a"));
+    }
+  } finally {
+    gate.release();
+    __resetCrsmSessionCacheForTests();
+  }
+});
+
+it.each(["mouse", "keyboard", "outside click", "another field", "different tab", "Escape"])("focuses the launcher and honors its last selection across a slow attach (%s)", async method => {
+  const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.spyOn(useLauncherDirsStore.getState(), "load").mockResolvedValue(true);
+  const { launcherHiddenIds } = useSettingsStore.getState();
+  useSettingsStore.setState({ launcherHiddenIds: ["resume"] });
+  const newWorkspace = method === "keyboard" || method === "Escape";
+  function Picker() {
+    const { handleNewWorkspace, handleLauncherEscape } = useNewWorkspace();
+    const workspace = useWorkspaceListStore(state => state.getActiveWorkspace())!;
+    return <div onKeyDownCapture={handleLauncherEscape}>
+      <textarea />
+      <button onClick={handleNewWorkspace}>New</button>
+      {(!newWorkspace || workspace.id !== "w") && <TerminalPane pane={workspace.panes[0]} workspaceId={workspace.id} />}
+    </div>;
+  }
+  mocks.alive = false;
+  const gate = pauseCommand("create_session");
+  try {
+    if (!newWorkspace) useWorkspaceLayoutStore.getState().addTabToPane("w", "p", "shell-starter", "launcher");
+    await act(async () => root.render(<Picker />));
+    const previous = host.querySelector("textarea")!;
+    if (newWorkspace) {
+      previous.focus();
+      await act(async () => host.querySelector("button")!.click());
+    }
+    const search = host.querySelector<HTMLInputElement>("[data-launcher-pane] input")!;
+    expect(document.activeElement).toBe(search);
+    if (method === "Escape") {
+      const escape = () => act(async () => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "端");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await escape();
+      expect(search.value).toBe("");
+      expect(useWorkspaceListStore.getState().activeWorkspaceId).not.toBe("w");
+      expect(document.activeElement).toBe(search);
+      await escape();
+      expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("w");
+      expect(document.activeElement).toBe(previous);
+      expect(attached()).toHaveLength(0);
+      return;
+    }
+    if (method === "keyboard") {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "端末");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    } else {
+      const chip = host.querySelector<HTMLButtonElement>('[data-launcher-pane] button[title="端末"]')!;
+      await act(async () => {
+        chip.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
+        chip.click();
+      });
+    }
+    sessionId = useWorkspaceListStore.getState().getActiveWorkspace()!.panes[0].sessionId;
+    expect(useUiStore.getState().activePaneId).toBe(sessionId);
+    await gate.wait();
+    expect(document.activeElement).toBe(document.body);
+    if (method === "outside click") document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    if (method === "another field") previous.focus();
+    if (method === "different tab") act(() => useUiStore.getState().setActivePaneId("elsewhere"));
+    await act(async () => { gate.release(); });
+    await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true));
+    expect(attached()).toHaveLength(1);
+    const term = liveTerms.get(sessionId)!;
+    if (method === "mouse" || method === "keyboard") {
+      expect(document.activeElement).toBe(term.textarea);
+      await act(async () => { term.input("a", true); });
+      await vi.waitFor(() => expect(sent()).toBe("a"));
+    } else expect(document.activeElement).toBe(method === "another field" ? previous : document.body);
+  } finally {
+    gate.release();
+    if (scroll) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", scroll);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    act(() => useSettingsStore.setState({ launcherHiddenIds }));
+  }
+});
+
+it("reveals the selected startup terminal with its input ready before replay finishes", async () => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  prepareStartupSessionGate([sessionId]);
+  const attach = pauseCommand("create_session");
+  const replay = pauseCommand("get_session_scrollback");
+  try {
+    await mount(false, undefined, false);
+    await attach.wait();
+    const term = liveTerms.get(sessionId)!;
+    expect(term.element!.style.opacity).toBe("0");
+    await act(async () => { attach.release(); });
+    await replay.wait();
+    expect(document.activeElement).toBe(term.textarea);
+    const first = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh";
+    await act(async () => { for (const char of first) term.input(char, true); });
+    await vi.waitFor(() => expect(sent()).toBe(first));
+    await act(async () => { replay.release(); });
+    await vi.waitFor(() => expect(term.element!.style.opacity).not.toBe("0"));
+  } finally {
+    attach.release();
+    replay.release();
+    prepareStartupSessionGate([]);
+  }
+});
+
 const colorQueries = "\x1b]10;?\x07\x1b]11;?\x1b\\";
 const terminalQueries = colorQueries + "\x1b]12;?\x07\x1b]4;1;?\x07\x1b[5n\x1b[6n\x1b[?6n"
   + "\x1b[c\x1b[>c\x1b[?25$p\x1b[4$p\x1bP$qm\x1b\\\x1b[>q\x1b[?1004h";
+
+const humanNotes = () => mocks.invoke.mock.calls.filter(([name]) => name === "human_sent_note");
+
+it("does not mark the initial prompt on a newly launched tab", async () => {
+  mocks.alive = false;
+  mocks.raw = "initial prompt\r\n";
+  await act(async () => root.render(<XTermWrapper workspaceId="w" sessionId={sessionId} command="synthetic-shell" args={[]}
+    launchEnv={{ MYCMUX_HANDOFF: "codex", MYCMUX_HANDOFF_PROMPT_FILE: "prompt.md", MYCMUX_HANDOFF_LAUNCH_KIND: "prompt" }} />));
+  await vi.waitFor(() => expect(text()).toContain("initial prompt"));
+  expect(humanNotes()).toEqual([]);
+});
+
+it.each(["x", "\r", "\u78ba\u5b9a", "\x1b[200~pasted\x1b[201~"])("marks accepted terminal input %j", async data => {
+  await mount();
+  act(() => { usePaneMetadataStore.getState().setMetadata(sessionId, { agentSessionId: "talk" }); });
+  expect(humanNotes()).toEqual([]);
+  await act(async () => { liveTerms.get(sessionId)!.input(data, true); });
+  expect(humanNotes()).toEqual([["human_sent_note", { ids: [sessionId, "talk"] }]]);
+});
+
+it.each([
+  ["claude", "", "\x1b[B", "\x1b[B", "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No", "Do you want to proceed?\r\n  1. Yes\r\n❯ 2. No"],
+  ["claude-codex", "", "\x1b[B", "\x1b[B", "Ask User Question", "  1. Small\r\n❯ 2. Large"],
+  ["claude-codex", "ab", "t", "o", "Type your answer", "Type your answer: t"],
+  ["claude", "ab", "t", "o", "Type your answer", "t\r\nenter to submit · ctrl+g to edit · esc to cancel"],
+] as const)("preserves the %s editor (%j) through consecutive answers before the next scan", async (cli, draft, first, second, question, redraw) => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session").map(([, args]) => args);
+  act(() => usePaneMetadataStore.getState().setLiveAgent(sessionId, cli, true));
+  if (draft) await act(async () => { term.input(draft, true); });
+  const before = { ...sessionDraft(sessionId) };
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("needs_answer", {
+    turn_active: true, ask: { kind: question.startsWith("Do you") ? "approval" : "input", since: 1, count: 1, blocking: true },
+  }) } });
+  await act(async () => output(question));
+  await vi.waitFor(() => expect(usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus).toBe("waiting"));
+  await act(async () => { term.input(first, true); });
+  await act(async () => output("\x1b[2J\x1b[H" + redraw));
+  await vi.waitFor(() => expect(text()).toContain(redraw.split("\r\n").at(-1)), { interval: 5 });
+  await act(async () => { term.input(second, true); term.input("\r", true); });
+  expect(writes().slice(-3)).toEqual([first, second, "\r"].map(data => ({ sessionId, data, promptAnswer: true })));
+  expect(sessionDraft(sessionId)).toEqual(before);
+
+  // The seat may still be reporting the dialog when the editor comes back.
+  await act(async () => output("\x1b[2J\x1b[H──────────\r\n❯ " + draft + "\r\n──────────"));
+  await vi.waitFor(() => expect(text()).toContain("──────────"), { interval: 5 });
+  await act(async () => { term.input("2", true); });
+  expect(writes().at(-1)).toEqual({ sessionId, data: "2" });
+  expect(sessionDraft(sessionId).text).toBe(draft + "2");
+});
+
+it("keeps arrows and Enter in a blocking question after scanning only its numbered choices", async () => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session").map(([, args]) => args);
+  act(() => usePaneMetadataStore.getState().setLiveAgent(sessionId, "claude-codex", true));
+  await act(async () => { term.input("ab", true); });
+  const before = { ...sessionDraft(sessionId) };
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("needs_answer", {
+    turn_active: true, ask: { kind: "input", since: 1, count: 1, blocking: true },
+  }) } });
+  await act(async () => output("\x1b[2J\x1b[H  1. Small\r\n❯ 2. Large"));
+  // Wait for the scan itself, not just xterm's redraw.
+  await vi.waitFor(() => expect(usePaneMetadataStore.getState().lastLog[sessionId]).toBe("❯ 2. Large"));
+  await act(async () => { term.input("\x1b[A", true); term.input("\r", true); });
+  expect(writes().slice(-2)).toEqual(["\x1b[A", "\r"].map(data => ({ sessionId, data, promptAnswer: true })));
+  expect(sessionDraft(sessionId)).toEqual(before);
+
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("ended") } });
+  await act(async () => { term.input("\x1b[A", true); });
+  expect(writes().at(-1)).toEqual({ sessionId, data: "\x1b[A" });
+});
+
+it.each(["claude", "claude-codex"] as const)("counts committed IME text as a draft when %s has no question", async cli => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  act(() => usePaneMetadataStore.getState().setLiveAgent(sessionId, cli, true));
+  await act(async () => output("Would you like to proceed?\r\n1. No changes"));
+  await vi.waitFor(() => expect(usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus).toBe("waiting"));
+  // The turn can finish between a scan and the IME commit.
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("ended") } });
+  await act(async () => { term.input("書きかけ", true); });
+  const writes = mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session");
+  expect(writes.at(-1)?.[1]).toEqual({ sessionId, data: "書きかけ" });
+  expect(sessionDraft(sessionId).text).toBe("書きかけ");
+});
+
+it.each([
+  ["claude", "ab", "\r", "-- INSERT --", 40],
+  ["claude-codex", "", "1", "-- NORMAL --", 60],
+  ["claude", "", "2", "? for shortcuts", 120],
+] as const)("preserves the %s editor (%j) on %j before the seat learns of the approval", async (cli, draft, key, footer, cols) => {
+  mocks.fitSize = { cols, rows: 40 };
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  const lastWrite = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session").at(-1)?.[1];
+  act(() => usePaneMetadataStore.getState().setLiveAgent(sessionId, cli, true));
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: sampleSeat("working", { turn_active: true }) } });
+  if (draft) await act(async () => { term.input(draft, true); });
+  const before = { ...sessionDraft(sessionId) };
+  await act(async () => output("Do you want to proceed?\r\n\u276f 1. Yes\r\n  2. No\r\nEnter to confirm"));
+  await vi.waitFor(() => expect(usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus).toBe("waiting"));
+  const read = vi.spyOn(term.buffer.active, "getLine");
+  await act(async () => {
+    term.input(key, true);
+    expect(read.mock.calls.length).toBeLessThanOrEqual(16);
+    read.mockRestore();
+  });
+  expect(lastWrite()).toEqual({ sessionId, data: key, promptAnswer: true });
+  expect(sessionDraft(sessionId)).toEqual(before);
+
+  // The editor can also come back before the next scan.
+  const rule = "\u2500".repeat(cols);
+  await act(async () => output("\x1b[2J\x1b[H" + [
+    "Do you want to proceed?", rule, "\u276f " + draft, rule, "Model", "session", footer,
+  ].join("\r\n")));
+  await vi.waitFor(() => expect(text()).toContain(footer), { interval: 5 });
+  await act(async () => { term.input("2", true); term.input("確定", true); });
+  expect(lastWrite()).toEqual({ sessionId, data: "確定" });
+  expect(sessionDraft(sessionId).text).toBe(draft + "2確定");
+});
+
+it("keeps Claude approval keys out of the draft only on the scanned screen", async () => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session").map(([, args]) => args);
+  act(() => usePaneMetadataStore.getState().setLiveAgent(sessionId, "claude", true));
+  await act(async () => { term.input("draft", true); });
+  await act(async () => output("Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No"));
+  await vi.waitFor(() => expect(usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus).toBe("waiting"));
+  await act(async () => { term.input("1", true); });
+  expect(writes().at(-1)).toEqual({ sessionId, data: "1", promptAnswer: true });
+  expect(sessionDraft(sessionId).text).toBe("draft");
+  await act(async () => {
+    output("\r\nEnter to confirm");
+    term.input("\r", true);
+  });
+  expect(writes().at(-1)).toEqual({ sessionId, data: "\r", promptAnswer: true });
+  expect(sessionDraft(sessionId).text).toBe("draft");
+  await act(async () => output("\x1b[2J\x1b[H❯ draft"));
+  await vi.waitFor(() => expect(text()).toContain("❯ draft"));
+  await act(async () => { term.input("2", true); });
+  expect(writes().at(-1)).toEqual({ sessionId, data: "2" });
+  expect(sessionDraft(sessionId).text).toBe("draft2");
+});
+
+it("ignores mouse and device reports and records the next paste", async () => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  await act(async () => {
+    term.input("\x1b[<32;10;4M\x1b[Mabc\x1b[<64;3;2M", true);
+    term.input("\x1b[0n\x1b[?1;2c\x1b[4;8R\x1b[I\x1b[O", false);
+  });
+  expect(humanNotes()).toEqual([]);
+  await act(async () => { term.paste("pasted"); });
+  expect(humanNotes()).toEqual([["human_sent_note", { ids: [sessionId] }]]);
+});
 
 it("replays saved queries silently and answers a newly spawned PTY in the same first snapshot once", async () => {
   mocks.alive = false;
@@ -909,6 +1308,7 @@ it("replays saved queries silently and answers a newly spawned PTY in the same f
   mocks.raw = saved + "\x07new run\r\n" + colorQueries;
   await mount();
   await vi.waitFor(() => expect(sent()).toContain("]11;rgb:"));
+  expect(humanNotes()).toEqual([]);
   expect(text().slice(0, 2)).toEqual(["prior run", "new run"]);
   expect(liveTerms.get(sessionId)!.modes.sendFocusMode).toBe(false);
   expect(sent()).toMatch(/^\x1b\]10;rgb:[\da-f/]+\x1b\\\x1b\]11;rgb:[\da-f/]+\x1b\\$/i);
@@ -927,7 +1327,25 @@ it("replays an existing PTY silently but preserves mode changes, typed keys and 
   expect(sent()).toContain("]11;rgb:");
   expect(sent()).toContain("\x1b[?1;2c");
   expect(sent()).toMatch(/\x1b\[\d+;\d+R/);
+  expect(humanNotes()).toEqual([]);
   expect(sent()).toMatch(/\x1b\[[IO]/);
+});
+
+it("marks only the live parser's replies, even when Shift+F3 has the same bytes", async () => {
+  await mount();
+  const term = liveTerms.get(sessionId)!;
+  const writes = () => mocks.invoke.mock.calls.filter(([command]) => command === "write_to_session").map(([, args]) => args);
+  mocks.invoke.mockClear();
+  await act(async () => output("\x1b[1;2H\x1b[6n\x1b[c\x1b]10;?\x07\x1b[5n"));
+  await vi.waitFor(() => expect(sent()).toContain("\x1b[0n"));
+  expect(writes()).toEqual([
+    { sessionId, data: "\x1b[1;2R", terminalReply: true },
+    { sessionId, data: "\x1b[?1;2c", terminalReply: true },
+    { sessionId, data: expect.stringContaining("]10;rgb:"), terminalReply: true },
+    { sessionId, data: "\x1b[0n", terminalReply: true },
+  ]);
+  term.input("\x1b[1;2R", true);
+  await vi.waitFor(() => expect(writes().at(-1)).toEqual({ sessionId, data: "\x1b[1;2R" }));
 });
 
 it("keeps user input while a tab catches up and answers only the overlapping live batch", async () => {
@@ -1018,6 +1436,410 @@ async function pollForChannelRecovery() {
   mocks.backendAt = Date.now() - 1;
   await terminalHealthMonitor.poll();
 }
+
+describe("channel recovery evidence", () => {
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const ends = () => recovery("channel").filter(row => row.event === "end");
+  const stalls = () => recovery("channel").filter(row => row.event === "stall");
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    await mount();
+    mocks.invoke.mockClear();
+  });
+
+  function failReads(count: number, peer?: string) {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command, ...args) => {
+      if (command === "get_session_scrollback" && count-- > 0) throw Error("synthetic ring failure");
+      if (command === "get_session_output_snapshot" && peer) return { [sessionId]: mocks.backendAt, [peer]: mocks.backendAt };
+      return invoke(command, ...args);
+    });
+  }
+
+  it("retries a refused attachment on the poll after its reload was held", async () => {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    let refused = false;
+    mocks.invoke.mockImplementation(async (command, ...args) => {
+      if (command === "create_session" && !refused) {
+        refused = true;
+        throw "terminal_reconnect_suppressed:60000:reload:5:42";
+      }
+      return invoke(command, ...args);
+    });
+    mocks.raw += "continued\r\n";
+    await pollForChannelRecovery();
+    await advance(1_000);
+    expect(attached()).toHaveLength(1);
+    expect(stalls()[0].numbers.suppressed_ms).toBe(0);
+    expect(recovery("channel").find(row => row.event === "aborted")?.numbers.suppressed_ms).toBe(60_000);
+    terminalHealthMonitor.reloadHeld("5", "42");
+    await advance(2_000);
+    expect(attached()).toHaveLength(2);
+    expect(ends()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "continued"]);
+  });
+
+  it.each([false, true])("settles a lone delayed write once, without crediting a new read (epoch change = %s)", async rotate => {
+    await terminalHealthMonitor.poll();
+    await advance(100);
+    mocks.backendAt = Date.now();
+    mocks.holdCallbacks = true;
+    await act(async () => output("last-row\r\n"));
+    await advance(100);
+    expect(mocks.held).toHaveLength(1);
+    if (rotate) observePtyEpoch(sessionId, ++mocks.producerEpoch);
+    await advance(12_000);
+    expect(attached()).toHaveLength(1);
+    expect(ends()).toHaveLength(0);
+    expect(stalls()[0]).toMatchObject({ reason: "channel", stall: "write" });
+    const parse = vi.spyOn(TerminalStreamHealth.prototype, "observeParse");
+    mocks.holdCallbacks = false;
+    await act(async () => mocks.held.shift()!());
+    expect(parse).not.toHaveBeenCalled();
+    expect(ends().map(row => row.numbers.no_new_output)).toEqual([1]);
+    await advance(35_000);
+    expect(attached()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "last-row"]);
+  });
+
+  it.each(["cold", "cached", "restarted"] as const)("recovers an unread first snapshot after six failures (%s)", async mode => {
+    if (mode === "restarted") {
+      await act(async () => output("long-previous-output\r\n"));
+      await advance(100);
+      mocks.producerEpoch++;
+    }
+    await act(async () => root.render(null));
+    if (mode === "cold") evictTerminalCache(sessionId);
+    mocks.raw = mode === "restarted" ? "new\r\n" : "P\r\nmissed\r\n";
+    failReads(6);
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) => {
+      if (cmd === "get_session_output_snapshot" && mode === "cold") return { [sessionId]: null };
+      return invoke(cmd, ...args);
+    });
+    await mount(false, undefined, false);
+    await advance(6_000);
+    expect(scrollbackReads()).toBe(6);
+    expect(attached()).toHaveLength(1);
+    if (mode === "restarted") mocks.backendAt = Date.now();
+    await advance(8_000);
+    expect(scrollbackReads()).toBe(7);
+    expect(attached()).toHaveLength(2);
+    expect(stalls()[0].numbers.resync_failures).toBe(6);
+    expect(ends().map(row => row.numbers.no_new_output)).toEqual([0]);
+    expect(text().filter(Boolean)).toEqual(mode === "restarted" ? ["new"] : ["P", "missed"]);
+  });
+
+  it("does not drain a pre-reply frame again while its ring write is pending", async () => {
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) => {
+      if (cmd === "create_session") output("overlap\r\n");
+      return invoke(cmd, ...args);
+    });
+    mocks.holdCallbacks = true;
+    await pollForChannelRecovery();
+    await advance(150);
+    expect(ends()).toHaveLength(0);
+    expect(mocks.held).toHaveLength(1);
+    mocks.holdCallbacks = false;
+    await act(async () => mocks.held.shift()!());
+    await advance(200);
+    expect(ends()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "overlap"]);
+  });
+
+  it("keeps the tail received after the ring copy when a layout signal lands before its reply", async () => {
+    mocks.raw += "gap\r\n";
+    const head = snapshot();
+    let reply!: (frame: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>(resolve => { reply = resolve; });
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) =>
+      cmd === "get_session_scrollback" ? pending : invoke(cmd, ...args));
+    await pollForChannelRecovery();
+    await advance(50);
+    expect(scrollbackReads()).toBe(1);
+    await act(async () => {
+      output("tail\r\n");
+      window.dispatchEvent(new Event("mycmux:terminal-layout-change"));
+    });
+    await advance(100);
+    expect(ends()).toHaveLength(0);
+    reply(head);
+    await advance(300);
+    expect(text().filter(Boolean)).toEqual(["P", "gap", "tail"]);
+    expect(ends()).toHaveLength(1);
+    expect(scrollbackReads()).toBe(1);
+  });
+
+  it.each([false, true])("keeps one accepted write across a cache remount (parsed before parking = %s)", async parsed => {
+    const term = liveTerms.get(sessionId)!;
+    const writes = recordOrder("in-flight");
+    mocks.holdCallbacks = true;
+    await act(async () => {
+      output("in-flight\r\n");
+      if (parsed) await vi.advanceTimersByTimeAsync(50);
+      expect(mocks.held).toHaveLength(parsed ? 1 : 0);
+      expect(text().includes("in-flight")).toBe(parsed);
+      root.render(null);
+    });
+    expect(termCache.get(sessionId)?.term).toBe(term);
+    mocks.holdCallbacks = false;
+    await act(async () => { for (const callback of mocks.held.splice(0)) callback(); });
+    await mount(false, undefined, false);
+    await advance(500);
+    expect(liveTerms.get(sessionId)).toBe(term);
+    expect(scrollbackReads()).toBe(1);
+    expect(writes.filter(event => event.startsWith("write@"))).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "in-flight"]);
+  });
+
+  it.each(["exit", "unmount"] as const)("closes an unresolved replay exactly once on %s", async event => {
+    failReads(1);
+    await pollForChannelRecovery();
+    await advance(50);
+    expect(recovery("channel").map(row => row.event)).toEqual(["stall", "start"]);
+    if (event === "exit") {
+      await act(async () => { mocks.exit!(); });
+      await advance(10);
+      expect(recovery("channel").at(-1)?.event).toBe("aborted");
+    }
+    await act(async () => root.render(null));
+    await advance(500);
+    expect(recovery("channel").map(row => row.event)).toEqual(["stall", "start", "aborted"]);
+  });
+
+  it("reports the stall and closes it even if unmounted before admission replies", async () => {
+    const attach = pauseCommand("create_session");
+    try {
+      await pollForChannelRecovery();
+      await attach.wait();
+      expect(recovery("channel").map(row => row.event)).toEqual(["stall", "start"]);
+      await act(async () => root.render(null));
+      expect(recovery("channel").at(-1)?.event).toBe("aborted");
+    } finally { attach.release(); }
+    await advance(500);
+    expect(recovery("channel").map(row => row.event)).toEqual(["stall", "start", "aborted"]);
+  });
+
+  it("clears the pending reload wait when the reconnect button resumes the pause", async () => {
+    const monitor = new TerminalHealthMonitor();
+    monitor.deferReconnects(60_000, { documentId: "7", requestId: "3" });
+    monitor.deferReconnects(600_000);
+    monitor.notifyPause(600_000);
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, ...args) =>
+      cmd === "resume_terminal_reconnects" ? true : invoke(cmd, ...args));
+    useToastStore.getState().toasts.at(-1)!.action!.run();
+    await advance(1);
+    expect(monitor.suppressedMs).toBe(0);
+  });
+
+  it.each(["live", "ring"] as const)("retries a rejected %s write at the accepted UTF-8 boundary", async source => {
+    const start = mocks.raw.length;
+    const row = "A\u3042B\r\n";
+    const bytes = new TextEncoder().encode(row);
+    mocks.raw += row;
+    const send = (part: Uint8Array) => mocks.channels.get(sessionId).onmessage(dataFrame(part, start));
+    if (source === "ring") {
+      await act(async () => { send(bytes.subarray(0, 2)); });
+      await advance(100);
+    }
+    let rejected = false;
+    mocks.observeWrite = () => {
+      if (rejected) return;
+      rejected = true;
+      throw Error("synthetic rejection");
+    };
+    if (source === "live") await act(async () => { send(bytes.subarray(0, 2)); });
+    else await act(async () => deliverFrame("", start + bytes.length, true));
+    await advance(500);
+    expect(rejected).toBe(true);
+    expect(text().filter(Boolean)).toEqual(["P", "A\u3042B"]);
+  });
+
+  it("distinguishes an up-to-date ring from newly parsed output", async () => {
+    await pollForChannelRecovery();
+    await advance(500);
+    expect(ends()).toHaveLength(1);
+    expect(ends()[0].numbers.no_new_output).toBe(1);
+    expect(stalls()[0]).toMatchObject({
+      reason: "channel", stall: "channel", numbers: { resync_failures: 0, resync_pending: 0, suppressed_ms: 0 },
+    });
+  });
+
+  it("lets six failed reads exhaust their retries before one bounded reattach recovers the missing bytes", async () => {
+    const term = liveTerms.get(sessionId);
+    failReads(6);
+    mocks.raw += "missed-A\r\nmissed-B\r\n";
+    await pollForChannelRecovery();
+    await advance(6_000);
+    expect(scrollbackReads()).toBe(6);
+    expect(ends()).toHaveLength(0);
+    await advance(22_000);
+    expect(scrollbackReads()).toBe(6);
+    expect(attached()).toHaveLength(1);
+    await advance(5_000);
+    expect(attached()).toHaveLength(2);
+    expect(scrollbackReads()).toBe(7);
+    expect(stalls()[1].numbers).toMatchObject({ resync_failures: 6, resync_pending: 1 });
+    expect(ends()).toHaveLength(1);
+    expect(ends()[0].numbers.no_new_output).not.toBe(1);
+    expect(text().filter(Boolean)).toEqual(["P", "missed-A", "missed-B"]);
+    expect(liveTerms.get(sessionId)).toBe(term);
+    await advance(60_000);
+    expect(attached()).toHaveLength(2);
+  });
+
+  it("completes the original attempt when a retry succeeds before exhaustion", async () => {
+    failReads(2);
+    mocks.raw += "retry-arrived\r\n";
+    await pollForChannelRecovery();
+    await advance(300);
+    expect(ends()).toHaveLength(0);
+    await advance(35_000);
+    expect(scrollbackReads()).toBe(3);
+    expect(attached()).toHaveLength(1);
+    expect(ends()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "retry-arrived"]);
+  });
+
+  it("retries a rejected write without claiming the failed write was parsed", async () => {
+    let reject = true;
+    mocks.observeWrite = (_, data) => {
+      if (reject && String(data).includes("write-again")) {
+        reject = false;
+        throw new Error("synthetic rejection");
+      }
+    };
+    mocks.raw += "write-again\r\n";
+    await pollForChannelRecovery();
+    await advance(100);
+    expect(reject).toBe(false);
+    expect(ends()).toHaveLength(0);
+    await advance(500);
+    expect(ends()).toHaveLength(1);
+    expect(attached()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "write-again"]);
+  });
+
+  it("keeps accepted bytes single while a parser callback outlives the ACK deadline", async () => {
+    const marker = "delayed-parse";
+    const writes = recordOrder(marker);
+    const start = mocks.raw.length;
+    mocks.raw += marker + "\r\n";
+    mocks.holdCallbacks = true;
+    await pollForChannelRecovery();
+    await advance(2_500);
+    expect(mocks.held).toHaveLength(1);
+    expect(ends()).toHaveLength(0);
+    await act(async () => {
+      deliverFrame(marker + "\r\n", start);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(ends()).toHaveLength(0);
+    mocks.holdCallbacks = false;
+    await act(async () => mocks.held.shift()!());
+    await advance(35_000);
+    expect(ends()).toHaveLength(1);
+    expect(attached()).toHaveLength(1);
+    expect(writes.filter(event => event.startsWith("write@"))).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", marker]);
+  });
+
+  it("ignores old channel callbacks while a write stall awaits the new generation", async () => {
+    const previous = mocks.channels.get(sessionId);
+    mocks.holdCallbacks = true;
+    await terminalHealthMonitor.poll();
+    await act(async () => {
+      output("early\r\n");
+      await vi.advanceTimersByTimeAsync(10_500);
+      output("recent\r\n");
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(mocks.held).toHaveLength(2);
+    mocks.raw += "next-generation\r\n";
+    mocks.backendAt = Date.now();
+    await terminalHealthMonitor.poll();
+    await advance(2_500);
+    expect(mocks.channels.get(sessionId)).not.toBe(previous);
+    expect(stalls()[0]).toMatchObject({ reason: "channel", stall: "write" });
+    expect(JSON.stringify(stalls())).not.toMatch(/early|recent|next-generation/);
+    expect(mocks.held).toHaveLength(3);
+    await act(async () => { mocks.held.shift()!(); mocks.held.shift()!(); });
+    expect(ends()).toHaveLength(0);
+    mocks.holdCallbacks = false;
+    await act(async () => mocks.held.shift()!());
+    await advance(100);
+    expect(ends()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "early", "recent", "next-generation"]);
+  });
+
+  it("stops at six reads without reopening an idle terminal", async () => {
+    failReads(Infinity);
+    await act(async () => { deliverFrame("", mocks.raw.length, true); });
+    await advance(45_000);
+    expect(scrollbackReads()).toBe(6);
+    expect(attached()).toHaveLength(0);
+    expect(stalls()).toHaveLength(0);
+  });
+
+  it("waits for the terminal to be uncovered after six failed reads behind a conversation", async () => {
+    const term = liveTerms.get(sessionId);
+    failReads(6);
+    mocks.raw += "waiting-for-terminal\r\n";
+    await pollForChannelRecovery();
+    await advance(6_000);
+    expect(scrollbackReads()).toBe(6);
+    await act(async () => {
+      usePaneMetadataStore.getState().setVolatileMetadata(sessionId, { ptyAlive: true, liveAgentKind: "codex" });
+      useSettingsStore.setState({ agentTabContent: "conversation" });
+    });
+    expect(host.querySelector("[data-hanabi-terminal-surface][inert]")).toBeTruthy();
+    await advance(35_000);
+    expect(attached()).toHaveLength(1);
+    expect(ends()).toHaveLength(0);
+
+    await act(async () => { useSettingsStore.setState({ agentTabContent: "terminal" }); });
+    await advance(15_000);
+    expect(attached()).toHaveLength(2);
+    expect(ends()).toHaveLength(1);
+    expect(text().filter(Boolean)).toEqual(["P", "waiting-for-terminal"]);
+    expect(liveTerms.get(sessionId)).toBe(term);
+  });
+
+  it("does not reattach a pane hidden after the last failed read", async () => {
+    failReads(Infinity);
+    mocks.raw += "not-visible\r\n";
+    await pollForChannelRecovery();
+    await advance(6_000);
+    expect(scrollbackReads()).toBe(6);
+    await setShown(false);
+    await advance(35_000);
+    expect(attached()).toHaveLength(1);
+    expect(ends()).toHaveLength(0);
+  });
+
+  it("limits persistent read failures without blocking another terminal's health checks", async () => {
+    failReads(Infinity, "peer");
+    mocks.raw += "still-missing\r\n";
+    const peer = new TerminalStreamHealth();
+    const recover = vi.fn(async () => peer.applied());
+    const stop = terminalHealthMonitor.watch({ sessionId: "peer", visible: () => true, health: peer, recover });
+    try {
+      await pollForChannelRecovery();
+      await advance(4_000);
+      expect(recover).toHaveBeenCalledOnce();
+      await advance(170_000);
+      expect(attached().length).toBeGreaterThanOrEqual(2);
+      expect(attached().length).toBeLessThanOrEqual(5);
+      expect(scrollbackReads()).toBe(attached().length * 6);
+      expect(ends()).toHaveLength(0);
+    } finally { stop(); }
+    // Three minutes of timers run here, which takes seconds on a busy machine.
+  }, 30_000);
+});
 
 async function expectSuccessfulManualRepaint(term: import("@xterm/xterm").Terminal, menu: "overflow" | "context") {
   // Startup and successful reattach schedule refits through 240 ms, which can queue refreshes through +160 ms.
@@ -1558,6 +2380,19 @@ it.each(["live-first", "ring-first", "split"] as const)(
   },
 );
 
+it("keeps the terminal search open for the key that ends a conversion on a Mac", async () => {
+  await mount(true);
+  await act(async () => window.dispatchEvent(new CustomEvent(TERMINAL_SEARCH_EVENT, { detail: { sessionId } })));
+  const search = host.querySelector<HTMLInputElement>("[data-terminal-search] input")!;
+  const escape = (keyCode: number) => act(async () => {
+    search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", keyCode, bubbles: true, cancelable: true }));
+  });
+  await escape(229);
+  expect(search.isConnected).toBe(true);
+  await escape(27);
+  expect(search.isConnected).toBe(false);
+});
+
 it("keeps selection, scrollback position, and the search field during manual repaint", async () => {
   await mount(true);
   const term = liveTerms.get(sessionId)!;
@@ -1912,7 +2747,9 @@ it("recovers a new PTY's missing output after a previous read's parse callback a
     expect(recovery("channel")).toHaveLength(0);
     now = wallStart + 10_000;
     await terminalHealthMonitor.poll();
-    expect(recovery("channel").filter(row => row.event === "start")).toHaveLength(1);
+    await vi.waitFor(() => expect(recovery("channel").filter(row => row.event === "start")).toHaveLength(1));
+    await vi.waitFor(() => expect(recovery("channel").filter(row => row.event === "end")
+      .map(row => row.numbers.no_new_output)).toEqual([1]));
   } finally {
     mocks.holdCallbacks = false;
     for (const callback of mocks.held.splice(0)) callback();
@@ -2503,6 +3340,7 @@ describe("clicks on a running alternate screen", () => {
     mocks.persistedEnd = undefined;
     mocks.raw = alternate + enable + "old";
     await mount();
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe("");
@@ -2710,6 +3548,7 @@ describe("clicks on a running alternate screen", () => {
     await live("9h" + enable + "\x1b[Hlive");
     expect(terminal().buffer.active.type).toBe("alternate");
     expect(text()[0]).toBe("live");
+    await paintRow(1);
     terminal().focus();
     await click();
     expect(sent()).toBe(report);

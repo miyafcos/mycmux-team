@@ -43,6 +43,8 @@ struct SummarizerState {
     sessions_done: AtomicUsize,
     sessions_total: AtomicUsize,
     sessions_remaining: AtomicUsize,
+    sessions_skipped: AtomicUsize,
+    stop_reason: Mutex<Option<String>>,
     estimated_input_chars: AtomicUsize,
     input_tokens: AtomicUsize,
     output_tokens: AtomicUsize,
@@ -61,6 +63,8 @@ impl SummarizerState {
             sessions_done: AtomicUsize::new(0),
             sessions_total: AtomicUsize::new(0),
             sessions_remaining: AtomicUsize::new(0),
+            sessions_skipped: AtomicUsize::new(0),
+            stop_reason: Mutex::new(None),
             estimated_input_chars: AtomicUsize::new(0),
             input_tokens: AtomicUsize::new(0),
             output_tokens: AtomicUsize::new(0),
@@ -93,13 +97,15 @@ impl IndexerState {
         mut options: IndexOptions,
         args: IndexStartArgs,
         sink: Option<index::ProgressSink>,
-    ) {
+        scheduled: bool,
+    ) -> bool {
         // Panel refreshes and regular ticks must not downgrade a pending rebuild.
         options.full = args.full || self.hold.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|job| job.full);
         let full = options.full;
         *self.reimport.lock().unwrap_or_else(|e| e.into_inner()) =
             full.then(index::ReimportSummary::default);
         let result = index::run_index(options, self.cancel.clone(), sink).await;
+        let completed = result.as_ref().is_ok_and(|r| !r.cancelled && r.storage_hold.is_none());
         *self.hold.lock().unwrap_or_else(|e| e.into_inner()) =
             result.as_ref().ok().and_then(|report| report.storage_hold);
         match result {
@@ -130,6 +136,7 @@ impl IndexerState {
                     .unwrap_or_else(|error| error.into_inner()) = Some(err);
             }
         }
+        scheduled && completed
     }
 }
 
@@ -147,11 +154,10 @@ fn summarizer_state() -> &'static SummarizerState {
     STATE.get_or_init(SummarizerState::new)
 }
 
-/// SQLite has one writer at a time. This gate makes index and summary starts
-/// mutually exclusive even when the two button clicks arrive concurrently.
-fn runner_gate() -> &'static AtomicBool {
-    static GATE: AtomicBool = AtomicBool::new(false);
-    &GATE
+// Only duplicate starts conflict. Database transactions serialize writes
+// without holding up ingestion while the summary CLI is running.
+fn try_start_job(running: &AtomicBool) -> bool {
+    running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 }
 
 /// Digest generation can run an external CLI for up to two minutes.  It owns
@@ -178,14 +184,14 @@ async fn blocking_report<T: Send + 'static>(
 }
 
 async fn scoped_report<T: Send + 'static>(
-    window: tauri::WebviewWindow, endpoint: &'static str, request: Option<ReportRequest>, lane: Lane,
+    window: tauri::Window, endpoint: &'static str, request: Option<ReportRequest>, lane: Lane,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     report_runtime::runtime().run(window.label(), endpoint, request, lane, open, f).await
 }
 
 async fn scoped_cached_heavy_report<T: crate::ailog::report_cache::Report + Send + 'static>(
-    window: tauri::WebviewWindow, endpoint: &'static str, request: Option<ReportRequest>,
+    window: tauri::Window, endpoint: &'static str, request: Option<ReportRequest>,
     range: Range, filters: Filters, name: &'static str, axes: Vec<String>,
     build: impl FnOnce(&rusqlite::Connection,&Range,&Filters,i64) -> Result<T,String> + Send + 'static,
 ) -> Result<T,String> {
@@ -221,27 +227,21 @@ pub async fn ailog_index_start(
     app: AppHandle,
     args: IndexStartArgs,
 ) -> Result<IndexStartResult, String> {
+    start_index(app, args, false).await
+}
+
+pub(crate) async fn start_index(
+    app: AppHandle,
+    args: IndexStartArgs,
+    scheduled: bool,
+) -> Result<IndexStartResult, String> {
     let config_app=app.clone();
     let fallback_root=crate::util::task::run_blocking("ailog_fallback_config",move || {
         Ok(crate::db::storage::load(&config_app)?.settings.ailog_claude_fallback_root
             .filter(|s|!s.trim().is_empty()).map(std::path::PathBuf::from))
     }).await?;
-    if runner_gate()
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(IndexStartResult {
-            started: false,
-            already_running: true,
-        });
-    }
     let state = indexer_state();
-    if state
-        .running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        runner_gate().store(false, Ordering::SeqCst);
+    if !try_start_job(&state.running) {
         return Ok(IndexStartResult {
             started: false,
             already_running: true,
@@ -261,7 +261,6 @@ pub async fn ailog_index_start(
         Ok(path) => path,
         Err(err) => {
             state.running.store(false, Ordering::SeqCst);
-            runner_gate().store(false, Ordering::SeqCst);
             return Err(err);
         }
     };
@@ -290,9 +289,11 @@ pub async fn ailog_index_start(
             })
         };
 
-        state.run_index_job(options, args, Some(sink)).await;
+        let summarize = state.run_index_job(options, args, Some(sink), scheduled).await;
         state.running.store(false, Ordering::SeqCst);
-        runner_gate().store(false, Ordering::SeqCst);
+        if summarize {
+            let _ = start_summary(app, None, None, None, true);
+        }
     });
 
     Ok(IndexStartResult {
@@ -321,28 +322,85 @@ pub async fn ailog_summarize_start(
     force: Option<bool>,
     range: Option<Range>,
 ) -> Result<SummarizeStartResult, String> {
-    let ai = crate::ai::resolve(&app);
-    if !ai.enabled {
-        return Err("ai_disabled".to_string());
+    start_summary(app, batch_size, force, range, false)
+}
+
+const SUMMARY_DISABLED: &str = "要約を停止しました。設定で「AI 連携」と「会話の要約」を確認してください。";
+const SUMMARY_READ_ERROR: &str = "要約の記録を読み書きできません。時間をおいてもう一度お試しください。";
+
+pub(crate) fn load_auto_summary_config<T: crate::db::storage::PersistentDataTarget + ?Sized>(
+    target: &T,
+) -> Option<crate::ai::AiConfig> {
+    let mut settings = crate::db::storage::load_for_ai(target).ok()?.settings;
+    crate::ai::shared_settings::apply(&mut settings);
+    auto_summary_config(&settings)
+}
+
+fn auto_summary_config(settings: &crate::db::storage::AppSettings) -> Option<crate::ai::AiConfig> {
+    if settings.ailog_auto_summary_enabled != Some(true) {
+        return None;
     }
-    if runner_gate()
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(SummarizeStartResult {
-            started: false,
-            already_running: true,
-            target_count: 0,
-            estimated_input_chars: 0,
-        });
+    crate::ai::feature_config(settings, crate::ai::AiFeature::SessionSummary)
+}
+
+// Called from the blocking worker after it owns both the session and the CLI slot.
+fn summary_before_send(
+    app: &AppHandle,
+    automatic: bool,
+    resolve: impl Fn() -> Option<crate::ai::AiConfig>,
+) -> Result<crate::ai::AiConfig, &'static str> {
+    let ai = resolve().ok_or(SUMMARY_DISABLED)?;
+    let mut memory = sysinfo::System::new();
+    memory.refresh_memory();
+    summarize::check_memory(ai.provider, automatic, memory.available_memory())?;
+    tokio::runtime::Handle::current().block_on(
+        crate::commands::usage::check_summary_quota(app, ai.provider),
+    )?;
+    // The usage request can outlive an account or settings change.
+    if resolve().as_ref() != Some(&ai) {
+        return Err(SUMMARY_DISABLED);
     }
+    memory.refresh_memory();
+    summarize::check_memory(ai.provider, automatic, memory.available_memory())?;
+    Ok(ai)
+}
+
+fn finish_summary(app: &AppHandle, state: &SummarizerState) {
+    let now = now_ms();
+    *state.last_finished_at.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    let status = summarize_status_with(state, now);
+    state.running.store(false, Ordering::SeqCst);
+    // Both windows read the completed status when they receive this event.
+    let _ = app.emit(SUMMARIZE_PROGRESS_EVENT, SummarizeProgress {
+        phase: "done".into(),
+        sessions_done: status.sessions_done,
+        sessions_total: status.sessions_total,
+        sessions_remaining: status.sessions_remaining,
+        sessions_skipped: status.sessions_skipped,
+        elapsed_ms: status.elapsed_ms,
+    });
+}
+
+fn start_summary(
+    app: AppHandle,
+    batch_size: Option<u32>,
+    force: Option<bool>,
+    range: Option<Range>,
+    automatic: bool,
+) -> Result<SummarizeStartResult, String> {
+    let ai_app = app.clone();
+    let resolve = move || {
+        if automatic {
+            load_auto_summary_config(&ai_app)
+        } else {
+            crate::ai::resolve(&ai_app, crate::ai::AiFeature::SessionSummary)
+        }
+    };
+    let initial = resolve().ok_or("ai_disabled")?;
+    let check_app = app.clone();
+    let ai_now = move || summary_before_send(&check_app, automatic, &resolve);
     let state = summarizer_state();
-    if state
-        .running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        runner_gate().store(false, Ordering::SeqCst);
+    if !try_start_job(&state.running) {
         return Ok(SummarizeStartResult {
             started: false,
             already_running: true,
@@ -354,6 +412,8 @@ pub async fn ailog_summarize_start(
     state.sessions_done.store(0, Ordering::Relaxed);
     state.sessions_total.store(0, Ordering::Relaxed);
     state.sessions_remaining.store(0, Ordering::Relaxed);
+    state.sessions_skipped.store(0, Ordering::Relaxed);
+    *state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.estimated_input_chars.store(0, Ordering::Relaxed);
     state.input_tokens.store(0, Ordering::Relaxed);
     state.output_tokens.store(0, Ordering::Relaxed);
@@ -365,14 +425,6 @@ pub async fn ailog_summarize_start(
         .last_error
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = None;
-    let db_path = match crate::ailog::db_path() {
-        Ok(path) => path,
-        Err(err) => {
-            state.running.store(false, Ordering::SeqCst);
-            runner_gate().store(false, Ordering::SeqCst);
-            return Err(err);
-        }
-    };
     let cancel = state.cancel.clone();
     let children = state.children.clone();
     let size = summarize::clamp_batch_size(batch_size);
@@ -384,14 +436,17 @@ pub async fn ailog_summarize_start(
         })
         .resolve(now_ms())
         .0;
-    let (target_count, estimated_input_chars) = match open()
-        .and_then(|conn| summarize::estimate_pending(&conn, size, force, summary_range))
-    {
+    let estimate = crate::ailog::db_path().and_then(|path| {
+        let conn = crate::ailog::db::reader(&path)?;
+        let (count, chars) = summarize::estimate_pending(&conn, size, force, summary_range)?;
+        Ok((path, count, chars))
+    });
+    let (db_path, target_count, estimated_input_chars) = match estimate {
         Ok(value) => value,
-        Err(err) => {
-            state.running.store(false, Ordering::SeqCst);
-            runner_gate().store(false, Ordering::SeqCst);
-            return Err(err);
+        Err(_) => {
+            *state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(SUMMARY_READ_ERROR.into());
+            finish_summary(&app, state);
+            return Err(SUMMARY_READ_ERROR.into());
         }
     };
     state.sessions_total.store(target_count, Ordering::Relaxed);
@@ -401,6 +456,16 @@ pub async fn ailog_summarize_start(
     state
         .estimated_input_chars
         .store(estimated_input_chars, Ordering::Relaxed);
+    // Do not even reopen transcripts on a low-memory scheduled pass.
+    if automatic && target_count > 0 {
+        let mut memory = sysinfo::System::new();
+        memory.refresh_memory();
+        if let Err(reason) = summarize::check_memory(initial.provider, true, memory.available_memory()) {
+            *state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+            finish_summary(&app, state);
+            return Err(reason.into());
+        }
+    }
     tauri::async_runtime::spawn(async move {
         let sink: summarize::ProgressSink = {
             let app = app.clone();
@@ -415,6 +480,7 @@ pub async fn ailog_summarize_start(
                 state
                     .sessions_remaining
                     .store(progress.sessions_remaining, Ordering::Relaxed);
+                state.sessions_skipped.store(progress.sessions_skipped, Ordering::Relaxed);
                 let _ = app.emit(SUMMARIZE_PROGRESS_EVENT, progress);
             })
         };
@@ -423,7 +489,7 @@ pub async fn ailog_summarize_start(
             size,
             force,
             summary_range,
-            ai,
+            ai_now,
             cancel,
             children,
             summarizer_state().active_sessions.clone(),
@@ -448,26 +514,21 @@ pub async fn ailog_summarize_start(
                 state
                     .output_tokens
                     .store(report.output_tokens.max(0) as usize, Ordering::Relaxed);
-                *state
-                    .last_finished_at
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner()) = now_ms();
-                if !report.errors.is_empty() {
-                    *state
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner()) = Some(report.errors.join("; "));
-                }
+                state.sessions_skipped.store(report.sessions_skipped, Ordering::Relaxed);
+                *state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = if report.cancelled {
+                    Some("要約を中断しました。続けるには「要約を実行」を押してください。".into())
+                } else {
+                    report.stop_reason
+                };
+                *state.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    report.errors.into_iter().next();
             }
-            Err(err) => {
-                *state
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(err)
+            Err(_) => {
+                *state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(SUMMARY_READ_ERROR.into());
             }
         }
-        state.running.store(false, Ordering::SeqCst);
-        runner_gate().store(false, Ordering::SeqCst);
+        finish_summary(&app, state);
     });
     Ok(SummarizeStartResult {
         started: true,
@@ -505,6 +566,8 @@ pub struct SummarizeStatus {
     pub sessions_done: usize,
     pub sessions_total: usize,
     pub sessions_remaining: usize,
+    pub sessions_skipped: usize,
+    pub stop_reason: Option<String>,
     pub last_finished_at: i64,
     pub last_error: Option<String>,
     pub elapsed_ms: u64,
@@ -525,6 +588,8 @@ fn summarize_status_with(state: &SummarizerState, now: i64) -> SummarizeStatus {
         sessions_done: state.sessions_done.load(Ordering::Relaxed),
         sessions_total: state.sessions_total.load(Ordering::Relaxed),
         sessions_remaining: state.sessions_remaining.load(Ordering::Relaxed),
+        sessions_skipped: state.sessions_skipped.load(Ordering::Relaxed),
+        stop_reason: state.stop_reason.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         last_finished_at: *state
             .last_finished_at
             .lock()
@@ -563,6 +628,7 @@ pub async fn ailog_index_cancel() -> Result<IndexCancelResult, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStatus {
+    pub(crate) reprice: Option<crate::ailog::migrate::RepriceStatus>,
     pub(crate) index_hold: Option<index::IndexHold>,
     pub(crate) history_hold: Option<crate::history::HistoryHold>,
     pub(crate) mirror_volume: Option<crate::util::disk_space::Volume>,
@@ -581,6 +647,11 @@ pub struct IndexStatus {
 }
 
 #[tauri::command(async)]
+pub async fn ailog_reprice_now() -> Result<(), String> {
+    crate::ailog::migrate::reprice_now(&crate::ailog::db_path()?)
+}
+
+#[tauri::command(async)]
 pub async fn ailog_index_status() -> Result<IndexStatus, String> {
     let state = indexer_state();
     let in_memory = *state
@@ -590,6 +661,7 @@ pub async fn ailog_index_status() -> Result<IndexStatus, String> {
 
     let (mirror_warning_code, mirror_pending, mirror_verified, mirror_volume) = crate::ailog::mirror::last_warning();
     Ok(IndexStatus {
+        reprice: crate::ailog::migrate::reprice_status(),
         index_hold: *state.hold.lock().unwrap_or_else(|e| e.into_inner()),
         history_hold: crate::history::storage_hold(),
         mirror_volume,
@@ -620,10 +692,9 @@ pub async fn ailog_digest_generate(
     date: String,
     force: Option<bool>,
 ) -> Result<digest::DigestReport, String> {
-    let ai = crate::ai::resolve(&app);
-    if !ai.enabled {
+    let Some(ai) = crate::ai::resolve(&app, crate::ai::AiFeature::SessionSummary) else {
         return Err("ai_disabled".to_string());
-    }
+    };
     if digest_gate()
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -645,7 +716,7 @@ pub async fn ailog_digest_generate(
 
 #[tauri::command(async)]
 pub async fn ailog_overview(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -657,7 +728,7 @@ pub async fn ailog_overview(
 
 #[tauri::command(async)]
 pub async fn ailog_series(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -682,7 +753,7 @@ fn default_dimension() -> String {
 
 #[tauri::command(async)]
 pub async fn ailog_breakdown(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -698,7 +769,7 @@ pub async fn ailog_breakdown(
 
 #[tauri::command(async)]
 pub async fn ailog_pivot(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -712,7 +783,7 @@ pub async fn ailog_pivot(
 
 #[tauri::command(async)]
 pub async fn ailog_sessions(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -767,16 +838,18 @@ pub async fn ailog_session_transcript(
 
 #[tauri::command(async)]
 pub async fn ailog_session_summarize(app: AppHandle, args: SessionDetailArgs) -> Result<(), String> {
-    let ai = crate::ai::resolve(&app);
-    if !ai.enabled {
+    let ai_app = app.clone();
+    let resolve = move || crate::ai::resolve(&ai_app, crate::ai::AiFeature::SessionSummary);
+    if resolve().is_none() {
         return Err("ai_disabled".to_string());
     }
-    let db_path = crate::ailog::db_path()?;
+    let db_path = crate::ailog::db_path().map_err(|_| SUMMARY_READ_ERROR)?;
+    let check_app = app.clone();
     summarize::run_summarize_one(
         db_path,
         args.kind,
         args.session_id,
-        ai,
+        move || summary_before_send(&check_app, false, &resolve),
         summarizer_state().active_sessions.clone(),
     )
     .await
@@ -784,7 +857,7 @@ pub async fn ailog_session_summarize(app: AppHandle, args: SessionDetailArgs) ->
 
 #[tauri::command(async)]
 pub async fn ailog_models(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -798,7 +871,7 @@ pub async fn ailog_models(
 
 #[tauri::command(async)]
 pub async fn ailog_model_handoffs(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -813,7 +886,7 @@ pub async fn ailog_model_handoffs(
 
 #[tauri::command(async)]
 pub async fn ailog_efficiency(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -828,7 +901,7 @@ pub async fn ailog_efficiency(
 /// and stays available when the summariser subprocess is not.
 #[tauri::command(async)]
 pub async fn ailog_usage_rhythm(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -840,7 +913,7 @@ pub async fn ailog_usage_rhythm(
 
 #[tauri::command(async)]
 pub async fn ailog_rework_rankings(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     report_request: Option<ReportRequest>,
     range: Option<Range>,
     filters: Option<Filters>,
@@ -872,6 +945,7 @@ pub async fn ailog_set_price(entry: query::PriceEntry) -> Result<SetPriceResult,
     // Changing a rate changes every stored cost derived from it, so the whole
     // database is re-priced rather than left inconsistent until the next index.
     let repriced = query::set_price(&mut conn, &entry)?;
+    crate::livebrief::AgentTelemetry::invalidate_prices();
     Ok(SetPriceResult {
         model: entry.model,
         repriced_sessions: repriced,
@@ -924,6 +998,70 @@ pub async fn set_ailog_mirror_full_text_root(
 mod tests {
     use super::*;
 
+    #[test]
+    fn scheduled_summary_requires_opt_in_and_a_working_ai_link() {
+        let mut settings = crate::db::storage::AppSettings::default();
+        assert_eq!(settings.ailog_auto_summary_enabled, Some(false));
+        settings.ai_link_enabled = Some(true);
+        for value in [None, Some(false)] {
+            settings.ailog_auto_summary_enabled = value;
+            assert!(auto_summary_config(&settings).is_none());
+        }
+        settings.ailog_auto_summary_enabled = Some(true);
+        assert!(auto_summary_config(&settings).is_some());
+        settings.ai_link_enabled = Some(false);
+        assert!(auto_summary_config(&settings).is_none());
+    }
+
+    #[test]
+    fn completed_summary_status_includes_skip_count_and_stop_reason_for_both_windows() {
+        let state = SummarizerState::new();
+        state.sessions_skipped.store(3, Ordering::Relaxed);
+        *state.stop_reason.lock().unwrap() = Some("quota".into());
+        for _ in 0..2 {
+            let status = serde_json::to_value(summarize_status_with(&state, 100)).unwrap();
+            assert_eq!(status["sessionsSkipped"], 3);
+            assert_eq!(status["stopReason"], "quota");
+            assert_eq!(status["running"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_allows_indexing_but_neither_job_can_start_twice() {
+        let summary = SummarizerState::new();
+        let index = IndexerState::new();
+        assert!(try_start_job(&summary.running));
+        assert!(try_start_job(&index.running));
+        assert!(!try_start_job(&summary.running));
+        assert!(!try_start_job(&index.running));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = IndexOptions::new(dir.path().join("index.db"));
+        let logs = dir.path().join("empty");
+        std::fs::create_dir(&logs).unwrap();
+        options.roots = vec![(crate::ailog::KIND_CLAUDE, logs)];
+        index.run_index_job(options, IndexStartArgs { full: false }, None, false).await;
+        assert!(index.last_error.lock().unwrap().is_none());
+        assert!(*index.last_finished_at.lock().unwrap() > 0);
+        assert!(summarize_status_with(&summary, now_ms()).running);
+    }
+
+    #[tokio::test]
+    async fn only_a_completed_scheduled_pass_can_request_a_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut options = IndexOptions::new(db.clone());
+        options.roots = vec![(crate::ailog::KIND_CLAUDE, dir.path().join("empty"))];
+        std::fs::create_dir(&options.roots[0].1).unwrap();
+        let state = IndexerState::new();
+        let run = |scheduled| state.run_index_job(options.clone(), IndexStartArgs { full: false }, None, scheduled);
+        assert!(!run(false).await);
+        assert!(run(true).await);
+        crate::util::disk_space::simulate(&db, Some(1));
+        assert!(!run(true).await);
+        assert!(state.hold.lock().unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn storage_merge_automatic_retry_reports_missing_sessions_as_reimports() {
         use crate::util::disk_space::{simulate, GIB};
@@ -939,7 +1077,7 @@ mod tests {
         let mut options = IndexOptions::new(db.clone());
         options.roots = vec![(crate::ailog::KIND_CLAUDE, logs)];
         let state = IndexerState::new();
-        let run = |full| state.run_index_job(options.clone(), IndexStartArgs { full }, None);
+        let run = |full| state.run_index_job(options.clone(), IndexStartArgs { full }, None, false);
         run(false).await;
         assert!(state.last_error.lock().unwrap().is_none());
         std::fs::rename(path, dir.path().join("unavailable")).unwrap();

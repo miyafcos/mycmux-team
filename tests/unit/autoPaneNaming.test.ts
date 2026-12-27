@@ -45,6 +45,12 @@ it("updates on title changes but ignores tail changes", async () => {
   expect(h.deps.setDisplayName).toHaveBeenCalledTimes(3);
   expect(buildAutoPaneNamingSignature(h.scan.tabs[0])).not.toContain("new screen output");
 });
+it("writes no rule name over a tab that has an AI or agent-given name", async () => {
+  const h = await setup();
+  Object.assign(h.deps, { namedElsewhere: (tab: { id: string }) => tab.id === "one" });
+  await h.scheduler.runNow();
+  expect(h.workspaces.map(w => w.panes[0].tabs[0].displayName)).toEqual([undefined, "Task two"]);
+});
 it("retains manual and readable labels, and leaves no-material names alone", async () => {
   const h = await setup();
   Object.assign(h.scan.tabs[0], { label: "手動名", labelSource: "user" });
@@ -154,4 +160,82 @@ it("clears a shell's placeholder once agy runs in that tab", async () => {
   await h.scheduler.runNow(); await h.scheduler.runNow();
   expect(tab.displayName).toBeUndefined();
   expect(h.workspaces[1].panes[0].tabs[0].displayName).toBe("Task two");
+});
+
+it("rebuilds a detached tab's rule name while keeping workspace naming in that window", async () => {
+  const h = await setup();
+  const afterIdentify = vi.fn();
+  let aiName = true;
+  const peer = createAutoPaneNamingScheduler({
+    ...h.deps, workspaceEnabled: () => true, namedElsewhere: () => aiName, afterIdentify,
+  });
+  schedulers.push(peer);
+  const tab = h.workspaces[0].panes[0].tabs[0];
+  tab.displayName = "国語の動画直し";
+  tab.displayNameSource = "auto";
+  await peer.runNow();
+  expect(tab.displayName).toBe("国語の動画直し");
+  aiName = false;
+  await peer.runNow();
+  expect(tab.displayName).toBe("Task one");
+  expect(afterIdentify).toHaveBeenCalledTimes(2);
+});
+
+// A detached window has its own stores and scheduler, but the same saved projects.
+it("names each window from its own front conversation after detaching and switching tabs", async () => {
+  const openWindow = async (id: string) => {
+    vi.resetModules();
+    const { useWorkspaceListStore: list } = await import("../../src/stores/workspaceListStore");
+    const { useAiSettingsStore: ai } = await import("../../src/stores/aiSettingsStore");
+    const { useSettingsStore: settings } = await import("../../src/stores/settingsStore");
+    ai.setState({ aiEnabled: true, tabNamingAiEnabled: true });
+    settings.setState({ autoPaneNamingEnabled: true, autoWorkspaceNamingEnabled: true });
+    const { useTabNameStore: names } = await import("../../src/lib/tabNameStore");
+    const { tabNameKey } = await import("../../src/lib/tabNames");
+    const evidence = await import("../../src/lib/autoNameEvidence");
+    const naming = await import("../../src/lib/autoPaneNaming");
+    const tabs = ["a", "b"].map(key => ({
+      id: id + key, sessionId: "s" + id + key, agentId: "codex", agentKind: "codex" as const,
+      agentSessionId: "c" + id + key, label: "自分の名前", labelSource: "user" as const,
+    }));
+    names.setState({ names: Object.fromEntries(tabs.map((tab, index) => [tabNameKey(tab), {
+      name: "", number: 0, project: index ? "北斗学院" : "ひかりスタ", attribute: "", previous: "",
+      namedAt: 0, textAt: 0, askedAt: 0, count: 0, countedTo: 0,
+    }])) });
+    const show = (index: number) => {
+      const tab = tabs[index];
+      list.setState({ workspaces: [{
+        id, name: list.getState().workspaces[0]?.name ?? "ひかりスタ", nameSource: "auto",
+        status: "running", createdAt: 0, gridTemplateId: "1x1",
+        panes: [{ id: "p" + id, sessionId: tab.sessionId, agentId: tab.agentId, activeTabId: tab.id, tabs }],
+      }] });
+    };
+    show(0);
+    const scan = vi.spyOn(evidence, "readAutoNameScan").mockImplementation(async () => ({
+      ...await buildLocalGroupingScan({ workspaces: list.getState().workspaces, metadata: {}, attentionByTabId: {}, now: Date.now() }),
+      naming: new Map(),
+    }));
+    naming.startAutoPaneNaming();
+    return {
+      show, scan, name: () => list.getState().workspaces[0].name,
+      close: () => { naming.stopAutoPaneNaming(); scan.mockRestore(); },
+    };
+  };
+  vi.setSystemTime(1_000);
+  const main = await openWindow("main");
+  const peer = await openWindow("peer");
+  try {
+    await vi.advanceTimersByTimeAsync(500);
+    peer.show(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(peer.scan).toHaveBeenCalledTimes(2);
+    expect(main.scan).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([main.name(), peer.name()]).toEqual(["ひかりスタ", "北斗学院"]);
+    main.show(1);
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect([main.name(), peer.name()]).toEqual(["北斗学院", "北斗学院"]);
+  } finally {
+    main.close(); peer.close();
+  }
 });

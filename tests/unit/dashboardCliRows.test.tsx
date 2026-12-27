@@ -12,6 +12,7 @@ import { buildDashboardCards, isAgentCard, type DashboardCardModel } from "../..
 import { dashboardStrings } from "../../src/components/dashboard/dashboardStrings";
 import { resolveTabMark } from "../../src/lib/tabMark";
 import type { Workspace } from "../../src/types";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 vi.mock("../../src/components/dashboard/useTranscriptHistory", () => ({ useArchiveDescriptor: () => null }));
 
@@ -21,6 +22,7 @@ const card = (agentKind: string, type: "terminal" | "web" = "terminal", presetId
   mark: resolveTabMark({ type, presetId, agentKind }),
   agentKind: agentKind === "antigravity" || type === "web" ? "none" : agentKind,
   attentionCategory: null, lastActivityAt: 0, noUpdateMinutes: null, neverStarted: false, telemetryHealth: "ended",
+  seat: type === "web" ? undefined : sampleSeat("stopped"),
 }) as unknown as DashboardCardModel;
 
 const row = (value: DashboardCardModel) => {
@@ -38,13 +40,13 @@ describe("CLI rows on the dashboard", () => {
     expect(icons.every(Boolean)).toBe(true);
     expect(new Set(icons).size).toBe(5);
   });
-  it("calls an ended agy tab finished, and leaves a Web tab as before", () => {
+  it("calls an ended agy tab finished, and a Web tab waiting", () => {
     expect(isAgentCard(card("antigravity"))).toBe(true);
     expect(row(card("antigravity")).title).toContain("終了済み");
     expect(buildDashboardMentionCandidates([card("antigravity")])
       .find(candidate => candidate.label === "work")?.statusLabel).toBe("終了済み");
     expect(isAgentCard(card("web", "web", "gemini"))).toBe(false);
-    expect(row(card("web", "web", "gemini")).title).toContain("停止");
+    expect(row(card("web", "web", "gemini")).title).toContain("待機");
   });
   it("says that agy's record is unsupported instead of not linked yet", () => {
     const agy = { ...card("antigravity"), telemetryHealth: "unlinked" } as DashboardCardModel;
@@ -64,7 +66,7 @@ describe("CLI rows on the dashboard", () => {
     const [agy] = buildDashboardCards([workspace], { metadataBySession: {},
       volatileMetadataBySession: { "pty-agy": { ptyAlive: true, liveAgentKind: "antigravity" } },
       lastLogBySession: {}, lastLogAtBySession: {}, attentionBySession: {}, seenAttentionByTab: new Map(),
-      doneMarkByTab: new Map(), stallsBySession: {}, briefsBySession: {}, now: 1, hasTerminalBuffer: () => true });
+      stallsBySession: {}, briefsBySession: {}, now: 1, hasTerminalBuffer: () => true });
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
     await act(async () => root.render(<ChatColumn card={agy} events={[]} now={1} active pinned={false} dragging={false}

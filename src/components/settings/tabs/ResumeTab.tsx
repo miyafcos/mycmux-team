@@ -1,8 +1,11 @@
 import { useSettingsStore } from "../../../stores/settingsStore";
 import { formatShortcutLabel } from "../../../lib/keybindings";
 import { useKeybindingStore } from "../../../stores/keybindingStore";
-import { checkboxLabelStyle, dialogButtonStyle, sectionHeadingStyle } from "../tabStyles";
+import { AgentKindIcon } from "../../icons/AgentIcons";
+import { SettingCard, SettingCheck, SettingHeading, SettingRow, SettingSwitch } from "../SettingControls";
+import { dialogButtonStyle } from "../tabStyles";
 import { launcherTabStrings as T } from "./launcherTabStrings";
+import { PreviousLayouts } from "./PreviousLayouts";
 
 interface ResumeTabProps {
   onOpenCrsmPalette?: () => void;
@@ -13,6 +16,9 @@ export function ResumeTab({ onOpenCrsmPalette, onClose }: ResumeTabProps = {}) {
   const showClaude = useSettingsStore((s) => s.crsmShowClaude);
   const showCodex = useSettingsStore((s) => s.crsmShowCodex);
   const showClaudeCodex = useSettingsStore((s) => s.crsmShowClaudeCodex);
+  // The existing launcher target keeps resume independent of starting a new Grok tab.
+  const showGrok = useSettingsStore((s) => !s.launcherHiddenIds.includes("grok-resume"));
+  const setHidden = useSettingsStore((s) => s.setLauncherItemHidden);
   const hideSessionsWithoutUserMessages = useSettingsStore((s) => s.hideSessionsWithoutUserMessages);
   const setShowClaude = useSettingsStore((s) => s.setCrsmShowClaude);
   const setShowCodex = useSettingsStore((s) => s.setCrsmShowCodex);
@@ -22,54 +28,46 @@ export function ResumeTab({ onOpenCrsmPalette, onClose }: ResumeTabProps = {}) {
   );
   const crsmPaletteShortcut = useKeybindingStore((s) => formatShortcutLabel(s.keybindings["crsm.palette"]));
 
-  const rows: Array<{ label: string; checked: boolean; onChange: (v: boolean) => void }> = [
-    { label: T.resumeFilterClaude, checked: showClaude, onChange: setShowClaude },
-    { label: T.resumeFilterCodex, checked: showCodex, onChange: setShowCodex },
-    { label: T.resumeFilterClaudeCodex, checked: showClaudeCodex, onChange: setShowClaudeCodex },
-    {
-      label: T.hideEmptySessions,
-      checked: hideSessionsWithoutUserMessages,
-      onChange: setHideSessionsWithoutUserMessages,
-    },
-  ];
+  const kinds = [
+    { kind: "claude", label: T.resumeFilterClaude, checked: showClaude, onChange: setShowClaude },
+    { kind: "codex", label: T.resumeFilterCodex, checked: showCodex, onChange: setShowCodex },
+    { kind: "claude-codex", label: T.resumeFilterClaudeCodex, checked: showClaudeCodex, onChange: setShowClaudeCodex },
+    { kind: "grok", label: T.resumeFilterGrok, checked: showGrok, onChange: (show: boolean) => setHidden("grok-resume", !show) },
+  ] as const;
 
   return (
-    <div>
-      <div style={sectionHeadingStyle}>{T.resumeSectionHeading}</div>
+    <SettingCard>
+      <SettingHeading>{T.resumeSectionHeading}</SettingHeading>
       {onOpenCrsmPalette && (
-        <button
-          type="button"
-          onClick={() => {
-            onOpenCrsmPalette();
-            onClose?.();
-          }}
-          style={{
-            ...dialogButtonStyle,
-            width: "100%",
-            marginBottom: 12,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <span>{T.openResumePalette}</span>
-          <span style={{ color: "var(--cmux-text-dim, rgba(255,255,255,0.55))", fontSize: 11 }}>{crsmPaletteShortcut}</span>
-        </button>
+        <SettingRow name={T.resumeName} note={crsmPaletteShortcut ? T.resumeShortcutNote(crsmPaletteShortcut) : undefined}>
+          <button
+            type="button"
+            style={{ ...dialogButtonStyle, padding: "3px 9px", fontSize: "var(--cmux-text-13)", fontFamily: "inherit", whiteSpace: "nowrap" }}
+            onClick={() => {
+              onOpenCrsmPalette();
+              onClose?.();
+            }}
+          >
+            {T.openResumePalette}
+          </button>
+        </SettingRow>
       )}
-
-      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-        <legend style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{T.resumeFilterHeading}</legend>
-        {rows.map((row) => (
-          <label key={row.label} style={checkboxLabelStyle}>
-            <input
-              type="checkbox"
-              checked={row.checked}
-              onChange={(e) => row.onChange(e.target.checked)}
-            />
-            <span>{row.label}</span>
-          </label>
-        ))}
-      </fieldset>
-    </div>
+      <SettingRow name={T.resumeFilterHeading}>
+        <div role="group" aria-label={T.resumeFilterHeading} style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 14px" }}>
+          {kinds.map((entry) => (
+            <SettingCheck key={entry.kind} checked={entry.checked} onChange={entry.onChange}
+              label={<span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <AgentKindIcon kind={entry.kind} size={14} />
+                {entry.label}
+              </span>} />
+          ))}
+        </div>
+      </SettingRow>
+      <SettingRow name={T.hideEmptySessions}>
+        <SettingSwitch label={T.hideEmptySessions} checked={hideSessionsWithoutUserMessages}
+          onChange={setHideSessionsWithoutUserMessages} />
+      </SettingRow>
+      <PreviousLayouts />
+    </SettingCard>
   );
 }

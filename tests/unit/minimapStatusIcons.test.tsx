@@ -6,7 +6,7 @@ import { MinimapTabChip } from "../../src/components/dashboard/MinimapTabChip";
 
 const rect = (left: number, width: number) => ({ left, right: left + width, width, top: 0, bottom: 12, height: 12, x: left, y: 0, toJSON() {} });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
-const states = ["needsHuman", "error", "running", "noUpdate", "done", "acknowledged", "idle", "stopped", "delegated", "delegationUnknown"] as const;
+const states = ["needsHuman", "error", "running", "noUpdate", "done", "acknowledged", "idle", "stopped"] as const;
 it.each(states.flatMap(state => [false, true].map(collapsed => ({ state, collapsed }))))("shows the complete $state icon using existing padding (collapsed=$collapsed)", async ({ state, collapsed }) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const callbacks: ResizeObserverCallback[] = [];

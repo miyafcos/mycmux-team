@@ -61,20 +61,21 @@ it("measures terminal, message and composer bounds only on layout changes", asyn
 
 it("tracks the centered archive column and gutters independently of scroll position", async () => {
   const root = document.createElement("main");
-  root.className = "terminal-transcript-panel--tab";
+  root.className = "terminal-transcript-panel terminal-transcript-panel--tab cmux-conversation";
   root.innerHTML = `<div class="cmux-archive-log"><div class="cmux-archive-row"></div></div>
-    <div class="agent-tab-live-strip"></div><div class="agent-tab-conversation-question"></div>`;
+    <div class="cmux-conversation-ask"></div>`;
   document.body.append(root);
   vi.spyOn(root, "getBoundingClientRect").mockReturnValue(rect(0, 0, 1280, 800));
-  const [archive, row, strip, question] = root.querySelectorAll("div");
+  const [archive, row, question] = root.querySelectorAll("div");
   vi.spyOn(archive, "getBoundingClientRect").mockReturnValue(rect(0, 50, 1280, 570));
   const measure = vi.spyOn(row, "getBoundingClientRect").mockReturnValue(rect(260, -60, 760, 158));
-  vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(rect(260, 620, 760, 35));
-  vi.spyOn(question, "getBoundingClientRect").mockReturnValue(rect(260, 655, 760, 65));
+  vi.spyOn(question, "getBoundingClientRect").mockReturnValue(rect(260, 620, 760, 65));
   const reading = watchNightReading(root, root);
   const bands = reading.read();
-  expect(bands).toHaveLength(3);
-  expect(bands[0]).toEqual({ left: 260, right: 1020, top: 50, bottom: 620 });
+  expect(bands).toEqual([
+    { left: 260, right: 1020, top: 50, bottom: 620 },
+    { left: 260, right: 1020, top: 620, bottom: 685 },
+  ]);
   archive.dispatchEvent(new Event("scroll"));
   archive.append(document.createElement("div"));
   await tick();
@@ -89,9 +90,10 @@ it("tracks the centered archive column and gutters independently of scroll posit
 it.each([
   ["cmux-archive-log", "cmux-archive-row"],
   ["cmux-dashboard-chat", "cmux-dashboard-msg"],
-])("notices the first asynchronous row in %s without following output", async (logClass, rowClass) => {
+  ["cmux-dashboard-chat", "cmux-own"],
+])("notices the first asynchronous row in %s without following output (%s)", async (logClass, rowClass) => {
   const root = document.createElement("main");
-  root.className = "terminal-transcript-panel--tab";
+  root.className = "cmux-dashboard-chat-column cmux-conversation";
   const log = document.createElement("div");
   log.className = logClass;
   document.body.append(root);

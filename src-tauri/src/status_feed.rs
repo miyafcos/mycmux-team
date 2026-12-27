@@ -1,3 +1,4 @@
+use crate::session_state::seat::Seat;
 use crate::session_state::{
     Activity, Attention, Health, Lifecycle, ProcessIdentity, ProjectedSession,
     SessionStateRecordSnapshot, SessionStateSnapshot, SessionStateStore, SessionView, UiSessionState,
@@ -28,10 +29,13 @@ pub struct SessionStatus {
     pub ui_state: UiSessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_turn_active_at: Option<u64>,
+    /// What to say about the conversation. Absent until it has been decided once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
 }
 
 impl SessionStatus {
-    fn projected(view: &SessionView, ui_state: UiSessionState) -> Self {
+    fn projected(view: &SessionView, ui_state: UiSessionState, seat: Option<Seat>) -> Self {
         Self {
             session_epoch: view.session_epoch,
             lifecycle: view.lifecycle,
@@ -43,6 +47,7 @@ impl SessionStatus {
             last_monitor_at: view.last_monitor_at,
             last_output_at: view.last_output_at,
             hook_turn_active_at: view.hook_turn_active_at,
+            seat,
             ui_state,
         }
     }
@@ -56,24 +61,24 @@ pub struct FeedSession {
 }
 
 impl FeedSession {
-    fn projected(view: &SessionView, ui_state: UiSessionState) -> Self {
+    fn projected(view: &SessionView, ui_state: UiSessionState, seat: Option<Seat>) -> Self {
         Self {
             session_id: view.session_id.clone(),
             session_revision: view.session_revision,
-            status: SessionStatus::projected(view, ui_state),
+            status: SessionStatus::projected(view, ui_state, seat),
         }
     }
 }
 
 impl From<&ProjectedSession> for FeedSession {
     fn from(projected: &ProjectedSession) -> Self {
-        Self::projected(&projected.view, projected.ui_state)
+        Self::projected(&projected.view, projected.ui_state, projected.seat.clone())
     }
 }
 
 impl From<&SessionStateRecordSnapshot> for FeedSession {
     fn from(record: &SessionStateRecordSnapshot) -> Self {
-        Self::projected(&record.view, record.ui_state)
+        Self::projected(&record.view, record.ui_state, record.seat.clone())
     }
 }
 
@@ -406,7 +411,7 @@ impl FeedInner {
             seq,
             session_id: view.session_id.clone(),
             session_revision: view.session_revision,
-            status: SessionStatus::projected(view, projected.ui_state),
+            status: SessionStatus::projected(view, projected.ui_state, projected.seat.clone()),
         };
         if let Some(app_handle) = self.app_handle.get() {
             let _ = app_handle.emit(SESSION_STATUS_CHANGED_EVENT, &event);
@@ -663,6 +668,7 @@ mod tests {
         listener(ProjectedSession {
             view: newer,
             ui_state: UiSessionState::Idle,
+            seat: None,
         });
         let mut older = SessionView::new("session-a");
         older.session_revision = 1;
@@ -670,6 +676,7 @@ mod tests {
         listener(ProjectedSession {
             view: older,
             ui_state: UiSessionState::Working,
+            seat: None,
         });
 
         assert_eq!(subscription.pending_len(), 1);
@@ -693,6 +700,7 @@ mod tests {
         feed.change_listener()(ProjectedSession {
             view,
             ui_state: UiSessionState::Idle,
+            seat: None,
         });
         let (_subscription, snapshot_after_publish) = feed.subscribe();
         assert_eq!(snapshot_after_publish.snapshot.seq, 1);

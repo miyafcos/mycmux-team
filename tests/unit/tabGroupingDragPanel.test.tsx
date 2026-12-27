@@ -63,6 +63,7 @@ vi.mock("../../src/components/layout/groupingBoundary", async (importActual) => 
 
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import type { GroupingDragCancelReason } from "../../src/components/layout/groupingDrag";
 import type { GroupingEditSession } from "../../src/components/layout/groupingEdit";
 import { useGroupingDrag } from "../../src/hooks/useGroupingDrag";
@@ -244,6 +245,8 @@ function button(label: string): HTMLButtonElement {
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
   localStorage.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.value = mockGroupingAnalysis;
   editHarness.commands = [];
   editHarness.sessions = [];
@@ -873,6 +876,7 @@ describe("TabGroupingPanel pointer drag", () => {
     resetStores();
     __resetGroupingPrecomputeForTests();
     localStorage.clear();
+    localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
     editHarness.commands = [];
     await mountEdit();
     if (!dropId) throw new Error("roving drop id missing");

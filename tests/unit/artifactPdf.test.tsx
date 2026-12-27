@@ -67,6 +67,19 @@ describe("PDF artifacts", () => {
     expect(markup).not.toContain("allow-scripts");
   });
 
+  it("labels editing tools and the save state in Japanese", () => {
+    const markup = renderToStaticMarkup(createElement(ArtifactEditorToolbar, {
+      sourcePath: "report.docx", sourceKind: "office", canEdit: true,
+      isEditing: true, isDirty: false, isBusy: false,
+      onStartEdit: noop, onSave: noop, onCancel: noop, onReload: noop,
+      onRevealSource: noop, onOpenSource: noop, onCommand: noop,
+    }));
+    for (const label of ["ファイル", "保存", "文字", "段落", "見出し・リスト", "挿入", "表"]) {
+      expect(markup).toContain(">" + label + "<");
+    }
+    expect(markup).toContain('title="保存する変更はありません"');
+  });
+
   it.each([false, true])("hides PDF edit and save controls even with editing=%s", (isEditing) => {
     const markup = renderToStaticMarkup(createElement(ArtifactEditorToolbar, {
       sourcePath: "report.pdf", sourceKind: "pdf", canEdit: true,

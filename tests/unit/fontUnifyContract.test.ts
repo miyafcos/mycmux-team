@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildThemeVars } from "../../src/components/layout/themeVars";
-import { ThemeFontSettings } from "../../src/components/theme/ThemeFontSettings";
+import { FontList } from "../../src/components/theme/ThemeFontSettings";
 import { THEMES } from "../../src/components/theme/themeDefinitions";
 import { PaneTabRenameEditor } from "../../src/components/workspace/PaneTabRenameEditor";
 import { UI_FONT_FALLBACK, MONO_FONT_FALLBACK, fontStackWithFallback, resetFontAvailabilityCache } from "../../src/lib/fontAvailability";
@@ -98,7 +98,7 @@ describe("font unification contract", () => {
 
   it.each([
     { file: "src/components/CommandPalette/CrsmPalette.css", selector: ".cmux-crsm-cwd-chip", family: "var(--cmux-font-mono)" },
-    { file: "src/components/composer/composer.css", selector: ".cmux-composer-field", family: "var(--cmux-font-mono)" },
+    { file: "src/components/composer/composer.css", selector: ".cmux-composer-field", family: "var(--cmux-font-ui)" },
   ])("F9: preserves the explicit class font on $selector", ({ file, selector, family }) => {
     const rules = [...read(file).matchAll(/([^{}]+)\{([^{}]*)\}/g)];
     const rule = rules.find((candidate) => candidate[1].trim() === selector)!;
@@ -256,9 +256,8 @@ describe("font unification DOM contract", () => {
       if (name.startsWith("--")) owner.style.setProperty(name, value);
     }
     owner.append(container);
-    act(() => root.render(createElement(ThemeFontSettings, {
-      mode: "presets", fontFamily, fontSize: 14, lineHeight: 1.35,
-      setFontFamily: vi.fn(), setFontSize: vi.fn(), setLineHeight: vi.fn(),
+    act(() => root.render(createElement(FontList, {
+      fontFamily, setFontFamily: vi.fn(), setLineHeight: vi.fn(),
     })));
     // The saved macOS-system preset is retained in the store but is not a card.
     const values = ["jetbrains-ja", "hackgen-console", "udev-gothic", "udev-gothic-35",
@@ -270,25 +269,16 @@ describe("font unification DOM contract", () => {
       specimen.style.fontFamily = value;
       return specimen.style.fontFamily;
     });
-    const specimens = [...container.querySelectorAll<HTMLElement>("div[style]")]
-      .filter((element) => element.style.fontFamily);
-    expect(specimens).toHaveLength(expected.length);
-    expect(specimens.map((element) => element.style.fontFamily)).toEqual(expected);
-    expect(specimens.every((element) => element.textContent?.includes("国鬱ぎゅアガパ"))).toBe(true);
-  });
-
-  it.each([
-    { fontSize: 14, lineHeight: 1.35, lineLabel: "1.35" },
-    { fontSize: 20, lineHeight: 1.6, lineLabel: "1.60" },
-  ])("F6: renders the approved settings copy at $fontSize px / $lineLabel", ({ fontSize, lineHeight, lineLabel }) => {
-    act(() => root.render(createElement(ThemeFontSettings, {
-      fontSize, lineHeight, fontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
-      setFontFamily: vi.fn(), setFontSize: vi.fn(), setLineHeight: vi.fn(),
-    })));
-    const labels = [...container.querySelectorAll("div")].map((element) => element.textContent);
-    expect(labels).toContain("フォント");
-    expect(labels).toContain("端末、ダッシュボードの会話本文、会話内のコードに使います。画面の部品とタブ内の会話本文の書体は「画面の文字の書体」で選べます。");
-    expect(labels).toContain(`端末と会話の文字の大きさ: ${fontSize}px`);
-    expect(labels).toContain(`端末と会話の行間: ${lineLabel}`);
+    const cards = [...container.querySelectorAll<HTMLButtonElement>("button.cmux-pick.is-face")];
+    expect(cards.map(card => card.style.fontFamily)).toEqual(expected);
+    cards.forEach((card, index) => {
+      const name = card.querySelector("span")!;
+      const sample = card.querySelector(".cmux-pick-sample")!;
+      const preset = TERMINAL_FONT_PRESETS.find(item => item.value === values[index]);
+      expect(name.firstChild!.textContent).toBe(preset?.label ?? "カスタム");
+      expect(sample.textContent).toBe("0Oo 1lI あア亜 ├─┤");
+      expect(name.closest('[style*="font-family"]')).toBe(card);
+      expect(sample.closest('[style*="font-family"]')).toBe(card);
+    });
   });
 });

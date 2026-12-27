@@ -1,10 +1,11 @@
 # crsm-core (vendored)
 
-`src-tauri/crates/crsm-core` is a copy of the `crsm-core` crate from the crsm
-repository, not a crates.io dependency. mycmux builds the session index itself
-instead of shelling out to a `crsm` binary: on macOS the GUI app starts from
-launchd's minimal `PATH` and never found one, so "続きから" and ⌘P were empty on
-that machine no matter where the CLI was installed.
+mycmux maintains this copy of `crsm-core` in this repository. Make changes
+here and keep the differences below up to date. Replacing the directory
+with a new upstream checkout would discard the local changes.
+
+The launcher and the resume palette use the library directly. This also
+works when macOS starts the app with a minimal `PATH`.
 
 | | |
 |---|---|
@@ -16,44 +17,28 @@ that machine no matter where the CLI was installed.
 
 ## Local modifications
 
-`src/**` and `tests/**` are byte-identical to upstream except for `src/sessions.rs`,
-which carries three changes. `Cargo.toml` is rewritten (see below).
+- `Cargo.toml` sets the edition, license and version locally and relaxes
+  exact dependency pins so the crate can share the app's lockfile.
+- `src/sessions.rs` puts the CLI refresh process and its Windows handle
+  setup behind the disabled-by-default `spawn-refresh` feature. Otherwise
+  refreshing would relaunch mycmux. The app uses `load_cached_sessions`
+  and `CACHE_FRESH_TTL_SECS` to coordinate refreshes in process. A scan
+  records file stamps before reading and reuses Claude transcripts across
+  the index and project directories. For Claude and claude-codex, UUID
+  transcript names identify copied sessions on fresh scans and cache hits.
+  The host can scan an explicit home with `list_all_sessions_in` and reuse
+  `is_auto_injection` when filtering other providers. Claude previews leave
+  out commands that Claude Code ran itself, so a title starts with a request.
+- `src/cache.rs` keeps the original Claude index previews and the live
+  entries hidden by the index so a change to either can update the list.
+  File stamps include subsecond times and file identity where available.
+  Older stamps still match by size and millisecond time.
+- `src/transcript.rs` adds an optional reader so the host can measure
+  transcript I/O. `src/lib.rs` exports `set_transcript_reader`.
+  `src/sessions.rs` and `src/handoff.rs` use this reader, which defaults
+  to opening the file directly.
+- `src/path_norm.rs` uses an anonymous example in the Windows path test.
 
-1. **`spawn_background_refresh` is behind the `spawn-refresh` feature (off by
-   default).** Upstream re-executes `std::env::current_exe()` with
-   `list --refresh --all --limit 1`. Inside mycmux `current_exe()` is the app, so
-   a stale cache would relaunch mycmux. With the feature off the function is an
-   empty stand-in and `src-tauri/src/commands/crsm.rs` runs the rescan in-process
-   on the blocking pool.
-2. **`unset_std_handle_inheritance` is gated on that feature too** (it only ever
-   served the spawn path; leaving it ungated is a dead-code warning on Windows).
-3. **`CACHE_FRESH_TTL_SECS` is `pub`** so the host applies the same 60-second
-   threshold as upstream when deciding to rescan.
-
-`Cargo.toml` changes, both forced by the move out of crsm's workspace:
-
-- `edition` / `license` / `version` were `*.workspace = true`; mycmux has no
-  workspace table, so they are spelled out (`2021` / `MIT` / `0.1.0`).
-- The `=x.y.z` dependency pins were relaxed to caret ranges at the same minimum
-  versions. This crate now shares `src-tauri/Cargo.lock`, where holding the exact
-  pins would build a second chrono, serde_json and thiserror next to the ones the
-  app already links.
-
-## Updating
-
-1. Pull the new commit in the crsm working copy and note its SHA.
-2. Copy `Cargo.toml`, `src/**` and `tests/**` over this directory.
-3. Re-apply the three `sessions.rs` edits and the `Cargo.toml` rewrite above
-   (`git diff` against the previous vendored tree shows them).
-4. Update the commit and date in the table.
-5. `cargo check --lib` and `cargo test --lib` in `src-tauri`, plus
-   `cargo test --manifest-path crates/crsm-core/Cargo.toml` for this crate's own
-   smoke tests, then check the launcher's 続きから list and ⌘P by hand.
-
-The standalone `--manifest-path` run in step 5 writes `target/` and `Cargo.lock`
-here, neither of which the repository's `.gitignore` covers yet. Delete them
-before releasing: `build-personal.ps1` aborts on any untracked file. Building
-from `src-tauri` does not leave them — that goes to `src-tauri/target`.
-
-Do not edit the vendored sources for mycmux-only behaviour: fix it upstream and
-re-import, or the next update silently reverts it.
+The standalone crsm CLI and mycmux share the schema 7 `sessions.json`
+cache. The app's `src-tauri/src/session_list/` module keeps its fast
+list cache separate so either program can still read the shared file.

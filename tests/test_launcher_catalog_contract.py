@@ -1172,10 +1172,10 @@ def test_the_claude_codex_fixture_values_pass_the_launch_spec_check() -> None:
 
 def test_account_home_codex_start_failure_explains_the_reason_and_next_action() -> None:
     message = (
-        "  Codex could not start for the account chosen for this tab "
-        "(the codex command was not found or could not run). "
-        "Nothing was started with another account. "
-        "Fix the codex command, then reopen this tab."
+        "  このタブのアカウントで Codex を起動できませんでした"
+        "（codex コマンドが見つからないか、実行できません）。"
+        "ほかのアカウントでは起動していません。"
+        "codex コマンドを直してから、このタブを開き直してください。"
     )
     ps1 = read(LAUNCHER_PS1)
     sh = read(LAUNCHER_SH)

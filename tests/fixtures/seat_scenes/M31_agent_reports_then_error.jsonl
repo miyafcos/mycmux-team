@@ -1,0 +1,16 @@
+{"t":-1000,"src":"session","id":"session_0001","made":true}
+{"t":-1000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":0,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:00.100Z"},"made":true}
+{"t":200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":3000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{}}]},"timestamp":"2026-01-05T00:00:03.000Z"},"made":true}
+{"t":4000,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false,"content":"x"}]},"toolUseResult":{"isAsync":true,"agentId":"task_0001"},"timestamp":"2026-01-05T00:00:04.000Z"},"made":true}
+{"t":6000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:06.000Z"},"made":true}
+{"t":6300,"src":"hook","event":"Stop","background_tasks":[{"type":"subagent","status":"running"}],"made":true}
+{"t":7000,"src":"record","row":{"type":"system","subtype":"turn_duration","pendingBackgroundAgentCount":1,"timestamp":"2026-01-05T00:00:07.000Z"},"made":true}
+{"t":7200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":60000,"src":"record","row":{"type":"user","origin":{"kind":"peer"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:01:00.000Z"},"made":true}
+{"t":65000,"src":"record","row":{"type":"user","origin":{"kind":"task-notification"},"message":{"role":"user","content":[{"type":"text","text":"<task-notification><task-id>task_0001</task-id><status>completed</status></task-notification>"}]},"queueTranscriptOnly":true,"timestamp":"2026-01-05T00:01:05.000Z"},"made":true}
+{"t":70000,"src":"record","row":{"type":"assistant","isApiErrorMessage":true,"error":"server_error","message":{"id":"msg_e70","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:01:10.000Z"},"made":true}
+{"t":70200,"src":"record","row":{"type":"system","subtype":"turn_duration","timestamp":"2026-01-05T00:01:10.200Z"},"made":true}
+{"t":70400,"src":"own","status":"idle","waitingFor":null,"pid":"p1","at":-10000000,"made":true}

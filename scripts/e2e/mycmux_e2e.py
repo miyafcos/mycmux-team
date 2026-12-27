@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import socket
 import subprocess
@@ -153,9 +154,13 @@ class App:
         )
 
     def data_json(self) -> dict[str, Any]:
+        # A build may carry its own identifier, so ask the bundle where its data lives.
+        info = plistlib.loads((self.bundle / "Contents/Info.plist").read_bytes())
         path = (
             Path.home()
-            / "Library/Application Support/com.miyazaki.mycmux.e2e/profiles"
+            / "Library/Application Support"
+            / info["CFBundleIdentifier"]
+            / "profiles"
             / self.profile
             / "data.json"
         )

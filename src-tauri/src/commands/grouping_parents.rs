@@ -1,5 +1,5 @@
 //! Supplement missing tab lineage in a grouping scan. No transcript data or
-//! paths cross the IPC boundary, only links between two tabs in this scan.
+//! paths cross the IPC boundary, only live links or a child with a closed parent.
 use crate::ipc_caller::TrustedAppCaller;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,13 @@ use std::path::Path;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 type Parents = HashMap<String, String>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Live,
+    Origins,
+    Dashboard,
+}
 
 #[derive(Deserialize)]
 struct Spawn {
@@ -68,7 +75,7 @@ fn nearest_live_parents(parents: &Parents, ids: &HashSet<String>) -> Parents {
     result
 }
 
-fn links(bytes: &[u8], ids: &HashSet<String>, bridge_closed: bool) -> Parents {
+fn links(bytes: &[u8], ids: &HashSet<String>, scope: Scope) -> Parents {
     let mut parents = Parents::new();
     let mut conflicts = HashSet::new();
     for line in bytes.split_inclusive(|b| *b == b'\n') {
@@ -83,16 +90,13 @@ fn links(bytes: &[u8], ids: &HashSet<String>, bridge_closed: bool) -> Parents {
         else {
             continue;
         };
-        if tab_id == parent_tab_id {
+        if tab_id == parent_tab_id || tab_id.trim().is_empty() || parent_tab_id.trim().is_empty() {
             continue;
         }
-        if bridge_closed {
-            // Retain intermediate IDs only inside this read. Even a closed
-            // parent can contradict a different record for the same child.
-            if tab_id.trim().is_empty() || parent_tab_id.trim().is_empty() {
-                continue;
-            }
-        } else if !ids.contains(&tab_id) || !ids.contains(&parent_tab_id) {
+        if scope != Scope::Dashboard && !ids.contains(&tab_id) {
+            continue;
+        }
+        if scope == Scope::Live && !ids.contains(&parent_tab_id) {
             continue;
         }
         if parents.get(&tab_id).is_some_and(|p| p != &parent_tab_id) {
@@ -102,24 +106,33 @@ fn links(bytes: &[u8], ids: &HashSet<String>, bridge_closed: bool) -> Parents {
         }
     }
     parents.retain(|child, _| !conflicts.contains(child));
-    if bridge_closed {
-        nearest_live_parents(&parents, ids)
-    } else {
-        parents
+    if scope == Scope::Dashboard {
+        return nearest_live_parents(&parents, ids);
     }
+    // Check conflicts before hiding IDs. An empty value says only who opened this tab.
+    if scope == Scope::Origins {
+        for parent in parents.values_mut() {
+            if !ids.contains(parent) {
+                parent.clear();
+            }
+        }
+    }
+    parents
 }
 
-fn read_links(path: &Path, ids: HashSet<String>, bridge_closed: bool) -> std::io::Result<Parents> {
-    if ids.len() < 2 || !fs::symlink_metadata(path)?.is_file() {
+fn read_links(path: &Path, ids: HashSet<String>, scope: Scope) -> std::io::Result<Parents> {
+    if ids.is_empty() || (ids.len() == 1 && scope != Scope::Origins)
+        || !fs::symlink_metadata(path)?.is_file()
+    {
         return Ok(Parents::new());
     }
-    read_tail(File::open(path)?, &ids, bridge_closed)
+    read_tail(File::open(path)?, &ids, scope)
 }
 
 fn read_tail(
     mut file: impl Read + Seek,
     ids: &HashSet<String>,
-    bridge_closed: bool,
+    scope: Scope,
 ) -> std::io::Result<Parents> {
     let len = file.seek(SeekFrom::End(0))?;
     let start = len.saturating_sub(MAX_BYTES);
@@ -134,7 +147,7 @@ fn read_tail(
             .position(|b| *b == b'\n')
             .map_or(data.len(), |i| i + 1)
     };
-    Ok(links(&data[offset..], ids, bridge_closed))
+    Ok(links(&data[offset..], ids, scope))
 }
 
 #[tauri::command]
@@ -142,19 +155,22 @@ pub async fn read_grouping_spawn_parents(
     _trusted: TrustedAppCaller,
     tab_ids: Vec<String>,
     bridge_closed: Option<bool>,
+    include_origins: Option<bool>,
 ) -> Result<Parents, String> {
     crate::util::task::run_blocking("read_grouping_spawn_parents", move || {
         let Some(home) = dirs::home_dir() else {
             return Ok(Parents::new());
         };
         let path = crate::test_profile::runtime_dir_from(home).join("spawn_parents.jsonl");
+        let scope = if bridge_closed.unwrap_or(false) {
+            Scope::Dashboard
+        } else if include_origins.unwrap_or(false) {
+            Scope::Origins
+        } else {
+            Scope::Live
+        };
         // Older versions and manual launches need no log for grouping to work.
-        Ok(read_links(
-            &path,
-            tab_ids.into_iter().collect(),
-            bridge_closed.unwrap_or(false),
-        )
-        .unwrap_or_default())
+        Ok(read_links(&path, tab_ids.into_iter().collect(), scope).unwrap_or_default())
     })
     .await
 }
@@ -175,8 +191,27 @@ broken
 {"tab_id":"c","parent_tab_id":"d"}
 {"tab_id":"d","parent_tab_id":"a"}"#;
         assert_eq!(
-            links(bytes, &ids, false),
+            links(bytes, &ids, Scope::Live),
             HashMap::from([("b".to_owned(), "a".to_owned())])
+        );
+    }
+
+    #[test]
+    fn kind_grouping_keeps_the_origin_without_returning_closed_parent_ids() {
+        let ids = ["a", "b", "c", "d"].map(String::from).into_iter().collect();
+        let bytes = br#"{"tab_id":"a","parent_tab_id":"closed"}
+{"tab_id":"b","parent_tab_id":"a"}
+{"tab_id":"c","parent_tab_id":"closed"}
+{"tab_id":"c","parent_tab_id":"other"}
+{"tab_id":"d","parent_tab_id":"d"}
+{"tab_id":"missing","parent_tab_id":"b"}
+"#;
+        assert_eq!(
+            links(bytes, &ids, Scope::Origins),
+            HashMap::from([
+                ("a".to_owned(), String::new()),
+                ("b".to_owned(), "a".to_owned()),
+            ])
         );
     }
 
@@ -196,13 +231,13 @@ broken
 {"tab_id":"closed","parent_tab_id":"also_closed"}
 {"tab_id":"also_closed","parent_tab_id":"16"}
 "#;
-        assert!(links(bytes, &ids, false).is_empty());
+        assert!(links(bytes, &ids, Scope::Live).is_empty());
         let mut expected: Parents = ["16", "17", "18", "19"]
             .into_iter()
             .map(|id| (id.to_owned(), "14".to_owned()))
             .collect();
         expected.insert("child".to_owned(), "16".to_owned());
-        assert_eq!(links(bytes, &ids, true), expected);
+        assert_eq!(links(bytes, &ids, Scope::Dashboard), expected);
     }
 
     #[test]
@@ -223,7 +258,7 @@ broken
 {"tab_id":"g","parent_tab_id":"a"}
 {"tab_id":"last","parent_tab_id":"a"}"#;
         assert_eq!(
-            links(bytes, &ids, true),
+            links(bytes, &ids, Scope::Dashboard),
             HashMap::from([("g".to_owned(), "a".to_owned())])
         );
     }
@@ -237,7 +272,7 @@ broken
 {"tab_id":"17","parent_tab_id":"16"}
 "#;
         assert_eq!(
-            links(bytes, &ids, true),
+            links(bytes, &ids, Scope::Dashboard),
             HashMap::from([
                 ("16".to_owned(), "14".to_owned()),
                 ("17".to_owned(), "16".to_owned()),
@@ -256,7 +291,7 @@ broken
 {"tab_id":"17","parent_tab_id":"16"}
 "#;
         assert_eq!(
-            links(bytes, &ids, true),
+            links(bytes, &ids, Scope::Dashboard),
             HashMap::from([
                 ("16".to_owned(), "14".to_owned()),
                 ("17".to_owned(), "16".to_owned()),
@@ -274,7 +309,7 @@ broken
 {"tab_id":"d","parent_tab_id":"c"}
 "#;
         assert_eq!(
-            links(bytes, &ids, true),
+            links(bytes, &ids, Scope::Dashboard),
             HashMap::from([
                 ("c".to_owned(), "a".to_owned()),
                 ("d".to_owned(), "c".to_owned()),
@@ -295,7 +330,7 @@ broken
 {"tab_id":"c","parent_tab_id":"a"}
 "#,
         );
-        let result = read_tail(std::io::Cursor::new(bytes), &ids, true).unwrap();
+        let result = read_tail(std::io::Cursor::new(bytes), &ids, Scope::Dashboard).unwrap();
         assert_eq!(result, HashMap::from([("c".to_owned(), "a".to_owned())]));
     }
 }

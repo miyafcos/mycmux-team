@@ -21,7 +21,11 @@ import {
   type PendingOption,
   type SemanticEventEnvelope,
 } from "../../lib/livebrief";
+import { noteHumanSent } from "../../lib/humanSent";
+import type { AskQuestionSessionState } from "../../stores/askQuestionStore";
+import type { SessionAttention } from "../../stores/sessionAttentionStore";
 import { dashboardStrings } from "./dashboardStrings";
+import { CODEX_DRAFT_REMAINING, markPartialDraft, partialDraftEpoch } from "../composer/draftImages";
 import { unresolvedQuestion } from "./liveTimelineModel";
 
 /** 送信できない理由。文言は dashboardStrings 側に持つ。 */
@@ -41,12 +45,13 @@ export function resolveComposerRoute(
   brief: LiveSessionBrief | undefined,
   hasPty: boolean,
   isWebTab = false,
+  attention?: SessionAttention,
 ): ComposerRoute {
   // Web ペインには書き込む PTY が無い。打てるように見せて黙って捨てるより、
   // 理由を出して止める (入力はページ側で行う)。
   if (isWebTab) return { kind: "disabled", reason: "webPane" };
   if (brief && brief.telemetryHealth === "live") {
-    if (brief.operationalState === "needsHuman") return { kind: "intervention" };
+    if (brief.operationalState === "needsHuman" && !answeredSinceRead(brief, attention)) return { kind: "intervention" };
     // 作業中でも打てる: Claude Code / codex の TUI は稼働中の入力をキューに積む。
     // 送達は pane 側の検証つき送信が担保する (入力欄ごと殺すと「入力できない」体験になる)。
     return { kind: "paneSendText" };
@@ -63,9 +68,49 @@ export interface QuestionModel {
   canSend: boolean;
 }
 
-/** freezeExpectation が非 null になる条件。UUID を作らずに同じ判定だけする。 */
+/**
+ * Claude, and any question with choices the record does not say how to type, asks with a list on its screen.
+ * Text and Enter would pick the row under the cursor, whatever the text says. `answered_on_screen` in Rust refuses the same.
+ */
+function asksWithScreenList(brief: LiveSessionBrief | undefined): boolean {
+  if (brief?.agentKind === "claude" || brief?.agentKind === "claude-codex" || brief?.pendingInputKind === "choice") return true;
+  return Boolean(brief?.pendingInputKind && brief.pendingInputKind !== "freeText" && !brief.pendingOptions?.length);
+}
+
+/** The seats of these follow their questions. Grok's follows permissions only. */
+const SEAT_FOLLOWS_QUESTIONS: readonly string[] = ["claude", "claude-codex", "codex"];
+
+/**
+ * Whether the question the record still shows has been answered meanwhile. The seat hears of it from the hooks within
+ * half a second; the record is read up to seconds later. A message sent on this is still checked against the record's end.
+ */
+export function answeredSinceRead(brief: LiveSessionBrief | undefined, attention: SessionAttention | undefined): boolean {
+  const seat = attention?.seat;
+  return Boolean(seat && brief && SEAT_FOLLOWS_QUESTIONS.includes(brief.agentKind) && brief.pendingInputKind !== "permission"
+    && seat.kind !== "unknown" && seat.kind !== "needs_answer" && !seat.ask
+    && attention.kind !== "input" && attention.kind !== "approval");
+}
+
+/** How long the hooks and the record may take to say that a question was answered. */
+export const ANSWER_SETTLES_MS = 5_000;
+
+/** Whether what is still reported as waiting is the question that was just answered here. */
+export function justAnswered(ask: AskQuestionSessionState | undefined, attention: SessionAttention | undefined, now: number): boolean {
+  const answered = ask?.answered;
+  if (!answered || now >= answered.at + ANSWER_SETTLES_MS) return false;
+  const asks = attention?.kind === "input" || attention?.kind === "approval";
+  return !asks || attention.attentionId === answered.attentionId;
+}
+
+/** freezeExpectation が非 null になる条件に、文を打って答えられる質問かを足した判定。UUID は作らない。 */
 export function canSendIntervention(brief: LiveSessionBrief | undefined): boolean {
-  return Boolean(brief?.promptEventId && brief?.promptHash);
+  return Boolean(brief?.promptEventId && brief?.promptHash) && !asksWithScreenList(brief);
+}
+
+/** Whether a live conversation waits for an answer of any kind. */
+export function waitsForAnswer(brief: LiveSessionBrief | undefined, attention: SessionAttention | undefined): boolean {
+  return brief?.telemetryHealth !== "ended" && Boolean(attention?.kind === "input" || attention?.kind === "approval"
+    || (brief?.pendingInputKind || brief?.pendingPrompt) && !answeredSinceRead(brief, attention));
 }
 
 /**
@@ -75,7 +120,9 @@ export function canSendIntervention(brief: LiveSessionBrief | undefined): boolea
 export function questionModel(
   brief: LiveSessionBrief | undefined,
   events: readonly SemanticEventEnvelope[] | undefined,
+  attention?: SessionAttention,
 ): QuestionModel | null {
+  if (answeredSinceRead(brief, attention)) return null;
   const canSend = canSendIntervention(brief);
   const prompt = brief?.pendingPrompt?.trim();
   if (prompt) {
@@ -141,6 +188,11 @@ export async function runIntervention(
   const key = targetKey(brief);
   const store = useInterventionFeedbackStore.getState();
   if (store.inFlightByTarget[key]) return { type: "busy" };
+  if (asksWithScreenList(brief)) {
+    const rejected: InterventionResult = { type: "rejectedBeforeWrite", reason: "screen_list" };
+    store.setResult(key, rejected);
+    return rejected;
+  }
   const expectation = freezeExpectation(brief);
   if (!expectation) {
     const rejected: InterventionResult = { type: "rejectedBeforeWrite", reason: "target_missing" };
@@ -149,6 +201,18 @@ export async function runIntervention(
   }
   store.setInFlight(key, true);
   try {
+    // Removing the attachments must not let a plain answer submit a failed paste.
+    const partial = action.type === "replyText" && brief.agentKind === "codex" ? partialDraftEpoch(brief.ptySessionId) : undefined;
+    if (partial !== undefined && partial === brief.ptyGeneration) {
+      const { handleSocketCommand, emptyCodexEditor } = await import("../layout/socketCommands");
+      const screen = await handleSocketCommand("pane.read", { sessionId: brief.ptySessionId }).catch(() => null) as { lines: string[] } | null;
+      if (!emptyCodexEditor(screen?.lines)) {
+        const blocked: InterventionResult = { type: "rejectedBeforeWrite", reason: CODEX_DRAFT_REMAINING };
+        store.setResult(key, blocked);
+        return blocked;
+      }
+      markPartialDraft(brief.ptySessionId);
+    }
     const result = await sendIntervention(expectation, action);
     useInterventionFeedbackStore.getState().setResult(key, result);
     return result;
@@ -167,5 +231,6 @@ export function chooseOption(
   brief: LiveSessionBrief | undefined,
   optionId: string,
 ): Promise<InterventionResult> {
+  if (brief) noteHumanSent(brief.ptySessionId, brief.agentSessionId);
   return runIntervention(brief, { type: "choose", optionId });
 }

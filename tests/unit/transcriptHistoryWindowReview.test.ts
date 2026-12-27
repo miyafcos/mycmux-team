@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArchiveItem, TranscriptDescriptor, TranscriptPage } from "../../src/lib/livebrief";
 const mock = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof import("@tauri-apps/api/core")>(), invoke: mock.invoke }));
-import { ARCHIVE_CACHE_BYTES, archiveCacheStats, TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
+import { ARCHIVE_CACHE_BYTES, ARCHIVE_WORK_PAGE_LIMIT, archiveCacheStats, TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
 const readers: TranscriptHistoryReader[] = [];
 const descriptor = (id: string): TranscriptDescriptor => ({ ptySessionId: id, tabId: `tab-${id}`, expectedAgentKind: "claude", expectedAgentSessionId: id });
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); };
@@ -62,6 +62,29 @@ describe("anchored archive window review", () => {
       for (const r of readers) expectContinuous(r);
     });
   }
+  it("keeps both cursors under cache pressure from large hidden pages", async () => {
+    setup(10000, true);
+    const regular = mock.invoke.getMockImplementation()!;
+    mock.invoke.mockImplementation(async (command: string, args: any) => {
+      const reply = await regular(command, args);
+      if (!reply?.items) return reply;
+      return { ...reply, reachedFence: command === "open_transcript_history",
+        items: reply.items.map((item: ArchiveItem) => ({ ...item, kind: "toolResult" })) };
+    });
+    const view = make("large-work");
+    view.setDashboardColumn(true);
+    view.setDrawnRows(item => item.kind === "user");
+    await flush();
+    const tail = view.snapshot.items.at(-1);
+    for (let i = 1; i <= ARCHIVE_WORK_PAGE_LIMIT; i++) {
+      await view.load("older", { fill: true });
+      expect(view.snapshot.olderCursor).toBe(`older-${10000 - 60 * i}`);
+      expect(view.snapshot.newerCursor).toBe("newer-10060");
+      expect(view.snapshot.items.at(-1)).toBe(tail);
+      expect(archiveCacheStats().bytes).toBeLessThanOrEqual(ARCHIVE_CACHE_BYTES);
+    }
+    expect(view.snapshot).toMatchObject({ following: true, reachedFence: true, error: null });
+  });
   it("keeps explicit first navigation available across an anchored five-page window", async () => {
     setup(70, false);
     const regular = mock.invoke.getMockImplementation()!;

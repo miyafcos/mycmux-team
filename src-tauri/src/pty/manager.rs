@@ -9,7 +9,7 @@ use crate::tearout::attachment_epoch::{self, AttachmentContext, WindowProof};
 
 use super::monitor::MetadataStore;
 use super::scrollback_store;
-use super::session::{PtySession, ScrollbackCursor, ScrollbackSnapshot};
+use super::session::{InputKind, PtySession, ScrollbackCursor, ScrollbackSnapshot};
 
 #[derive(Debug, PartialEq, Eq)]
 enum CreateDisposition {
@@ -106,6 +106,8 @@ fn identity_matches_metadata(identity: &TrustedAgentIdentity, metadata: &super::
 
 struct RequestedConversation {
     kind: String, id: String, created_at: Instant, agent_seen: bool,
+    first_process: Option<(u32, u64)>,
+    fork_copy: bool,
     left: bool,
 }
 
@@ -114,6 +116,7 @@ fn requested_launch_is_pending(agent_seen: bool, elapsed: std::time::Duration) -
 }
 
 pub struct SessionManager {
+    pub(super) monitor_wake: Arc<super::monitor::MonitorWake>,
     sessions: DashMap<String, PtySession>,
     create_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     requested_conversations: DashMap<String, RequestedConversation>,
@@ -124,6 +127,7 @@ pub struct SessionManager {
 impl SessionManager {
     pub fn new() -> Self {
         Self {
+            monitor_wake: Default::default(),
             sessions: DashMap::new(),
             create_locks: Mutex::new(HashMap::new()),
             requested_conversations: DashMap::new(),
@@ -232,6 +236,9 @@ impl SessionManager {
                     Instant::now(),
                     preload,
                 )?;
+                // Publish the fallback before the monitor can see the new PTY.
+                self.remember_codex_fork(&session_id, command, args);
+                session.wake_monitor_on_enter(Some(&self.monitor_wake));
                 if background_only { session.set_frontend_visible(false, None); }
                 Ok(session)
             },
@@ -271,9 +278,30 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Has the monitor look at every terminal in a moment instead of in ten or twenty seconds.
+    pub(crate) fn wake_monitor(&self) {
+        self.monitor_wake.request();
+    }
+
     pub(crate) fn remember_requested_conversation(&self, pty: &str, kind: &str, id: &str) {
-        let agent_seen = self.trusted_agent_identities.get(pty).is_some_and(|saved| saved.identity.is_some());
-        self.requested_conversations.entry(pty.to_string()).or_insert_with(|| RequestedConversation { kind: kind.to_string(), id: id.to_string(), created_at: Instant::now(), agent_seen, left: false });
+        let first_process = self.trusted_agent_identities.get(pty)
+            .and_then(|saved| saved.identity.as_ref().map(|id| (id.agent_pid, id.agent_started_at)));
+        self.requested_conversations.entry(pty.to_string()).or_insert_with(|| RequestedConversation {
+            kind: kind.to_string(), id: id.to_string(), created_at: Instant::now(),
+            agent_seen: first_process.is_some(), first_process, fork_copy: false, left: false,
+        });
+    }
+
+    pub(crate) fn remember_codex_fork(&self, pty: &str, command: &str, args: &[String]) {
+        let Some(id) = crate::commands::terminal::codex_fork_copy(command, args) else { return; };
+        self.requested_conversations.insert(pty.to_string(), RequestedConversation {
+            kind: "codex".into(), id: id.to_owned(), created_at: Instant::now(),
+            agent_seen: false, first_process: None, fork_copy: true, left: false,
+        });
+    }
+
+    pub(super) fn codex_fork_copy(&self, pty: &str) -> Option<String> {
+        self.requested_conversations.get(pty).filter(|r| r.fork_copy).map(|r| r.id.clone())
     }
 
     /// The monitor saw this pane move on from `id` (/clear, /new, /resume).
@@ -289,20 +317,31 @@ impl SessionManager {
         self.requested_conversation(pty)
     }
 
+    /// The shell can outlive a restored CLI. Never transfer its launch ID to a replacement.
+    pub(crate) fn requested_conversation_for_process(&self, pty: &str, process: (u32, u64)) -> Option<(String, String)> {
+        if !self.sessions.contains_key(pty) { return None; }
+        let request = self.requested_conversations.get(pty)?;
+        if request.fork_copy || request.left || request.first_process.is_some_and(|first| first != process) { return None; }
+        Some((request.kind.clone(), request.id.clone()))
+    }
+
     pub(crate) fn requested_conversation(&self, pty: &str) -> Option<(String, String)> {
-        self.sessions.contains_key(pty).then(|| self.requested_conversations.get(pty).map(|v| (v.kind.clone(), v.id.clone()))).flatten()
+        if !self.sessions.contains_key(pty) { return None; }
+        self.requested_conversations.get(pty).filter(|v| !v.fork_copy).map(|v| (v.kind.clone(), v.id.clone()))
     }
 
     pub(crate) fn pending_requested_conversation(&self, pty: &str) -> Option<(String, String)> {
-        self.requested_conversations.get(pty).filter(|value| requested_launch_is_pending(value.agent_seen, value.created_at.elapsed()))
+        self.requested_conversations.get(pty).filter(|value| !value.fork_copy
+            && requested_launch_is_pending(value.agent_seen, value.created_at.elapsed()))
             .map(|value| (value.kind.clone(), value.id.clone()))
     }
 
-    /// The launch request of a live PTY whose agent has never been seen, however
-    /// long ago it started. A save keeps it; ownership uses the timed one above.
+    /// A fork can wait for input after the agent appears. Keep its copy for
+    /// saves only until the first identity, even if that identity later goes away.
     pub(crate) fn unseen_requested_conversation(&self, pty: &str) -> Option<(String, String)> {
         if !self.sessions.contains_key(pty) { return None; }
-        self.requested_conversations.get(pty).filter(|value| !value.agent_seen && !value.left)
+        self.requested_conversations.get(pty).filter(|value| !value.left
+            && if value.fork_copy { value.first_process.is_none() } else { !value.agent_seen })
             .map(|value| (value.kind.clone(), value.id.clone()))
     }
 
@@ -344,7 +383,10 @@ impl SessionManager {
     }
 
     fn note_identity(&self, pty: &str, identity: &TrustedAgentIdentity) {
-        self.note_agent_seen(pty);
+        if let Some(mut request) = self.requested_conversations.get_mut(pty) {
+            request.agent_seen = true;
+            request.first_process.get_or_insert((identity.agent_pid, identity.agent_started_at));
+        }
         let mut history = self.conversation_history.entry(pty.to_string()).or_default();
         if !history.contains(&identity.session_id) { history.push(identity.session_id.clone()); }
         if history.len() > 32 { history.remove(0); }
@@ -417,11 +459,17 @@ impl SessionManager {
     }
 
     pub fn write(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
+        self.write_terminal_input(session_id, data, InputKind::Key)
+    }
+
+    pub(crate) fn write_terminal_input(
+        &self, session_id: &str, data: &[u8], kind: InputKind,
+    ) -> Result<(), String> {
         let session = self
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("Session not found: {session_id}"))?;
-        session.write(data)
+        session.write_terminal_input(data, kind)
     }
 
     /// Queue exactly one intervention frame only if no other terminal input
@@ -449,11 +497,31 @@ impl SessionManager {
         Ok(session.input_revision())
     }
 
+    pub(crate) fn last_enter_revision(&self, session_id: &str, epoch: u64) -> Option<u64> {
+        self.sessions.get(session_id)?.last_enter_revision(epoch)
+    }
+
+    pub(crate) fn cleared_input_revision(&self, session_id: &str, epoch: u64) -> Option<u64> {
+        self.sessions.get(session_id)?.cleared_input_revision(epoch)
+    }
+
+    pub(crate) fn message_in_progress(&self, session_id: &str, epoch: u64, revision: u64) -> bool {
+        self.sessions.get(session_id).is_some_and(|session| session.message_in_progress(epoch, revision))
+    }
+
+    pub(crate) fn write_guarded_key(
+        &self, session_id: &str, epoch: u64, revision: u64, data: &[u8], kind: InputKind, deadline_ms: Option<u64>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+        let session = self.sessions.get(session_id).ok_or("unknown_session")?;
+        session.write_checked_input(Some(epoch), revision, data, kind, deadline_ms)
+    }
+
     /// Keep a known agent's ownership read lock through the existing input gate,
     /// so a replacement process cannot consume an ordinary message's Enter.
     pub(crate) fn write_message_if_revision(
         &self, session_id: &str, epoch: u64, revision: u64,
         expected_agent: Option<(&str, &str, u32, u64)>, data: &[u8],
+        hold_body: bool, deadline_ms: Option<u64>,
     ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
         let session = self.sessions.get(session_id).ok_or("unknown_session")?;
         let saved = self.trusted_agent_identities.get(session_id);
@@ -461,7 +529,8 @@ impl SessionManager {
             .and_then(|saved| saved.identity.as_ref());
         let actual = identity.map(|identity| (identity.kind.as_str(), identity.session_id.as_str(), identity.agent_pid, identity.agent_started_at));
         if actual != expected_agent { return Err("target_changed".into()); }
-        session.write_intervention_if_revision(Some(epoch), revision, data)
+        let kind = if hold_body { InputKind::Body } else { InputKind::Key };
+        session.write_checked_input(Some(epoch), revision, data, kind, deadline_ms)
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -609,7 +678,7 @@ impl SessionManager {
     pub fn session_observation(&self, session_id: &str) -> Option<(u64, Option<u64>)> {
         self.sessions
             .get(session_id)
-            .map(|session| (session.session_epoch(), session.last_output_at()))
+            .map(|session| (session.session_epoch(), session.activity_output_at()))
     }
 
     pub fn intervention_observation(&self, session_id: &str) -> Option<(u64, u64, Option<u32>)> {
@@ -840,7 +909,9 @@ mod tests {
 #[cfg(test)]
 impl SessionManager {
     pub(crate) fn install_fixture_owner(&self, id: &str, pid: u32, age: std::time::Duration, store: MetadataStore) {
-        self.sessions.insert(id.into(), PtySession::fixture_owner(id, pid, age, store));
+        let session = PtySession::fixture_owner(id, pid, age, store);
+        session.wake_monitor_on_enter(Some(&self.monitor_wake));
+        self.sessions.insert(id.into(), session);
     }
     pub(crate) fn age_fixture_request(&self, id: &str, age: std::time::Duration) {
         let mut value = self.requested_conversations.get_mut(id).expect("launch request");

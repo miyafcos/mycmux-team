@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 const STALE: &str = "trial_conversation_reference_stale";
 pub(super) const STARTING: &str = "trial_claude_starting";
 const LOST: &str = "trial_claude_disconnected";
+pub(super) const UNREADABLE_TRANSCRIPT: &str = "trial_claude_transcript_unreadable";
 
 /// "Could not be sent" would read as the message that is being answered. An interrupt that timed out has stopped the child.
 pub(super) fn reported(interrupt: bool, code: String) -> String {
@@ -258,7 +259,7 @@ impl Coordinator {
             let resume = snapshot.target();
             let (prefix, absent) = tokio::task::spawn_blocking(move || {
                 writer.wait_for_rows()?;
-                let rows = snapshot.read_saved(&folder).map_err(|_| "trial_store_unavailable")?;
+                let rows = snapshot.read_saved(&folder).map_err(|_| UNREADABLE_TRANSCRIPT)?;
                 let absent = rows.is_empty() && transcript::no_record(&folder, tab);
                 Ok::<_, &'static str>((transcript::ClaudePrefix::at_open(&rows), absent))
             }).await.map_err(|_| "trial_store_unavailable")??;
@@ -490,6 +491,9 @@ impl Coordinator {
                     }
                 }
                 self.publish_claude(tab, peer, id, notices)?;
+                if let Some(store) = self.lock().store.as_mut() {
+                    store.clear_accepted_draft(tab, &text);
+                }
                 return Ok(Value::Null);
             }
             Action::Interrupt { turn } => {
@@ -566,11 +570,7 @@ impl Coordinator {
         peer.publish(placements, live, id.clone(), Notice::MessageStarted { item_id: item_id.clone(), role: Role::User });
         peer.publish(placements, live, id, Notice::MessageCompleted { item_id, role: Role::User, text: text.clone(), cleared: false });
         if let Some(store) = store.as_mut() {
-            let _ = store.edit(|data| {
-                let row = data.conversations.get_mut(&tab).ok_or(STALE)?;
-                if row.draft == text { row.draft.clear(); }
-                Ok(())
-            });
+            store.clear_accepted_draft(tab, &text);
         }
         Ok(json!(TurnReceipt { turn_id: turn }))
     }
@@ -791,7 +791,7 @@ impl Coordinator {
         let refused = stop_unconfirmed(slot.agent);
         let crate::agent_wire::slots::SlotKey::Conversation(tab) = slot.key else { return Err(refused) };
         let mut state = self.lock();
-        let data = state.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
+        let data = state.store.as_ref().ok_or("trial_store_unavailable")?.last_known();
         let Some(live) = state.direct.live.get(&tab) else {
             return if data.children.contains_key(&slot) { Err(refused) } else { Ok(()) };
         };
@@ -809,7 +809,7 @@ impl Coordinator {
         let deadline = Instant::now() + crate::agent_wire::CANCEL_WAIT + std::time::Duration::from_secs(50);
         loop {
             if !state.direct.live.contains_key(&tab) {
-                let ledger = state.store.as_ref().ok_or("trial_store_unavailable")?.view()?;
+                let ledger = state.store.as_ref().ok_or("trial_store_unavailable")?.last_known();
                 return if ledger.children.contains_key(&slot) { Err(refused) } else { Ok(()) };
             }
             let left = deadline.saturating_duration_since(Instant::now());

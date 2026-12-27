@@ -12,6 +12,7 @@ const functionExclusions: Readonly<Record<string, string>> = {};
 
 const functionSamples: Partial<Record<DashboardStringKey, readonly unknown[][]>> = {
   childAnswers: [[1], [3]],
+  finishedChildren: [[1], [3]],
   viewersInPlace: [["案件", true, false], ["Workspace 1", false, true], ["Workspace A", true, true]],
   collapsedDone: [[1]],
   collapsedIdle: [[1]],
@@ -61,6 +62,10 @@ const functionSamples: Partial<Record<DashboardStringKey, readonly unknown[][]>>
   nextActionFailed: [["reason"]],
   nextActionMoreCount: [[1], [2]],
   pathActionFailed: [["reason"]],
+  progressReports: [[null], [2]],
+  repliedAt: [["12:30"]],
+  madeFilesTitle: [[1]],
+  madeFilesMore: [[1]],
   webTranscriptFetchedAt: [["12:30"]],
 };
 

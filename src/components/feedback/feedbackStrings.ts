@@ -57,8 +57,11 @@ export const feedbackStrings = {
   unconfigured: "未設定",
   checking: "送り先を確かめています…",
   statusFailed: "送り先を確かめられませんでした。",
+  destinationService: "Slack",
   configure: "設定する",
-  token: "Slack の鍵",
+  change: "変える",
+  stopEditing: "やめる",
+  token: "Slack の API トークン",
   destination: "届け先",
   save: "保存",
   saving: "保存中…",
@@ -66,7 +69,7 @@ export const feedbackStrings = {
   removeDestination: "送り先を外す",
   back: "戻る",
   errors: {
-    auth: "送り先の鍵が使えません。設定の『改善の要望の送り先』を確かめてください。",
+    auth: "送り先の API トークンが使えません。設定の『改善の要望の送り先』を確かめてください。",
     destination: "届け先に送れませんでした。送り先の設定を確かめてください。",
     rateLimited: "混み合っています。少し時間をおいて送ってください。",
     network: "送れませんでした。ネットにつながっているか確かめてください。",
@@ -74,13 +77,16 @@ export const feedbackStrings = {
     dailyLimit: "今日はこれ以上送れません。",
     notConfigured: "送り先が設定されていません。設定 → アプリ情報の『改善の要望の送り先』で設定してください。",
     invalidInput: "必須項目と文字数を確かめてください。",
-    invalidDestination: "鍵と届け先の形を確かめてください。",
+    invalidDestination: "API トークンと届け先の形を確かめてください。",
     storage: "設定を保存・確認できませんでした。もう一度お試しください。",
     invalidImage: "画像を読み込めませんでした。別の画像を選んでください。",
   },
 } as const;
 
 export function feedbackErrorMessage(error: unknown): string {
+  // Rust still calls the API token a key. Keep matching only known messages.
+  if (error === "送り先の鍵が使えません。設定の『改善の要望の送り先』を確かめてください。") return feedbackStrings.errors.auth;
+  if (error === "鍵と届け先の形を確かめてください。") return feedbackStrings.errors.invalidDestination;
   return typeof error === "string" && Object.values(feedbackStrings.errors).some(message => message === error)
     ? error : feedbackStrings.errors.other;
 }

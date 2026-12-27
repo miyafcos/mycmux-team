@@ -1,16 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-shell";
 import {
   getPocketEntry,
   getPocketSetup,
+  openWithDefault,
+  retryPocketSettings,
   setPocketEnabled,
   type PocketEntry,
   type PocketSetup,
   type PocketStage,
   type PocketStages,
 } from "../../../lib/ipc";
+import { isMacPlatform } from "../../../lib/keybindings";
+import { windowLabel } from "../../../lib/windowContext";
 import { settingsStrings } from "../settingsStrings";
-import { dialogButtonStyle, sectionHeadingStyle } from "../tabStyles";
+import { SettingCard, SettingRow, SettingScreenName, SettingSwitch } from "../SettingControls";
+import { dialogButtonStyle } from "../tabStyles";
 
 export const TAILSCALE_DOWNLOAD_URL = "https://tailscale.com/download";
 export const TAILSCALE_HTTPS_ADMIN_URL = "https://login.tailscale.com/admin/dns";
@@ -29,27 +35,55 @@ function stageText(stage: PocketStage): string {
   return settingsStrings.pocketStageWaiting;
 }
 
+async function openTailscale() {
+  if (isMacPlatform()) return openWithDefault("/Applications/Tailscale.app");
+  try {
+    await openWithDefault("C:\\Program Files\\Tailscale\\tailscale-ipn.exe");
+  } catch {
+    await openWithDefault("C:\\Program Files (x86)\\Tailscale\\tailscale-ipn.exe");
+  }
+}
+
 /** What to do about the first step that is not done yet. */
-function nextStepHint(setup: PocketSetup): { text: string; link?: { label: string; url: string } } | null {
+function nextStepHint(setup: PocketSetup): {
+  text: string;
+  link?: { label: string; open: () => Promise<void> };
+  retry?: boolean;
+} | null {
   const s = setup.stages;
   if (s.tailscale_installed === "todo") {
     return {
       text: settingsStrings.pocketHintInstall,
-      link: { label: settingsStrings.pocketHintInstallLink, url: TAILSCALE_DOWNLOAD_URL },
+      link: { label: settingsStrings.pocketHintInstallLink, open: () => open(TAILSCALE_DOWNLOAD_URL) },
     };
   }
-  if (s.tailscale_login === "todo") return { text: settingsStrings.pocketHintLogin };
+  if (s.tailscale_login === "todo") {
+    return {
+      text: settingsStrings.pocketHintLogin,
+      link: { label: settingsStrings.pocketHintLoginLink, open: openTailscale },
+    };
+  }
   if (s.https_certificate === "todo") {
     return {
       text: settingsStrings.pocketHintHttps,
-      link: { label: settingsStrings.pocketHintHttpsLink, url: TAILSCALE_HTTPS_ADMIN_URL },
+      link: { label: settingsStrings.pocketHintHttpsLink, open: () => open(TAILSCALE_HTTPS_ADMIN_URL) },
     };
   }
   if (s.server === "todo") {
-    return { text: setup.enabled ? settingsStrings.pocketHintServerRetrying : settingsStrings.pocketHintServer };
+    return setup.managed || setup.external
+      ? { text: settingsStrings.pocketHintServerChecking }
+      : { text: settingsStrings.pocketHintServerRetrying, retry: true };
   }
   if (s.published === "todo") return { text: settingsStrings.pocketHintPublish };
   return null;
+}
+
+function exposedToInternet(setup: PocketSetup | null): boolean {
+  return setup?.error === "funnel_stopped" || setup?.error === "funnel_external";
+}
+
+function hasSettingsIssue(setup: PocketSetup | null): boolean {
+  return !!setup && ["settings_retrying", "settings_unreadable", "disable_failed", "cleanup_failed"].includes(setup.error);
 }
 
 function errorText(code: string): string {
@@ -58,82 +92,121 @@ function errorText(code: string): string {
   return known[code] ?? settingsStrings.pocketUnknownError;
 }
 
-const panelStyle = {
-  border: "1px solid var(--cmux-border)",
-  borderRadius: 6,
-  padding: 12,
-  fontSize: 12,
-  lineHeight: 1.65,
-  color: "var(--cmux-text)",
+const smallButton = {
+  ...dialogButtonStyle, padding: "3px 9px", fontSize: "var(--cmux-text-13)", fontFamily: "inherit", whiteSpace: "nowrap",
 } as const;
+const noteStyle = { fontSize: "var(--cmux-text-12)", color: "var(--cmux-text-secondary)", overflowWrap: "anywhere" } as const;
+const alertStyle = { fontSize: "var(--cmux-text-12)", color: "var(--cmux-red)", overflowWrap: "anywhere" } as const;
+const pathStyle = { ...noteStyle, fontFamily: "var(--cmux-font-mono)", wordBreak: "break-all", minWidth: 0 } as const;
+const statusStyle = { ...noteStyle, padding: "8px 16px", borderTop: "1px solid var(--cmux-border-hairline)" } as const;
+
+/** A QR code on white, and what it is for beside it. */
+function QrBlock({ svg, size, title, note, testId, children }: {
+  svg: string; size: number; title: string; note: string; testId?: string; children?: ReactNode;
+}) {
+  return (
+    <div data-testid={testId} style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 14, minWidth: 0 }}>
+      <div className="cmux-set-qr" style={{ width: size, height: size }} dangerouslySetInnerHTML={{ __html: svg }} />
+      <div style={{ minWidth: 0, maxWidth: 320 }}>
+        <div className="cmux-set-name">{title}</div>
+        <div style={noteStyle}>{note}</div>
+        {children}
+      </div>
+    </div>
+  );
+}
 
 export function PocketTab() {
   const [setup, setSetup] = useState<PocketSetup | null>(null);
   const [busy, setBusy] = useState(false);
+  const [failedSwitch, setFailedSwitch] = useState<boolean | null>(null);
   const [entry, setEntry] = useState<PocketEntry | null>(null);
   const [loading, setLoading] = useState(true);
   const [lookupError, setLookupError] = useState(false);
   const [msg, setMsg] = useState("");
   const requestSeq = useRef(0);
   const mounted = useRef(false);
+  const pending = useRef(false);
+  const exposed = exposedToInternet(setup);
+  const settingsIssue = hasSettingsIssue(setup);
 
-  const loadEntry = async () => {
+  const loadEntry = useCallback(async (changedSetup?: PocketSetup) => {
     const seq = ++requestSeq.current;
+    const current = () => mounted.current && seq === requestSeq.current;
+    pending.current = true;
     setLoading(true);
     setMsg("");
-    // The setup panel is an extra: when it cannot be read, the entry (QR and
-    // URL) still shows exactly as before.
-    const setupRequest: Promise<PocketSetup | null> = Promise.resolve()
-      .then(() => getPocketSetup())
-      .then((value) => value ?? null)
-      .catch((e) => {
-        console.error("Failed to read the pocket setup", e);
-        return null;
-      });
+    // Check first: a previous QR can still point at a newly public server.
+    let nextSetup: PocketSetup | null = null;
     try {
-      const next = await getPocketEntry();
-      if (!mounted.current || seq !== requestSeq.current) return;
-      setEntry(next);
-      setLookupError(false);
-      const nextSetup = await setupRequest;
-      if (!mounted.current || seq !== requestSeq.current) return;
-      setSetup(nextSetup);
+      nextSetup = changedSetup ?? (await getPocketSetup()) ?? null;
     } catch (e) {
-      if (!mounted.current || seq !== requestSeq.current) return;
+      console.error("Failed to read the pocket setup", e);
+    }
+    if (!current()) return;
+    try {
+      if (
+        exposedToInternet(nextSetup) || hasSettingsIssue(nextSetup)
+        || (nextSetup?.starting && nextSetup.stages.server !== "ok")
+      ) {
+        setEntry(null);
+      } else {
+        const next = await getPocketEntry();
+        if (!current()) return;
+        setEntry(next);
+      }
+      setLookupError(false);
+    } catch (e) {
+      if (!current()) return;
       console.error("Failed to resolve the pocket entry", e);
       setLookupError(true);
       setEntry(null);
-      const nextSetup = await setupRequest;
-      if (mounted.current && seq === requestSeq.current) setSetup(nextSetup);
     } finally {
-      if (mounted.current && seq === requestSeq.current) {
+      if (current()) {
+        // Keep Funnel warnings, settings issues and failed saves until a successful read.
+        setSetup(previous => nextSetup ?? previous);
+        if (nextSetup && nextSetup.error !== "settings_failed") {
+          setFailedSwitch(target => target === nextSetup?.enabled ? null : target);
+        }
+        pending.current = false;
         setLoading(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
-    // Load once when this tab becomes active (SettingsDialog only renders
-    // the active tab, so mounting is the trigger).
-    void loadEntry();
+    const label = windowLabel();
+    const refresh = () => {
+      if (mounted.current) void loadEntry();
+    };
+    const unlistenFunnel = listen("mycmux://pocket-funnel", refresh).catch(() => undefined);
+    const unlistenChange = listen<string>("mycmux://pocket-changed", ({ payload }) => {
+      // The caller already gets the result, including any failed save.
+      if (payload !== label) refresh();
+    }).catch(() => undefined);
+    // Start the initial read after subscribing so a change cannot slip past it.
+    void unlistenChange.then(refresh);
     return () => {
       mounted.current = false;
       requestSeq.current += 1;
+      void unlistenFunnel.then(stop => stop?.());
+      void unlistenChange.then(stop => stop?.());
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadEntry]);
 
-  // A start takes up to half a minute: look again by itself until it is over.
-  const starting = Boolean(setup?.starting);
+  // A routine health check also holds the server's transition lock.
+  const preparing = settingsIssue
+    ? setup?.error === "settings_retrying"
+    : setup?.starting && (setup.stages.server !== "ok" || setup.stages.published !== "ok");
+  const interval = exposed ? 10000 : preparing ? 3000 : 0;
   useEffect(() => {
-    if (!starting) return;
-    const timer = window.setTimeout(() => {
-      if (mounted.current) void loadEntry();
-    }, 3000);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [starting, setup]);
+    if (!interval || busy) return;
+    const timer = window.setInterval(() => {
+      if (mounted.current && !pending.current) void loadEntry();
+    }, interval);
+    return () => window.clearInterval(timer);
+  }, [interval, busy, loadEntry]);
 
   const copyUrl = async () => {
     if (!entry?.url) return;
@@ -146,258 +219,189 @@ export function PocketTab() {
     }
   };
 
-  const switchEnabled = async (enabled: boolean) => {
+  const changeSetup = async (change: () => Promise<PocketSetup>, requested: boolean | null = null) => {
+    const seq = ++requestSeq.current;
     setBusy(true);
     setMsg("");
+    let next: PocketSetup | undefined;
     try {
-      const next = await setPocketEnabled(enabled);
-      if (mounted.current) setSetup(next);
+      next = await change();
     } catch (e) {
-      console.error("Failed to switch the pocket server", e);
-    } finally {
-      if (mounted.current) setBusy(false);
+      console.error("Failed to update the pocket setup", e);
     }
-    if (mounted.current) await loadEntry();
+    if (!mounted.current) return;
+    // A newer Funnel warning or a switch in another window wins.
+    const current = seq === requestSeq.current;
+    if (current) setFailedSwitch(!next || next.error === "settings_failed" ? requested : null);
+    await loadEntry(current ? next : undefined);
+    if (mounted.current) setBusy(false);
   };
 
-  const openLink = (url: string) => {
-    open(url).catch((e) => {
-      console.error("Failed to open a link", e);
-      if (mounted.current) setMsg(settingsStrings.pocketOpenLinkError);
+  const switchEnabled = (enabled: boolean) => changeSetup(() => setPocketEnabled(enabled), enabled);
+
+  const openLink = (action: () => Promise<void>) => {
+    setMsg("");
+    action().catch(() => {
+      if (mounted.current) setMsg(action === openTailscale
+        ? settingsStrings.pocketOpenTailscaleError : settingsStrings.pocketOpenLinkError);
     });
   };
 
-  const installBlock =
-    setup && setup.app_install_url ? (
-      <div style={{ ...panelStyle, marginTop: 14 }}>
-        <div style={{ marginBottom: 8 }}>{settingsStrings.pocketInstallHeading}</div>
-        <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-          {settingsStrings.pocketInstallBody}
-        </div>
-        <div
-          data-testid="pocket-install-qr"
-          style={{
-            display: "flex",
-            justifyContent: "center",
-            background: "#fff",
-            borderRadius: 6,
-            padding: 12,
-            maxWidth: 200,
-          }}
-          dangerouslySetInnerHTML={{ __html: setup.app_install_qr_svg }}
-        />
-      </div>
-    ) : null;
+  const refreshButton = (
+    <button type="button" onClick={() => void loadEntry()} disabled={busy} style={smallButton}>
+      {settingsStrings.pocketRefreshButton}
+    </button>
+  );
 
-  // Enabled, but the server is not up (or something failed): a way to try again.
-  const needsRetry = Boolean(
-    setup && setup.enabled && setup.bundle_present && !setup.managed && !setup.external,
-  ) || Boolean(setup && setup.enabled && setup.error);
+  // An unknown or unsaved switch cannot safely be toggled back on.
+  if (setup && settingsIssue) {
+    const waiting = setup.error === "settings_retrying";
+    const note = (
+      <span role={waiting ? "status" : "alert"} style={waiting ? noteStyle : alertStyle}>
+        {errorText(setup.error)}
+      </span>
+    );
+    return (
+      <div style={{ minWidth: 0 }}>
+        <SettingScreenName>{settingsStrings.pocketTabLabel}</SettingScreenName>
+        <SettingCard>
+          <SettingRow name={settingsStrings.pocketTabLabel} note={note}>
+            {setup.error === "settings_unreadable" && (
+              <button type="button" onClick={() => void changeSetup(retryPocketSettings)} disabled={busy} style={smallButton}>
+                {settingsStrings.pocketRetryButton}
+              </button>
+            )}
+            <button type="button" onClick={() => void switchEnabled(false)} disabled={busy} style={smallButton}>
+              {settingsStrings.pocketDisableButton}
+            </button>
+          </SettingRow>
+        </SettingCard>
+      </div>
+    );
+  }
+
+  const on = Boolean(setup?.enabled);
+  const noServer = Boolean(setup && !setup.bundle_present);
+  const url = !loading && !exposed ? entry?.url : "";
+  const hint = setup && on && !noServer ? nextStepHint(setup) : null;
+  const code = !exposed && failedSwitch !== null ? "settings_failed" : setup?.error;
+  const error = code && (!noServer || exposed) ? errorText(code) : "";
+  // A failed stop leaves "enabled" on disk but no running server. A failed
+  // publication, on the other hand, can leave a managed process running.
+  const retryOff = code === "settings_failed" && (failedSwitch === null
+    ? on && !setup?.managed && !setup?.external
+    : !failedSwitch);
+  const needsRetry = code === "settings_failed" || (on && Boolean(error || hint?.retry));
   const retryButton =
-    setup && needsRetry ? (
-      <button onClick={() => void switchEnabled(true)} disabled={busy || setup.starting} style={dialogButtonStyle}>
+    setup && !noServer && needsRetry ? (
+      <button type="button" onClick={() => void switchEnabled(!retryOff)} disabled={busy || preparing} style={smallButton}>
         {settingsStrings.pocketRetryButton}
       </button>
     ) : null;
+  // A QR that answers needs no next step.
+  const showNext = !exposed && !error && on && !noServer && Boolean(hint)
+    && !(entry?.url && entry.reachable && !preparing);
+  // Someone who never turned it on is not told that the lookup failed.
+  const showLookupError = !loading && !exposed && lookupError && !error && !showNext && !noServer
+    && (!setup || setup.enabled || setup.external);
+  const showMissing = !loading && !exposed && !lookupError && !entry?.url
+    && (!setup || (on && !noServer && !showNext && !error));
 
-  const stopButton =
-    setup && setup.enabled ? (
-      <button onClick={() => void switchEnabled(false)} disabled={busy} style={dialogButtonStyle}>
-        {settingsStrings.pocketDisableButton}
-      </button>
-    ) : null;
+  const linkError = showNext && (msg === settingsStrings.pocketOpenLinkError || msg === settingsStrings.pocketOpenTailscaleError);
+  const stagesRow = setup && !noServer && on && (
+    <SettingRow name={settingsStrings.pocketStagesHeading}>
+      <div data-testid="pocket-stages" style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 16px" }}>
+        {STAGE_ORDER.map(({ key, label }) => {
+          const stage = exposed && key === "published" && setup.stages[key] === "ok" ? "todo" : setup.stages[key];
+          return (
+            <span key={key} data-stage={stage} title={stageText(stage)}
+              style={{ color: stage === "todo" ? "var(--cmux-text)" : "var(--cmux-text-secondary)",
+                fontWeight: stage === "todo" ? 700 : 400, opacity: stage === "waiting" ? 0.6 : 1 }}>
+              {stage === "ok" ? `✓ ${label}` : label}
+            </span>
+          );
+        })}
+      </div>
+    </SettingRow>
+  );
 
-  const setupBlock = (() => {
-    if (!setup) return null;
-    const hint = nextStepHint(setup);
-    // Without a server the line above already says it cannot be used.
-    const error = !setup.bundle_present && setup.error === "no_bundle" ? "" : errorText(setup.error);
-    return (
-      <>
-        {!setup.bundle_present ? (
-          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-            {settingsStrings.pocketNoBundle}
-          </div>
-        ) : (
-          !setup.enabled && (
-            <div style={{ marginBottom: 10 }}>
-              <button onClick={() => void switchEnabled(true)} disabled={busy} style={dialogButtonStyle}>
-                {settingsStrings.pocketEnableButton}
-              </button>
-            </div>
-          )
-        )}
-        {(busy || setup.starting) && (
-          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>{settingsStrings.pocketBusy}</div>
-        )}
-        {setup.bundle_present && (
-          <div data-testid="pocket-stages" style={{ marginBottom: 10 }}>
-            <div style={{ marginBottom: 4 }}>{settingsStrings.pocketStagesHeading}</div>
-            {STAGE_ORDER.map(({ key, label }) => (
-              <div
-                key={key}
-                data-stage={setup.stages[key]}
-                style={{
-                  color: setup.stages[key] === "ok" ? "var(--cmux-text)" : "var(--cmux-text-dim)",
-                }}
-              >
-                [{stageText(setup.stages[key])}] {label}
-              </div>
-            ))}
+  return (
+    <div style={{ minWidth: 0 }}>
+      <SettingScreenName>{settingsStrings.pocketTabLabel}</SettingScreenName>
+      <SettingCard>
+        <SettingRow name={settingsStrings.pocketTabLabel}
+          note={noServer ? settingsStrings.pocketNoBundle : settingsStrings.pocketDescription}>
+          {setup && !loading && !on && !url && !exposed && !error && !showLookupError && refreshButton}
+          {setup && (
+            <SettingSwitch label={settingsStrings.pocketTabLabel} checked={on} disabled={busy || noServer}
+              onChange={(enabled) => void switchEnabled(enabled)} />
+          )}
+        </SettingRow>
+        {loading && (
+          <div role="status" style={statusStyle}>
+            {settingsStrings.pocketLoading}
+            {entry?.url && refreshButton}
           </div>
         )}
-        {setup.bundle_present && hint && (
-          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-            <div>{hint.text}</div>
-            {hint.link && (
-              <button
-                onClick={() => openLink(hint.link!.url)}
-                style={{ ...dialogButtonStyle, marginTop: 6 }}
-              >
+        {msg && !linkError && <div role="status" style={statusStyle}>{msg}</div>}
+        {(busy || preparing) && !exposed && <div role="status" style={statusStyle}>{settingsStrings.pocketBusy}</div>}
+        {exposed && <SettingRow name={null} note={<span role="alert" style={alertStyle}>{error}</span>}>{refreshButton}</SettingRow>}
+        {stagesRow}
+        {error && !exposed && (
+          <>
+            <SettingRow name={retryOff ? settingsStrings.pocketOffFailedName : settingsStrings.pocketFailName}
+              note={<span role="alert" style={alertStyle}>{error}{retryOff && settingsStrings.pocketOffWarning}</span>}>
+              {retryButton}
+              {!loading && !url && refreshButton}
+            </SettingRow>
+            {setup?.log_path && (
+              <SettingRow name={settingsStrings.pocketLogNote}>
+                <span style={pathStyle}>{setup.log_path}</span>
+              </SettingRow>
+            )}
+          </>
+        )}
+        {showNext && (
+          <SettingRow name={settingsStrings.pocketNextName} note={hint?.text}>
+            {hint?.link && (
+              <button type="button" onClick={() => openLink(hint.link!.open)} style={smallButton}>
                 {hint.link.label}
               </button>
             )}
-          </div>
-        )}
-        {error && <div style={{ color: "var(--cmux-red)", marginBottom: 10 }}>{error}</div>}
-        {error && setup.log_path && (
-          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10, wordBreak: "break-all" }}>
-            {settingsStrings.pocketLogNote}
-            <div style={{ fontFamily: "var(--cmux-font-mono)", fontSize: 11 }}>{setup.log_path}</div>
-          </div>
-        )}
-      </>
-    );
-  })();
-
-  return (
-    <div>
-      <div style={sectionHeadingStyle}>{settingsStrings.pocketTabLabel}</div>
-      <div
-        style={{
-          maxWidth: "min(900px, 100%)",
-          fontSize: 11,
-          lineHeight: 1.65,
-          color: "var(--cmux-text-dim)",
-          marginBottom: 14,
-        }}
-      >
-        {settingsStrings.pocketDescription}
-      </div>
-
-      {loading && (
-        <div style={{ fontSize: 12, color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-          {settingsStrings.pocketLoading}
-        </div>
-      )}
-      {msg && (
-        <div style={{ fontSize: 12, color: "var(--cmux-text-dim)", marginBottom: 10 }}>{msg}</div>
-      )}
-
-      {entry && entry.url ? (
-        <>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "center",
-              background: "#fff",
-              borderRadius: 6,
-              padding: 12,
-              marginBottom: 12,
-              maxWidth: 260,
-            }}
-            dangerouslySetInnerHTML={{ __html: entry.qr_svg }}
-          />
-          <div
-            style={{
-              fontFamily: "var(--cmux-font-mono)",
-              fontSize: 11,
-              lineHeight: 1.45,
-              wordBreak: "break-all",
-              color: "var(--cmux-text)",
-              background: "color-mix(in srgb, var(--cmux-text) 10%, transparent)",
-              border: "1px solid var(--cmux-border)",
-              borderRadius: 6,
-              padding: 10,
-              marginBottom: 10,
-            }}
-          >
-            {entry.url}
-          </div>
-          {!entry.reachable && (
-            <div
-              style={{
-                fontSize: 11,
-                lineHeight: 1.65,
-                color: "var(--cmux-red)",
-                marginBottom: 10,
-              }}
-            >
-              {settingsStrings.pocketUnreachableNote}
-            </div>
-          )}
-          <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={copyUrl} style={dialogButtonStyle}>
-              {settingsStrings.pocketCopyButton}
-            </button>
-            <button onClick={loadEntry} style={dialogButtonStyle}>
-              {settingsStrings.pocketRefreshButton}
-            </button>
             {retryButton}
-            {stopButton}
-          </div>
-          {/* The QR leads nowhere right now: show which step is missing, and the button when it is off. */}
-          {setupBlock && setup && (setup.error || setup.starting || !entry.reachable) ? (
-            <div style={{ ...panelStyle, marginTop: 14 }}>{setupBlock}</div>
-          ) : null}
-          {installBlock}
-        </>
-      ) : !loading && lookupError ? (
-        <div
-          style={{
-            border: "1px solid var(--cmux-border)",
-            borderRadius: 6,
-            padding: 12,
-            fontSize: 12,
-            lineHeight: 1.65,
-            color: "var(--cmux-text)",
-          }}
-        >
-          <div style={{ marginBottom: 8 }}>{settingsStrings.pocketEntryError}</div>
-          <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-            {settingsStrings.pocketEntryErrorBody}
-          </div>
-          {setupBlock}
-          <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={loadEntry} style={dialogButtonStyle}>
-              {settingsStrings.pocketRefreshButton}
-            </button>
-            {retryButton}
-            {stopButton}
-          </div>
-        </div>
-      ) : (
-        !loading && (
-          <>
-            <div style={panelStyle}>
-              <div style={{ marginBottom: 8 }}>{settingsStrings.pocketMissingHeading}</div>
-              {setupBlock ?? (
-                <div style={{ color: "var(--cmux-text-dim)", marginBottom: 10 }}>
-                  {settingsStrings.pocketMissingBody}
+            {!loading && refreshButton}
+          </SettingRow>
+        )}
+        {linkError && <div role="alert" style={{ ...statusStyle, ...alertStyle }}>{msg}</div>}
+        {showLookupError && (
+          <SettingRow name={settingsStrings.pocketEntryError} note={settingsStrings.pocketEntryErrorBody}>
+            {refreshButton}
+          </SettingRow>
+        )}
+        {showMissing && (
+          <SettingRow name={settingsStrings.pocketMissingHeading} note={settingsStrings.pocketMissingBody}>
+            {refreshButton}
+          </SettingRow>
+        )}
+        {!loading && !exposed && !lookupError && (url || setup?.app_install_url) && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "14px 40px", padding: "15px 16px 16px", borderTop: "1px solid var(--cmux-border-hairline)" }}>
+            {url && entry && (
+              <QrBlock svg={entry.qr_svg} size={148} title={settingsStrings.pocketScanHeading} note={settingsStrings.pocketScanBody}>
+                <div style={{ ...pathStyle, marginTop: 7 }}>{url}</div>
+                {!entry.reachable && !showNext && !error && <div style={{ ...alertStyle, marginTop: 7 }}>{settingsStrings.pocketUnreachableNote}</div>}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 7, marginTop: 9 }}>
+                  <button type="button" onClick={copyUrl} style={smallButton}>{settingsStrings.pocketCopyButton}</button>
+                  {!showNext && refreshButton}
                 </div>
-              )}
-              <div style={{ display: "flex", gap: 8 }}>
-                <button onClick={loadEntry} disabled={busy} style={dialogButtonStyle}>
-                  {settingsStrings.pocketRefreshButton}
-                </button>
-                {retryButton}
-                {stopButton}
-              </div>
-            </div>
-            {installBlock}
-          </>
-        )
-      )}
+              </QrBlock>
+            )}
+            {setup?.app_install_url && (
+              <QrBlock testId="pocket-install-qr" svg={setup.app_install_qr_svg} size={104}
+                title={settingsStrings.pocketInstallHeading} note={settingsStrings.pocketInstallBody} />
+            )}
+          </div>
+        )}
+      </SettingCard>
     </div>
   );
 }

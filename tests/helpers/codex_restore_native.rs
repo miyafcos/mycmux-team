@@ -20,7 +20,7 @@ fn n3_direct_exact_restore_wraps_the_same_bounded_policy_as_the_launcher() {
     let script = args.last().unwrap();
     assert!(script.contains("__mycmux_restore_codex") || script.contains("Invoke-MycmuxCodexRestore"),
         "direct restoration must execute the real bounded fallback/report helper");
-    assert!(script.contains("Previous conversation could not be restored; starting a new session."));
+    assert!(script.contains("前の会話を開けませんでした。新しい会話を始めます。"));
     assert!(!script.contains("--last"));
     assert!(script.contains("fresh-completed") && script.contains("fresh-failed"));
 }

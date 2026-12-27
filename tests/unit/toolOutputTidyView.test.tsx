@@ -38,16 +38,16 @@ const item = (index: number, kind: ArchiveItem["kind"], text: string, extra: Par
 });
 const toolItems = (text: string) => [
   item(0, "toolCall", "ping 127.0.0.1", { tool: "Bash", target: "ping 127.0.0.1", callId: "call" }),
-  item(1, "toolResult", text, { callId: "call" }),
+  item(1, "toolResult", text, { callId: "call", failed: true }),
 ];
 let host: HTMLDivElement, root: Root, state: HistoryState, reader: TranscriptHistoryReader;
 const readBody = vi.fn();
-async function renderArchive(tabPresentation = true) {
-  await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} compact={tabPresentation} tabPresentation={tabPresentation} />));
+// Only the full history draws tool rows.
+async function renderArchive() {
+  await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} prepared={reader} />));
 }
 function plainFor(entry: ArchiveItem): HTMLElement {
-  const container = host.querySelector(`[data-archive-member="${entry.occurrenceId}"]`)
-    ?? host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
+  const container = host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
   return container!.querySelector<HTMLElement>(".cmux-dashboard-msg-plain")!;
 }
 function expectNote(container: Element, text: string) {
@@ -59,8 +59,7 @@ function expectNote(container: Element, text: string) {
   expect(notes[0].nextSibling?.textContent).toBe(text);
 }
 async function openBody(entry: ArchiveItem) {
-  const container = host.querySelector(`[data-archive-member="${entry.occurrenceId}"]`)
-    ?? host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
+  const container = host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
   const button = container!.querySelector<HTMLButtonElement>('button[aria-label="本文の続きを表示"], button[aria-label="元の記録を表示"]')!;
   await act(async () => button.click());
   await act(async () => {
@@ -94,7 +93,7 @@ beforeEach(() => {
   reader = {
     getSnapshot: () => state, subscribe: () => () => {},
     get snapshot() { return state; }, visible: true,
-    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setSelection: vi.fn(), cancelSearch: vi.fn(),
+    setBeforeMutation: vi.fn(), setVisible: vi.fn(), setDashboardColumn: vi.fn(), setDrawnRows: vi.fn(), setSelection: vi.fn(), cancelSearch: vi.fn(),
     setFollowing: vi.fn(), readBody,
   } as unknown as TranscriptHistoryReader;
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -105,21 +104,21 @@ afterEach(async () => {
 });
 
 describe("tool output display boundaries", () => {
-  it("V-1 tidies a grouped tool result without a note or source mutation", async () => {
+  it("V-1 tidies a tool result without a note or source mutation", async () => {
     await renderArchive();
     const plain = plainFor(state.items[1]);
     expect(plain.textContent).toBe("ダッシュボー…");
     expect(plain.textContent).not.toContain(R);
     expect(plain.querySelector(".cmux-tool-output-note")).toBeNull();
     expect(state.items[1].text).toBe(cut);
-    const group = host.querySelector<HTMLDetailsElement>(".agent-tab-tool-group")!;
-    expect(group.open).toBe(false);
-    await act(async () => { group.open = true; group.dispatchEvent(new Event("toggle")); });
-    expect(group.open).toBe(true);
+    const row = host.querySelector<HTMLDetailsElement>(`[data-archive-row="${state.items[1].occurrenceId}"] details`)!;
+    expect(row.open).toBe(false);
+    await act(async () => { row.open = true; row.dispatchEvent(new Event("toggle")); });
+    expect(row.open).toBe(true);
   });
 
   it.each([["ping", ping], ["tasklist", tasklist], ["date", date]])(
-    "V-2 annotates a grouped unreadable %s result exactly once", async (_label, text) => {
+    "V-2 annotates an unreadable %s result exactly once", async (_label, text) => {
       state = { ...state, items: toolItems(text) };
       await renderArchive();
       expectNote(plainFor(state.items[1]), text);
@@ -128,16 +127,15 @@ describe("tool output display boundaries", () => {
   );
 
   it("V-3 preserves calls, user/agent text, questions, attachments and source records in the same conversation", async () => {
-    const unchanged = [item(0, "user", cut), item(1, "assistant", ping), item(2, "toolCall", cut, { tool: "Bash" }),
+    const unchanged = [item(0, "user", cut), item(1, "assistant", ping), item(2, "toolCall", cut, { tool: "Bash", callId: "v3" }),
       item(4, "question", ping), item(5, "attachment", cut), item(6, "source", ping), item(7, "diagnostic", cut)];
-    const result = item(3, "toolResult", cut);
+    const result = item(3, "toolResult", cut, { callId: "v3", failed: true });
     state = { ...state, items: [...unchanged.slice(0, 3), result, ...unchanged.slice(3)] };
     await renderArchive();
     const records = host.querySelector<HTMLButtonElement>('button[aria-label^="記録の詳細"]')!;
     await act(async () => records.click());
     for (const entry of unchanged) {
-      const row = host.querySelector(`[data-archive-member="${entry.occurrenceId}"]`)
-        ?? host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
+      const row = host.querySelector(`[data-archive-row="${entry.occurrenceId}"]`);
       expect(row?.textContent).toContain(entry.text);
       expect(row?.querySelector(".cmux-tool-output-note")).toBeNull();
     }
@@ -146,10 +144,9 @@ describe("tool output display boundaries", () => {
   });
 
   it.each([["cut", cut, "ダッシュボー…", false], ["unreadable", ping, ping, true]] as const)(
-    "V-4 handles an ungrouped %s result", async (_label, text, expected, lossy) => {
+    "V-4 handles a %s result and its call", async (_label, text, expected, lossy) => {
       state = { ...state, items: toolItems(text) };
-      await renderArchive(false);
-      expect(host.querySelector(".agent-tab-tool-group")).toBeNull();
+      await renderArchive();
       const plain = plainFor(state.items[1]);
       if (lossy) expectNote(plain, expected);
       else {
@@ -166,7 +163,7 @@ describe("tool output display boundaries", () => {
     ["cut source", true, cut, cut, false],
     ["unreadable source", true, ping, ping, false],
   ] as const)("V-5 handles %s with sourceText=%s", async (_label, sourceText, text, expected, lossy) => {
-    const entry = item(0, "toolResult", "body preview", { bodyRef: "body" });
+    const entry = item(0, "toolResult", "body preview", { bodyRef: "body", failed: true });
     state = { ...state, items: [entry] };
     readBody.mockResolvedValue({ text, cursor: null, sourceText });
     await renderArchive();
@@ -185,7 +182,7 @@ describe("tool output display boundaries", () => {
 
   it.each(["user", "assistant", "toolCall", "question", "attachment", "source"] as const)(
     "V-5 leaves a non-result %s body unchanged", async kind => {
-      const entry = item(0, kind, "body preview", { bodyRef: "body" });
+      const entry = item(0, kind, "body preview", { bodyRef: "body", callId: "v5" });
       state = { ...state, items: [entry] };
       readBody.mockResolvedValue({ text: ping + "\n" + cut, cursor: null, sourceText: false });
       await renderArchive();
@@ -226,12 +223,12 @@ describe("tool output display boundaries", () => {
     expect(tool.querySelector(".cmux-tool-output-note")).toBeNull();
   });
 
-  it.each([true, false])("V-7 preserves linked DOM with tabPresentation=%s for ordinary output", async tabPresentation => {
+  it("V-7 preserves linked DOM for ordinary output", async () => {
     const text = "日本語 https://example.com/report\nordinary";
     state = { ...state, items: toolItems(text) };
     await act(async () => root.render(<>
       <div className="baseline"><DashboardLinkedText text={text} context={null} /></div>
-      <ArchiveTranscript descriptor={descriptor} prepared={reader} compact={tabPresentation} tabPresentation={tabPresentation} />
+      <ArchiveTranscript descriptor={descriptor} prepared={reader} />
     </>));
     const baseline = host.querySelector(".baseline")!;
     const plain = plainFor(state.items[1]);

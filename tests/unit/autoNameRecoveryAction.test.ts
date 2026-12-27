@@ -7,6 +7,7 @@ import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAutoNameRuntimeStore } from "../../src/stores/autoNameRuntimeStore";
 import { recoverNamesFromContent, undoRecoveredNames } from "../../src/lib/nameRecoveryAction";
 import type { Workspace } from "../../src/types";
+import * as tabNames from "../../src/lib/tabNames";
 const fake = vi.hoisted(() => ({ confirm: vi.fn(), scan: vi.fn() }));
 vi.mock("../../src/lib/appConfirmation", () => ({ confirm: fake.confirm }));
 vi.mock("../../src/lib/autoNameEvidence", async importOriginal => ({ ...await importOriginal<typeof import("../../src/lib/autoNameEvidence")>(), readAutoNameScan: fake.scan }));
@@ -26,7 +27,7 @@ beforeEach(() => {
   useSettingsStore.setState({ autoPaneNamingEnabled: false, autoWorkspaceNamingEnabled: false });
   useAutoNameRuntimeStore.setState({ recovery: null, meanings: new Map(), descriptions: new Map(), revision: 0 });
 });
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+afterEach(() => { vi.restoreAllMocks(); vi.clearAllTimers(); vi.useRealTimers(); });
 it("does nothing when confirmation is cancelled", async () => {
   fake.confirm.mockResolvedValue(false); await recoverNamesFromContent();
   expect(useWorkspaceListStore.getState().workspaces).toEqual([original()]); expect(fake.scan).not.toHaveBeenCalled(); expect(useAutoNameRuntimeStore.getState().recovery).toBeNull();
@@ -77,4 +78,27 @@ it("reports a failed explicit read while leaving recovery available, and stays s
   await recoverNamesFromContent("recover", feedback);
   expect(feedback).toHaveBeenCalledExactlyOnceWith("failed");
   expect(useAutoNameRuntimeStore.getState().recovery).not.toBeNull();
+});
+
+it("confirms every window and undoes the same request, even from a different window than the runner", async () => {
+  vi.spyOn(tabNames, "aiNamingOn").mockReturnValue(true);
+  const redo = vi.spyOn(tabNames, "requestRedoNames").mockResolvedValue(undefined);
+  const undo = vi.spyOn(tabNames, "undoRedoNames").mockResolvedValue(undefined);
+  await recoverNamesFromContent();
+  expect(fake.confirm.mock.calls[0][0]).toContain("すべてのウィンドウのタブ");
+  expect(redo).toHaveBeenCalledWith(undefined, expect.any(String));
+  undoRecoveredNames();
+  expect(undo).toHaveBeenCalledWith(redo.mock.calls[0][1]);
+});
+
+it("keeps the workspace number when an explicit recovery would duplicate a reserved name", async () => {
+  vi.spyOn(tabNames, "aiNamingOn").mockReturnValue(true);
+  vi.spyOn(tabNames, "requestRedoNames").mockResolvedValue(undefined);
+  const target = original();
+  target.name = "ひかりスタ 2";
+  Object.assign(target.panes[0].tabs[0], { label: "ひかりスタ", labelSource: "user" });
+  const reserved = { ...original(), id: "reserved", name: "ひかりスタ", panes: [], splitColumns: [] };
+  useWorkspaceListStore.setState({ workspaces: [target, reserved] });
+  await recoverNamesFromContent(target.id);
+  expect(useWorkspaceListStore.getState().workspaces[0]).toMatchObject({ name: "ひかりスタ 2", nameSource: "auto" });
 });

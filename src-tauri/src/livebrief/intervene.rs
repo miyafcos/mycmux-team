@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use super::adapter::normalize;
+use super::reducer::PendingInputKind;
 use super::{sha256_hex, unix_ms, LiveBriefService, LiveSessionBrief};
 
 const MAX_REPLY_BYTES: usize = 4 * 1024;
@@ -28,7 +29,12 @@ pub struct InterventionExpectation {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum InterventionAction { ReplyText { text: String }, Choose { option_id: String } }
+pub enum InterventionAction {
+    ReplyText { text: String },
+    Choose { option_id: String },
+    ReplyImagePart { text: String },
+    SubmitImageReply,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -52,14 +58,33 @@ pub(crate) fn send(service: &LiveBriefService, expectation: InterventionExpectat
     let coordinator = service.coordinator(&expectation.pty_session_id);
     let mut coordinator = coordinator.lock().map_err(|_| "live intervention coordinator is poisoned".to_string())?;
     if let Some(outcome) = coordinator.outcomes.get(&expectation.intervention_id) { return Ok(outcome.clone()); }
-    service.snapshots(); // synchronous EOF catch-up before inspecting the expectation
-    let Some(snapshot) = service.current(&expectation.pty_session_id) else { return Ok(InterventionResult::Conflict { reason: "target_missing".to_string(), latest_brief: None }); };
+    let image_reply = matches!(action, InterventionAction::ReplyImagePart { .. } | InterventionAction::SubmitImageReply);
+    let snapshot = if image_reply {
+        // The preceding part can be newer than the cached input revision. Read
+        // this question to EOF and compare against the live PTY before every part.
+        let id = &expectation.pty_session_id;
+        super::message_send::observe(service, id)?.and_then(|mut snapshot| {
+            let (epoch, input, _) = service.manager().intervention_observation(id)?;
+            if epoch != snapshot.brief.binding.pty_generation || snapshot.brief.binding.agent_kind != "codex" {
+                return None;
+            }
+            snapshot.brief.binding.pty_input_revision = input;
+            Some(snapshot)
+        })
+    } else {
+        service.snapshots();
+        service.current(&expectation.pty_session_id)
+    };
+    let Some(snapshot) = snapshot else { return Ok(InterventionResult::Conflict { reason: "target_missing".to_string(), latest_brief: None }); };
     let brief = snapshot.brief.clone();
     if let Some((prompt_event_id, source_revision)) = &coordinator.in_flight_prompt {
         if *prompt_event_id == expectation.prompt_event_id && *source_revision == expectation.source_revision { return Ok(InterventionResult::Busy); }
     }
     if let Some(reason) = expectation_conflict(&brief, &expectation) {
         return Ok(InterventionResult::Conflict { reason, latest_brief: Some(brief) });
+    }
+    if answered_on_screen(&brief) {
+        return Ok(InterventionResult::RejectedBeforeWrite { reason: "screen_list".to_string() });
     }
     let identity = service.manager().trusted_agent_identity(&brief.binding.pty_session_id);
     if let Some(reason) = process_identity_conflict(&snapshot, identity.as_ref()) {
@@ -72,8 +97,7 @@ pub(crate) fn send(service: &LiveBriefService, expectation: InterventionExpectat
     let audit = AuditRecord::prepared(&expectation, &action, &payload);
     if append_audit(&audit, "prepared").is_err() { return Ok(InterventionResult::RejectedBeforeWrite { reason: "audit_prepare_failed".to_string() }); }
     coordinator.in_flight_prompt = Some((expectation.prompt_event_id.clone(), expectation.source_revision));
-    let mut frame = payload.into_bytes();
-    frame.push(b'\r');
+    let frame = intervention_frame(&action, payload);
     let receiver = match service.manager().write_intervention_if_revision(&expectation.pty_session_id, Some(brief.binding.pty_generation), expectation.pty_input_revision, &frame) {
         Ok(receiver) => receiver,
         Err(error) if error.starts_with("PTY_INPUT_REVISION_CONFLICT") => {
@@ -85,17 +109,17 @@ pub(crate) fn send(service: &LiveBriefService, expectation: InterventionExpectat
     let _ = append_audit(&audit, "enqueued");
     match receiver.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => { let _ = append_audit(&audit, "written"); }
-        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+        Err(RecvTimeoutError::Timeout) if !image_reply => {
+            let outcome = InterventionResult::WrittenAwaitingEvidence;
+            coordinator.outcomes.insert(expectation.intervention_id.clone(), outcome.clone());
+            let _ = append_audit(&audit, "awaiting_evidence");
+            return Ok(outcome);
+        }
+        Ok(Err(_)) | Err(_) => {
             coordinator.in_flight_prompt = None;
             let outcome = InterventionResult::IndeterminatePartial;
             coordinator.outcomes.insert(expectation.intervention_id.clone(), outcome.clone());
             let _ = append_audit(&audit, "indeterminate");
-            return Ok(outcome);
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            let outcome = InterventionResult::WrittenAwaitingEvidence;
-            coordinator.outcomes.insert(expectation.intervention_id.clone(), outcome.clone());
-            let _ = append_audit(&audit, "awaiting_evidence");
             return Ok(outcome);
         }
     }
@@ -134,9 +158,29 @@ fn expectation_conflict(brief: &LiveSessionBrief, expected: &InterventionExpecta
     None
 }
 
+/// Whether the CLI asks with a list on its own screen. Text and Enter would take the row
+/// under the cursor there, whatever the text says. `asksWithScreenList` in the window says the same.
+fn answered_on_screen(brief: &LiveSessionBrief) -> bool {
+    matches!(brief.binding.agent_kind.as_str(), "claude" | "claude-codex")
+        || matches!(brief.pending_input_kind, Some(PendingInputKind::Choice))
+        || brief.pending_options.is_empty() && !matches!(brief.pending_input_kind, None | Some(PendingInputKind::FreeText))
+}
+
+fn intervention_frame(action: &InterventionAction, payload: String) -> Vec<u8> {
+    let mut frame = payload.into_bytes();
+    if !matches!(action, InterventionAction::ReplyImagePart { .. }) {
+        frame.push(b'\r');
+    }
+    frame
+}
+
 fn resolve_payload(brief: &LiveSessionBrief, action: &InterventionAction) -> Result<String, String> {
     match action {
-        InterventionAction::ReplyText { text } => { validate_reply_text(text)?; Ok(text.clone()) }
+        InterventionAction::ReplyText { text } | InterventionAction::ReplyImagePart { text } => {
+            validate_reply_text(text)?;
+            Ok(text.clone())
+        }
+        InterventionAction::SubmitImageReply => Ok(String::new()),
         InterventionAction::Choose { option_id } => {
             let option = brief.pending_options.iter().find(|option| option.id == *option_id).ok_or_else(|| "option_id".to_string())?;
             if option.payload.is_empty() { return Err("option_payload_missing".to_string()); }
@@ -199,7 +243,16 @@ pub(crate) fn is_descendant_with(mut child: Pid, root: Pid, mut lookup: impl FnM
 #[serde(rename_all = "camelCase")]
 struct AuditRecord<'a> { ts: i64, intervention_id: &'a str, pty_session_id: &'a str, action: &'a str, utf8_bytes: usize, sha256: String, stage: &'a str }
 impl<'a> AuditRecord<'a> {
-    fn prepared(expectation: &'a InterventionExpectation, action: &'a InterventionAction, payload: &str) -> Self { Self { ts: unix_ms(), intervention_id: &expectation.intervention_id, pty_session_id: &expectation.pty_session_id, action: match action { InterventionAction::ReplyText { .. } => "replyText", InterventionAction::Choose { .. } => "choose" }, utf8_bytes: payload.len(), sha256: sha256_hex(normalize(payload).as_bytes()), stage: "prepared" } }
+    fn prepared(expectation: &'a InterventionExpectation, action: &'a InterventionAction, payload: &str) -> Self {
+        let action = match action {
+            InterventionAction::ReplyText { .. } => "replyText",
+            InterventionAction::Choose { .. } => "choose",
+            InterventionAction::ReplyImagePart { .. } => "replyImagePart",
+            InterventionAction::SubmitImageReply => "submitImageReply",
+        };
+        Self { ts: unix_ms(), intervention_id: &expectation.intervention_id, pty_session_id: &expectation.pty_session_id,
+            action, utf8_bytes: payload.len(), sha256: sha256_hex(normalize(payload).as_bytes()), stage: "prepared" }
+    }
 }
 fn append_audit(record: &AuditRecord<'_>, stage: &str) -> Result<(), String> {
     let dir = crate::test_profile::runtime_dir()?;
@@ -279,6 +332,37 @@ mod cancelled_question_tests {
     }
 
     #[test]
+    fn text_never_goes_into_a_question_that_is_answered_on_the_screen() {
+        let brief = |provider: &str, tool: &str, input: Value| {
+            let (mut adapter, mut reducer) = (AgentAdapter::new(provider).unwrap(), LiveBriefReducer::new());
+            let row = if provider == "codex" {
+                json!({"type":"response_item","payload":{"type":"function_call","call_id":"ask","name":tool,"arguments":input.to_string()}})
+            } else {
+                json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"ask","name":tool,"input":input}]}})
+            };
+            replay(&mut adapter, &mut reducer, row, 1);
+            let binding = LiveBinding {pty_session_id:"pty".into(),agent_session_id:"agent".into(),agent_kind:provider.into(),
+                pty_instance_id:"instance".into(),pty_generation:1,source_revision:0,pty_input_revision:1};
+            reducer.to_brief(binding, "live", "test", 1)
+        };
+        let listed = |options: Value| json!({"questions":[{"id":"q","header":"Pet","question":"Dog or cat?","options":options}]});
+        let (choices, open) = (json!([{"label":"Dog"},{"label":"Cat"}]), json!([]));
+        for (provider, tool, input, on_screen) in [
+            ("claude", "AskUserQuestion", listed(choices.clone()), true),
+            ("claude-codex", "AskUserQuestion", listed(open.clone()), true),
+            ("codex", "request_user_input", listed(choices), true),
+            ("codex", "request_permissions", json!({"reason":"Write outside the folder"}), true),
+            ("codex", "request_user_input", listed(open), false),
+            ("codex", "request_user_input", json!({"question":"Proceed?","options":["yes","no"]}), true),
+            ("codex", "request_user_input", json!({"question":"Proceed?"}), false),
+        ] {
+            let asked = brief(provider, tool, input);
+            assert!(asked.prompt_event_id.is_some(), "{provider} {tool}");
+            assert_eq!(answered_on_screen(&asked), on_screen, "{provider} {tool}");
+        }
+    }
+
+    #[test]
     fn f1_aborted_questions_fail_the_actual_intervention_expectation_gate() {
         for (provider,tool) in [("codex","request_user_input"),("codex","request_permissions"),("claude","AskUserQuestion")] {
             let mut adapter=AgentAdapter::new(provider).unwrap(); let mut reducer=LiveBriefReducer::new();
@@ -352,6 +436,17 @@ mod tests {
         let chain: Vec<_> = (1..=100).map(|id| (id, (id > 1).then_some(id - 1), u64::from(id))).collect();
         assert!(ancestry(60, 1, &chain));
         assert!(!ancestry(100, 1, &chain));
+    }
+
+    #[test]
+    fn codex_image_reply_parts_cannot_submit_the_question() {
+        for part in ["answer", "/tmp/chart.png"] {
+            let action = InterventionAction::ReplyImagePart { text: part.into() };
+            assert_eq!(intervention_frame(&action, part.into()), part.as_bytes());
+        }
+        assert_eq!(intervention_frame(&InterventionAction::SubmitImageReply, String::new()).as_slice(), b"\r");
+        let plain = InterventionAction::ReplyText { text: "answer".into() };
+        assert_eq!(intervention_frame(&plain, "answer".into()).as_slice(), b"answer\r");
     }
 
     #[test]

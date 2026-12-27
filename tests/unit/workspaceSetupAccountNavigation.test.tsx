@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { getAllWindows } from "@tauri-apps/api/window";
+import { liveWindowLabels } from "../../src/lib/liveWindows";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,9 +56,9 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(async () => {}),
   emitTo: vi.fn(async () => {}),
 }));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: vi.fn(async () => [...ipc.windowLabels]) }));
 vi.mock("@tauri-apps/api/window", async importOriginal => ({
   ...await importOriginal<typeof import("@tauri-apps/api/window")>(),
-  getAllWindows: vi.fn(async () => ipc.windowLabels.map(label => ({ label }))),
   getCurrentWindow: () => ({
     label: ipc.windowLabel, setTitle: async () => {}, listen: async () => () => {},
     isMaximized: async () => false, onResized: async () => () => {}, onMoved: async () => () => {},
@@ -84,9 +84,16 @@ vi.mock("allotment", () => {
 vi.mock("../../src/components/terminal/XTermWrapper", async original => ({
   ...await original<object>(), default: () => <div className="xterm" />,
 }));
-vi.mock("../../src/components/dashboard/DashboardView", () => ({ DashboardView: () => <div data-dashboard-fixture tabIndex={-1} /> }));
+vi.mock("../../src/components/dashboard/DashboardView", () => ({
+  DashboardView: () => <div data-dashboard-fixture tabIndex={-1}>{dashboardColumn}</div>,
+}));
 
 import AppShell from "../../src/components/layout/AppShell";
+import { ChatColumn } from "../../src/components/dashboard/ChatColumn";
+import { buildDashboardCards } from "../../src/components/dashboard/dashboardModel";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import * as presence from "../../src/lib/userPresence";
+import { sampleSeat } from "../helpers/sampleSeat";
 import DetachedPaneShell from "../../src/components/layout/DetachedPaneShell";
 import { createWorkspaceAtCwd } from "../../src/lib/workspaceBootstrap";
 import { OPEN_DASHBOARD_EVENT } from "../../src/lib/ipc";
@@ -103,6 +110,7 @@ import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 
+let dashboardColumn: ReactNode;
 let host: HTMLElement;
 let root: Root;
 let first: string;
@@ -117,7 +125,7 @@ beforeEach(async () => {
   ipc.windowLabel = "main";
   ipc.windowLabels = ["main"];
   ipc.denyFocus = false;
-  vi.mocked(getAllWindows).mockClear();
+  vi.mocked(liveWindowLabels).mockClear();
   vi.mocked(invoke).mockClear();
   settingsRequests.mockClear();
   useUiStore.setState({ requestSettingsTab: settingsRequests });
@@ -239,6 +247,7 @@ describe("workspace creation stays available after account login", () => {
       await click("ログイン", document.querySelector('section[aria-label="Gemini"]')!);
     } else {
       await click("Claude Code のアカウントを追加", document);
+      await click("+ アカウントを追加", document.querySelector('[data-account-provider="claude"]')!);
     }
     const login = () => useWorkspaceListStore.getState().getWorkspace(first)?.panes.flatMap(pane => pane.tabs).find(tab =>
       provider === "Gemini" ? tab.launchEnv?.MYCMUX_LAUNCH_TARGET === "agy" : tab.launchEnv?.MYCMUX_CLI_LOGIN_ID === "fixture-login");
@@ -304,6 +313,78 @@ describe("front account controls own their Enter key", () => {
   );
 });
 
+it("counts a dashboard reply while it is in front of workspace creation, and not once it gives way", async () => {
+  vi.spyOn(presence, "isUserPresent").mockReturnValue(true);
+  const workspace = useWorkspaceListStore.getState().getWorkspace(first)!;
+  const pane = workspace.panes[0];
+  const sessionId = "column-pty";
+  const tab = { id: "column-tab", sessionId, type: "terminal" as const, agentId: "grok", agentKind: "grok" as const };
+  const now = Date.now();
+  const seatBySession = { [sessionId]: sampleSeat("ended", { unread: true, turn_ended_at: now }) };
+  const [card] = buildDashboardCards([{ ...workspace, panes: [{ ...pane, activeTabId: tab.id, tabs: [tab] }] }], {
+    now, seatBySession, hasTerminalBuffer: () => true, lastLogAtBySession: { [sessionId]: now },
+    attentionBySession: {}, seenAttentionByTab: new Map(), stallsBySession: {}, metadataBySession: {},
+    volatileMetadataBySession: {}, lastLogBySession: {},
+  });
+  const noop = () => {};
+  dashboardColumn = <ChatColumn card={card} now={now} active pinned={false} dragging={false} dropPreview={false}
+    motion={null} targetEventId={null} targetEventRequest={0} syntheticSource={null}
+    onActivate={noop} onTogglePin={noop} onClose={noop} onFocusComposer={noop} onJump={noop} onReorderKeyDown={noop}
+    events={[{ eventId: "reply", sourceRevision: 1, occurredAt: now, sourceByteStart: 0, sourceByteEnd: 8,
+      kind: { type: "agentMessage", text: "Visible reply" } }]} />;
+  const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const opened = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "seat_opened");
+  try {
+    await act(async () => {
+      useSessionAttentionStore.setState({ seatBySession });
+      useDashboardViewStore.getState().openView();
+    });
+    const column = host.querySelector('[data-dashboard-chat-column="column-tab"]');
+    expect(column?.textContent).toContain("Visible reply");
+    await pass(750);
+    await click(titleBarStrings.newWorkspaceAdvanced);
+    expect(setupPanel()).toBeTruthy();
+    expect(column?.isConnected).toBe(false);
+    expect(document.activeElement).toBe(setupPanel().querySelector("input"));
+    await pass(1_500);
+    expect(opened()).toHaveLength(0);
+
+    await act(async () => useDashboardViewStore.getState().openView());
+    const setup = document.querySelector<HTMLInputElement>('input[value=""]')?.closest("[inert]");
+    expect(setup).toBeTruthy();
+    await pass(999);
+    expect(opened()).toHaveLength(0);
+    await pass(251);
+    expect(opened()).toHaveLength(1);
+    await act(async () => useDashboardViewStore.getState().close());
+    await click(setupStrings.cancel, setupPanel());
+  } finally {
+    dashboardColumn = null;
+    await act(async () => {
+      useDashboardViewStore.getState().close();
+      useSessionAttentionStore.getState().resetForTests();
+    });
+  }
+});
+
+it("shows the workspace a closed tab brought back behind workspace creation once that is cancelled", async () => {
+  const active = () => useWorkspaceListStore.getState().activeWorkspaceId;
+  await act(async () => useWorkspaceListStore.setState({ workspaces: [], activeWorkspaceId: null }));
+  await click(titleBarStrings.newWorkspaceAdvanced);
+  let back = "";
+  await act(async () => { back = createWorkspaceAtCwd("/fixture/back", { name: "Back", activate: false }); });
+  // Nothing moves while someone fills the screen in.
+  expect(useUiStore.getState().workspaceSetupVisible).toBe(true);
+  expect(active()).toBeNull();
+  await click(setupStrings.cancel, setupPanel());
+  expect(active()).toBe(back);
+
+  await click(titleBarStrings.newWorkspaceAdvanced);
+  await act(async () => { createWorkspaceAtCwd("/fixture/next", { name: "Next", activate: false }); });
+  await click(setupStrings.cancel, setupPanel());
+  expect(active()).toBe(back);
+});
+
 it.each(["workspace creation", "usage panel"] as const)("keeps Enter from the launcher immediately after opening %s", async overlay => {
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
@@ -320,12 +401,15 @@ it.each(["workspace creation", "usage panel"] as const)("keeps Enter from the la
       key: "n", code: "KeyN", ctrlKey: true, shiftKey: true, altKey: true, bubbles: true, cancelable: true,
     })));
     expect(useUiStore.getState().workspaceSetupVisible).toBe(true);
+    expect(document.activeElement).toBe(setupPanel().querySelector("input"));
+    // Simulate a stale key still aimed at the covered launcher.
+    await act(async () => border.focus());
   } else {
     await act(async () => usageTrigger.click());
     expect(document.getElementById("accounts-panel")).not.toBeNull();
   }
-  // In particular, do not move focus off the old border before Enter.
-  await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", {
+  const target = overlay === "workspace creation" ? border : document.activeElement!;
+  await act(async () => target.dispatchEvent(new KeyboardEvent("keydown", {
     key: "Enter", code: "Enter", bubbles: true, cancelable: true,
   })));
   const added = () => tabs().filter(tab => !before.has(tab.id)).map(tab => tab.launchEnv?.MYCMUX_LAUNCH_TARGET);
@@ -577,7 +661,7 @@ it.each(["before delivery", "before focus"] as const)(
       .filter(([tab, provider]) => tab === "usage" && provider === "grok")).toHaveLength(1);
     expectGrokManagementOnce();
     expect(border.querySelector('[role="alert"]')).toBeNull();
-    expect(getAllWindows).toHaveBeenCalledTimes(2);
+    expect(liveWindowLabels).toHaveBeenCalledTimes(2);
   },
 );
 
@@ -589,10 +673,10 @@ it("rechecks the settings mount when the launcher becomes detached while enumera
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
   await click(launcherStrings.specTooltip("Grok"), border);
   const open = settingsRequests;
-  let finishList!: (rows: Awaited<ReturnType<typeof getAllWindows>>) => void;
-  vi.mocked(getAllWindows).mockReturnValueOnce(new Promise(resolve => { finishList = resolve; }));
+  let finishList!: (rows: Awaited<ReturnType<typeof liveWindowLabels>>) => void;
+  vi.mocked(liveWindowLabels).mockReturnValueOnce(new Promise(resolve => { finishList = resolve; }));
   await click(launcherStrings.accountManagement, border);
-  expect(getAllWindows).toHaveBeenCalledOnce();
+  expect(liveWindowLabels).toHaveBeenCalledOnce();
   await act(async () => root.render(<DetachedPaneShell workspace={{ ...ws, detached: true }} />));
   await act(async () => finishList([]));
   expect(open).not.toHaveBeenCalled();
@@ -647,14 +731,14 @@ it("keeps one delivery and no local dialog when the OS refuses to focus a live m
       requestId: expect.any(String), expiresAt: expect.any(Number),
     },
   );
-  expect(getAllWindows).toHaveBeenCalledOnce();
+  expect(liveWindowLabels).toHaveBeenCalledOnce();
   expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
   expect(border.querySelector('[role="alert"]')).toBeNull();
 });
 
 it("retries one failed window enumeration and still opens management in the live main", async () => {
   await showChildAppShell(true);
-  vi.mocked(getAllWindows).mockRejectedValueOnce(new Error("fixture window list unavailable"));
+  vi.mocked(liveWindowLabels).mockRejectedValueOnce(new Error("fixture window list unavailable"));
   const pane = useWorkspaceListStore.getState().getWorkspace(first)!.panes[0];
   await act(async () => useUiStore.getState().setActivePaneId(pane.tabs[0].sessionId));
   const border = host.querySelector<HTMLElement>(".terminal-pane-border")!;
@@ -671,7 +755,7 @@ it("retries one failed window enumeration and still opens management in the live
     },
   );
   expect(invoke).toHaveBeenCalledWith("focus_window", expect.objectContaining({ label: "main" }));
-  expect(getAllWindows).toHaveBeenCalledTimes(2);
+  expect(liveWindowLabels).toHaveBeenCalledTimes(2);
   expect(settingsRequests.mock.calls.slice(settingsStart)
     .filter(([tab, provider]) => tab === "usage" && provider === "grok")).toHaveLength(0);
   expect(vi.mocked(invoke).mock.calls.slice(focusStart).filter(([name, args]) => name === "focus_window"

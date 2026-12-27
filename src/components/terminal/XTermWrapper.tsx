@@ -5,12 +5,14 @@ import { watchTerminalQueue } from "../../lib/terminalRecoveryDiagnostics";
 import { ptyExitConfirmed } from "../../lib/codexRestoreLifecycle";
 import { registerManualDisplayRepaint } from "./manualTerminalDisplay";
 import { admitPaintRepair } from "./terminalPaintBudget";
+import { conversationRecordProblems } from "../../lib/agentSessionConfig";
 import { cliAccountLaunchErrorMessage } from "../../lib/cliAccounts";
 import { AgentTabConversation } from "./AgentTabConversation";
 import { isAgentConversationKind } from "./agentTabConversationModel";
 import { resolveAgentConversationKind } from "../../lib/agentConversationKind";
 import { resolveDisplayAgentKind } from "../../lib/agentDisplayKind";
 import { useAgentTabViewStore } from "../../stores/agentTabViewStore";
+import { beginTerminalVisit, useTerminalVisit } from "./useTerminalVisit";
 import { TerminalRendererBudget } from "./terminalRendererBudget";
 import { hasTearoutSessionAttachment, markTearoutSessionAttached, captureSessionAttachment, failTearoutSessionAttachment } from "../../lib/tearout/sessionAttachment";
 import { recordTerminalFlowReceive, startTerminalFlowWrite, finishTerminalFlowWrite, recordTerminalFlowRender } from "../../lib/terminalFlowTrace";
@@ -35,6 +37,7 @@ import {
   getSessionChannelId,
   getSessionClickRevision,
   type SessionAttachOptions,
+  terminalReconnectSuppression,
   SessionClosedError,
   ackFrontendData,
   getSessionInputRevision,
@@ -54,10 +57,11 @@ import { TerminalStreamHealth, terminalHealthMonitor } from "../../lib/terminalS
 import { buildTerminalRecoveryFrame, freezeTerminalScreen } from "./terminalRecoveryFrame";
 import {
   TERMINAL_SNAPSHOT_MAX_WRAPPED_LINES,
-  TERMINAL_SNAPSHOT_SCAN_MULTIPLIER,
+  terminalSnapshotBounds,
 } from "./terminalBufferConstants";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
+import { escapeReply } from "../../lib/interruptConversation";
 import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { usePaneMetadataStore, useUiStore } from "../../stores/workspaceStore";
 import { useKeybindingStore } from "../../stores/keybindingStore";
@@ -74,11 +78,10 @@ import { requestDashboard } from "../layout/openDashboardForTab";
 import { agentSessionAlreadyRunningNotice, findAgentSessionOwner, parseAgentSessionAlreadyRunning } from "../../lib/agentResumeConflict";
 import { consumeHandoffLaunchEnv } from "../../lib/handoffLaunchEnv";
 import { useDeferredUnmount } from "../../hooks/useDeferredUnmount";
+import { noteHumanSent } from "../../lib/humanSent";
+import { stripVtSequences } from "../../lib/vtInputScan";
 import { observeSessionInput } from "../../lib/inputLineDraft";
 import { getTranscriptUserPrompts, type TranscriptPrompt } from "../../lib/livebrief";
-import { useLiveBriefStore } from "../../stores/liveBriefStore";
-import { presentSessionState } from "../../lib/sessionStatePresentation";
-import { presentationAgentSessionId } from "../../lib/agentDisplayKind";
 import { TerminalTurnChip } from "./TerminalTurnChip";
 import {
   getTurnMarkData,
@@ -103,6 +106,7 @@ import {
   resolveTranscriptTurnAction,
   resolveTurnChipState,
   resolveTurnJump,
+  resyncScrollbarAfterFit,
   TURN_CHIP_EXIT_MS,
   viewportIsAtBottom,
   type TranscriptTurnIntent,
@@ -127,7 +131,7 @@ import {
   resolveTerminalAppearance,
   useCompositionStore,
 } from "../../stores/compositionStore";
-import { markStartupSessionSettled } from "../../lib/startupSessionGate";
+import { isStartupSessionPending, markStartupSessionSettled } from "../../lib/startupSessionGate";
 import {
   TERMINAL_BATCH_RETAINED_MAX_BYTES,
   TerminalBatchQueue,
@@ -136,6 +140,7 @@ import {
   type CachedTerm,
   type PendingFrontendBatch,
   bumpTerminalWriteCounter,
+  getTerminalWriteCounter,
   beginTerminalBufferWrite,
   cancelTerminalBufferWrites,
   cacheOrDisposeOnUnmount,
@@ -163,12 +168,13 @@ import {
   terminalScrollbackResyncNeeded,
   terminalSizeCache,
 } from "./terminalCache";
-import { isReplayReport, snapshotOutputRanges, writeTerminalChunk } from "./terminalReplay";
+import { isLiveTerminalReply, isReplayReport, snapshotOutputRanges, writeTerminalChunk } from "./terminalReplay";
 import {
   resolveScrollbackRestorePolicy,
   shouldFinalizePersistedInitialReplay,
 } from "./scrollbackRestorePolicy";
 import {
+  captureTerminalOpenFocus,
   clearActiveTerminalNotification,
   focusTerminalIfNeeded,
   hasTerminalLiveOutput,
@@ -179,7 +185,7 @@ import {
   registerTerminalWheelFocusGuard,
   shouldAcceptTerminalInput,
 } from "./terminalFocusHelpers";
-import { disposeSelectionCopyListener, registerSelectionCopyListener } from "./terminalSelectionCopy";
+import { disposeSelectionCopyListener, markTerminalSearchSelection, registerSelectionCopyListener } from "./terminalSelectionCopy";
 import {
   attachTerminalClick,
   attachTerminalWheelScroll,
@@ -203,15 +209,24 @@ import { createAgentResumeRecovery } from "../../lib/agentResumeRecovery";
 import { parseAgentRestoreChoice } from "../../lib/agentRestoreChoice";
 import { agentResumeOwnerLocation, openAgentResumeOwner } from "../../lib/agentResumeOwner";
 import { AgentResumeRecoveryPanel, resumeRecoveryStrings, type ResumeRecoveryModel } from "./AgentResumeRecoveryPanel";
+import { getAgent, getDefaultAgent } from "../../lib/agents";
+import { buildNewConversationLaunch, findUnnamedConversation } from "../../lib/terminalPaneLaunch";
 import { TerminalAckCoalescer } from "../../lib/terminalAckCoalescer";
 import {
-  findApprovalPromptDetail,
+  coversPrompt,
+  findApprovalMatch,
+  hasPromptComposer,
+  isChoiceRow,
   resolveWaitingTransition,
+  NARROW_COLS,
   scanForApproval,
 } from "../../lib/approvalScan";
 import { WORKING_INDICATOR_PATTERNS } from "../../lib/workingIndicators";
+import { forgetGeminiScreen, observeGeminiScreen, readGeminiScreen } from "../../lib/geminiScreenState";
+import { isTurnOver } from "../../lib/seat";
 import {
   ASK_QUESTION_TAIL_LINES,
+  failAskQuestionRead,
   ingestAskQuestionLines,
   useAskQuestionStore,
 } from "../../stores/askQuestionStore";
@@ -224,7 +239,7 @@ import {
   releaseAskQuestionEvidence,
 } from "../../lib/askQuestionEvidence";
 import { scanRateLimit } from "../../lib/rateLimitScan";
-import { scanAskQuestion } from "../../lib/askQuestionScan";
+import { claudeAsks, scanAskQuestion } from "../../lib/askQuestionScan";
 import { observeTerminalVisibility } from "../../lib/terminalVisibilityTracker";
 import { cancelTerminalResync, requestTerminalResync } from "./terminalResyncScheduler";
 import {
@@ -248,6 +263,7 @@ import {
   recordPtyBatchForRecording,
   registerPtyReplayTarget,
 } from "../../lib/ptyReplay";
+import { shownName } from "../../lib/autoNameOwnership";
 
 export { evictTerminalCache, getTerminalWriteCounter } from "./terminalCache";
 export { isTerminalParsingCurrentOutput } from "./terminalCache";
@@ -298,7 +314,7 @@ export function reportAgentSessionAlreadyRunning(error: unknown, write: (notice:
     const metadata = usePaneMetadataStore.getState();
     const label = getTabDisplayLabel(owner.tab, true, metadata.metadata, metadata.volatileMetadata);
     useToastStore.getState().pushToast(
-      `この会話は「${owner.workspace.name} / ${label}」で動いています`,
+      `この会話は「${shownName(owner.workspace.name)} / ${label}」で動いています`,
       "warning",
       { label: "そのタブを開く", run: () => openWatchdogSession(conflict.ownerSessionId) },
     );
@@ -320,6 +336,7 @@ export function createPtyExitReporter(write: (notice: string) => void, onExit?: 
 interface XTermWrapperProps {
   // Workspace terminals derive this from pane visibility and tab selection.
   historyVisible?: boolean;
+  openedFromLauncher?: boolean;
   workspaceId: string;
   sessionId: string;
   command: string;
@@ -377,6 +394,8 @@ export class TerminalScrollbackRetry {
     this.failures = 0;
     this.retryAt = 0;
   }
+
+  get failureCount(): number { return this.failures; }
 
   delay(): number | null {
     return this.failures >= SCROLLBACK_RETRY_MAX_FAILURES
@@ -700,8 +719,13 @@ if (typeof window !== "undefined" && import.meta.env.DEV) {
 }
 const DEFAULT_TERMINAL_LINE_HEIGHT = 1.35;
 
-function resolveTerminalLineHeight(): number {
-  return useThemeStore.getState().lineHeight ?? DEFAULT_TERMINAL_LINE_HEIGHT;
+function readLiveTerminalFont() {
+  const { dragPreview, fontSize, fontFamily, lineHeight } = useThemeStore.getState();
+  return {
+    fontSize: dragPreview?.fontSize ?? fontSize ?? cachedConfig?.fontSize ?? 14,
+    fontFamily: fontFamily ?? cachedConfig?.fontFamily ?? DEFAULT_TERMINAL_FONT_FAMILY,
+    lineHeight: dragPreview?.lineHeight ?? lineHeight ?? DEFAULT_TERMINAL_LINE_HEIGHT,
+  };
 }
 
 function cleanTerminalSnapshotLine(text: string): string {
@@ -731,6 +755,24 @@ export function hasMountedTerminal(sessionId: string): boolean {
   return liveTerms.has(sessionId);
 }
 
+/** Reads a Gemini screen; marks the tab and rings once when it starts waiting for the user. */
+export function observeGeminiTab(sessionId: string, lines: readonly string[] | null): void {
+  const report = observeGeminiScreen(sessionId, lines);
+  if (report === null) return;
+  const panes = usePaneMetadataStore.getState();
+  if (report !== "approval" && report !== "input") {
+    if (panes.metadata[sessionId]?.agentStatus === "waiting") panes.clearAgentStatus(sessionId);
+    return;
+  }
+  panes.setMetadata(sessionId, { agentStatus: "waiting" });
+  if (useUiStore.getState().activePaneId === sessionId || !useSettingsStore.getState().notificationsEnabled) return;
+  // 5 = the key the question card uses.
+  if (usePaneMetadataStore.getState().notifyWaiting(sessionId, 5)
+    && useSettingsStore.getState().notificationSoundEnabled) {
+    playNotificationSound();
+  }
+}
+
 /** Read the displayed physical rows without changing the PC viewport. */
 export function getTerminalBufferScreen(sessionId: string, scrollback: unknown): TerminalScreenSnapshot {
   const term = liveTerms.get(sessionId) ?? termCache.get(sessionId)?.term;
@@ -752,15 +794,10 @@ export function getTerminalBufferLines(
   if (options.excludeInitialReplay && !hasLiveOutput) return [];
   try {
     const buf = term.buffer.active;
-    const bottom = buf.length - 1;
-    if (bottom < 0) return [];
     const result: string[] = [];
     const replayMarker = options.excludeInitialReplay ? terminalInitialReplayMarkers.get(sessionId) : undefined;
     const replayBoundary = replayMarker && replayMarker.line >= 0 ? replayMarker.line : 0;
-    const minLineIndex = Math.max(
-      replayBoundary,
-      bottom - maxLines * TERMINAL_SNAPSHOT_SCAN_MULTIPLIER,
-    );
+    const { bottom, minLineIndex } = terminalSnapshotBounds(buf, maxLines, replayBoundary);
 
     let lineIndex = bottom;
     while (lineIndex >= minLineIndex && result.length < maxLines) {
@@ -854,30 +891,9 @@ function ensureConfigLoaded(): Promise<void> {
 
 export { TERMINAL_SEARCH_EVENT } from "./terminalSearchEvents";
 
-/** When the turn grok is working on began, or null. Ctrl+C also clears grok's idle prompt and arms its exit, so only a
- * turn whose start the hook reported takes it. Neither the brief's operationalState nor "working" is proof: the first
- * stays "running" after the turn ends, and the second lasts 60 seconds after any output. */
-function grokTurnStart(sessionId: string): number | null {
-  const attention = useSessionAttentionStore.getState();
-  const current = attention.attentionBySession[sessionId];
-  const signals = attention.statusSignalsBySession[sessionId];
-  const turn = signals?.hookTurnActiveAt;
-  if (!turn || current?.uiState !== "working" || signals?.health !== "fresh") return null;
-  const live = useLiveBriefStore.getState();
-  const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
-  const volatile = volatileMetadata[sessionId];
-  const brief = live.briefsBySession[sessionId];
-  return presentSessionState({
-    attention: current, signals,
-    brief, observation: live.observationsBySession[sessionId],
-    ptyAlive: volatile?.ptyAlive !== false, liveAgentObservedAt: volatile?.liveAgentObservedAt,
-    identity: { sessionId, agentKind: "grok",
-      agentSessionId: presentationAgentSessionId("grok", volatile, metadata[sessionId]?.agentSessionId) },
-  }) === "running" ? turn : null;
-}
-
 export default memo(function XTermWrapper({
   historyVisible = true,
+  openedFromLauncher = false,
   workspaceId,
   sessionId,
   command,
@@ -902,16 +918,29 @@ export default memo(function XTermWrapper({
   const fitAddonRef = useRef<FitAddon | null>(null);
   const agentTabContent = useSettingsStore(state => state.agentTabContent);
   const conversationTabId = tabIdForSession(sessionId);
-  const tabView = useAgentTabViewStore(state => conversationTabId ? state.views[conversationTabId] ?? "conversation" : "conversation");
-  const composerFocusRequest = useRef({ tabView, request: 0 });
-  if (composerFocusRequest.current.tabView !== tabView) {
-    composerFocusRequest.current.tabView = tabView;
-    if (tabView === "conversation") composerFocusRequest.current.request++;
+  const chosenTabView = useAgentTabViewStore(state => conversationTabId ? state.views[conversationTabId] : undefined);
+  const { visiting: visitingTerminal, returned: visitReturned } = useTerminalVisit(conversationTabId, sessionId);
+  const tabView = visitingTerminal ? "terminal" : chosenTabView ?? agentTabContent;
+  const conversationRequests = useAgentTabViewStore(state => conversationTabId ? state.conversationRequests[conversationTabId] ?? 0 : 0);
+  // Only a person's switch moves focus to the reply box, never a change of the default in settings.
+  const composerFocusRequest = useRef({ chosenTabView, conversationRequests, request: 0 });
+  if (composerFocusRequest.current.chosenTabView !== chosenTabView) {
+    composerFocusRequest.current.chosenTabView = chosenTabView;
+    visitReturned.current = false;
+    if (chosenTabView === "conversation") composerFocusRequest.current.request++;
   }
+  // Asked for while it waited: the choice was the conversation already.
+  if (composerFocusRequest.current.conversationRequests < conversationRequests) {
+    visitReturned.current = false;
+    composerFocusRequest.current.request++;
+  }
+  composerFocusRequest.current.conversationRequests = conversationRequests;
   const conversationAgentKind = usePaneMetadataStore(state => resolveAgentConversationKind(
     state.volatileMetadata[sessionId], state.metadata[sessionId]?.agentKind, agentKind,
   ));
-  const conversationWanted = agentTabContent === "conversation" && !!conversationTabId
+  const { transcriptPanelOpen, transcriptPanelFocusRequest, setTranscriptPanelOpen, closeTranscriptPanel: closeHistoryPanel, openAccepted } = useTerminalHistoryPanel(sessionId, historyVisible);
+  // The history panel reads over the terminal. It covers the conversation without changing the choice.
+  const conversationWanted = !!conversationTabId && !transcriptPanelOpen
     && isAgentConversationKind(conversationAgentKind) && tabView === "conversation";
   const [conversationReady, setConversationReady] = useState(false);
   const conversationFocusWasInside = useRef(false);
@@ -931,7 +960,13 @@ export default memo(function XTermWrapper({
   const conversationCoveredRef = useRef(conversationCovered);
   conversationCoveredRef.current = conversationCovered;
   const resetPaintVisibilityRef = useRef<(() => void) | null>(null);
-  useLayoutEffect(() => { resetPaintVisibilityRef.current?.(); }, [conversationCovered, historyVisible]);
+  // The style that hides a covered terminal leaves its box alone, so no observer reports it: without this
+  // the terminal keeps the rows from before the conversation, and the prompt it was opened for is not there.
+  const coverChangedRef = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    resetPaintVisibilityRef.current?.();
+    coverChangedRef.current?.();
+  }, [conversationCovered, historyVisible]);
   const conversationInputRef = useRef<HTMLTextAreaElement>(null);
   const [conversationSearchRequest, setConversationSearchRequest] = useState(0);
   const conversationFocusTarget = useCallback(() => conversationCoveredRef.current ? {
@@ -944,21 +979,10 @@ export default memo(function XTermWrapper({
   } : null, []);
   const showConversationTerminal = useCallback(() => {
     const tabId = tabIdForSession(sessionId);
-    if (tabId) useAgentTabViewStore.getState().setView(tabId, "terminal");
+    if (tabId) beginTerminalVisit(tabId, sessionId);
   }, [sessionId]);
-  const grokCancelRef = useRef<{ sessionId: string; turn: number } | null>(null);
-  const interruptConversation = useCallback(() => {
-    if (conversationAgentKind !== "grok") {
-      chunkedWrite(sessionId, "\x1b");
-      return;
-    }
-    // grok's Esc neither cancels a turn nor answers its questions; it only moves focus in its TUI.
-    const turn = grokTurnStart(sessionId);
-    // A second Ctrl+C during or after the cancel prepares grok to exit: one turn takes one.
-    const last = grokCancelRef.current;
-    if (turn === null || last?.sessionId === sessionId && last.turn === turn) return;
-    grokCancelRef.current = { sessionId, turn };
-    chunkedWrite(sessionId, "\x03");
+  const stopConversationReply = useCallback(() => {
+    escapeReply(sessionId, conversationAgentKind);
   }, [sessionId, conversationAgentKind]);
   const historyPanelOpeningRef = useRef(false);
   const previousConversationCovered = useRef(false);
@@ -971,6 +995,16 @@ export default memo(function XTermWrapper({
     previousConversationCovered.current = conversationCovered;
     previousConversationView.current = tabView;
   }, [tabView, conversationCovered, historyVisible, sessionId]);
+  // Nobody asked for the end of a visit, so the keyboard moves to the reply only from the terminal this covers.
+  useEffect(() => {
+    if (!visitReturned.current || !conversationCovered) return;
+    visitReturned.current = false;
+    const target = conversationFocusTarget();
+    const focused = document.activeElement;
+    // The terminal and the reply field below it are both under the conversation now.
+    if (target && !target.containsActiveElement() && useUiStore.getState().activePaneId === sessionId && (!focused || focused === document.body
+      || containerRef.current?.closest("[data-agent-tab-surface]")?.contains(focused))) target.focus();
+  }, [visitingTerminal, visitReturned, conversationCovered, sessionId, conversationFocusTarget]);
   const isAtBottomRef = useRef(true);
   const syncResizeRef = useRef<(force?: boolean) => void>(() => {});
   useLayoutEffect(() => { syncResizeRef.current(true); }, [conversationFallbackHeight]);
@@ -1008,8 +1042,17 @@ export default memo(function XTermWrapper({
   } | null>(null);
   const resumeActionsRef = useRef({
     openOwner: () => {}, takeover: () => {}, fresh: () => {},
-    original: (_id: string) => {}, saved: () => {},
+    original: (_id: string) => {}, saved: () => {}, cancel: () => {},
   });
+  // Set while the new-conversation question was turned down: opening the tab again asks again.
+  const askAgainRef = useRef<(() => void) | null>(null);
+  const wasHiddenRef = useRef(false);
+  useEffect(() => {
+    if (!historyVisible) { wasHiddenRef.current = true; return; }
+    if (!wasHiddenRef.current) return;
+    wasHiddenRef.current = false;
+    askAgainRef.current?.();
+  }, [historyVisible]);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [turnChip, setTurnChip] = useState<{
@@ -1072,18 +1115,13 @@ export default memo(function XTermWrapper({
   const turnListRequestRef = useRef(0);
   const turnChipVisibilityRef = useRef<TurnChipVisibilityController | null>(null);
   const turnListOpenRef = useRef(false);
-  const { transcriptPanelOpen: historyPanelRequested, transcriptPanelFocusRequest, setTranscriptPanelOpen, closeTranscriptPanel: closeHistoryPanel, openAccepted } = useTerminalHistoryPanel(sessionId, historyVisible);
-  historyPanelOpeningRef.current = historyPanelRequested;
-  const transcriptPanelOpen = historyPanelRequested && !conversationWanted;
-  const previousHistoryRequested = useRef(false);
-  useEffect(() => {
-    const opening = historyPanelRequested && !previousHistoryRequested.current;
-    previousHistoryRequested.current = historyPanelRequested;
-    if (!conversationWanted || !historyPanelRequested) return;
-    // The existing history panel owns its reader and focus in terminal view.
-    if (opening) showConversationTerminal();
-    else setTranscriptPanelOpen(false);
-  }, [conversationWanted, historyPanelRequested, setTranscriptPanelOpen, showConversationTerminal]);
+  historyPanelOpeningRef.current = transcriptPanelOpen;
+  useLayoutEffect(() => {
+    if (!conversationTabId || !transcriptPanelOpen) return;
+    const store = useAgentTabViewStore.getState();
+    store.setHistoryCloser(conversationTabId, () => setTranscriptPanelOpen(false));
+    return () => store.setHistoryCloser(conversationTabId, null);
+  }, [conversationTabId, transcriptPanelOpen, setTranscriptPanelOpen]);
   const archiveEntry = useTerminalArchiveEntry(sessionId, tabIdForSession(sessionId), containerRef, termRef, transcriptPanelOpen, openAccepted, historyVisible);
   const archiveEntryRef = useRef(archiveEntry); archiveEntryRef.current = archiveEntry;
   const searchOpenRef = useRef(isSearchOpen); searchOpenRef.current = isSearchOpen;
@@ -1366,9 +1404,9 @@ export default memo(function XTermWrapper({
   const storeTheme = useThemeStore((s) => s.theme);
   const isLightThemeRef = useRef(storeTheme.colorScheme === "light");
   isLightThemeRef.current = storeTheme.colorScheme === "light";
-  const storeFontSize = useThemeStore((s) => s.fontSize);
+  const storeFontSize = useThemeStore((s) => s.dragPreview?.fontSize ?? s.fontSize);
   const storeFontFamily = useThemeStore((s) => s.fontFamily);
-  const storeLineHeight = useThemeStore((s) => s.lineHeight);
+  const storeLineHeight = useThemeStore((s) => s.dragPreview?.lineHeight ?? s.lineHeight);
   const storeTerminalOpacity = useThemeStore((s) => migrateSurfaceOpacity(s.theme, displayedBackground(s)).terminalOpacity);
   const terminalRenderer = useSettingsStore((s) => s.terminalRenderer);
   const colorAdaptCommands = useSettingsStore((s) => s.colorAdaptCommands);
@@ -1438,10 +1476,6 @@ export default memo(function XTermWrapper({
     if (isActivePane && currentTerm) {
       setTimeout(() => {
         syncResizeRef.current(true);
-        const activeTerm = termRef.current;
-        if (activeTerm && viewportIsAtBottom(activeTerm.buffer.active)) {
-          activeTerm.scrollToBottom();
-        }
         refreshTurnChipRef.current();
       }, 50);
     }
@@ -1501,6 +1535,7 @@ export default memo(function XTermWrapper({
     let backgroundScanResync = false;
     let scanInFlight = false;
     let scanPending = false;
+    let recheckPrompt = false;
     let startupSettleTimeout: ReturnType<typeof setTimeout> | null = null;
     let startupSettled = false;
     let sessionStarted = false;
@@ -1513,6 +1548,12 @@ export default memo(function XTermWrapper({
     let rateLimitVisible = false;
     let visibleAskAttentionId: string | null = null;
     let lastScanSignature: string | null = null;
+    let lastScanFinished = false;
+    let finishedApproval: { text: string; pending: boolean } | null = null;
+    let lastPromptBottom = 0;
+    let claudeQuestionOutput: number | null = null;
+    const currentSeat = () => useSessionAttentionStore.getState().seatBySession?.[sessionId];
+    let stopWaitingForSeat: (() => void) | undefined;
     let isImeComposing = false;
     // A click may span ordinary writes, but never a change of view, channel
     // or input owner, even when the interruption ends before pointerup.
@@ -1531,6 +1572,9 @@ export default memo(function XTermWrapper({
     // the viewport code does not read as if it were about wheel events.
     const isAgentTuiPane = forceWheelMouseReport;
     const repaintHold = createRepaintHoldController({ isStale: () => disposed });
+    const openFocus = (focusController.takeFocusOnOpen(sessionId) || openedFromLauncher || isStartupSessionPending(sessionId))
+      ? captureTerminalOpenFocus(sessionId, container) : undefined;
+    let releaseOpenHold: (() => void) | undefined;
     let recoveryScreenOwners = 0;
     const readProgressViewport = (): TerminalProgressViewport | null => {
       if (disposed || termDisposed || !term) return null;
@@ -1585,7 +1629,13 @@ export default memo(function XTermWrapper({
     let replayActive = false;
     let firstSpawnRead = false;
     let scrollbackSyncInFlight: Promise<boolean> | null = null;
+    let hasReadScrollback = false;
     let lastSynchronizedScrollbackEnd = 0;
+    // Accepted bytes are skipped on replay even if the parser has yet to confirm them.
+    let unconfirmedEnd: number | undefined;
+    let channelRecovery: {
+      attempt: number; generation: number; from: number; target: number; synchronized?: PtyReadGeneration;
+    } | undefined;
     let verifiedClickGeneration: PtyReadGeneration | undefined;
     let windowRevision = 0;
     let synchronizedWindowRevision = 0;
@@ -1859,8 +1909,10 @@ export default memo(function XTermWrapper({
 
       // fit() reflows the wrapped lines, which moves viewportY. A viewport that
       // was following the live end has to be put back; one the reader had
-      // scrolled up to is left exactly where they left it.
-      if (wasPinnedToBottom) currentTerm.scrollToBottom();
+      // scrolled up to is left exactly where they left it. Scrolling by zero
+      // lines is not harmless here: see resyncScrollbarAfterFit.
+      resyncScrollbarAfterFit(currentTerm);
+      if (wasPinnedToBottom && !viewportIsAtBottom(currentTerm.buffer.active)) currentTerm.scrollToBottom();
 
       if (currentTerm.cols <= 0 || currentTerm.rows <= 0) return;
       fittedTerminals.add(currentTerm);
@@ -2053,11 +2105,16 @@ export default memo(function XTermWrapper({
       };
     };
 
+    const noteTypedInput = (): void => {
+      noteHumanSent(sessionId, usePaneMetadataStore.getState().metadata[sessionId]?.agentSessionId);
+    };
+
     const attachTerminalKeyHandler = (currentTerm: Terminal): void => {
       currentTerm.attachCustomKeyEventHandler((e: KeyboardEvent) => {
         if (currentTerm.element?.closest("[inert]")) return false;
-        if (e.type !== "keydown") return true;
-        recordPerf("terminal.keydown", sessionId);
+        const shiftEnter = e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+        if (e.type !== "keydown" && !(e.type === "keypress" && shiftEnter)) return true;
+        if (e.type === "keydown") recordPerf("terminal.keydown", sessionId);
 
         // Hand Ctrl+V to the browser's paste path instead of the PTY. Not on
         // macOS: there Control belongs to the shell — ⌃V is quoted-insert —
@@ -2070,9 +2127,12 @@ export default memo(function XTermWrapper({
           return true;
         }
 
-
-        if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey) {
-          if (!shouldAcceptTerminalInput(sessionId)) return false;
+        if (shiftEnter) {
+          // Returning false skips only this xterm event. A following keypress would send CR.
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.type === "keypress" || !shouldAcceptTerminalInput(sessionId)) return false;
+          noteTypedInput();
           const processTitle = usePaneMetadataStore.getState().volatileMetadata[sessionId]?.processTitle;
           enqueueSessionWrite(
             sessionId,
@@ -2136,7 +2196,6 @@ export default memo(function XTermWrapper({
 
     const publishScreenScanEvidence = (
       attention: "approval" | "rate_limited" | "none",
-      detail: string | null,
       attentionId: string | null,
       resync: boolean,
     ): void => {
@@ -2144,7 +2203,7 @@ export default memo(function XTermWrapper({
         session_id: sessionId,
         attention,
         attention_id: attentionId,
-        detail,
+        detail: null,
         observed_at: Date.now(),
         confidence: 0.7,
         stale_after: 30_000,
@@ -2157,19 +2216,27 @@ export default memo(function XTermWrapper({
       });
     };
 
-    const runScan = async (allowDetached = false, resync = false): Promise<void> => {
-      if (!term || termDisposed || (!allowDetached && disposed)) return;
-      const scanStartedAt = import.meta.env.DEV ? performance.now() : null;
-      let buf;
-      try {
-        buf = term.buffer.active;
-      } catch {
-        return;
+    const readPromptRows = (terminal: Terminal, onInput = false) => {
+      const buf = terminal.buffer.active;
+      // A question asked at startup is drawn at the top of a tall terminal, above empty rows.
+      // What has scrolled off the screen no longer asks anything.
+      const lastRow = buf.length - 1;
+      const first = onInput ? buf.baseY : Math.max(0, Math.min(buf.baseY, lastRow - 15));
+      let bottom = lastRow;
+      if (onInput) {
+        // Reuse the scan's bottom instead of walking through a tall blank tail on every key.
+        // On a redraw include the hints below the cursor in the 16-row read.
+        bottom = Math.min(lastRow, claudeQuestionOutput === getTerminalWriteCounter(sessionId)
+          ? lastPromptBottom : buf.baseY + buf.cursorY + 7);
+      } else {
+        while (bottom > first && !buf.getLine(bottom)?.translateToString(true).trim()) bottom--;
+        lastPromptBottom = bottom;
       }
-
-      const bottom = buf.length - 1;
-      const top = Math.max(0, bottom - 15);
+      const top = Math.max(first, bottom - 15);
+      const cols = terminal.cols || 80;
       const scanLines: string[] = [];
+      const wrapped: boolean[] = [];
+      let historyLines = 0;
       // Rows as drawn, for the limit notice. A wrapped row continues a
       // sentence, so it never starts one.
       const noticeRows: string[] = [];
@@ -2182,21 +2249,70 @@ export default memo(function XTermWrapper({
           .replace(/\x1b\[[0-9;]*m/g, "");
         if (!lineObj.isWrapped) noticeRows.push(row);
         const text = row.trim();
-        if (text.length > 0) {
+        if (text || cols < NARROW_COLS) {
           scanLines.push(text);
-          lastNonEmpty = text;
+          if (cols < NARROW_COLS) wrapped.push(lineObj.isWrapped);
+          if (i < buf.baseY) historyLines++;
+          if (text) lastNonEmpty = text;
         }
       }
+      // A short terminal can still show the choices after the question scrolls off.
+      const selectedChoice = scanLines.some((line, index) => index >= historyLines && isChoiceRow(line));
+      const keepHeader = first === buf.baseY || selectedChoice || scanLines.some((line, index) => index >= historyLines
+        && /^(?:[\u2502\u2503|]\s*)?(?:[\u276f\u203a\u25b6>]\s*)?(?:\d+\.\s*)?(?:(?:yes|no)(?:,|$)|write-in\b|submit$)/i.test(line));
+      if (!keepHeader) {
+        scanLines.splice(0, historyLines);
+        wrapped.splice(0, historyLines);
+      }
+      // The same dialog takes more rows in a narrow terminal. Read further up, but only on the screen.
+      const above: string[] = [];
+      if (!onInput && cols < NARROW_COLS) {
+        const highest = Math.max(buf.baseY, bottom + 1 - Math.ceil(16 * 80 / cols));
+        for (let i = top - 1; i >= highest; i--) {
+          const line = buf.getLine(i);
+          above.unshift(line?.translateToString(true).replace(/\x1b\[[0-9;]*m/g, "").trim() ?? "");
+          wrapped.unshift(line?.isWrapped === true);
+        }
+      }
+      return { cols, above, scanLines, wrapped, keepHeader, selectedChoice, noticeRows, lastNonEmpty };
+    };
+
+    const currentCli = () => resolveAgentConversationKind(
+      usePaneMetadataStore.getState().volatileMetadata[sessionId],
+      usePaneMetadataStore.getState().metadata[sessionId]?.agentKind,
+      agentKind ?? resolveDisplayAgentKind(launchEnv?.MYCMUX_LAUNCH_TARGET, [command]) ?? undefined,
+    );
+
+    const runScan = async (allowDetached = false, resync = false): Promise<void> => {
+      if (!term || termDisposed || (!allowDetached && disposed)) return;
+      // A returning pane can still be showing the buffer from before it was hidden.
+      const returning = recheckPrompt;
+      if (returning && (!frontendVisible || writingBatch || scrollbackSyncInFlight
+        || pendingBatches.length || terminalScrollbackResyncNeeded.has(sessionId))) return;
+      const scanStartedAt = import.meta.env.DEV ? performance.now() : null;
+      let rows;
+      try {
+        rows = readPromptRows(term);
+      } catch {
+        return;
+      }
+      // What it asks is still open behind that, and is drawn again afterwards.
+      if (currentCli() === "codex" && coversPrompt(rows.scanLines)) return;
+      recheckPrompt = false;
+      if (returning) approvalAbsentStreak = 0;
+      const { cols, above, scanLines, wrapped, keepHeader, selectedChoice, noticeRows, lastNonEmpty } = rows;
+      const scannedOutput = getTerminalWriteCounter(sessionId);
       const observedAt = Date.now();
       let askScreen: ReturnType<typeof ingestAskQuestionLines> = null;
       if (agentKind === "claude" || agentKind === "claude-codex") {
         try {
+          const readChoices = keepHeader || scanLines.some((line) => /^\d+\.\s+\S/.test(line));
           askScreen = await scanTerminalAskQuestion(sessionId, () =>
-            disposed || termDisposed ? [] : getTerminalBufferLines(
+            disposed || termDisposed || !readChoices ? [] : getTerminalBufferLines(
               sessionId, ASK_QUESTION_TAIL_LINES, { excludeInitialReplay: true },
             ), observedAt);
         } catch {
-          useAskQuestionStore.getState().clearScreen(sessionId, "read_failure", observedAt);
+          failAskQuestionRead(sessionId, observedAt);
         }
       } else {
         useAskQuestionStore.getState().clearScreen(sessionId, null, observedAt);
@@ -2214,20 +2330,31 @@ export default memo(function XTermWrapper({
         : false;
       const askAttentionChanged = nextAskAttentionId !== visibleAskAttentionId
         || canonicalAskMismatch;
-      const scanCli = resolveAgentConversationKind(
-        usePaneMetadataStore.getState().volatileMetadata[sessionId],
-        usePaneMetadataStore.getState().metadata[sessionId]?.agentKind,
-        agentKind ?? resolveDisplayAgentKind(launchEnv?.MYCMUX_LAUNCH_TARGET, [command]) ?? undefined,
-      );
-      const scanSignature = [scanCli, ...scanLines].join("\n");
+      const scanCli = currentCli();
+      // Gemini has its own reader: these patterns also match words in its replies.
+      const isGemini = scanCli === "agy" || scanCli === "antigravity";
+      // On a tall terminal its dialog can sit above 16 empty rows, so read the last rows with text.
+      if (isGemini && (keepHeader || scanLines.some((line) => /^>\s+\S/.test(line)))) {
+        scanLines.splice(0, scanLines.length, ...getTerminalBufferLines(sessionId, 16).map((row) => row.trim()));
+      }
+      const isClaude = scanCli === "claude" || scanCli === "claude-codex";
+      const seat = currentSeat();
+      const tracksTurns = scanCli === "codex" || isClaude;
+      const finished = tracksTurns && isTurnOver(seat);
+      const scanSignature = [scanCli, wrapped.join(), ...above, ...scanLines].join("\n");
+      const sameScreen = scanSignature === lastScanSignature;
       const scanUnchanged = (
-        scanSignature === lastScanSignature
+        !returning && sameScreen && finished === lastScanFinished
         && !askAttentionChanged
         && approvalAbsentStreak === 0
         && rateLimitAbsentStreak === 0
       );
       lastScanSignature = scanSignature;
-      if (scanUnchanged) return;
+      lastScanFinished = finished;
+      if (scanUnchanged) {
+        if (claudeQuestionOutput !== null) claudeQuestionOutput = scannedOutput;
+        return;
+      }
       const workingPatternVisible = scanLines.some((line) => (
         WORKING_INDICATOR_PATTERNS.some((pattern) => pattern.test(line))
       ));
@@ -2254,10 +2381,48 @@ export default memo(function XTermWrapper({
 
       bumpPaintStat("scan", sessionId);
       const rateLimit = scanRateLimit(noticeRows.join("\n"), scanCli);
-      const approvalPatternId = scanForApproval(scanLines);
+      if (!isGemini) forgetGeminiScreen(sessionId);
+      // Prefer the newest line of prose so a quote cannot mask a new request below it.
+      // Keep the original notification key for a menu as its selection moves.
+      const matched = isGemini ? null : findApprovalMatch([...above, ...scanLines], cols, wrapped, tracksTurns && !selectedChoice);
+      const composer = tracksTurns && !!(matched || askScreen || seat?.ask?.blocking) && hasPromptComposer(scanLines);
+      const choice = selectedChoice && !composer;
+      const screenStatus = usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus;
+      // A quote can stay above the next turn. A real choice, even with the same words, replaces it.
+      if (!tracksTurns || choice || matched?.text !== finishedApproval?.text) finishedApproval = null;
+      if (finished && matched && !choice) {
+        // A lone new line without a menu or editor can precede the next turn.
+        const pending = !composer && screenStatus !== "waiting" && (finishedApproval?.pending ?? true);
+        finishedApproval = { text: matched.text, pending };
+      } else if (finishedApproval?.pending) {
+        // Only a prompt that stopped output needs retrying when the seat catches up.
+        if (sameScreen) finishedApproval = null;
+        else finishedApproval.pending = false;
+      }
+      const approvalPatternId = finishedApproval || (seat && composer) ? 0 : matched?.patternId ?? 0;
+
+      // The end record clears screen evidence even if a choice is already waiting.
+      const waitForEnd = tracksTurns && (!seat || seat.turn_active) && matched && !askScreen;
+      stopWaitingForSeat?.();
+      stopWaitingForSeat = undefined;
+      if ((finishedApproval?.pending || waitForEnd) && !disposed) {
+        stopWaitingForSeat = useSessionAttentionStore.subscribe(state => {
+          const next = state.seatBySession[sessionId];
+          if (waitForEnd ? !isTurnOver(next) : !next?.turn_active && !next?.ask) return;
+          stopWaitingForSeat?.();
+          stopWaitingForSeat = undefined;
+          if (!frontendVisible || disposed) return;
+          if (waitForEnd) recheckPrompt = true;
+          scheduleBackgroundScan();
+        });
+      }
+      const geminiScreen = isGemini ? readGeminiScreen(scanLines) : null;
       // A question or approval waits for the user, so it outranks the limit
       // words. It takes their place: publishing "none" would clear it too.
-      const awaitingAnswer = askScreen !== null || approvalPatternId > 0;
+      const awaitingAnswer = askScreen !== null || approvalPatternId > 0
+        || geminiScreen === "approval" || geminiScreen === "input";
+      claudeQuestionOutput = isClaude && (awaitingAnswer || (seat?.ask?.blocking && claudeAsks(scanLines)))
+        && !composer ? scannedOutput : null;
       const limitStop = rateLimit.kind === "limit-reached" && !awaitingAnswer;
       const replacesLimit = rateLimitVisible && awaitingAnswer;
       if (replacesLimit) {
@@ -2266,10 +2431,11 @@ export default memo(function XTermWrapper({
       }
       const askWasPublished = nextAskAttentionId !== null
         && hasPublishedAskQuestionEvidence(sessionId, nextAskAttentionId);
-      // An approval that takes over from the limit has to be published again.
-      const prevStatus = replacesLimit
+      // A previous wait does not cover an approval replacing another prompt or seen again on return.
+      const replacesAsk = visibleAskAttentionId !== null && approvalPatternId > 0;
+      const prevStatus = replacesLimit || replacesAsk || (returning && approvalPatternId > 0)
         ? undefined
-        : usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus;
+        : screenStatus;
       if (limitStop) {
         if (visibleAskAttentionId !== null) {
           releaseAskQuestionEvidence(sessionId);
@@ -2281,8 +2447,7 @@ export default memo(function XTermWrapper({
         if (newlyVisible) {
           publishScreenScanEvidence(
             "rate_limited",
-            rateLimit.evidence,
-            `rate-limit:${sessionId}:${rateLimit.evidence}`,
+            `rate-limit:${sessionId}:${observedAt}`,
             resync,
           );
         }
@@ -2291,7 +2456,7 @@ export default memo(function XTermWrapper({
         if (rateLimitAbsentStreak >= 2) {
           rateLimitVisible = false;
           rateLimitAbsentStreak = 0;
-          publishScreenScanEvidence("none", null, null, resync);
+          publishScreenScanEvidence("none", null, resync);
         }
       }
       if (limitStop) {
@@ -2313,18 +2478,13 @@ export default memo(function XTermWrapper({
           canonicalAttention
             ? { attentionId: canonicalAttention.attentionId, kind: canonicalAttention.kind }
             : undefined,
+          returning,
         );
         if (published || askWasPublished) {
-          visibleAskAttentionId = nextAskAttentionId;
+          visibleAskAttentionId = publishedAskQuestionAttentionId(sessionId);
         }
       } else if (visibleAskAttentionId !== null) {
-        if (approvalPatternId > 0) {
-          publishScreenScanEvidence(
-            "approval",
-            findApprovalPromptDetail(scanLines, approvalPatternId),
-            `screen:${sessionId}:${approvalPatternId}:${observedAt}`,
-            resync,
-          );
+        if (replacesAsk) {
           releaseAskQuestionEvidence(sessionId);
           visibleAskAttentionId = null;
         } else {
@@ -2333,6 +2493,11 @@ export default memo(function XTermWrapper({
             visibleAskAttentionId = null;
           }
         }
+      }
+      if (isGemini) {
+        observeGeminiTab(sessionId, scanLines);
+        if (scanStartedAt !== null) recordApprovalScan(performance.now() - scanStartedAt, sessionId);
+        return;
       }
       const waitingPatternId = approvalPatternId > 0
         ? approvalPatternId
@@ -2348,7 +2513,6 @@ export default memo(function XTermWrapper({
         if (prevStatus !== "waiting" && !askScreen) {
           publishScreenScanEvidence(
             "approval",
-            findApprovalPromptDetail(scanLines, approvalPatternId),
             `screen:${sessionId}:${approvalPatternId}:${observedAt}`,
             resync,
           );
@@ -2363,9 +2527,9 @@ export default memo(function XTermWrapper({
             playNotificationSound();
           }
         }
-      } else if (transition.clear) {
+      } else if (transition.clear || finished) {
         if (prevStatus === "waiting") {
-          publishScreenScanEvidence("none", null, null, resync);
+          publishScreenScanEvidence("none", null, resync);
           usePaneMetadataStore.getState().clearAgentStatus(sessionId);
         }
       }
@@ -2565,7 +2729,6 @@ export default memo(function XTermWrapper({
     };
 
     const runFrontendResync = (): void | Promise<void> => {
-      scrollbackRetry.reset();
       if (disposed || termDisposed || !term || !fitAddon) return;
       if (!isContainerWritable()) return;
       // The three-step refit burst exists for the ConPTY resize/repaint gap: the
@@ -2616,6 +2779,12 @@ export default memo(function XTermWrapper({
     const setFrontendVisibleIfChanged = (visible: boolean): boolean => {
       if (frontendVisible === visible) return false;
       const wasHidden = frontendVisible === false;
+      // A refit after an attach must not erase the first failed read.
+      if (visible && wasHidden) {
+        scrollbackRetry.reset();
+        recheckPrompt = true;
+        scheduleBackgroundScan();
+      }
       frontendVisible = visible;
       // A kept-mounted terminal shown again reads back what it missed while hidden; the refit that
       // the showing starts waits for it (R1 review MAJOR-1). Only a hidden terminal shown again: an
@@ -2640,7 +2809,9 @@ export default memo(function XTermWrapper({
     };
 
     const refreshFrontendVisible = (): boolean => {
-      return setFrontendVisibleIfChanged(Boolean(term && !termDisposed && isContainerWritable()));
+      const visible = Boolean(term && !termDisposed && isContainerWritable());
+      if (visible && frontendChannelReady) openFocus?.focus();
+      return setFrontendVisibleIfChanged(visible);
     };
 
     const refreshTerminalPaintedVisible = (): boolean => {
@@ -2676,6 +2847,8 @@ export default memo(function XTermWrapper({
       }
     };
 
+    coverChangedRef.current = handleFrontendVisibilitySignal;
+
     const handleTerminalLayoutSignal = (event: Event): void => {
       const detail = (event as CustomEvent<{ workspaceId?: string }>).detail;
       if (detail?.workspaceId && detail.workspaceId !== workspaceId) return;
@@ -2707,10 +2880,10 @@ export default memo(function XTermWrapper({
       progressEnd?: number,
       progressGeneration?: number,
       sourceGeneration: PtyReadGeneration = ptyReadGeneration(sessionId),
-    ): Promise<void> => {
+    ): Promise<"parsed" | "timeout" | "failed"> => {
       return new Promise((resolve) => {
         if (!term || termDisposed) {
-          resolve();
+          resolve("failed");
           return;
         }
         const writeTerm = term;
@@ -2725,21 +2898,21 @@ export default memo(function XTermWrapper({
         const watchdog = window.setTimeout(() => {
           if (settled) return;
           settled = true;
-          resolve();
+          resolve("timeout");
           // xterm has already accepted the bytes when write() returns. Resolve
           // before the backend's 5s ACK timeout so a busy renderer cannot force
           // an otherwise lossless stream into AutoConsume/resync mode.
         }, watchdogMs);
-        const finish = (): void => {
+        const finish = (result: "parsed" | "failed"): void => {
           if (!callbackObserved) {
             callbackObserved = true;
-            recordTerminalWriteCallback(writeMeasurement);
+            if (result === "parsed") recordTerminalWriteCallback(writeMeasurement);
             finishTerminalFlowWrite(flowWrite);
           }
           if (settled) return;
           settled = true;
           window.clearTimeout(watchdog);
-          resolve();
+          resolve(result);
         };
         try {
           const colorAdaptEnabled = shouldAdaptLightColorsForPane(
@@ -2757,18 +2930,31 @@ export default memo(function XTermWrapper({
           writeTerminalChunk(writeTerm, rewrittenOutput, source === "history", () => {
             // A timeout or thrown write is not proof that xterm parsed the bytes.
             if (completeParse(true)) markTerminalBufferReady(writeTerm, sourceGeneration);
-            if (generation === pumpGeneration && !disposed && !termDisposed && writeTerm === term && !callbackObserved) {
-              if (streamHealth.observeCurrentParse(sessionId, sourceGeneration, progressGeneration, progressEnd)) {
+            if (!disposed && !termDisposed && writeTerm === term && !callbackObserved) {
+              if (generation === pumpGeneration
+                && streamHealth.observeCurrentParse(sessionId, sourceGeneration, progressGeneration, progressEnd)) {
                 terminalProgressDiagnostics.finishWrite(sessionId, progressWrite);
               }
+              // A retired read can settle the same terminal's queue, never prove new output.
+              if (progressEnd !== undefined) {
+                if (unconfirmedEnd !== undefined && progressEnd >= unconfirmedEnd) unconfirmedEnd = undefined;
+                finishChannelRecovery();
+              }
             }
-            finish();
+            finish("parsed");
           });
+          if (!callbackObserved && progressEnd !== undefined) unconfirmedEnd = progressEnd;
         } catch {
           completeParse(false);
-          finish();
+          finish("failed");
         }
       });
+    };
+
+    const restoreOutputDecoder = (accepted?: Uint8Array): void => {
+      outputDecoder = resetTerminalOutputDecoder(sessionId);
+      // Only the last three accepted bytes can belong to an unfinished UTF-8 character.
+      if (accepted) outputDecoder.decode(accepted.subarray(-3), { stream: true });
     };
 
     const scheduleTuiRecoveryRedraw = (): Promise<boolean> => {
@@ -2854,6 +3040,15 @@ export default memo(function XTermWrapper({
       invalidateContainerVisibilityMemo();
       if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed || !term || !canWritePendingBatches()) return false;
       const scrollback = new Uint8Array(scrollbackSnapshot.data);
+      if (scrollbackSnapshot.endOffset < lastSynchronizedScrollbackEnd) {
+        // A replacement PTY starts its own byte positions. Leave the old cursor for the rebuild plan.
+        unconfirmedEnd = undefined;
+        if (channelRecovery) {
+          channelRecovery.from = 0;
+          channelRecovery.target = scrollbackSnapshot.endOffset;
+        }
+      }
+      if (channelRecovery && scrollbackSnapshot.endOffset < channelRecovery.target) return false;
       // A new PTY can issue its startup queries before its first channel
       // frame arrives. Only the prefix from the previous process is history.
       const spawned = firstSpawnRead;
@@ -2907,7 +3102,8 @@ export default memo(function XTermWrapper({
           resetTerminalScreenState(term);
           outputDecoder = prepared.decoder;
           backgroundScanResync = true;
-          await writeTerminalOutput(stripTerminalMouseModeControlSequences(prepared.text), "history", 8000, scrollbackSnapshot.endOffset, undefined, readGeneration);
+          if (await writeTerminalOutput(stripTerminalMouseModeControlSequences(prepared.text), "history",
+            8000, scrollbackSnapshot.endOffset, undefined, readGeneration) === "failed") return false;
           if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           reanchorTurnMarks(sessionId, term);
           term.refresh(0, term.rows - 1);
@@ -2976,11 +3172,13 @@ export default memo(function XTermWrapper({
           // Cancel any unfinished control and the old process's focus subscription.
           // The new process can request focus reports again in its own output.
           const savedOutput = stripTerminalMouseModeControlSequencesForResync(sessionId, saved, saved.length);
-          await writeTerminalOutput(restoreSavedScreen ? savedOutput + "\x18\x1b[?1004l" : savedOutput,
-            "history", 8000, replayStart + savedBytes, undefined, readGeneration);
+          if (await writeTerminalOutput(restoreSavedScreen ? savedOutput + "\x18\x1b[?1004l" : savedOutput,
+            "history", 8000, replayStart + savedBytes, undefined, readGeneration) === "failed") return false;
           if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+          if (recoveryPlan.action === "append") lastSynchronizedScrollbackEnd = replayStart + savedBytes;
           if (restoreSavedScreen && replayTerm.buffer.active.type === "alternate") {
-            await writeTerminalOutput("\x1b[?1049l\x1b[?25h\x1b[0m\r\n", "history", 2000, undefined, undefined, readGeneration);
+            if (await writeTerminalOutput("\x1b[?1049l\x1b[?25h\x1b[0m\r\n", "history",
+              2000, undefined, undefined, readGeneration) === "failed") return false;
             if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
           }
         }
@@ -2999,9 +3197,15 @@ export default memo(function XTermWrapper({
           for (const { end, live } of ranges) {
             const bytes = replay.subarray(start - replayStart, end - replayStart);
             const activeText = outputDecoder.decode(bytes, { stream: true });
-            await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, activeText),
+            const result = await writeTerminalOutput(stripTerminalMouseModeControlSequencesForResync(sessionId, activeText),
               live ? "live" : "history", replacesVisibleBuffer ? 8000 : 2000, end, undefined, readGeneration);
             if (!currentPtyRead(sessionId, readGeneration) || generation !== pumpGeneration || disposed || termDisposed) return false;
+            if (result === "failed") {
+              if (!replacesVisibleBuffer) restoreOutputDecoder(scrollback.subarray(0, start - scrollbackSnapshot.startOffset));
+              return false;
+            }
+            // Preserve an accepted prefix if a later range in this read throws.
+            if (recoveryPlan.action === "append") lastSynchronizedScrollbackEnd = end;
             start = end;
           }
         }
@@ -3067,6 +3271,7 @@ export default memo(function XTermWrapper({
       }
       if (!canWritePendingBatches()) return "unwritable";
       const generation = pumpGeneration;
+      const read = ptyReadGeneration(sessionId);
       terminalScrollbackResyncNeeded.delete(sessionId);
       const synchronized = await scrollbackRetry.run(syncBackendScrollbackToTerminal,
         () => generation === pumpGeneration && canWritePendingBatches());
@@ -3075,13 +3280,19 @@ export default memo(function XTermWrapper({
         terminalScrollbackResyncNeeded.add(sessionId);
         return "pending";
       }
+      hasReadScrollback = true;
       // Written at the size it was produced at: the fit it held runs now (R1 review MAJOR-1).
       releaseReplayFitHold();
+      if (channelRecovery) {
+        channelRecovery.synchronized = read;
+        channelRecovery.target = Math.max(channelRecovery.target, lastSynchronizedScrollbackEnd, streamHealth.receivedEnd ?? 0);
+        if (!recoveryInFlight) finishChannelRecovery();
+      }
       return "written";
     };
 
     async function pumpTerminalWrites(): Promise<void> {
-      if (writingBatch || disposed || termDisposed) return;
+      if (writingBatch || scrollbackSyncInFlight || disposed || termDisposed) return;
       const generation = pumpGeneration;
       writingBatch = true;
       try {
@@ -3152,8 +3363,13 @@ export default memo(function XTermWrapper({
             }
             bumpTerminalWriteCounter(sessionId);
             bumpPaintStat("pty-batch", sessionId);
-            await writeTerminalOutput(output, "live", 2000, batch.scrollbackEnd, batch.generation);
+            const result = await writeTerminalOutput(output, "live", 2000, batch.scrollbackEnd, batch.generation);
             if (generation !== pumpGeneration || disposed || termDisposed) return;
+            if (result === "failed") {
+              restoreOutputDecoder(terminalRawTailBySession.get(sessionId)?.snapshot());
+              terminalScrollbackResyncNeeded.add(sessionId);
+              break;
+            }
             rememberTerminalRawTail(sessionId, chunk);
             lastSynchronizedScrollbackEnd = Math.max(
               lastSynchronizedScrollbackEnd,
@@ -3181,6 +3397,8 @@ export default memo(function XTermWrapper({
         ) {
           if (terminalScrollbackResyncNeeded.has(sessionId)) scheduleScrollbackRetry();
           else schedulePendingWriteDrain(160);
+        } else if (recheckPrompt && frontendVisible) {
+          scheduleBackgroundScan();
         }
       }
     }
@@ -3297,11 +3515,13 @@ export default memo(function XTermWrapper({
       confirmedResumeFocusReturnRef.current = null;
     };
     const attachFrontendChannel = async (
-      cols: number, rows: number, reason: SessionAttachOptions["reason"] = "mount",
+      cols: number, rows: number, mode: SessionAttachOptions["reason"] | "reattach" = "mount",
       beforeAttachmentCommit?: () => void,
-    ): Promise<void> => {
+    ): Promise<"written" | "unwritable" | "pending" | undefined> => {
       let generation = pumpGeneration;
-      const attachment = captureSessionAttachment(sessionId, reason === "mount" && hasTearoutSessionAttachment(sessionId));
+      const reason = mode === "reattach" ? "mount" : mode;
+      const reattachOnly = mode === "reattach" || (reason === "mount" && hasTearoutSessionAttachment(sessionId));
+      const attachment = captureSessionAttachment(sessionId, reattachOnly);
       // Read the launch parameters at attach time, not at effect-setup time:
       // the resume env (MYCMUX_AGENT_KIND / MYCMUX_SESSION_ID / MYCMUX_RESUME)
       // can land between this effect's first pass and the actual spawn.
@@ -3318,7 +3538,7 @@ export default memo(function XTermWrapper({
         },
         launch.cwd,
         launch.env,
-        reason === "mount" && hasTearoutSessionAttachment(sessionId),
+        reattachOnly,
         {
           reason, restoreConfirmed, restoreReason: launch.restoreReason, attachment,
           stillOwned: () => generation === pumpGeneration && !disposed && !termDisposed,
@@ -3333,9 +3553,10 @@ export default memo(function XTermWrapper({
       ownedChannelId = getSessionChannelId(sessionId, attached.context);
       if (ownedChannelId !== attached.channelId) return;
       firstSpawnRead = attached.context.existing_only === false && isContainerWritable();
-      streamHealth.attached();
+      if (reason === "mount") streamHealth.attached();
       if (launch.env?.MYCMUX_HANDOFF?.trim()) consumeHandoffLaunchEnv(sessionId);
       frontendChannelReady = true;
+      releaseOpenHold?.();
       attachedInThisMount = true;
       if (term) registerReadAuthority(term);
       markTearoutSessionAttached(sessionId, attached);
@@ -3390,6 +3611,8 @@ export default memo(function XTermWrapper({
         else owedAttachSizeSend = sendAttachSizeIfNoneWentOut;
       }
       scheduleFrontendResync();
+      if (recheckPrompt && frontendVisible && replay === "written") scheduleBackgroundScan();
+      return replay;
     };
 
     const restartAgent = async (kind: string, id: string, fresh: boolean, confirmed = false): Promise<void> => {
@@ -3503,12 +3726,12 @@ export default memo(function XTermWrapper({
         resumeActionsRef.current = {
           openOwner: () => performResumeAction(controller.openOwner),
           takeover: () => performResumeAction(controller.takeover),
-          fresh: () => performResumeAction(controller.fresh), original: () => {}, saved: () => {},
+          fresh: () => performResumeAction(controller.fresh), original: () => {}, saved: () => {}, cancel: () => {},
         };
       } else if (choice) {
         setResumeRecovery({ type: "restore", choice });
         resumeActionsRef.current = {
-          openOwner: () => {}, takeover: () => {},
+          openOwner: () => {}, takeover: () => {}, cancel: () => {},
           fresh: () => performResumeAction(() => restartAgent(choice.kind, crypto.randomUUID(), true)),
           original: id => performResumeAction(() => restartAgent(choice.kind, id, false)),
           saved: () => performResumeAction(() => restartAgent(choice.kind, choice.agentSessionId, false, true)),
@@ -3517,24 +3740,99 @@ export default memo(function XTermWrapper({
       return true;
     };
 
-    const reportStalledDisplay = (target: Terminal, reason: "channel" | "paint"): void => {
+    const offerNewConversation = ({ pane, tab, kind }: NonNullable<ReturnType<typeof findUnnamedConversation>>): void => {
+      askAgainRef.current = null;
+      clearResumeRecovery();
+      setResumeError(false);
+      setResumeBusy(false);
+      setResumeRecovery({ type: "missing" });
+      resumeActionsRef.current = {
+        openOwner: () => {}, takeover: () => {}, original: () => {}, saved: () => {},
+        fresh: () => {
+          recoveryLaunch = buildNewConversationLaunch(pane, tab, kind, { getAgent, getDefaultAgent });
+          performResumeAction(() => restartAgent(kind, crypto.randomUUID(), true));
+        },
+        cancel: () => {
+          setResumeRecovery(null);
+          term?.writeln(`\r\n${resumeRecoveryStrings.declined}`);
+          askAgainRef.current = () => offerNewConversation({ pane, tab, kind });
+        },
+      };
+    };
+    // Opening a stopped tab continues its conversation. Without its id, ask first:
+    // the saved launch would start over, and may send the first request again.
+    const attachOnOpen = async (cols: number, rows: number): Promise<boolean> => {
+      const unnamed = findUnnamedConversation(useWorkspaceListStore.getState().workspaces, sessionId);
+      try {
+        // The PTY can exit between a liveness check and the attachment grant.
+        await attachFrontendChannel(cols, rows, unnamed ? "reattach" : "mount");
+        return true;
+      } catch (error) {
+        if (!unnamed || error !== "tearout_session_not_alive") throw error;
+        if (!disposed && !termDisposed) offerNewConversation(unnamed);
+        return false;
+      }
+    };
+
+    const resyncPending = () => terminalScrollbackResyncNeeded.has(sessionId) || !!scrollbackSyncInFlight || needsWindowTailCheck();
+
+    const reportStalledDisplay = (target: Terminal, reason: "channel" | "paint",
+      stall?: "channel" | "write"): void => {
       const source = ptyReadGeneration(sessionId);
       const numbers = currentPtyRead(sessionId, source) ? streamHealth.diagnosticProgress(source) : {};
-      reportTerminalDiagnostic("progress", "stall", sessionId, target, { ...numbers, observed_at_ms: Date.now() },
-        { reason, actual: actualTerminalRenderer(target) });
+      reportTerminalDiagnostic("progress", "stall", sessionId, target, {
+        ...numbers, observed_at_ms: Date.now(), resync_failures: scrollbackRetry.failureCount,
+        resync_pending: Number(resyncPending()), suppressed_ms: terminalHealthMonitor.suppressedMs,
+      }, { reason, stall, actual: actualTerminalRenderer(target) });
+    };
+
+    // A ring read and its real parser callback can finish in either order.
+    function finishChannelRecovery(): void {
+      const recovery = channelRecovery;
+      if (!recovery || disposed || termDisposed || !term || sessionExitPending || recovery.generation !== pumpGeneration
+        || !frontendChannelReady || ownedChannelId === undefined || getSessionChannelId(sessionId) !== ownedChannelId) return;
+      if (!recovery.synchronized || !currentPtyRead(sessionId, recovery.synchronized) || resyncPending()) return;
+      const parsed = streamHealth.parsedEnd(recovery.synchronized);
+      const idle = recovery.target === recovery.from && unconfirmedEnd === undefined && parsed === undefined;
+      if (!idle && (parsed === undefined || parsed <= recovery.from || parsed < recovery.target)) return;
+      channelRecovery = undefined;
+      if (idle) streamHealth.attached();
+      reportTerminalDiagnostic("recovery", "end", sessionId, term,
+        { attempt: recovery.attempt, reused: 1, no_new_output: Number(idle) }, { reason: "channel" });
+    }
+
+    // A new admission can still be refused while the previous replay is pending.
+    let pendingChannelAttempt: number | undefined;
+    const closeChannelAttempt = (attempt: number, event: "aborted" | "failed", delay?: number): void => {
+      if (pendingChannelAttempt === attempt) pendingChannelAttempt = undefined;
+      else if (channelRecovery?.attempt === attempt) channelRecovery = undefined;
+      else return;
+      if (term) reportTerminalDiagnostic("recovery", event, sessionId, term, {
+        attempt, reused: 1, ...(delay === undefined ? {} : { suppressed_ms: delay }),
+      }, { reason: "channel" });
+    };
+    const abortChannelRecovery = (): void => {
+      if (pendingChannelAttempt !== undefined) closeChannelAttempt(pendingChannelAttempt, "aborted");
+      if (channelRecovery) closeChannelAttempt(channelRecovery.attempt, "aborted");
     };
 
     const recoverFrontendStream = (reason: "channel-stall" | "write-stall"): Promise<void> => {
       if (recoveryInFlight) return recoveryInFlight;
       if (disposed || termDisposed || sessionExitPending || !term || !isContainerWritable()) return Promise.resolve();
       clickRevision++;
-      const diagnosticTerm = term;
       const attempt = ++channelAttempts;
-      reportStalledDisplay(diagnosticTerm, "channel");
-      reportTerminalDiagnostic("recovery", "start", sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
+      pendingChannelAttempt = attempt;
+      reportStalledDisplay(term, "channel", reason === "write-stall" || unconfirmedEnd !== undefined ? "write" : "channel");
+      reportTerminalDiagnostic("recovery", "start", sessionId, term, { attempt, reused: 1 }, { reason: "channel" });
       let recoveryGeneration: number | undefined;
       const request = attachFrontendChannel(term.cols, term.rows, reason, () => {
+        if (pendingChannelAttempt !== attempt) return;
+        pendingChannelAttempt = undefined;
         recoveryGeneration = ++pumpGeneration;
+        lastSynchronizedScrollbackEnd = Math.max(lastSynchronizedScrollbackEnd, unconfirmedEnd ?? 0);
+        const target = Math.max(lastSynchronizedScrollbackEnd, streamHealth.receivedEnd ?? 0, channelRecovery?.target ?? 0);
+        if (channelRecovery) closeChannelAttempt(channelRecovery.attempt, "aborted");
+        channelRecovery = { attempt, generation: recoveryGeneration, from: lastSynchronizedScrollbackEnd, target };
         frontendChannelReady = false;
         writingBatch = false;
         scrollbackSyncInFlight = null;
@@ -3545,28 +3843,26 @@ export default memo(function XTermWrapper({
         for (const pending of pendingBatches.drain()) ackPendingBatch(pending);
         scrollbackRetry.reset();
         terminalScrollbackResyncNeeded.add(sessionId);
+      }).then(replay => {
+        if (!replay || disposed || termDisposed || pumpGeneration !== recoveryGeneration
+          || !frontendChannelReady || ownedChannelId === undefined || getSessionChannelId(sessionId) !== ownedChannelId) {
+          closeChannelAttempt(attempt, "aborted");
+        } else if (replay === "written") finishChannelRecovery();
+      }, error => {
+        if (error === "terminal_reconnect_session_ended" && !disposed && !termDisposed) {
+          // The PTY can disappear before the exit event reaches this document.
+          sessionExitPending = true;
+          abortChannelRecovery();
+          if (sessionStarted) reportSessionExit();
+        }
+        const suppression = terminalReconnectSuppression(error);
+        if (suppression) channelAttempts--;
+        closeChannelAttempt(attempt, suppression ? "aborted" : "failed", suppression?.delayMs);
+        throw error;
       }).finally(() => {
         if (recoveryInFlight === request) recoveryInFlight = null;
       });
       recoveryInFlight = request;
-      void request.then(
-        () => {
-          const acquired = !disposed && !termDisposed && pumpGeneration === recoveryGeneration
-            && frontendChannelReady && ownedChannelId !== undefined && getSessionChannelId(sessionId) === ownedChannelId;
-          reportTerminalDiagnostic("recovery", acquired ? "end" : "aborted", sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
-        },
-        error => {
-          if (error === "terminal_reconnect_session_ended" && !disposed && !termDisposed) {
-            // The PTY can disappear before the exit event reaches this document.
-            sessionExitPending = true;
-            if (sessionStarted) reportSessionExit();
-          }
-          const suppression = typeof error === "string" && /^terminal_reconnect_suppressed:(\d{1,6})$/.exec(error);
-          if (suppression) terminalHealthMonitor.deferReconnects(Number(suppression[1]));
-          reportTerminalDiagnostic("recovery", suppression ? "aborted" : "failed",
-            sessionId, diagnosticTerm, { attempt, reused: 1 }, { reason: "channel" });
-        },
-      );
       return request;
     };
 
@@ -3613,10 +3909,17 @@ export default memo(function XTermWrapper({
 
     stopStreamHealth = terminalHealthMonitor.watch({
       sessionId, health: streamHealth, recover: recoverFrontendStream,
+      resync: () => {
+        if (!canWritePendingBatches() || !resyncPending()) return;
+        if (scrollbackSyncInFlight) return "retrying";
+        if (!scrollbackRetry.failureCount) return;
+        if (scrollbackRetry.delay() !== null) return "retrying";
+        if (!hasReadScrollback || Math.max(streamHealth.receivedEnd ?? 0, channelRecovery?.target ?? 0) > lastSynchronizedScrollbackEnd) return "missed";
+      },
       paint: { sized: () => Boolean(paintSurfaceExposed() && term && term.cols > 0 && term.rows > 0), repair: repairPaint },
       visible: () => {
         invalidateContainerVisibilityMemo();
-        const visible = !disposed && !termDisposed && !replayActive && Boolean(term) && isContainerWritable();
+        const visible = !disposed && !termDisposed && !replayActive && Boolean(term) && paintSurfaceVisible();
         if (!visible) resetPaintVisibility();
         return visible;
       },
@@ -3654,6 +3957,7 @@ export default memo(function XTermWrapper({
       const nextUnlisten = await onPtyExit(sessionId, () => {
         if (disposed || termDisposed) return;
         sessionExitPending = true;
+        abortChannelRecovery();
         if (sessionStarted) reportSessionExit();
       });
       if (disposed) {
@@ -3709,22 +4013,62 @@ export default memo(function XTermWrapper({
         withAcceptedInput(report, () => chunkedWrite(sessionId, report));
       });
 
+      const answersClaudeQuestion = (data: string): boolean => {
+        const seat = currentSeat();
+        if (seat?.ask?.blocking === false || (!seat?.ask && claudeQuestionOutput === null)) return false;
+        const cli = currentCli();
+        if (cli !== "claude" && cli !== "claude-codex") return false;
+        const current = isTerminalParsingCurrentOutput(sessionId);
+        if ((!seat || seat.ask) && claudeQuestionOutput !== null
+          && (current ? claudeQuestionOutput === getTerminalWriteCounter(sessionId) : data === "\r")) return true;
+
+        // A choice or typed answer redraws the dialog between scheduled scans.
+        // Check the visible rows; the editor can return before the seat changes.
+        const arrow = /^\x1b(?:\[|O)[ABCD]$/.test(data);
+        if (frontendVisible === false || (!seat && !current && !arrow)) return false;
+        const { cols, scanLines, wrapped, selectedChoice } = readPromptRows(currentTerm, true);
+        if (hasPromptComposer(scanLines)) {
+          claudeQuestionOutput = null;
+          return false;
+        }
+        // The screen can lead the seat. A finished reply by itself is not a dialog.
+        if (seat && !seat.ask) {
+          if (selectedChoice) return true;
+          if (isTurnOver(seat)) return false;
+        }
+        // Enter can land halfway through a redraw, before the editor is restored.
+        if (data === "\r" && claudeQuestionOutput !== null) return true;
+        // A scan between keys can see just the options, without the question title or footer.
+        if (seat?.ask?.blocking && (arrow || data === "\r") && (claudeQuestionOutput !== null || selectedChoice)) return true;
+        return (seat?.ask?.blocking && claudeAsks(scanLines)) || scanForApproval(scanLines, cols, wrapped) > 0
+          || scanAskQuestion(scanLines) !== null;
+      };
+
       dataDisposable = currentTerm.onData((data) => {
         if (isReplayReport(currentTerm, data)) return;
+        if (isLiveTerminalReply(currentTerm, data)) {
+          withAcceptedInput(data, () => enqueueSessionWrite(sessionId, { terminalReply: data }));
+          return;
+        }
         const { data: inputData, hasNonWheelInput } = filterWheelFocusInputSequences(
           sessionId,
           filterTerminalMouseInputSequences(data),
         );
         withAcceptedInput(inputData, () => {
           if (hasNonWheelInput) {
+            // Live terminal replies also reach onData, even outside replay.
+            if (stripVtSequences(inputData)) noteTypedInput();
             recordPerf("terminal.input.accepted", sessionId);
             awaitingInputPaint = true;
             clearActiveTerminalNotification(sessionId);
             focusTerminalIfNeeded(currentTerm, sessionId);
           }
-          noteTurnInput(sessionId, inputData, lastSynchronizedScrollbackEnd);
-          observeSessionInput(sessionId, inputData);
-          chunkedWrite(sessionId, inputData);
+          const answering = answersClaudeQuestion(inputData);
+          if (!answering) {
+            noteTurnInput(sessionId, inputData, lastSynchronizedScrollbackEnd);
+            observeSessionInput(sessionId, inputData);
+          }
+          chunkedWrite(sessionId, inputData, answering);
           if (hasNonWheelInput) {
             try {
               window.dispatchEvent(
@@ -3745,6 +4089,7 @@ export default memo(function XTermWrapper({
         if (!inputData || conversationCoveredRef.current) return;
         if (!shouldAcceptTerminalInput(sessionId)) return;
         if (hasNonWheelInput) {
+          if (stripVtSequences(inputData)) noteTypedInput();
           clearActiveTerminalNotification(sessionId);
           focusTerminalIfNeeded(currentTerm, sessionId);
         }
@@ -3778,7 +4123,8 @@ export default memo(function XTermWrapper({
           searchAddon: currentSearchAddon,
           xtermElement: element,
           unlistenExit: null,
-          scrollbackEnd: lastSynchronizedScrollbackEnd,
+          // The cached Terminal keeps its accepted write queue even while detached.
+          scrollbackEnd: Math.max(lastSynchronizedScrollbackEnd, unconfirmedEnd ?? 0),
           parsedClickEnd: !writingBatch && !scrollbackSyncInFlight && !replayActive && !currentPendingBatch
             && !pendingBatches.length && !terminalScrollbackResyncNeeded.has(sessionId)
             && hasParsedClickBuffer(term, ptyReadGeneration(sessionId)) ? lastSynchronizedScrollbackEnd : undefined,
@@ -3810,14 +4156,19 @@ export default memo(function XTermWrapper({
     };
 
     const cleanup = (): void => {
+      openFocus?.cancel();
+      releaseOpenHold?.();
       if (progressViewportRef.current === readProgressViewport) progressViewportRef.current = null;
       clearResumeRecovery();
-      resumeActionsRef.current = { openOwner: () => {}, takeover: () => {}, fresh: () => {}, original: () => {}, saved: () => {} };
+      resumeActionsRef.current = { openOwner: () => {}, takeover: () => {}, fresh: () => {}, original: () => {}, saved: () => {}, cancel: () => {} };
+      askAgainRef.current = null;
       stopManualRepaint();
       stopPaintReadChanges();
       stopPaintDashboardChanges();
       resetPaintVisibilityRef.current = null;
+      coverChangedRef.current = null;
       cancelPaintCheck?.();
+      abortChannelRecovery();
       stopStreamHealth?.();
       stopStreamHealth = null;
       pumpGeneration += 1;
@@ -3842,6 +4193,7 @@ export default memo(function XTermWrapper({
         replayFitHold = null;
       }
       clearScanTimers();
+      stopWaitingForSeat?.();
       if (outputActivityTimer) {
         clearTimeout(outputActivityTimer);
         outputActivityTimer = null;
@@ -3929,6 +4281,7 @@ export default memo(function XTermWrapper({
       invalidateContainerVisibilityMemo();
       term = cached.term;
       fitAddon = cached.fitAddon;
+      recheckPrompt = usePaneMetadataStore.getState().metadata[sessionId]?.agentStatus === "waiting";
       sessionStarted = true;
       // The PTY kept this terminal's size while it was cached, and the output it missed was laid out
       // for that size. The fits below wait until the attach has written that output (R1 review MAJOR-1).
@@ -3963,7 +4316,7 @@ export default memo(function XTermWrapper({
       registerScrollListener(cached.term);
       registerCompositionGuard(cached.term, cached.fitAddon);
       registerPaintFocusListeners(cached.term);
-      registerSelectionCopyListener(cached.term, sessionId);
+      registerSelectionCopyListener(cached.term, sessionId, cached.searchAddon);
       removeWheelScrollGuard = attachTerminalWheelScroll(wheelScrollContainer, cached.term, sessionId, forceWheelMouseReport, historyAdmission);
       removeWheelFocusGuard = registerTerminalWheelFocusGuard(cached.term, sessionId);
       removeFocusSync = registerTerminalFocusSync(cached.term, sessionId, isEligibleFocusTarget, conversationFocusTarget);
@@ -3992,7 +4345,7 @@ export default memo(function XTermWrapper({
         console.log(`[mycmux-diag xterm:${sessionId}] cache_hit`);
       }
       attachCachedTerminal(cached);
-      void attachFrontendChannel(cached.term.cols, cached.term.rows).catch((err) => {
+      void attachOnOpen(cached.term.cols, cached.term.rows).catch((err) => {
         if (err instanceof SessionClosedError || disposed || termDisposed) return;
         if (handleResumeBlock(err)) return;
         console.error("[XTermWrapper] Failed to reattach session:", err);
@@ -4045,18 +4398,15 @@ export default memo(function XTermWrapper({
         initAppearance.mediaActive,
         useCompositionStore.getState().terminalBackdrop,
       );
-      const baseFontSize = fontSize ?? storeFontSize ?? cfg?.fontSize ?? 14;
-      const baseFontFamily = fontFamily ?? storeFontFamily ?? cfg?.fontFamily ?? DEFAULT_TERMINAL_FONT_FAMILY;
-      const initFontSize = baseFontSize;
-      const initFontFamily = baseFontFamily;
+      const liveFont = readLiveTerminalFont();
 
       const windowsBuildNumber = cfg?.windowsBuildNumber ?? undefined;
 
       term = new Terminal(buildTerminalOptions({
         cursorBlink: useUiStore.getState().activePaneId === sessionId,
-        fontSize: initFontSize,
-        fontFamily: initFontFamily,
-        lineHeight: resolveTerminalLineHeight(),
+        fontSize: fontSize ?? liveFont.fontSize,
+        fontFamily: fontFamily ?? liveFont.fontFamily,
+        lineHeight: liveFont.lineHeight,
         theme: initTheme,
         minimumContrastRatio: initAppearance.minimumContrastRatio,
         windowsBuildNumber,
@@ -4091,6 +4441,8 @@ export default memo(function XTermWrapper({
 
       registerRenderListener(term);
       term.open(container!);
+      // A restored screen can paint before its input channel exists.
+      if (openFocus) releaseOpenHold = repaintHold.acquire(term.element ?? null);
       registerCompositionGuard(term, fitAddon);
       recordPerf("xterm.mount.opened", sessionId);
       refreshTurnChipAfterFirstRender(term);
@@ -4153,7 +4505,7 @@ export default memo(function XTermWrapper({
       }
       registerScrollListener(term);
       registerPaintFocusListeners(term);
-      registerSelectionCopyListener(term, sessionId);
+      registerSelectionCopyListener(term, sessionId, searchAddon);
       removeWheelScrollGuard = attachTerminalWheelScroll(wheelScrollContainer, term, sessionId, forceWheelMouseReport, historyAdmission);
       removeWheelFocusGuard = registerTerminalWheelFocusGuard(term, sessionId);
       removeFocusSync = registerTerminalFocusSync(term, sessionId, isEligibleFocusTarget, conversationFocusTarget);
@@ -4201,28 +4553,33 @@ export default memo(function XTermWrapper({
       try {
         registerResizeObserver(term, fitAddon);
         startVisibilityObserver();
-        await attachFrontendChannel(cols, rows);
+        const opened = await attachOnOpen(cols, rows);
         if (disposed || termDisposed) return;
-        sessionStarted = true;
-        if (sessionExitPending) reportSessionExit();
-        startupSettleTimeout = setTimeout(() => {
+        if (opened) {
+          sessionStarted = true;
+          if (sessionExitPending) reportSessionExit();
+          startupSettleTimeout = setTimeout(() => {
+            settleStartupSession();
+          }, 250);
+        } else {
           settleStartupSession();
-        }, 250);
+        }
       } catch (err) {
         settleStartupSession();
         if (err instanceof SessionClosedError || disposed || termDisposed) return;
         if (!handleResumeBlock(err)) {
           console.error("[XTermWrapper] Failed to create session:", err);
-          term.writeln(`\r\n\x1b[31m${cliAccountLaunchErrorMessage(err) ?? `Failed to start: ${err}`}\x1b[0m`);
+          const message = err === "grok_record_not_found" ? conversationRecordProblems.not_found
+            : err === "grok_record_ambiguous" ? conversationRecordProblems.ambiguous
+            : cliAccountLaunchErrorMessage(err) ?? `Failed to start: ${err}`;
+          term.writeln(`\r\n\x1b[31m${message}\x1b[0m`);
         }
       }
 
       if (!cfg && !fontSize && !fontFamily) {
         ensureConfigLoaded().then(() => {
           if (disposed || termDisposed || !term || !cachedConfig) return;
-          term.options.fontSize = fontSize ?? storeFontSize ?? cachedConfig.fontSize;
-          term.options.fontFamily = fontFamily ?? storeFontFamily ?? cachedConfig.fontFamily;
-          term.options.lineHeight = resolveTerminalLineHeight();
+          Object.assign(term.options, readLiveTerminalFont());
           if (fitAddon) {
             fitAndSyncResize(term, fitAddon, true);
           }
@@ -4230,7 +4587,10 @@ export default memo(function XTermWrapper({
       }
     }
 
-    void init();
+    void init().finally(() => {
+      if (!attachedInThisMount) openFocus?.cancel();
+      releaseOpenHold?.();
+    });
 
     return cleanup;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4258,26 +4618,31 @@ export default memo(function XTermWrapper({
     const val = e.target.value;
     setSearchQuery(val);
     if (val && searchAddonRef.current) {
-      searchAddonRef.current.findNext(val, { decorations: searchDecorations });
+      if (searchAddonRef.current.findNext(val, { decorations: searchDecorations })) markTerminalSearchSelection(termRef.current);
     } else if (searchAddonRef.current) {
       searchAddonRef.current.clearDecorations();
     }
   }, [searchDecorations]);
 
+  const moveSearch = useCallback((previous: boolean) => {
+    const addon = searchAddonRef.current;
+    if (previous ? addon?.findPrevious(searchQuery) : addon?.findNext(searchQuery)) {
+      markTerminalSearchSelection(termRef.current);
+    }
+  }, [searchQuery]);
+
   const handleSearchKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter") {
-      if (e.shiftKey) {
-        searchAddonRef.current?.findPrevious(searchQuery);
-      } else {
-        searchAddonRef.current?.findNext(searchQuery);
-      }
+      moveSearch(e.shiftKey);
     } else if (e.key === "Escape") {
       setIsSearchOpen(false);
       setSearchQuery("");
       searchAddonRef.current?.clearDecorations();
       searchFocusReturnRef.current?.(searchInputRef.current?.parentElement ?? null);
     }
-  }, [searchQuery]);
+  }, [moveSearch]);
 
   const closeSearch = useCallback(() => {
     setIsSearchOpen(false);
@@ -4320,6 +4685,7 @@ export default memo(function XTermWrapper({
         onFresh={() => resumeActionsRef.current.fresh()}
         onOriginal={id => resumeActionsRef.current.original(id)}
         onSaved={() => resumeActionsRef.current.saved()}
+        onCancel={() => resumeActionsRef.current.cancel()}
         onConfirm={yes => {
           const owner = containerRef.current?.parentElement ?? null;
           if (yes) {
@@ -4378,9 +4744,9 @@ export default memo(function XTermWrapper({
       )}
       {conversationWanted && conversationTabId ? <AgentTabConversation sessionId={sessionId} tabId={conversationTabId}
         agentKind={conversationAgentKind} visible={historyVisible} active={isActivePane} inputRef={conversationInputRef}
-        focusRequest={conversationSearchRequest} composerFocusRequest={composerFocusRequest.current.request}
-        onTerminal={showConversationTerminal} onEscape={interruptConversation} onVisible={reportConversationVisible}
-        onFallbackHeight={setMeasuredFallbackHeight} /> : null}
+        focusRequest={conversationSearchRequest} composerFocusRequest={composerFocusRequest.current.request} returned={visitReturned}
+        onTerminal={showConversationTerminal} onEscape={stopConversationReply} onVisible={reportConversationVisible}
+        onFallbackHeight={setMeasuredFallbackHeight} readScreen={() => getTerminalBufferLines(sessionId, 40, { excludeInitialReplay: true })} /> : null}
       {isSearchOpen && (
         <div data-terminal-search="true" style={{
           position: "absolute",
@@ -4397,7 +4763,7 @@ export default memo(function XTermWrapper({
           boxShadow: "0 4px 12px rgba(0,0,0,0.5)",
           color: "var(--cmux-text, #ededed)",
           fontFamily: "var(--cmux-font-ui)",
-          fontSize: 12
+          fontSize: "var(--cmux-text-12)"
         }}>
           <input
             ref={searchInputRef}
@@ -4416,8 +4782,8 @@ export default memo(function XTermWrapper({
               width: 150
             }}
           />
-          <button onClick={() => searchAddonRef.current?.findPrevious(searchQuery)} style={searchBtnStyle}>^</button>
-          <button onClick={() => searchAddonRef.current?.findNext(searchQuery)} style={searchBtnStyle}>v</button>
+          <button onClick={() => moveSearch(true)} style={searchBtnStyle}>^</button>
+          <button onClick={() => moveSearch(false)} style={searchBtnStyle}>v</button>
           <button onClick={closeSearch} style={searchBtnStyle}>x</button>
         </div>
       )}

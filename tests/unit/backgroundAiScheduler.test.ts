@@ -12,6 +12,7 @@ import {
   useBackgroundAiSuggestionStore,
 } from "../../src/lib/backgroundAiScheduler";
 import { createBatch, sealBatch } from "../../src/lib/dispatchBatch";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { logicalSessionId } from "../../src/lib/logicalSessionId";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { __resetReportInboxStoreForTests, useReportInboxStore } from "../../src/stores/reportInboxStore";
@@ -37,7 +38,8 @@ function status(revision: number) {
     session_id: "session-a",
     session_revision: revision,
     status: {
-      lifecycle: "running",
+      lifecycle: "alive",
+      seat: sampleSeat("ended", { since: NOW + revision }),
       attention: { kind: "done", state_since: NOW + revision, detail: null },
     },
   } as never;
@@ -49,22 +51,6 @@ function judgeResult(label = "Check remaining") {
     completionAssessment: "Waiting for direction",
     nextActions: [{ label, prompt: "Check the remaining work and continue" }],
   };
-}
-
-function registerReportBatch(batchId = "batch-ai") {
-  const batch = sealBatch(createBatch([{
-    logicalSessionId: logicalSessionId("tab-ai"), instructionRef: "session-a", label: "AI target",
-  }], { batchId }));
-  useReportInboxStore.getState().registerSealedDispatchBatch({
-    batch,
-    commandKind: "plain",
-    members: [{
-      logicalSessionId: logicalSessionId("tab-ai"),
-      ptySessionId: "session-a",
-      label: "AI target",
-      delivery: { state: "confirmed", detail: "confirmed" },
-    }],
-  });
 }
 
 function judgeCalls() {
@@ -189,24 +175,36 @@ describe("backgroundAiScheduler", () => {
   it("does not schedule from the removed status-card trigger", async () => {
     useSettingsStore.setState({ replyDraftSuggestionsEnabled: true });
     useReportInboxStore.getState().ingestStatusEvent(status(1));
+    expect(useReportInboxStore.getState().cardIds).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1_500);
     expect(judgeCalls()).toHaveLength(0);
   });
 
-  it("keeps report-summary scheduling and its caller-supplied excerpt", async () => {
+  it("does not ask the AI to summarize two finished child reports", async () => {
     useSettingsStore.setState({ replyDraftSuggestionsEnabled: true });
-    mocks.invoke.mockResolvedValue(judgeResult("Report summary"));
-    registerReportBatch("batch-summary");
-    useReportInboxStore.getState().ingestBatchCompletionEvidence("batch-summary", "session-a", {
-      source: "livebrief", kind: "turn-ended", observedAt: NOW, sourceRef: "turn-summary",
-    });
-    await vi.advanceTimersByTimeAsync(1_500);
-    expect(mocks.invoke).toHaveBeenCalledWith("run_next_action_judge", expect.objectContaining({
-      sessionId: "batch-summary",
-      purpose: "report-summary",
-      promptVersion: "report-summary-v1",
-      conversationExcerpt: expect.any(String),
+    const members = ["session-a", "session-b"].map((sessionId) => ({
+      logicalSessionId: logicalSessionId(`tab-${sessionId}`),
+      ptySessionId: sessionId,
+      label: sessionId,
+      delivery: { state: "confirmed" as const, detail: "confirmed" },
     }));
+    useReportInboxStore.getState().registerSealedDispatchBatch({
+      batch: sealBatch(createBatch(members.map((member) => ({
+        logicalSessionId: member.logicalSessionId, instructionRef: member.ptySessionId, label: member.label,
+      })), { batchId: "batch-summary" })),
+      commandKind: "plain",
+      members,
+    });
+    for (const member of members) {
+      useReportInboxStore.getState().ingestBatchCompletionEvidence("batch-summary", member.ptySessionId, {
+        source: "livebrief", kind: "turn-ended", observedAt: NOW, sourceRef: `turn-${member.ptySessionId}`,
+      });
+    }
+    await vi.advanceTimersByTimeAsync(1_500);
+    const report = useReportInboxStore.getState().dispatchBatchesById["batch-summary"]!;
+    expect(Object.values(report.membersByAssignmentId).map((member) => member.evidences.length)).toEqual([1, 1]);
+    expect(report.batch.publishedSummaryRevision).toBeGreaterThan(0);
+    expect(judgeCalls()).toHaveLength(0);
   });
 
   it("clears the session instead of showing a no-context failure", async () => {

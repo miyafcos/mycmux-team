@@ -62,6 +62,14 @@ describe("web pane shortcut forwarding", () => {
     ]));
   });
 
+  it.each(["ctrl", "meta"])("keeps %s and plus available for browser zoom", (modifier) => {
+    const plus = payload({ key: "+", code: "NumpadAdd", ctrlKey: modifier === "ctrl", metaKey: modifier === "meta" });
+    const shortcut = shortcutFromWebPanePayload(plus);
+    expect(shortcut).toBe(`${modifier}+plus`);
+    const forwarded = deriveWebPaneForwardedShortcuts({ ...DEFAULT_KEYBINDINGS, "workspace.next": shortcut });
+    expect(forwarded).not.toContain(shortcut);
+  });
+
   it("fails closed for protected overrides and shortcut conflicts", () => {
     const protectedOverride: KeybindingsMap = {
       ...DEFAULT_KEYBINDINGS,

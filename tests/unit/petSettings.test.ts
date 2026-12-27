@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PetTab } from "../../src/components/settings/tabs/PetTab";
 import { loadPetCatalog } from "../../src/lib/petCatalog";
-import { listPets, listQuarantinedPets } from "../../src/lib/ipc";
+import { listPets, listQuarantinedPets, quarantinePet } from "../../src/lib/ipc";
 import { bundledPet, candidatesFromListedPets, type ListedPet } from "../../src/lib/pets";
 import { usePetSettingsStore } from "../../src/stores/petSettingsStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -84,22 +85,26 @@ describe("pet display opt-in", () => {
     expect(usePetSettingsStore.getState().pets.map((pet) => pet.id)).toContain(external.id);
     expect(useWorkspaceListStore.getState().getWorkspace(workspace.id)?.pet).toBe(external.id);
   });
+  it("documents the current setting and option for allowing repeats", () => {
+    const guide = readFileSync("docs/features/implemented/pet.md", "utf8").replace(/\*\*/g, "").replace(/\s+/g, " ");
+    const { tabLabel, newWsTitle, newWsRandomRepeat } = petSettingsStrings;
+    expect(guide).toContain(`設定 → ${tabLabel} → ${newWsTitle} → 「${newWsRandomRepeat}」`);
+  });
   it("offers the non-repeating default and the legacy random rollback in settings", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     usePetSettingsStore.getState().setPetDisplayMode("ws");
     try {
       await act(async () => root.render(createElement(PetTab)));
-      const radios = container.querySelectorAll<HTMLInputElement>('input[name="pet-new-workspace"]');
-      expect(radios).toHaveLength(3);
-      expect(radios[0].checked).toBe(true);
-      expect(container.textContent).toContain(petSettingsStrings.newWsRandom);
-      expect(container.textContent).toContain(petSettingsStrings.newWsRandomRepeat);
-      await act(async () => radios[1].click());
+      const choices = () => [...container.querySelectorAll<HTMLButtonElement>(`[role="group"][aria-label="${petSettingsStrings.newWsTitle}"] button`)];
+      expect(choices().map((choice) => choice.textContent)).toEqual([
+        petSettingsStrings.newWsRandom, petSettingsStrings.newWsRandomRepeat, petSettingsStrings.newWsFixed,
+      ]);
+      expect(choices()[0].getAttribute("aria-pressed")).toBe("true");
+      await act(async () => choices()[1].click());
       expect(usePetSettingsStore.getState().petNewWorkspaceMode).toBe("random-repeat");
-      expect(radios[1].checked).toBe(true);
-      expect(container.textContent).not.toContain(petSettingsStrings.newWsRandomHint);
-      await act(async () => radios[0].click());
+      expect(choices()[1].getAttribute("aria-pressed")).toBe("true");
+      await act(async () => choices()[0].click());
       expect(usePetSettingsStore.getState().petNewWorkspaceMode).toBe("random");
     } finally {
       await act(async () => root.unmount());
@@ -110,24 +115,26 @@ describe("pet display opt-in", () => {
     const root = createRoot(container);
     try {
       await act(async () => root.render(createElement(PetTab)));
-      const radios = container.querySelectorAll<HTMLInputElement>('input[name="pet-display"]');
-      expect(radios[0].checked).toBe(true);
+      const show = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(show.getAttribute("aria-checked")).toBe("false");
       expect(listPets).not.toHaveBeenCalled();
       expect(listQuarantinedPets).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain("Test");
       expect(container.querySelector('[data-testid="pet-gallery"]')).toBeNull();
-      await act(async () => radios[1].click());
+      await act(async () => show.click());
       expect(listPets).toHaveBeenCalled();
       expect(usePetSettingsStore.getState().pets.some((pet) => pet.source === "external")).toBe(true);
+      const opener = [...container.querySelectorAll<HTMLButtonElement>(".cmux-set-opener")]
+        .find((button) => button.textContent?.startsWith(petSettingsStrings.galleryOpen))!;
+      await act(async () => opener.click());
       expect(container.querySelector('[data-testid="pet-gallery"]')).not.toBeNull();
-      await act(async () => radios[0].click());
+      await act(async () => show.click());
       expect(container.querySelector('[data-testid="pet-gallery"]')).toBeNull();
-      expect(container.textContent).not.toContain("Test");
     } finally {
       await act(async () => root.unmount());
     }
   });
-  it("S1R-012: translates Rust atlas validation warnings into Japanese with dimensions and documents 9-11 rows", async () => {
-    expect(petSettingsStrings.importHint).toContain("9〜11行");
+  it("translates Rust atlas validation warnings into Japanese with dimensions and the 9-11 row limit", async () => {
     vi.mocked(listPets).mockResolvedValue([
       external,
       {
@@ -158,6 +165,7 @@ describe("pet display opt-in", () => {
     vi.mocked(listQuarantinedPets).mockResolvedValue([
       {
         folder: "badheight",
+        valid: false,
         name: "QuarantinedHeightPet",
         rows: null,
         warning: "Atlas height must be divisible by 208px, got 1900px",
@@ -179,9 +187,18 @@ describe("pet display opt-in", () => {
       expect(text).toContain("208px");
       expect(text).toContain("1900px");
       const buttonLabels = [...container.querySelectorAll("button")].map((btn) => btn.textContent?.trim());
-      expect(buttonLabels).toContain("隔離する");
+      expect(buttonLabels).toContain("外す");
       expect(buttonLabels).not.toContain("_disabled へ移す");
-      expect(petSettingsStrings.invalidHint).toContain("~/.codex/pets/_disabled/");
+      const row = [...container.querySelectorAll(".cmux-set-row")]
+        .find((item) => item.querySelector(".cmux-set-name")?.textContent === "NarrowPet")!;
+      await act(async () => row.querySelector("button")!.click());
+      const prompt = container.querySelector('[role="group"][aria-label="NarrowPetを外す"]')!;
+      expect(prompt.textContent).toContain("~/.codex/pets/_disabled/");
+      expect(quarantinePet).not.toHaveBeenCalled();
+      const cancel = [...prompt.querySelectorAll("button")].find((button) => button.textContent === "やめる")!;
+      await act(async () => cancel.click());
+      expect(container.contains(prompt)).toBe(false);
+      expect(quarantinePet).not.toHaveBeenCalled();
     } finally {
       await act(async () => root.unmount());
     }

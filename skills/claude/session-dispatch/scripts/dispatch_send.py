@@ -7,6 +7,7 @@ Enter 要求後は再送防止のため exit 0。確度は result / confirmed、
 
 usage:
   python dispatch_send.py --slug 260813-foo --text "..."
+  python dispatch_send.py --slug 260813-foo --text-file "message.txt"
   python dispatch_send.py --session <tab_session_id> --text "" --enter
   python dispatch_send.py --slug 260813-foo --show
   python dispatch_send.py --session <tab_session_id> --text "..." --dry-run
@@ -102,9 +103,7 @@ def build_expectations(
     if set(states) != {session_id}:
         raise RuntimeError(f"canonical state did not return exactly one session: {session_id}")
     state = states[session_id]
-    attention = state["view"].get("attention")
-    kind = attention.get("kind") if isinstance(attention, dict) else None
-    bridge._ensure_sendable(state, kind)
+    bridge._ensure_live(state)
     request = bridge._send_args(session_id, text="", state=state)
     return {
         "expect_epoch": request["expectedSessionEpoch"],
@@ -137,6 +136,8 @@ def build_send_argv(
         argv += ["--expect-revision", str(expectations["expect_revision"])]
     if "expect_input_revision" in expectations:
         argv += ["--expect-input-revision", str(expectations["expect_input_revision"])]
+    if expectations.get("expect_conversation") is not None:
+        argv += ["--expect-conversation", expectations["expect_conversation"]]
     return argv
 
 
@@ -166,13 +167,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     target.add_argument("--slug")
     target.add_argument("--session")
     parser.add_argument("--spawn-ts")
-    parser.add_argument("--text", default="")
+    body = parser.add_mutually_exclusive_group()
+    body.add_argument("--text")
+    body.add_argument("--text-file", type=Path,
+                      help="UTF-8 のファイルから本文を読む (読み取りは 100,000 字、送信は 20,000 字まで)")
     parser.add_argument("--enter", action="store_true", help="本文は既定で送信。空本文なら Enter 1回")
     parser.add_argument(
         "--expect-attention",
         action="store_true",
         help="今見えている ask/待ち状態が変わっていないときだけ送る",
     )
+    parser.add_argument("--expect-conversation", help="指定した番号の会話にだけ送る")
     parser.add_argument("--show", action="store_true", help="期待値の表示のみ (送信しない)")
     parser.add_argument("--dry-run", action="store_true", help="状態・期待値4点・本文の表示のみ")
     parser.add_argument("--ledger", default=str(DEFAULT_LEDGER))
@@ -184,7 +189,7 @@ def refuse_send(detail: str, *, kind: str = "verification_unavailable",
     print(f"SEND-REFUSED: {detail}", file=sys.stderr)
     print(json.dumps({
         "sessionId": session_id, "ok": False, "confirmed": False,
-        "result": kind, "detail": detail, "enter_sent": False,
+        "result": kind, "detail": detail, "enter_sent": False, "text_written": False,
     }, ensure_ascii=False))
     return code
 
@@ -225,11 +230,14 @@ def recovery_input_empty(module, lines):
     return recovery_input_body(module, lines) == ""
 
 
-def recover_dead_guard(bridge, module, session_id, text, initial, expected_attention, writes):
+def recover_dead_guard(bridge, module, session_id, text, initial, expected_attention, writes,
+                       *, expected_conversation=None):
     """The original sender owns one bounded recovery; no unknown write is retried."""
+    text_written: bool | str = True
+
     def stopped(detail):
         return {"result": "verification_unavailable", "detail": detail,
-                "enter_sent": False, "recovery": "stopped"}
+                "enter_sent": False, "recovery": "stopped", "text_written": text_written}
 
     def last_refusal():
         response = writes[-1].get("response", {}) if writes else {}
@@ -273,52 +281,65 @@ def recover_dead_guard(bridge, module, session_id, text, initial, expected_atten
         if not refusal:
             state = inspect_owned(expected_input=bridge._input_revision(initial) + 1)
             retry = bridge.send("", session_id=session_id, expected_attention=expected_attention,
-                                expected_state=state, enter_only=True)
+                                expected_state=state, enter_only=True, expected_conversation=expected_conversation)
             if retry.get("enter_sent"):
-                return {**retry, "recovery": "enter_only"}
+                return {**retry, "recovery": "enter_only", "text_written": text_written}
             refusal = last_refusal()
             if refusal.get("reason") != "stale_staged_draft":
-                return {**retry, "recovery": "stopped"}
+                return {**retry, "recovery": "stopped", "text_written": text_written}
         if refusal.get("textWritten") is not False or refusal.get("enterWritten") is not False:
             return stopped("stale draft refusal did not prove no write")
         state = inspect_owned(exact=True)
-        clear = bridge.request("pane.send_text", bridge._send_args(session_id, text="", key="ctrl-c", state=state))
+        text_written = "unknown"
+        clear = bridge.request("pane.send_text", bridge._send_args(
+            session_id, text="", key="ctrl-c", state=state, expected_conversation=expected_conversation))
         # A written control key may be unconfirmed (ok=false) while its
         # physical write receipt is explicit. Still require fresh empty input.
         clear_written = isinstance(clear, dict) and clear.get("sent") is not False and (
             clear.get("enterWritten") is True or clear.get("sent") is True or module.confirmed_key_write(clear))
         if not clear_written:
-            return stopped("guarded input clear was refused or its write is unknown")
+            if (isinstance(clear, dict) and clear.get("sent") is False
+                    and clear.get("enterWritten") is False and clear.get("writeMayHaveOccurred") is not True):
+                text_written = True
+            return {**stopped("guarded input clear was refused or its write is unknown"),
+                    **module.write_refusal(clear, expected_conversation)}
+        text_written = False
         empty = bridge.status(session_id)
         bridge._ensure_same_target(state, empty)
         bridge._ensure_sendable(empty, expected_attention)
         bridge._ensure_input_revision(empty, bridge._input_revision(state) + 1)
         if not recovery_input_empty(module, bridge.read(session_id)["lines"]):
             return stopped("input was not observed empty after clearing this call's draft")
-        request = bridge._send_args(session_id, text=text, state=empty)
+        request = bridge._send_args(session_id, text=text, state=empty,
+                                    expected_conversation=expected_conversation)
         request["enter"] = True
         # No further send is allowed after issuing this single combined request.
         try:
             response = bridge.request("pane.send_text", request)
         except (RuntimeError, OSError):
             return {"result": "write_failed", "detail": "combined send outcome unknown; do not resend",
-                    "enter_sent": True, "recovery": "combined_unknown"}
+                    "enter_sent": True, "recovery": "combined_unknown", "text_written": "unknown"}
+        delivered = module.confirmed_key_write(response)
+        # Older clients confirm the combined write without a separate text receipt.
+        text_written = module.text_write_status({"sent": True, **response} if delivered else response)
         if isinstance(response, dict) and response.get("sent") is False:
             return {"result": "write_failed", "detail": "combined send refused; no retry",
                     "enter_sent": response.get("enterWritten") is not False,
-                    "recovery": "combined_refused"}
-        delivered = isinstance(response, dict) and response.get("ok") is True and response.get("confirmed") is True
+                    "recovery": "combined_refused", "text_written": text_written,
+                    **module.write_refusal(response, expected_conversation)}
+        if isinstance(response, dict) and response.get("queued") is True:
+            return {**module.queued_send(session_id, text_written), "recovery": "combined"}
         return {"result": "observed_delivered" if delivered else "verification_unavailable",
                 "detail": "single combined send issued after clearing owned stale draft",
-                "enter_sent": True, "recovery": "combined"}
+                "enter_sent": True, "recovery": "combined", "text_written": text_written}
     except (module.BridgeError, RuntimeError, OSError) as exc:
         return stopped(str(exc))
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.text and not args.enter and not args.show and not args.dry_run:
-        return refuse_send("--text か --enter が必要です", kind="write_failed", code=2)
+    if args.text_file is None and not args.text and not args.enter and not args.show and not args.dry_run:
+        return refuse_send("--text、--text-file、--enter のいずれかが必要です", kind="write_failed", code=2)
     try:
         session_id = args.session or resolve_session_id(
             Path(args.ledger), args.slug, args.spawn_ts
@@ -328,6 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     bridge_module = load_bridge()
     try:
         cli = load_agent_cli()
+        if args.text_file is not None:
+            args.text = bridge_module.read_send_text_file(cli, args.text_file)
+        else:
+            args.text = args.text or ""
         writes = []
         def transport(command, payload):
             if command == "pane.send_text":
@@ -340,33 +365,26 @@ def main(argv: list[str] | None = None) -> int:
                 except (RuntimeError, OSError):
                     entry["unknown"] = True
                     raise
-            return cli.send_request(command, payload)
+            return bridge.cli_request(cli, command, payload)
         bridge = bridge_module.Bridge(transport)
         state = bridge.status(session_id)
         expectations = build_expectations(
             {"sessions": [state]}, session_id, include_attention=args.expect_attention
         )
+        if args.expect_conversation is not None:
+            expectations["expect_conversation"] = args.expect_conversation
         if args.show:
-            print(json.dumps({"session_id": session_id, **expectations, "enter_sent": False}, ensure_ascii=False))
+            print(json.dumps({"session_id": session_id, **expectations, "enter_sent": False, "text_written": False}, ensure_ascii=False))
             return 0
-        current_kind = state["view"]["attention"].get("kind")
-        if args.expect_attention or (not args.text and args.enter):
-            expected_attention = current_kind
-        elif current_kind in TEXT_SENDABLE_ATTENTION:
-            # A Claude child that ended its turn shows "done"; its current id
-            # (not "none") is what the write guard must expect.
-            expected_attention = current_kind
-        else:
-            return refuse_send(
-                f"target attention is {current_kind}; another prompt is on screen "
-                "(pass --expect-attention to answer that prompt on purpose)",
-                kind="stale_target", session_id=session_id,
-            )
-        bridge._ensure_sendable(state, expected_attention)
+        answering = args.expect_attention or (not args.text and args.enter)
+        expected_attention = bridge._ensure_sendable(
+            state, state["view"]["attention"].get("kind") if answering else None,
+        )
         if args.dry_run:
             request = bridge._send_args(
                 session_id, text=args.text, state=state,
                 key="enter" if not args.text and args.enter else None,
+                expected_conversation=args.expect_conversation,
             )
             print(json.dumps({
                 "session_id": session_id,
@@ -374,22 +392,25 @@ def main(argv: list[str] | None = None) -> int:
                 "expectations": {k: v for k, v in request.items() if k.startswith("expected")},
                 "request": request,
                 "submit_after_stable_draft": bool(args.text),
-                "enter_sent": False,
+                "enter_sent": False, "text_written": False,
             }, ensure_ascii=False, indent=2))
             return 0
         before_mtime = transcript_mtime_for(Path(args.ledger), session_id)
         result = bridge.send(
             args.text, session_id=session_id,
             expected_attention=expected_attention, expected_state=state,
+            expected_conversation=args.expect_conversation,
             enter_only=not args.text and args.enter,
         )
     except bridge_module.BridgeError as exc:
         return refuse_send(str(exc), kind=exc.kind, session_id=session_id)
     except (RuntimeError, OSError):
         return refuse_send("mycmux request failed", session_id=session_id)
-    text_writes = [w for w in writes if w["payload"].get("text")]
-    accepted_text = bool(text_writes and text_writes[-1].get("response", {}).get("sent") is not False
-                         and text_writes[-1].get("response", {}).get("ok") is not False)
+    accepted_text = (result["text_written"] is True and result["result"] != "stale_target"
+                     and bool(writes) and bridge_module.accepted_write(writes[0].get("response")))
+    if args.text and result["text_written"] == "unknown":
+        result.update(guard_pending=False, recovery="stopped",
+                      warning="Text write is unconfirmed. Inspect the input before sending again.")
     guard = None
     if accepted_text or result.get("enter_sent"):
         try:
@@ -399,16 +420,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.text and accepted_text and not result.get("enter_sent") and isinstance(guard, dict) and guard.get("alive") is False:
         receipt_keys = ("write_reason", "textWritten", "enterWritten")
         initial_rejection = {key: result[key] for key in receipt_keys if key in result}
-        recovered = recover_dead_guard(bridge, bridge_module, session_id, args.text,
-                                      state, expected_attention, writes)
-        result = {key: value for key, value in result.items() if key not in receipt_keys}
-        result.update(recovered)
+        if result.get("write_reason") == "stale_staged_draft":
+            recovered = recover_dead_guard(bridge, bridge_module, session_id, args.text,
+                                           state, expected_attention, writes,
+                                           expected_conversation=args.expect_conversation)
+            result = {key: value for key, value in result.items() if key not in receipt_keys}
+            result.update(recovered)
+        else:
+            # A timeout or a changed target ends this send, even if the guard is down.
+            result["recovery"] = "stopped"
         if initial_rejection:
             result["initial_rejection"] = initial_rejection
     delivered = result.get("result") == "observed_delivered"
     enter_sent = result["enter_sent"]
     output = {"sessionId": session_id, "ok": delivered, "confirmed": delivered, **result}
-    if enter_sent and not delivered:
+    queued = result.get("result") == "queued"
+    if queued:
+        output["warning"] = result["detail"]
+        output["guard_pending"] = False
+    elif enter_sent and not delivered:
         output["warning"] = (
             "Enter was sent or its outcome is unknown; delivery is not confirmed. "
             "Do not resend automatically; inspect the current input line."
@@ -421,19 +451,22 @@ def main(argv: list[str] | None = None) -> int:
                     "view": {**state["view"], "session_epoch": payload["expectedSessionEpoch"],
                              "session_revision": payload["expectedSessionRevision"]}}
     check = {"delivered_confirmed": False}
-    if enter_sent:
+    if enter_sent and not queued:
         check = confirm_delivery(bridge, session_id, baseline,
             transcript_mtime=lambda: transcript_mtime_for(Path(args.ledger), session_id),
             before_mtime=before_mtime)
     output["delivered_confirmed"] = check["delivered_confirmed"]
     output["delivery_observation"] = check
-    if args.text and accepted_text and not check["delivered_confirmed"] and isinstance(guard, dict) and guard.get("alive") is True:
+    if (args.text and accepted_text and not queued and not check["delivered_confirmed"]
+            and isinstance(guard, dict) and guard.get("alive") is True):
         last = writes[-1]["payload"]
-        response = writes[-1].get("response", {})
-        own_revision = last["expectedInputRevision"] + (0 if response.get("sent") is False else 1)
+        response = writes[-1].get("response")
+        refused = isinstance(response, dict) and response.get("sent") is False
+        own_revision = last["expectedInputRevision"] + (0 if refused else 1)
         handoff_pending(session_id, args.text, slug=args.slug,
                         input_revision_after=own_revision,
-                        session_epoch=last["expectedSessionEpoch"], baseline=baseline)
+                        session_epoch=last["expectedSessionEpoch"], baseline=baseline,
+                        expected_conversation=args.expect_conversation)
         output["guard_pending"] = True
         output["warning"] = ("Delivery is not confirmed; guard owns the pending machine send. "
                              "Do not resend automatically; inspect the current input line.")

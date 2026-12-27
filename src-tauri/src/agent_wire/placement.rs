@@ -166,6 +166,7 @@ pub(super) struct Placements {
     publishers: BTreeMap<String, Publisher>,
     workspace_owners: BTreeMap<String, String>,
     moving: BTreeMap<String, Moving>,
+    recovering: BTreeMap<Uuid, String>,
 }
 
 impl Placements {
@@ -203,7 +204,29 @@ impl Placements {
         }
     }
 
+    /// A terminal recovery spans a layout save. Only one window may insert it.
+    pub(super) fn claim_recovery(&mut self, label: &str, tab: Uuid) -> Result<(), &'static str> {
+        let id = tab.to_string();
+        if self.recovering.get(&tab).is_some_and(|owner| owner != label)
+            || self.publishers.iter().any(|(owner, publisher)| owner != label
+                && publisher.layout.as_ref().is_some_and(|layout| layout.recovery.contains_key(&id)))
+        {
+            return Err("trial_recovery_busy");
+        }
+        self.recovering.insert(tab, label.into());
+        Ok(())
+    }
+
+    pub(super) fn owns_recovery(&self, label: &str, tab: Uuid) -> bool {
+        self.recovering.get(&tab).is_some_and(|owner| owner == label)
+    }
+
+    pub(super) fn release_recovery(&mut self, label: &str, tab: Uuid) {
+        if self.owns_recovery(label, tab) { self.recovering.remove(&tab); }
+    }
+
     pub(super) fn destroyed(&mut self, label: &str) {
+        self.recovering.retain(|_, owner| owner != label);
         let related: Vec<_> = self.moving.iter()
             .filter(|(_, move_)| move_.source == label || move_.receiver == label)
             .map(|(id, _)| id.clone()).collect();

@@ -5,7 +5,10 @@ import { startBackgroundTabSession } from "../../src/components/layout/socketCom
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Pane, Workspace } from "../../src/types";
 
-const ipc = vi.hoisted(() => ({ createSession: vi.fn(), ackFrontendData: vi.fn(), setFrontendVisible: vi.fn(() => Promise.resolve()) }));
+const ipc = vi.hoisted(() => ({
+  createSession: vi.fn(), ackFrontendData: vi.fn(), setFrontendVisible: vi.fn(() => Promise.resolve()),
+  noteNamingText: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock("../../src/lib/ipc", () => ipc);
 
 const handoff = {
@@ -92,6 +95,31 @@ describe("handoff launch consumption", () => {
     resolve();
     await pending;
     expect(currentPane().tabs[0].launchEnv).not.toHaveProperty("MYCMUX_HANDOFF");
+  });
+
+  it.each([
+    ["MYCMUX_HANDOFF_PROMPT_TEXT", "国語の動画を直す", "国語の動画を直す"],
+    ["MYCMUX_HANDOFF_PROMPT_FILE", "C:/work/task.md", "Read 'C:/work/task.md' and follow the instructions in it."],
+  ])("hands %s to agy naming once on success, before discarding the prompt", async (key, value, expected) => {
+    const source = pane();
+    source.tabs[0] = {
+      id: "tab", sessionId: "pty", type: "terminal", agentId: "shell-starter",
+      launchEnv: { MYCMUX_LAUNCH_TARGET: "agy", MYCMUX_HANDOFF: "agy", [key]: value },
+    };
+    installPane(source);
+    ipc.createSession.mockRejectedValueOnce(new Error("launch failed"));
+    await expect(startBackgroundTabSession(source.tabs[0], source)).rejects.toThrow("launch failed");
+    expect(ipc.noteNamingText).not.toHaveBeenCalled();
+    let atDispatch: string | undefined;
+    ipc.noteNamingText.mockImplementationOnce(async () => {
+      atDispatch = currentPane().tabs[0].launchEnv?.[key];
+      return undefined;
+    });
+    await startBackgroundTabSession(source.tabs[0], source);
+    expect(atDispatch).toBe(value);
+    expect(currentPane().tabs[0].launchEnv).not.toHaveProperty(key);
+    consumeHandoffLaunchEnv("pty");
+    expect(ipc.noteNamingText).toHaveBeenCalledExactlyOnceWith("pty", expected, undefined, undefined, true);
   });
 
   it("keeps the handoff env and original backend text when a background start fails", async () => {

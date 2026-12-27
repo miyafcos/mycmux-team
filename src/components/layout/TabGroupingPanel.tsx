@@ -1,4 +1,6 @@
+import { confirm } from "../../lib/appConfirmation";
 import { beginGroupingTrace } from "../../lib/groupingDiagnostics";
+import { launcherDraftTabIds } from "../../lib/launcherDrafts";
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { identitiesForScan } from "../../lib/paneEvidence";
 import { sessionHistoryStatusLabel } from "../../lib/sessionTitles";
@@ -6,6 +8,7 @@ import { displayNameForWorkspace } from "../../lib/paneIdentity";
 import { createContext, useContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { OverlayShell } from "../common/OverlayShell";
 import { tabGroupingStrings } from "../dashboard/dashboardStrings";
+import { aiFeatureSetFrom, refreshCodexModels } from "../../lib/aiFeature";
 import { useAiSettingsStore } from "../../stores/aiSettingsStore";
 import { useLauncherDirsStore } from "../../stores/launcherDirsStore";
 import { jevErrorMessage, useJevSettingsStore } from "../../stores/jevSettingsStore";
@@ -25,15 +28,15 @@ import {
 import { useAskQuestionStore } from "../../stores/askQuestionStore";
 import { attentionCategory, useSessionAttentionStore } from "../../stores/sessionAttentionStore";
 import type { Pane, PaneTab, Workspace } from "../../types";
-import { formatJudgeError, formatLastOutputAgeCompact } from "./tabSweep";
+import { formatJudgeError } from "./tabSweep";
 import {
   petDefaultsForGrouping,
   readGroupingPreset,
   rememberGroupingPreset,
   type GroupingPreset,
   type GroupingPresetStrategy,
-  clonePlanForEdit,
   findTabLocation,
+  groupingHasChanges,
   planCardStats,
   previewKindForTab,
   TAB_GROUPING_NAME_MAX,
@@ -45,6 +48,7 @@ import {
   type GroupingAnalysisTimings,
   type GroupingDestination,
   type GroupingScan,
+  type GroupingStrategy,
   type LayoutTransaction,
   type ParseGroupingResult,
   type ParseIssue,
@@ -70,10 +74,9 @@ import {
   groupingMoveLineDrawPaths,
   groupingMeasuredMoveLines,
   groupingMoveDiffs,
-  groupingMoveLines,
+  groupingMoveLinesForDiffs,
   groupingRelativeRect,
   groupingSideBySideOrientation,
-  groupingWithinWorkspaceMoveLines,
   type GroupingLineRect,
   type MeasuredGroupingMoveLine,
 } from "./groupingMoveLines";
@@ -95,22 +98,27 @@ import {
   groupingTabLocations,
   type GroupingLineageNode,
 } from "./groupingLineage";
-import { GroupingLiveChipBadge, useGroupingLiveInfo } from "./GroupingLiveChip";
+import { GroupingLiveChipBadge, groupingLiveDescription, useGroupingLiveInfo } from "./GroupingLiveChip";
 import { acquireGroupingPanelOpen } from "./groupingPanelPresence";
 import { groupingDropIdForTarget, resolveGroupingDropTarget } from "./groupingDrag";
 import { useGroupingDrag } from "../../hooks/useGroupingDrag";
+import { kindBlockedReason } from "./kindGroupingPlan";
+import { kindPlanSpaces, type KindChoice } from "./kindGroupingScreen";
+import { runningSessions, useKindGrouping } from "./useKindGrouping";
+import { useTabNameStore } from "../../lib/tabNameStore";
 import "./TabGroupingPanel.css";
+import { shownName } from "../../lib/autoNameOwnership";
 
-const GroupingEvidenceContext = createContext(new Map<string, { name: string; reason: string }>());
+type GroupingEvidence = { name: string; reason: string; current?: string };
+const GroupingEvidenceContext = createContext(new Map<string, GroupingEvidence>());
 function GroupingEvidenceName({ tab }: { tab: { id: string; label?: string; labelSource?: "user" | "ai" | "launch"; displayName?: string } }) {
   const evidence = useContext(GroupingEvidenceContext).get(tab.id);
-  const current = getTabDisplayLabel(tab);
+  const current = evidence?.current ?? getTabDisplayLabel(tab);
   const name = evidence?.name ?? current;
+  const detail = [current !== name ? current : "", evidence?.reason ?? "材料なし"].filter(Boolean).join(" · ");
   return <span style={{ display: "inline-flex", flexDirection: "column", minWidth: 0 }}>
     <span>{name}</span>
-    <span style={{ fontSize: 11, color: "var(--cmux-text-tertiary)" }}>
-      {current !== name ? current + " · " : ""}{evidence?.reason ?? "材料なし"}
-    </span>
+    {detail ? <span style={{ fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-tertiary)" }}>{detail}</span> : null}
   </span>;
 }
 
@@ -200,25 +208,22 @@ function subscribeGroupingLiveClock(listener: () => void): () => void {
 const GroupingLiveClockBadge = memo(function GroupingLiveClockBadge({
   sessionId,
   declared,
-  attentionCategory,
   tabAgentKind,
 }: {
   sessionId: string;
   declared: boolean;
-  attentionCategory: "waiting" | "error" | "done" | null | undefined;
   tabAgentKind: string | null;
 }) {
-  const live = useGroupingLiveInfo(sessionId, { declared, attentionCategory, tabAgentKind });
-  useSyncExternalStore(
-    subscribeGroupingLiveClock,
-    () => formatLastOutputAgeCompact(live.lastOutputAt, groupingLiveClockNow),
-    () => formatLastOutputAgeCompact(live.lastOutputAt, groupingLiveClockNow),
-  );
+  const live = useGroupingLiveInfo(sessionId, { declared, tabAgentKind });
+  const snapshot = () => {
+    const { label, age } = groupingLiveDescription(live, groupingLiveClockNow);
+    return label ?? age;
+  };
+  useSyncExternalStore(subscribeGroupingLiveClock, snapshot, snapshot);
   return (
     <GroupingLiveChipBadge
       sessionId={sessionId}
       declared={declared}
-      attentionCategory={attentionCategory}
       tabAgentKind={tabAgentKind}
       now={groupingLiveClockNow}
     />
@@ -244,6 +249,12 @@ export function groupingStepStates(input: {
   ])) as Record<GroupingStepId, GroupingStepState>;
 }
 
+function hasNewLauncherDraft(plan: GroupingPlan | null): boolean {
+  if (plan?.strategy !== "kind" || !plan.closeTabIds?.length) return false;
+  const drafts = launcherDraftTabIds();
+  return plan.closeTabIds.some((id) => drafts.has(id));
+}
+
 export function nextGroupingStep(mode: GroupingStepId): GroupingStepId | null {
   const index = GROUPING_STEPS.indexOf(mode);
   return GROUPING_STEPS[index + 1] ?? null;
@@ -255,7 +266,7 @@ export function previousGroupingStep(mode: GroupingStepId): GroupingStepId | nul
 }
 
 export function orderGroupingPlansForDisplay(plans: readonly GroupingPlan[], requestedStrategy?: GroupingPresetStrategy): GroupingPlan[] {
-  const order = new Map(GROUPING_STRATEGY_ORDER.map((strategy, index) => [strategy, index]));
+  const order = new Map<GroupingStrategy, number>(GROUPING_STRATEGY_ORDER.map((strategy, index) => [strategy, index]));
   return plans.map((plan, sourceIndex) => ({ plan, sourceIndex }))
     .sort((a, b) => Number(b.plan.strategy === requestedStrategy) - Number(a.plan.strategy === requestedStrategy)
       || (requestedStrategy ? Number(b.plan.strategy === "role") - Number(a.plan.strategy === "role") : 0)
@@ -422,6 +433,7 @@ function groupingPreparedStatus(
 }
 
 function strategyLabel(strategy: GroupingPlan["strategy"]): string {
+  if (strategy === "kind") return tabGroupingStrings.presetKind;
   if (strategy === "attribute") return tabGroupingStrings.strategyAttribute;
   if (strategy === "active_watch") return tabGroupingStrings.strategyActiveWatch;
   if (strategy === "main_sessions") return tabGroupingStrings.strategyMainSessions;
@@ -560,7 +572,6 @@ function groupingStateLabel(kind: TabPreviewKind): string | null {
 function LineagePaneTabs({
   trees,
   workspace,
-  pane,
   current,
   plan,
   view,
@@ -581,14 +592,12 @@ function LineagePaneTabs({
   onChipActivate,
   tabLocations,
   workspaceNames,
-  attentionCategoryByTabId,
   activeRovingKey,
   onRovingKeyDown,
   onRovingFocus,
 }: {
   trees: readonly GroupingLineageTree[];
   workspace: Workspace;
-  pane: Pane;
   current: Workspace[];
   plan: GroupingPlan | null;
   view: ConfirmView;
@@ -609,24 +618,24 @@ function LineagePaneTabs({
   onChipActivate?: (tabId: string) => void;
   tabLocations: ReturnType<typeof groupingTabLocations>;
   workspaceNames: ReadonlyMap<string, string>;
-  attentionCategoryByTabId: Readonly<Record<string, "waiting" | "error" | "done" | null | undefined>>;
   activeRovingKey: string | null;
   onRovingKeyDown: (event: ReactKeyboardEvent<HTMLElement>, key: string) => void;
   onRovingFocus: (key: string) => void;
 }) {
   const renderTree = (tree: GroupingLineageTree) => {
     const { tab, node } = tree;
-    const kind: TabPreviewKind = movedTabIds
-      ? (movedTabIds.has(tab.id) ? "moved" : "untouched")
-      : plan ? previewKindForTab(plan, tab.id) : "untouched";
-    const from = view === "diff" ? findTabLocation(current, tab.id) : null;
+    let kind: TabPreviewKind = plan ? previewKindForTab(plan, tab.id) : "untouched";
+    if (movedTabIds?.has(tab.id)) kind = "moved";
+    else if (movedTabIds && (side || view === "current" || kind === "moved")) kind = showState ? "kept" : "untouched";
+    if (kind === "unassigned" && plan?.strategy === "kind" && tab.type === "launcher") kind = "kept";
+    const from = view === "diff" && kind === "moved" ? findTabLocation(current, tab.id) : null;
     const selected = selectedTabIds?.has(tab.id) ?? false;
     const lineFocused = focusedTabIds?.has(tab.id) ?? false;
     const linePinned = pinnedTabIds?.has(tab.id) ?? false;
     const moveContext = moveContexts?.get(tab.id);
     const moveBadge = moveBadges?.get(tab.id);
     const moveDescription = side && kind === "moved" && moveContext
-      ? tabGroupingStrings.sideBySideMoveAriaDescription(
+      ? moveBadge?.ariaLabel ?? tabGroupingStrings.sideBySideMoveAriaDescription(
         moveContext.fromWorkspaceName,
         moveContext.toWorkspaceName,
       )
@@ -635,7 +644,7 @@ function LineagePaneTabs({
       ? tabLocations.get(node.parentTabId)
       : undefined;
     const parentWorkspaceName = parentLocation && parentLocation.workspaceId !== workspace.id
-      ? workspaceNames.get(parentLocation.workspaceId) ?? parentLocation.workspaceId
+      ? workspaceNames.get(parentLocation.workspaceId) ?? null
       : null;
     const parentName = parentLocation ? tabName(parentLocation.label) : null;
     const className = `cmux-tab-grouping-chip is-${kind}${selected ? " is-selected" : ""}${highlightMoved && kind === "moved" ? " is-highlight" : ""}${lineFocused ? " is-line-focused" : ""}${linePinned ? " is-line-pinned" : ""}`;
@@ -646,7 +655,6 @@ function LineagePaneTabs({
         <GroupingLiveClockBadge
           sessionId={tab.sessionId}
           declared={tab.lifecycle === "declared"}
-          attentionCategory={attentionCategoryByTabId[tab.id]}
           tabAgentKind={tab.agentKind ?? null}
         />
         <GroupingEvidenceName tab={tab} />
@@ -659,12 +667,12 @@ function LineagePaneTabs({
             {tabGroupingStrings.liveParentRef(parentName, parentWorkspaceName)}
           </span>
         ) : null}
-        {from && (from.workspaceId !== workspace.id || from.paneId !== pane.id) ? (
+        {from && from.workspaceId !== workspace.id ? (
           <span className="cmux-tab-grouping-from">
-            {current.find((item) => item.id === from.workspaceId)?.name ?? from.workspaceId}
+            {shownName(current.find((item) => item.id === from.workspaceId)?.name ?? "")}
           </span>
         ) : null}
-        {side === "after" && kind === "moved" && moveContext ? (
+        {side === "after" && kind === "moved" && moveContext && moveContext.fromWorkspaceName !== moveContext.toWorkspaceName ? (
           <span className="cmux-tab-grouping-movectx" aria-hidden="true">
             {moveContext.fromWorkspaceName} → {moveContext.toWorkspaceName}
           </span>
@@ -771,7 +779,6 @@ function PreviewWorkspaces({
   pinnedWorkspaceId,
   onChipActivate,
   onWorkspaceActivate,
-  attentionCategoryByTabId,
   rovingKey,
   onRovingKeyChange,
   focusRovingTarget,
@@ -808,7 +815,6 @@ function PreviewWorkspaces({
   pinnedWorkspaceId?: string | null;
   onChipActivate?: (tabId: string) => void;
   onWorkspaceActivate?: (workspaceId: string) => void;
-  attentionCategoryByTabId: Readonly<Record<string, "waiting" | "error" | "done" | null | undefined>>;
   rovingKey?: string | null;
   onRovingKeyChange?: (key: string) => void;
   focusRovingTarget?: (key: string) => void;
@@ -817,7 +823,7 @@ function PreviewWorkspaces({
   const lineageByTabId = useMemo(() => groupingLineageNodes(workspaces), [workspaces]);
   const tabLocations = useMemo(() => groupingTabLocations(workspaces), [workspaces]);
   const workspaceNames = useMemo(() => new Map(
-    workspaces.map((workspace) => [workspace.id, workspace.name]),
+    workspaces.map((workspace) => [workspace.id, shownName(workspace.name)]),
   ), [workspaces]);
   const treesByPaneId = useMemo(() => new Map(workspaces.flatMap((workspace) => (
     workspace.panes.map((pane) => [pane.id, paneLineageTrees(pane, lineageByTabId)] as const)
@@ -896,7 +902,7 @@ function PreviewWorkspaces({
                   style={{ backgroundColor: destinationColors?.get(workspace.id) }}
                 />
               ) : null}
-              <span>{workspace.name}</span>
+              <span>{shownName(workspace.name)}</span>
               {isNew ? <span className="cmux-tab-grouping-badge">{tabGroupingStrings.newBadge}</span> : null}
               {empty ? <span className="cmux-tab-grouping-badge">{tabGroupingStrings.emptyWorkspaceBadge}</span> : null}
             </div>
@@ -922,7 +928,7 @@ function PreviewWorkspaces({
                         ref={side ? (element) => registerPane?.(`${side}:${pane.id}`, element) : undefined}
                         role={dropTarget ? "button" : undefined}
                         tabIndex={dropTarget ? 0 : undefined}
-                        aria-label={dropTarget ? tabGroupingStrings.dropTargetLabel(workspace.name, planPane?.title ?? pane.id) : undefined}
+                        aria-label={dropTarget ? tabGroupingStrings.dropTargetLabel(shownName(workspace.name), planPane?.title ?? pane.label ?? shownName(workspace.name)) : undefined}
                         onClick={dropTarget ? (event) => {
                           if (groupingDropIdFromClick(event) !== dropId) return;
                           onDropTargetClick?.(dropId);
@@ -940,7 +946,6 @@ function PreviewWorkspaces({
                         <LineagePaneTabs
                           trees={treesByPaneId.get(pane.id) ?? []}
                           workspace={workspace}
-                          pane={pane}
                           current={current}
                           plan={plan}
                           view={view}
@@ -961,7 +966,6 @@ function PreviewWorkspaces({
                           onChipActivate={onChipActivate}
                           tabLocations={tabLocations}
                           workspaceNames={workspaceNames}
-                          attentionCategoryByTabId={attentionCategoryByTabId}
                           activeRovingKey={activeRovingKey}
                           onRovingKeyDown={handleRovingKeyDown}
                           onRovingFocus={(key) => onRovingKeyChange?.(key)}
@@ -982,7 +986,6 @@ function PreviewWorkspaces({
 const GroupingMoveLineGroup = memo(function GroupingMoveLineGroup({
   line,
   tab,
-  attentionCategory,
   active,
   focused,
   pinned,
@@ -991,7 +994,6 @@ const GroupingMoveLineGroup = memo(function GroupingMoveLineGroup({
 }: {
   line: MeasuredGroupingMoveLine;
   tab: PaneTab;
-  attentionCategory: "waiting" | "error" | "done" | null | undefined;
   active: boolean;
   focused: boolean;
   pinned: boolean;
@@ -1000,7 +1002,6 @@ const GroupingMoveLineGroup = memo(function GroupingMoveLineGroup({
 }) {
   const live = useGroupingLiveInfo(tab.sessionId, {
     declared: tab.lifecycle === "declared",
-    attentionCategory,
     tabAgentKind: tab.agentKind ?? null,
   });
   if (!line.fromRect || !line.toRect) return null;
@@ -1100,8 +1101,8 @@ function GroupingSideBySide({
   before,
   after,
   plan,
+  byKind,
   highlightMoved,
-  attentionCategoryByTabId,
   onLineFocusChange,
   clearFocusRef,
   applyAnimationEnabled,
@@ -1111,8 +1112,8 @@ function GroupingSideBySide({
   before: Workspace[];
   after: Workspace[];
   plan: GroupingPlan | null;
+  byKind: boolean;
   highlightMoved: boolean;
-  attentionCategoryByTabId: Readonly<Record<string, "waiting" | "error" | "done" | null | undefined>>;
   onLineFocusChange?: (active: boolean) => void;
   clearFocusRef?: MutableRefObject<(() => void) | null>;
   applyAnimationEnabled: boolean;
@@ -1144,9 +1145,9 @@ function GroupingSideBySide({
   const [rovingKey, setRovingKey] = useState<{ before: string | null; after: string | null }>(
     { before: null, after: null },
   );
-  const diffs = useMemo(() => groupingMoveDiffs(before, after), [before, after]);
-  const crossWorkspaceLines = useMemo(() => groupingMoveLines(before, after), [before, after]);
-  const withinWorkspaceLines = useMemo(() => groupingWithinWorkspaceMoveLines(before, after), [before, after]);
+  const diffs = useMemo(() => groupingMoveDiffs(before, after, byKind), [before, after, byKind]);
+  const crossWorkspaceLines = useMemo(() => groupingMoveLinesForDiffs(diffs, "cross-workspace"), [diffs]);
+  const withinWorkspaceLines = useMemo(() => groupingMoveLinesForDiffs(diffs, "within-workspace"), [diffs]);
   const lines = useMemo(
     () => [...crossWorkspaceLines, ...withinWorkspaceLines],
     [crossWorkspaceLines, withinWorkspaceLines],
@@ -1164,22 +1165,20 @@ function GroupingSideBySide({
   const moveContexts = useMemo(() => new Map(lines.map((line) => [
     line.tabId,
     {
-      fromWorkspaceName: before.find((workspace) => workspace.id === line.fromWorkspaceId)?.name ?? line.fromWorkspaceId,
-      toWorkspaceName: after.find((workspace) => workspace.id === line.toWorkspaceId)?.name ?? line.toWorkspaceId,
+      fromWorkspaceName: shownName(before.find((workspace) => workspace.id === line.fromWorkspaceId)?.name ?? ""),
+      toWorkspaceName: shownName(after.find((workspace) => workspace.id === line.toWorkspaceId)?.name ?? ""),
     },
   ])), [after, before, lines]);
   const moveBadges = useMemo(() => new Map(diffs.flatMap((diff) => {
     if (diff.kind !== "within-workspace") return [];
-    const fromPane = before.find((workspace) => workspace.id === diff.fromWorkspaceId)
-      ?.panes.find((pane) => pane.id === diff.fromPaneId);
-    const toPane = after.find((workspace) => workspace.id === diff.toWorkspaceId)
-      ?.panes.find((pane) => pane.id === diff.toPaneId);
+    const source = before.find((workspace) => workspace.id === diff.fromWorkspaceId);
+    const destination = after.find((workspace) => workspace.id === diff.toWorkspaceId);
+    const from = source?.panes.find((pane) => pane.id === diff.fromPaneId)?.label?.trim() || source?.name;
+    const to = destination?.panes.find((pane) => pane.id === diff.toPaneId)?.label?.trim() || destination?.name;
     const detail = diff.fromColumnIndex !== diff.toColumnIndex
       ? tabGroupingStrings.moveBadgeColumns(diff.fromColumnIndex + 1, diff.toColumnIndex + 1)
-      : tabGroupingStrings.moveBadgePanes(
-        fromPane?.label?.trim() || diff.fromPaneId,
-        toPane?.label?.trim() || diff.toPaneId,
-      );
+      : from && to && from !== to ? tabGroupingStrings.moveBadgePanes(shownName(from), shownName(to))
+      : tabGroupingStrings.stateMoved;
     return [[diff.tabId, {
       detail,
       ariaLabel: tabGroupingStrings.moveBadgeAriaLabel(diff.label, detail),
@@ -1564,7 +1563,7 @@ function GroupingSideBySide({
   return (
     <>
       <div className="cmux-tab-grouping-note">{tabGroupingStrings.sideBySideLegend}</div>
-      {diffs.length > 0 ? (
+      {!plan && diffs.length > 0 ? (
         <div className="cmux-tab-grouping-note">
           {tabGroupingStrings.sideBySideDiffCount(crossWorkspaceLines.length, withinWorkspaceLines.length)}
         </div>
@@ -1605,7 +1604,6 @@ function GroupingSideBySide({
             onChipActivate={togglePinnedTab}
             onWorkspaceActivate={togglePinnedWorkspace}
             moveContexts={moveContexts}
-            attentionCategoryByTabId={attentionCategoryByTabId}
             rovingKey={rovingKey.before}
             onRovingKeyChange={(key) => setRovingKey((current) => ({ ...current, before: key }))}
             focusRovingTarget={(key) => focusRovingTarget("before", key)}
@@ -1643,7 +1641,6 @@ function GroupingSideBySide({
             destinationColors={destinationColors}
             moveContexts={moveContexts}
             moveBadges={moveBadges}
-            attentionCategoryByTabId={attentionCategoryByTabId}
             rovingKey={rovingKey.after}
             onRovingKeyChange={(key) => setRovingKey((current) => ({ ...current, after: key }))}
             focusRovingTarget={(key) => focusRovingTarget("after", key)}
@@ -1670,7 +1667,6 @@ function GroupingSideBySide({
                   key={line.tabId}
                   line={line}
                   tab={tab}
-                  attentionCategory={attentionCategoryByTabId[line.tabId]}
                   active={active}
                   focused={focusedTabIds.has(line.tabId)}
                   pinned={pinnedTabIds.has(line.tabId)}
@@ -1712,7 +1708,7 @@ function GroupingSideBySide({
 
 export function TabGroupingPanel({ open, visible, closing = false, intent = null, onClose }: TabGroupingPanelProps) {
   const analyzeGenerationRef = useRef(0);
-  const applyInFlightRef = useRef(false);
+  const applyInFlightRef = useRef<AbortController | null>(null);
   const revisionReprepareRef = useRef(false);
   const destinationTriggerRef = useRef<HTMLButtonElement>(null);
   const destinationMenuRef = useRef<HTMLDivElement>(null);
@@ -1727,7 +1723,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   const dropPickerEngagedRef = useRef(false);
   const previousSelectedCountRef = useRef(0);
   const [preset, setPreset] = useState<GroupingPreset>(readGroupingPreset);
-  const requestedStrategy = preset === "recommended" ? undefined : preset;
+  const requestedStrategy = preset === "recommended" || preset === "kind" ? undefined : preset;
   const [mode, setMode] = useState<GroupingMode>("compare");
   const [confirmView, setConfirmView] = useState<ConfirmView>("side-by-side");
   const [showCurrent, setShowCurrent] = useState(false);
@@ -1736,6 +1732,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   const [analysisElapsedSeconds, setAnalysisElapsedSeconds] = useState(0);
   const [analysisTimings, setAnalysisTimings] = useState<GroupingAnalysisTimings | null>(null);
   const [applying, setApplying] = useState(false);
+  const [sessionsFailed, setSessionsFailed] = useState(false);
   const [applyingPreview, setApplyingPreview] = useState<{ before: Workspace[]; after: Workspace[] } | null>(null);
   const [highlightMoved, setHighlightMoved] = useState(false);
   const [status, setStatus] = useState<string>(tabGroupingStrings.analyzing);
@@ -1774,9 +1771,14 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     createdAt: Date.now(),
   }));
   const [petDefaultsSettings, setPetDefaultsSettings] = useState(petAssignmentSettings);
-  const aiProvider = useAiSettingsStore((state) => state.aiProvider);
+  const aiProvider = useAiSettingsStore((state) => aiFeatureSetFrom(state, "tab_rearrange")?.provider ?? state.aiProvider);
   const aiEnabled = useAiSettingsStore((state) => state.aiEnabled);
-  const attributeModel = useAiSettingsStore((state) => preset === "attribute" ? state.aiModel : "");
+  const attributeModel = useAiSettingsStore((state) => preset === "attribute" || preset === "kind"
+    ? aiFeatureSetFrom(state, "tab_rearrange")?.model ?? "" : "");
+  // Codex may have gained a model since the start, and the call will use it.
+  useEffect(() => {
+    if (open) void refreshCodexModels();
+  }, [open]);
   const jevEnabled = useJevSettingsStore((state) => state.enabled);
   const jevModel = useJevSettingsStore((state) => state.model);
   const groupingApplyAnimationEnabled = useSettingsStore((state) => state.groupingApplyAnimationEnabled);
@@ -1788,13 +1790,13 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   const undo = useGroupingRuntimeStore((state) => state.undo);
   const runtimeDurability = useGroupingRuntimeStore((state) => state.durability);
   const groupingOperation = useGroupingRuntimeStore((state) => state.operation);
-  const attentionBySession = useSessionAttentionStore((state) => state.attentionBySession);
-  const seenAttentionByTab = useSessionAttentionStore((state) => state.seenAttentionByTab);
+  const tabNames = useTabNameStore((state) => state.names);
 
   const displayedPlans = useMemo(() => orderGroupingPlansForDisplay(plans, requestedStrategy), [plans, requestedStrategy]);
   const editSession = selectedPlanId ? editedByPlan[selectedPlanId] ?? null : null;
   const edited = editSession?.plan
     ?? (selectedPlanId ? plans.find((plan) => plan.planId === selectedPlanId) ?? null : null);
+  const kindDraftChanged = hasNewLauncherDraft(edited);
   const emptyPresetPlan = Boolean(edited && (edited.strategy === "active_watch" || edited.strategy === "main_sessions") && edited.groups.length === 0);
   const newWorkspaceDefaults = useMemo(() => edited
     ? petDefaultsForGrouping(edited.groups, workspaces, petDefaultsSettings, analysisIdentity.allocationSeed)
@@ -1809,7 +1811,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     hasPlans: plans.length > 0 && Boolean(edited),
     analyzing: analyzingWithoutPlan,
     applying,
-    applied: Boolean(applied),
+    applied: Boolean(applied) || reviewApplied,
   });
   const confirmationInvalidated = shouldInvalidateGroupingTicket({
     preparedLayoutRevision,
@@ -1817,7 +1819,8 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     applying,
     applied: Boolean(applied),
   });
-  const currentPlanStats = edited && scan ? planCardStats(edited, scan.baseline) : null;
+  const currentPlanStats = edited && scan && (mode === "edit" || (mode === "compare" && preset !== "kind"))
+    ? planCardStats(edited, scan.baseline) : null;
   const resultReadOnly = analysisFreshness === "soft-stale";
   // The runtime store expires this record as soon as its structural signature
   // stops matching. The Panel consumes that public state instead of bypassing
@@ -1883,6 +1886,8 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       onClick={(event) => event.stopPropagation()}
       onBlur={commitNameEdit}
       onKeyDown={(event) => {
+        // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
@@ -1902,8 +1907,26 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     cancelForegroundGroupingAnalysis();
   }, []);
 
+  const cancelApply = useCallback(() => {
+    applyInFlightRef.current?.abort();
+    applyInFlightRef.current = null;
+    setApplying(false);
+    setApplyingPreview(null);
+    landingDraftRef.current = null;
+  }, []);
+
+  // A pending lookup belongs to exactly one open confirmation and one ticket.
+  useLayoutEffect(() => () => {
+    if (applyInFlightRef.current) cancelApply();
+  }, [cancelApply, closing, edited, mode, open, preparedPlan, preset, reviewApplied, ticket, visible]);
+
+  useLayoutEffect(() => {
+    if (applying && !applyingPreview && preparedLayoutRevision !== layoutRevision) cancelApply();
+  }, [applying, applyingPreview, cancelApply, layoutRevision, preparedLayoutRevision]);
+
   const resetTransientUi = useCallback(() => {
-    applyInFlightRef.current = false;
+    cancelApply();
+    setSessionsFailed(false);
     revisionReprepareRef.current = false;
     setSelectedPlanId(null);
     setEditedByPlan({});
@@ -1922,7 +1945,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     setPreparedLayoutRevision(null);
     setCommitDurability(null);
     setComparisonInsufficient(false);
-  }, []);
+  }, [cancelApply]);
 
   const hydrateAnalysis = useCallback((
     result: GroupingAnalysisResult,
@@ -1954,7 +1977,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     setPlans(parsed.plans);
     setEditedByPlan(Object.fromEntries(parsed.plans.map((plan) => [
       plan.planId,
-      beginGroupingEdit(clonePlanForEdit(plan)),
+      beginGroupingEdit(plan),
     ])));
     setSelectedPlanId(orderedPlans[0]?.planId ?? null);
     setSelectedGroupId(orderedPlans[0]?.groups[0]?.groupId ?? null);
@@ -1965,11 +1988,65 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   // True once the user has done anything with the plan on screen. A judge
   // result that arrives afterwards must not silently replace their work.
   const panelTouchedRef = useRef(false);
+  const editsMade = useMemo(() => Object.values(editedByPlan).some(isGroupingEditDirty), [editedByPlan]);
   useEffect(() => {
-    panelTouchedRef.current = mode !== "compare"
-      || Boolean(applied)
-      || Object.values(editedByPlan).some(isGroupingEditDirty);
-  }, [applied, editedByPlan, mode]);
+    panelTouchedRef.current = mode !== "compare" || Boolean(applied) || editsMade;
+  }, [applied, editsMade, mode]);
+
+  const selectedPlanIdRef = useRef<string | null>(null);
+  selectedPlanIdRef.current = selectedPlanId;
+  const showKindPlans = useCallback((analysis: GroupingAnalysisResult) => {
+    const previous = selectedPlanIdRef.current;
+    hydrateAnalysis(analysis, "local", Date.now());
+    if (analysis.parsed.status !== "ok") return;
+    const again = analysis.parsed.plans.find((plan) => plan.planId === previous);
+    if (again) {
+      setSelectedPlanId(again.planId);
+      setSelectedGroupId(again.groups[0]?.groupId ?? null);
+    }
+    setStatus(tabGroupingStrings.kindStatus(groupingPreparedTime(Date.now())));
+  }, [hydrateAnalysis]);
+  const kindGrouping = useKindGrouping({
+    enabled: open && !closing && preset === "kind" && !(intent === "review" && undo?.status === "available"),
+    paused: applying || Boolean(applied) || reviewApplied,
+    untouched: mode !== "edit" && !applied && !editsMade,
+    confirming: mode === "confirm",
+    show: showKindPlans,
+  });
+  const pendingDiscard = useRef<Promise<boolean> | null>(null);
+  useLayoutEffect(() => () => { pendingDiscard.current = null; }, [open, visible, closing]);
+  const confirmDiscard = useCallback(async (message: string) => {
+    if (pendingDiscard.current) return false;
+    const request = confirm(message, { okLabel: "捨てる" });
+    pendingDiscard.current = request;
+    try {
+      return await request && pendingDiscard.current === request;
+    } catch {
+      return false;
+    } finally {
+      if (pendingDiscard.current === request) pendingDiscard.current = null;
+    }
+  }, []);
+  // Back to the first step with the plans as calculated; the chosen one stays chosen.
+  const startOver = () => {
+    setSessionsFailed(false);
+    setEditedByPlan(Object.fromEntries(plans.map((plan) => [plan.planId, beginGroupingEdit(plan)])));
+    setSelectedTabIds(new Set());
+    setMoveOpen(false);
+    setDestinationOpen(false);
+    setNameEdit(null);
+    setStale([]);
+    setApplyErrors([]);
+    setTicket(null);
+    setPreparedPlan(null);
+    setPreparedLayoutRevision(null);
+    setMode("compare");
+  };
+  const changeKindChoice = async (next: KindChoice) => {
+    if (editsMade && !await confirmDiscard(tabGroupingStrings.kindDiscardEdits)) return;
+    if (mode !== "compare" || editsMade) startOver();
+    kindGrouping.keep(next);
+  };
 
   /**
    * Show a plan derived from the stores alone (no IPC, no model) so a cold
@@ -2097,9 +2174,17 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   useEffect(() => {
     if (!open) {
       cancelJudge();
+      // The same panel can reopen before its exit animation has unmounted it.
+      if (preset === "kind") {
+        setApplied(null);
+        setReviewApplied(false);
+        setMode("compare");
+      }
       return;
     }
     if (intent === "review" && useGroupingRuntimeStore.getState().undo?.status === "available") return;
+    // 「種類ごと」 is calculated here and has its own effect.
+    if (preset === "kind") return;
     let cancelled = false;
     const refreshColdAttributePlan = async () => {
       const registry = useLauncherDirsStore.getState();
@@ -2135,7 +2220,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       cancelled = true;
       cancelJudge();
     };
-  }, [aiEnabled, attributeModel, analyze, cancelJudge, hydrateAnalysis, intent, jevEnabled, open, requestedStrategy, showLocalPlan]);
+  }, [aiEnabled, attributeModel, analyze, cancelJudge, hydrateAnalysis, intent, jevEnabled, open, preset, requestedStrategy, showLocalPlan]);
 
   useEffect(() => {
     if (!open
@@ -2166,7 +2251,8 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
   }, [moveOpen]);
 
   useEffect(() => {
-    if (mode !== "confirm" || !edited || !scan || applying || applied || emptyPresetPlan) return;
+    if (!open || closing || reviewApplied || mode !== "confirm" || !edited || !scan
+      || applying || applied || emptyPresetPlan || kindDraftChanged) return;
     if (ticket) {
       if (preparedPlan === edited) return;
       revisionReprepareRef.current = false;
@@ -2197,33 +2283,41 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     setTicket(result.ticket);
     setPreparedLayoutRevision(useWorkspaceListStore.getState().layoutRevision);
     revisionReprepareRef.current = false;
-  }, [analysisIdentity, applied, applying, edited, emptyPresetPlan, mode, newWorkspaceDefaults, preparedPlan, scan, ticket]);
+  }, [analysisIdentity, applied, applying, closing, edited, emptyPresetPlan, kindDraftChanged, mode, newWorkspaceDefaults, open, preparedPlan, reviewApplied, scan, ticket]);
 
   useEffect(() => {
-    if (!confirmationInvalidated) return;
+    if (!confirmationInvalidated || reviewApplied) return;
     revisionReprepareRef.current = true;
     setTicket(null);
     setPreparedPlan(null);
     setPreparedLayoutRevision(null);
-    setMode("confirm");
+    // Rebuilding an untouched proposal after a tab change returns to comparison.
+    if (preset !== "kind") setMode("confirm");
     setStatus(tabGroupingStrings.ticketInvalidated);
-  }, [confirmationInvalidated]);
+  }, [confirmationInvalidated, preset, reviewApplied]);
 
-  const compiled = useMemo(() => {
-    if (applied) return { ok: true as const, transaction: applied };
-    if (mode === "confirm") return null;
-    if (!edited || !scan) return null;
-    // preview reads the live workspaces through the facade; `workspaces` stays in the deps
-    // so the memo recomputes when the layout changes.
-    return groupingBoundary.preview(edited, {
+  const previews = useMemo(() => {
+    const results = new Map<GroupingPlan, GroupingPreviewResult>();
+    if (applied || mode === "confirm" || !edited || !scan) return results;
+    const candidates = mode === "compare" && edited.strategy === "kind"
+      ? displayedPlans.map((plan) => editedByPlan[plan.planId]?.plan ?? plan)
+      : [edited];
+    const context = {
       baseline: scan.baseline,
       activeWorkspaceId: useWorkspaceListStore.getState().activeWorkspaceId,
       activeSessionId: useUiStore.getState().activePaneId ?? useUiStore.getState().lastActivePaneId,
-      allocationSeed: analysisIdentity.allocationSeed,
-      createdAt: analysisIdentity.createdAt,
-      ...(newWorkspaceDefaults ? { newWorkspaceDefaults } : {}),
-    });
-  }, [analysisIdentity, applied, edited, groupingOperation, mode, newWorkspaceDefaults, scan, workspaces]);
+      ...analysisIdentity,
+    };
+    for (const plan of candidates) {
+      const defaults = plan === edited ? newWorkspaceDefaults
+        : petDefaultsForGrouping(plan.groups, workspaces, petDefaultsSettings, analysisIdentity.allocationSeed);
+      results.set(plan, groupingBoundary.preview(plan, {
+        ...context, ...(defaults ? { newWorkspaceDefaults: defaults } : {}),
+      }));
+    }
+    return results;
+  }, [analysisIdentity, applied, displayedPlans, edited, editedByPlan, groupingOperation, mode,
+    newWorkspaceDefaults, petDefaultsSettings, scan, workspaces]);
 
   const displayedCompiled = applied
     ? { ok: true as const, transaction: applied }
@@ -2231,7 +2325,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       ? ticket && preparedPlan === edited && !confirmationInvalidated
         ? { ok: true as const, transaction: ticket.transaction }
         : null
-      : compiled;
+      : edited ? previews.get(edited) : null;
 
   const editErrors = useMemo(() => {
     if (!edited || !scan) return [];
@@ -2243,32 +2337,65 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     );
   }, [edited, scan, workspaces]);
 
-  const apply = useCallback(() => {
-    if (applyInFlightRef.current || !edited || !ticket || preparedPlan !== edited || applying || applied) return;
+  const apply = useCallback(async () => {
+    if (!open || !visible || closing || mode !== "confirm" || reviewApplied || kindDraftChanged
+      || applyInFlightRef.current || !edited || !ticket || preparedPlan !== edited || applying || applied) return;
     if (preparedLayoutRevision !== useWorkspaceListStore.getState().layoutRevision) return;
-    if (ticket.transaction.expected.movedTabIds.length === 0) {
+    if (!groupingHasChanges(edited, useWorkspaceListStore.getState().workspaces, ticket.transaction)) {
       setStatus(tabGroupingStrings.applyZeroMoves);
       return;
     }
+    const request = new AbortController();
+    applyInFlightRef.current = request;
+    setApplying(true);
+    setSessionsFailed(false);
+    const liveSessions = await runningSessions(request.signal);
+    if (request.signal.aborted) return;
+    if (preparedLayoutRevision !== useWorkspaceListStore.getState().layoutRevision) {
+      cancelApply();
+      return;
+    }
+    if (edited.strategy === "kind") {
+      if (hasNewLauncherDraft(edited)) {
+        cancelApply();
+        setTicket(null);
+        setPreparedPlan(null);
+        setPreparedLayoutRevision(null);
+        setStatus("");
+        return;
+      }
+      if (!liveSessions) {
+        cancelApply();
+        setSessionsFailed(true);
+        return;
+      }
+    }
     const applyTrace = beginGroupingTrace();
     applyTrace.mark("prepare");
-    applyInFlightRef.current = true;
     setApplyingPreview({
       before: structuredClone(useWorkspaceListStore.getState().workspaces),
       after: ticket.transaction.workspaces,
     });
-    setApplying(true);
     setStatus(tabGroupingStrings.applying);
     const commit = (): GroupingCommitAttempt => {
+      // An animation may run between the lookup and the actual store write.
+      if (request.signal.aborted || preparedLayoutRevision !== useWorkspaceListStore.getState().layoutRevision) {
+        return { kind: "throw", error: new Error(tabGroupingStrings.applyPlanChanged) };
+      }
       try {
         applyTrace.mark("apply");
-        return { kind: "result", result: groupingBoundary.commit(edited, ticket) };
+        return {
+          kind: "result",
+          result: groupingBoundary.commit(edited, ticket, liveSessions),
+        };
       } catch (error) {
         return { kind: "throw", error };
       }
     };
     const finish = (attempt: GroupingCommitAttempt) => {
       applyTrace.finish(attempt.kind === "result" && attempt.result.commit.ok ? "applied" : "error");
+      if (applyInFlightRef.current !== request) return;
+      applyInFlightRef.current = null;
       setApplyingPreview(null);
       if (attempt.kind === "throw") {
         const message = attempt.error instanceof Error ? attempt.error.message : String(attempt.error);
@@ -2279,9 +2406,6 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
         setMode("edit");
         setStatus(message);
         setApplying(false);
-        queueMicrotask(() => {
-          applyInFlightRef.current = false;
-        });
         return;
       }
       const result = attempt.result;
@@ -2294,10 +2418,12 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
         setStale(result.commit.stale ?? []);
         setApplyErrors([message, ...result.commit.errors.filter((error) => error !== message)]);
         setApplying(false);
-        queueMicrotask(() => {
-          applyInFlightRef.current = false;
-        });
-        if (result.commit.kind === "preview_stale") {
+        if (result.commit.kind === "preview_stale" && edited.strategy === "kind" && !result.commit.stale) {
+          // The store refused to close a menu that now holds input.
+          setMode("confirm");
+          setStatus(hasNewLauncherDraft(edited) ? "" : result.commit.errors[0] ?? message);
+          setApplyErrors([]);
+        } else if (result.commit.kind === "preview_stale") {
           setMode("confirm");
           setStatus(tabGroupingStrings.ticketInvalidated);
         } else {
@@ -2347,7 +2473,6 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       }
       window.setTimeout(() => {
         setHighlightMoved(false);
-        applyInFlightRef.current = false;
         setApplying(false);
       }, 0);
       // The apply succeeded: the panel and Dashboard retire together so what
@@ -2368,9 +2493,11 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     };
     const animationStarted = applyMotionEnabled && (startApplyAnimationRef.current?.(callbacks) ?? false);
     if (!animationStarted) finish(commit());
-  }, [applied, applying, applyMotionEnabled, edited, onClose, preparedLayoutRevision, preparedPlan, ticket]);
+  }, [applied, applying, applyMotionEnabled, cancelApply, closing, edited, kindDraftChanged, mode, onClose,
+    open, preparedLayoutRevision, preparedPlan, reviewApplied, ticket, visible]);
 
   const undoGrouping = useCallback(() => {
+    if (applyInFlightRef.current) return;
     const result = groupingBoundary.undo();
     if (!result.ok) {
       const message = groupingUndoFailureMessage(result);
@@ -2406,19 +2533,23 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     : mode === "confirm" && ticket && preparedPlan === edited
       ? ticket.transaction.workspaces
       : displayedCompiled?.ok ? displayedCompiled.transaction.workspaces : workspaces;
-  const confirmationMovedTabIds = useMemo(
-    () => new Set(groupingMoveDiffs(previewCurrent, previewAfter).map((diff) => diff.tabId)),
-    [previewAfter, previewCurrent],
-  );
+  const expectedMoves = displayedCompiled?.ok ? displayedCompiled.transaction.expected.movedTabIds : undefined;
+  const plannedMoves = useMemo(() => expectedMoves ? new Set(expectedMoves) : undefined, [expectedMoves]);
+  const byKind = reviewApplied ? undo?.byKind === true : edited?.strategy === "kind";
+  const confirmationMovedTabIds = useMemo(() => {
+    if (mode !== "confirm" || (!applied && !reviewApplied)) return plannedMoves ?? new Set<string>();
+    return new Set(groupingMoveDiffs(previewCurrent, previewAfter, byKind).map((diff) => diff.tabId));
+  }, [mode, applied, reviewApplied, plannedMoves, previewAfter, previewCurrent, byKind]);
   const showBefore = (showCurrent && mode === "compare") || (confirmView === "current" && mode === "confirm");
   const previewWorkspaces = showBefore ? previewCurrent : previewAfter;
-  const changedWorkspaceIds = groupingChangedWorkspaceIds(workspaces, previewAfter);
-  const editMapWorkspaces = changedOnly
-    ? previewAfter.filter((workspace) => changedWorkspaceIds.has(workspace.id))
-    : previewAfter;
+  const editMapWorkspaces = useMemo(() => {
+    if (mode !== "edit" || !changedOnly) return previewAfter;
+    const changed = groupingChangedWorkspaceIds(workspaces, previewAfter);
+    return previewAfter.filter((workspace) => changed.has(workspace.id));
+  }, [mode, changedOnly, workspaces, previewAfter]);
   const editDropTargets = useMemo(
-    () => groupingEditDropTargets(edited, previewAfter, editSession?.stashedLayouts),
-    [editSession?.stashedLayouts, edited, previewAfter],
+    () => groupingEditDropTargets(mode === "edit" ? edited : null, previewAfter, editSession?.stashedLayouts),
+    [mode, editSession?.stashedLayouts, edited, previewAfter],
   );
   const targetsByDropId = useMemo(() => {
     const targets = new Map<string, GroupingEditTarget>([["keep-current", { kind: "unassigned" }]]);
@@ -2440,17 +2571,34 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
         candidate.panes.some((pane) => pane.id === mapKey)
       ));
       const paneTitle = group?.layout?.columns[target.columnIndex]?.panes[target.paneIndex]?.title
-        ?? mapKey;
+        ?? group?.title ?? tabGroupingStrings.title;
       names.set(
         groupingDropIdForTarget(target),
-        tabGroupingStrings.dropDestinationLabel(workspace?.name ?? group?.title ?? target.groupId, paneTitle),
+        tabGroupingStrings.dropDestinationLabel(shownName(workspace?.name ?? group?.title ?? target.groupId), paneTitle),
       );
     }
     return names;
   }, [editDropTargets, edited, previewAfter]);
+  const kindTabs = useMemo(() => edited?.strategy === "kind" && scan
+    ? new Map(scan.workspaces.flatMap((workspace) => workspace.panes.flatMap((pane) =>
+      pane.tabs.map((tab) => [tab.id, tab] as const))))
+    : null, [edited?.strategy, scan]);
+  const keptMenus = edited?.unassignedTabIds.filter((id) => kindTabs?.get(id)?.type === "launcher").length ?? 0;
+  const tabLabels = useMemo(() => kindTabs && kindGrouping.displayNames
+    ? kindGrouping.displayNames
+    : new Map((scan?.tabs ?? []).map((tab) => [tab.id, getTabDisplayLabel(kindTabs?.get(tab.id) ?? tab)])),
+    [kindTabs, kindGrouping.displayNames, scan, tabNames]);
+  const evidencePlan = kindTabs ? null : edited;
   const evidenceCards = useMemo(() => {
-    const cards = new Map<string, { name: string; reason: string }>();
+    const cards = new Map<string, GroupingEvidence>();
     if (!scan) return cards;
+    if (kindTabs) {
+      for (const [id, name] of tabLabels) {
+        const project = kindTabs.get(id)?.type === "launcher" ? "" : kindGrouping.labels?.get(id)?.project ?? "";
+        cards.set(id, { name, current: name, reason: name.includes(project) ? "" : project });
+      }
+      return cards;
+    }
     const identity = identitiesForScan(scan);
     const reasons: Record<string, string> = {
       folder_registry: "作業フォルダ", folder_words: "作業フォルダ", folder_child: "作業フォルダ",
@@ -2460,7 +2608,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     };
     for (const tab of scan.tabs) {
       const found = identity.tabs.get(tab.id)!;
-      const group = edited?.groups.find(g => g.adopted && g.disposition === "reorganize" && g.tabIds.includes(tab.id));
+      const group = evidencePlan?.groups.find(g => g.adopted && g.disposition === "reorganize" && g.tabIds.includes(tab.id));
       const destination = group?.destination.kind === "existing_workspace" ? group.destination.workspaceId
         : group?.destination.kind === "new_workspace" ? "" : tab.workspaceId;
       const name = displayNameForWorkspace(found, destination, identity.homes) ?? getTabDisplayLabel(tab);
@@ -2470,11 +2618,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       cards.set(tab.id, { name, reason: [...new Set(reason)].join(" · ") });
     }
     return cards;
-  }, [scan, edited]);
-
-  const tabLabels = useMemo(() => new Map(
-    (scan?.tabs ?? []).map((tab) => [tab.id, getTabDisplayLabel(tab)]),
-  ), [scan]);
+  }, [scan, evidencePlan, kindTabs, kindGrouping.labels, tabLabels]);
   const toggleTabSelection = useCallback((tabId: string) => {
     if (!edited || previewKindForTab(edited, tabId) === "untouched") return;
     setSelectedTabIds((current) => {
@@ -2620,11 +2764,27 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
       );
     },
   });
-  const requestClose = useCallback(() => {
-    if (groupingDragActive) return;
+  const requestClose = useCallback(async () => {
+    if (groupingDragActive || applyingPreview) return;
+    // The question does not stop an apply that is still being prepared.
+    cancelApply();
+    if (!applied && (editsMade || nameEdit) && !await confirmDiscard(tabGroupingStrings.discardOnClose)) return;
     onClose();
-  }, [groupingDragActive, onClose]);
-  const editStats = edited ? planCardStats(edited, scan?.baseline ?? []) : null;
+  }, [applied, applyingPreview, cancelApply, confirmDiscard, editsMade, groupingDragActive, nameEdit, onClose]);
+  const expectedEdit = mode === "edit" && displayedCompiled?.ok ? displayedCompiled.transaction.expected : null;
+  const kindPlanShown = !reviewApplied && edited?.strategy === "kind" ? edited : null;
+  const kindBlocked = kindPlanShown && kindDraftChanged ? tabGroupingStrings.kindDraftChanged
+    : kindPlanShown ? kindBlockedReason(kindPlanShown) : null;
+  const nothingToApply = displayedCompiled?.ok === true && edited !== null
+    && !groupingHasChanges(edited, workspaces, displayedCompiled.transaction);
+  // What the apply closes, and what it leaves alone in the other windows.
+  const kindNotes = [
+    kindPlanShown && displayedCompiled?.ok
+      ? tabGroupingStrings.kindCloses(kindPlanShown.closeTabIds?.length ?? 0, displayedCompiled.transaction.expected.emptyWorkspaceIds.length)
+      : "",
+    kindGrouping.otherWindows > 0 ? tabGroupingStrings.kindOtherWindows(kindGrouping.otherWindows) : "",
+  ].filter(Boolean);
+  const kindLocked = applying || Boolean(applied) || reviewApplied;
   const durabilityStatus = runtimeDurability.status !== "idle"
     ? runtimeDurability.status
     : commitDurability ?? "idle";
@@ -2633,22 +2793,6 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     : durabilityStatus === "deferred" || durabilityStatus === "failed"
       ? tabGroupingStrings.statusDurabilityWarning
       : null;
-  const attentionCategoryByTabId = useMemo(() => {
-    const categories: Record<string, "waiting" | "error" | "done" | null | undefined> = {};
-    for (const workspace of [...previewCurrent, ...previewAfter]) {
-      for (const pane of workspace.panes) {
-        for (const tab of pane.tabs) {
-          if (Object.prototype.hasOwnProperty.call(categories, tab.id)) continue;
-          categories[tab.id] = attentionCategory(
-            tab.id,
-            attentionBySession[tab.sessionId],
-            seenAttentionByTab,
-          );
-        }
-      }
-    }
-    return categories;
-  }, [attentionBySession, previewAfter, previewCurrent, seenAttentionByTab]);
   if (!visible) return null;
   const nextStep = nextGroupingStep(mode);
   const previousStep = previousGroupingStep(mode);
@@ -2657,11 +2801,14 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
     ? selectedDestination.kind === "new_workspace"
       ? selectedDestination.proposedName
       : selectedDestination.kind === "existing_workspace"
-        ? workspaces.find((workspace) => workspace.id === selectedDestination.workspaceId)?.name
-          ?? selectedDestination.workspaceId
+        ? (edited?.strategy === "kind" ? selectedDestination.proposedName : undefined)
+          ?? workspaces.find((workspace) => workspace.id === selectedDestination.workspaceId)?.name
+          ?? selectedGroup?.title ?? tabGroupingStrings.destinationCurrent
         : tabGroupingStrings.destinationCurrent
     : tabGroupingStrings.destinationCurrent;
   const enterMode = (target: GroupingStepId) => {
+    if (reviewApplied || applyInFlightRef.current) return;
+    setSessionsFailed(false);
     if (target !== "edit") {
       setSelectedTabIds(new Set());
       setMoveOpen(false);
@@ -2722,13 +2869,18 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
             <div className="cmux-tab-grouping-title">{tabGroupingStrings.title}</div>
             <div className="cmux-tab-grouping-header-copy">
               <div className="cmux-tab-grouping-status" role="status">
-                {analyzing ? (analysisInBackground ? tabGroupingStrings.analysisBackground : tabGroupingStrings.analysisStage(analysisStage)) : status}
+                {applying ? tabGroupingStrings.applying
+                  : reviewApplied || kindDraftChanged ? null
+                  : sessionsFailed ? tabGroupingStrings.kindSessionsFailed
+                  : analyzing ? (analysisInBackground ? tabGroupingStrings.analysisBackground : tabGroupingStrings.analysisStage(analysisStage))
+                  : preset === "kind" && kindGrouping.asking ? tabGroupingStrings.kindAsking
+                    : preset === "kind" && kindGrouping.askFailed ? tabGroupingStrings.kindAskFailed : status}
               </div>
               <div className="cmux-tab-grouping-headmeta">
                 {mode === "edit" && edited
                   ? tabGroupingStrings.planEditing(edited.title)
                   : tabGroupingStrings.headCounts(scan?.tabs.length ?? workspaces.flatMap((item) => item.panes.flatMap((pane) => pane.tabs)).length, workspaces.length)}
-                {analysisGeneratedAt !== null
+                {!reviewApplied && analysisGeneratedAt !== null
                   ? ` / ${groupingPreparedTime(analysisGeneratedAt)}${resultReadOnly ? "時点・参考表示" : "生成"}`
                   : ""}
               </div>
@@ -2752,7 +2904,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
               </button>
             ))}
           </nav>
-          <button type="button" className="cmux-tab-grouping-button is-ghost" disabled={applying} onClick={requestClose}>{tabGroupingStrings.close}</button>
+          <button type="button" className="cmux-tab-grouping-button is-ghost" disabled={Boolean(applyingPreview)} onClick={requestClose}>{tabGroupingStrings.close}</button>
         </header>
         <div className="cmux-tab-grouping-announcer" role="status" aria-live="polite">
           {liveAnnounce}
@@ -2763,32 +2915,95 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
 
         <div className="cmux-tab-grouping-presets">
           <div className="cmux-tab-grouping-preset-options" role="group" aria-label={tabGroupingStrings.presetLabel}>
-            {(["recommended", "active_watch", "main_sessions", "attribute"] as const).map(value => (
+            {(["kind", "recommended", "active_watch", "main_sessions"] as const).map(value => (
               <button
                 key={value}
                 type="button"
                 className={`cmux-tab-grouping-button${preset === value ? " is-primary" : ""}`}
                 data-grouping-preset={value}
                 aria-pressed={preset === value}
-                aria-describedby={preset === value ? "grouping-preset-description" : undefined}
+                aria-describedby={preset === value && value !== "kind" ? "grouping-preset-description" : undefined}
                 disabled={applying || Boolean(applied) || reviewApplied}
-                onClick={() => {
-                  if (preset === value) return;
+                onClick={async () => {
+                  if (preset === value || (editsMade && !await confirmDiscard(tabGroupingStrings.kindDiscardEdits))) return;
                   cancelJudge();
                   setAnalyzing(false);
+                  // Plans of one way must not stay on screen under the name of another.
+                  if (editsMade || preset === "kind" || value === "kind") {
+                    resetTransientUi();
+                    setMode("compare");
+                    setPlans([]);
+                    setScan(null);
+                    setParseError(null);
+                    setParseIssues([]);
+                    setAnalysisNotice(null);
+                    setAvailableAnalysis(null);
+                    setAnalysisFreshness(null);
+                    setAnalysisGeneratedAt(null);
+                    setAnalysisTimings(null);
+                  }
                   rememberGroupingPreset(value);
                   setPreset(value);
                 }}
               >
-                {value === "recommended" ? tabGroupingStrings.presetRecommended : strategyLabel(value)}
+                {value === "kind" ? tabGroupingStrings.presetKind : value === "recommended" ? tabGroupingStrings.presetRecommended : strategyLabel(value)}
               </button>
             ))}
           </div>
-          <div id="grouping-preset-description" className="cmux-tab-grouping-note">
-            {preset === "active_watch" ? tabGroupingStrings.strategyActiveWatchDescription
-              : preset === "main_sessions" ? tabGroupingStrings.strategyMainSessionsDescription
-                : preset === "attribute" ? tabGroupingStrings.strategyAttributeDescription : tabGroupingStrings.presetRecommendedDescription}
-          </div>
+          {preset === "kind" ? null : (
+            <div id="grouping-preset-description" className="cmux-tab-grouping-note">
+              {preset === "active_watch" ? tabGroupingStrings.strategyActiveWatchDescription
+                : preset === "main_sessions" ? tabGroupingStrings.strategyMainSessionsDescription
+                  : preset === "attribute" ? tabGroupingStrings.strategyAttributeDescription : tabGroupingStrings.presetRecommendedDescription}
+            </div>
+          )}
+          {preset === "kind" && kindGrouping.choice && !reviewApplied ? (
+            <div className="cmux-tab-grouping-kindbar">
+              <div className="cmux-tab-grouping-stepper" role="group" aria-label={tabGroupingStrings.kindCapacity}>
+                <span>{tabGroupingStrings.kindCapacity}</span>
+                <button
+                  type="button"
+                  className="cmux-tab-grouping-button"
+                  aria-label={tabGroupingStrings.kindFewer}
+                  disabled={kindLocked || kindGrouping.choice.count <= 1}
+                  onClick={() => changeKindChoice({ ...kindGrouping.choice!, count: kindGrouping.choice!.count - 1 })}
+                >
+                  −
+                </button>
+                <output>{kindGrouping.choice.count}</output>
+                <button
+                  type="button"
+                  className="cmux-tab-grouping-button"
+                  aria-label={tabGroupingStrings.kindMore}
+                  disabled={kindLocked || kindGrouping.choice.count >= 10}
+                  onClick={() => changeKindChoice({ ...kindGrouping.choice!, count: kindGrouping.choice!.count + 1 })}
+                >
+                  ＋
+                </button>
+                <span className="cmux-tab-grouping-note">{tabGroupingStrings.kindPaneWidth(kindGrouping.characters)}</span>
+              </div>
+              <div className="cmux-tab-grouping-stepper" role="group" aria-label={tabGroupingStrings.kindRows}>
+                <span>{tabGroupingStrings.kindRows}</span>
+                {([1, 2] as const).map((rows) => (
+                  <button
+                    key={rows}
+                    type="button"
+                    className={`cmux-tab-grouping-button${kindGrouping.choice!.rows === rows ? " is-primary" : ""}`}
+                    aria-pressed={kindGrouping.choice!.rows === rows}
+                    disabled={kindLocked || (rows === 2 && kindGrouping.choice!.count === 1)}
+                    onClick={() => {
+                      if (kindGrouping.choice!.rows !== rows) changeKindChoice({ ...kindGrouping.choice!, rows });
+                    }}
+                  >
+                    {tabGroupingStrings.kindRowsOption(rows)}
+                  </button>
+                ))}
+              </div>
+              {kindPlanShown && displayedCompiled?.ok && !applied ? (
+                <strong>{tabGroupingStrings.kindTotal(previewCurrent.length, previewAfter.length)}</strong>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {analysisNotice ? (
@@ -2827,7 +3042,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                 ) : null}
                 {displayedPlans.map((plan) => {
                   const displayedPlan = editedByPlan[plan.planId]?.plan ?? plan;
-                  const stats = planCardStats(displayedPlan, scan?.baseline ?? []);
+                  const stats = plan.strategy === "kind" ? null : planCardStats(displayedPlan, scan?.baseline ?? []);
                   return (
                     <button
                       type="button"
@@ -2846,10 +3061,28 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                     >
                       <div className="cmux-tab-grouping-card-title">
                         <span>{plan.title}</span>
-                        <span className="cmux-tab-grouping-meta">{strategyLabel(plan.strategy)}</span>
+                        {plan.strategy === "kind" ? null : <span className="cmux-tab-grouping-meta">{strategyLabel(plan.strategy)}</span>}
                       </div>
-                      <div>{plan.rationale}</div>
-                      <div className="cmux-tab-grouping-stats">
+                      {plan.strategy === "kind" ? (() => {
+                        const preview = previews.get(displayedPlan);
+                        const spaces = preview?.ok ? kindPlanSpaces(preview.transaction.workspaces) : null;
+                        const blocked = kindBlockedReason(displayedPlan)
+                          ?? (preview && !preview.ok ? groupingPreviewFailureMessage(preview) : null);
+                        return (
+                          <>
+                            {spaces ? <>
+                              <div className="cmux-tab-grouping-stats">
+                                <span className="cmux-tab-grouping-stat">{tabGroupingStrings.kindPlanCount(spaces.length)}</span>
+                              </div>
+                              <ul className="cmux-tab-grouping-names">
+                                {spaces.map((space) => <li key={space.id}>{shownName(space.name)} ({space.count})</li>)}
+                              </ul>
+                            </> : null}
+                            {blocked ? <div className="cmux-tab-grouping-error">{blocked}</div> : null}
+                          </>
+                        );
+                      })() : <div>{plan.rationale}</div>}
+                      {!stats ? null : <div className="cmux-tab-grouping-stats">
                         <span className="cmux-tab-grouping-stat">{tabGroupingStrings.movedCount(stats.moved)}</span>
                         <span className="cmux-tab-grouping-stat">{tabGroupingStrings.newWorkspaceCount(stats.newWorkspaces)}</span>
                         <span className="cmux-tab-grouping-stat">{tabGroupingStrings.keptCount(stats.kept)}</span>
@@ -2857,7 +3090,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                           <span className="cmux-tab-grouping-stat is-warn">{tabGroupingStrings.unassignedCount(displayedPlan.unassignedTabIds.length)}</span>
                         ) : null}
                         {stats.warnings > 0 ? <span className="cmux-tab-grouping-stat">{tabGroupingStrings.warningCount(stats.warnings)}</span> : null}
-                      </div>
+                      </div>}
                       {displayedPlan.warnings.length > 0 ? (
                         <ul className="cmux-tab-grouping-note">
                           {displayedPlan.warnings.map((warning, index) => (
@@ -2890,8 +3123,8 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                     current={previewCurrent}
                     plan={edited}
                     view={showCurrent ? "current" : "after"}
+                    movedTabIds={plannedMoves}
                     highlightMoved={highlightMoved}
-                    attentionCategoryByTabId={attentionCategoryByTabId}
                   />
                 ) : null}
               </div>
@@ -2901,12 +3134,13 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
           {mode === "edit" && edited && selectedPlanId ? (
             <>
               <div className="cmux-tab-grouping-col">
-                {editStats ? (
+                {currentPlanStats ? (
                   <div className="cmux-tab-grouping-editsummary">
                     {tabGroupingStrings.editSummary(
-                      editStats.moved,
-                      Math.max(0, editStats.kept - edited.unassignedTabIds.length),
-                      edited.unassignedTabIds.length,
+                      expectedEdit?.movedTabIds.length ?? currentPlanStats.moved,
+                      keptMenus + (expectedEdit?.keptTabIds.length ?? Math.max(0,
+                        currentPlanStats.kept - edited.unassignedTabIds.length - (edited.closeTabIds?.length ?? 0))),
+                      edited.unassignedTabIds.length - keptMenus,
                     )}
                     {selectedTabIds.size > 0 ? ` / ${tabGroupingStrings.selectedTabs(selectedTabIds.size)}` : ""}
                   </div>
@@ -2970,7 +3204,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                               : destination.kind === "new_workspace"
                                 ? tabGroupingStrings.destinationNew
                                 : workspaces.find((workspace) => workspace.id === destination.workspaceId)?.name
-                                  ?? destination.workspaceId}
+                                  ?? selectedGroup.title}
                           </button>
                         ))}
                       </div>
@@ -3085,20 +3319,24 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                     keepSelectionCurrent();
                   }}
                 >
-                  <div className="cmux-tab-grouping-group-title">{tabGroupingStrings.unassignedTitle}</div>
+                  <div className="cmux-tab-grouping-group-title">
+                    {keptMenus > 0 && keptMenus === edited.unassignedTabIds.length ? tabGroupingStrings.stateKept : tabGroupingStrings.unassignedTitle}
+                  </div>
                   <div className="cmux-tab-grouping-note">{tabGroupingStrings.keepTrayHint}</div>
                   {edited.unassignedTabIds.map((tabId) => {
-                    const tab = scan?.tabs.find((item) => item.id === tabId);
+                    const tab = kindTabs?.get(tabId) ?? scan?.tabs.find((item) => item.id === tabId);
+                    const state = kindTabs?.get(tabId)?.type === "launcher" ? "kept" : "unassigned";
+                    const label = tabLabels.get(tabId) ?? tabName(undefined);
                     return (
                       <button
-                          type="button"
-                          key={tabId}
-                          data-grouping-drop-control="chip"
-                          aria-pressed={selectedTabIds.has(tabId)}
-                          aria-label={tab ? getTabDisplayLabel(tab) : tabName(undefined)}
-                          title={tab ? getTabDisplayLabel(tab) : tabName(undefined)}
-                          className={`cmux-tab-grouping-chip is-unassigned${selectedTabIds.has(tabId) ? " is-selected" : ""}`}
-                          onClick={() => toggleTabSelection(tabId)}
+                        type="button"
+                        key={tabId}
+                        data-grouping-drop-control="chip"
+                        aria-pressed={selectedTabIds.has(tabId)}
+                        aria-label={label}
+                        title={label}
+                        className={`cmux-tab-grouping-chip is-${state}${selectedTabIds.has(tabId) ? " is-selected" : ""}`}
+                        onClick={() => toggleTabSelection(tabId)}
                       >
                         {tab ? <GroupingEvidenceName tab={tab} /> : tabName(undefined)}
                       </button>
@@ -3162,6 +3400,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                     current={workspaces}
                     plan={edited}
                     view="diff"
+                    movedTabIds={plannedMoves}
                     highlightMoved={false}
                     selectedTabIds={selectedTabIds}
                     onToggleTab={toggleTabSelection}
@@ -3185,7 +3424,6 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                         </div>
                       );
                     }}
-                    attentionCategoryByTabId={attentionCategoryByTabId}
                   />
                   {[...editDropTargets.entries()].flatMap(([dropId, target]) => {
                     if (target.kind !== "group") return [];
@@ -3327,6 +3565,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                     type="button"
                     className={`cmux-tab-grouping-button${confirmView === id ? " is-primary" : ""}`}
                     aria-pressed={confirmView === id}
+                    disabled={applying}
                     onClick={() => setConfirmView(id)}
                   >
                     {id === "side-by-side"
@@ -3339,6 +3578,8 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                   </button>
                 ))}
                 {!applied
+                  && !reviewApplied
+                  && !kindDraftChanged
                   && !applying
                   && !ticket
                   && preparedPlan === edited
@@ -3377,19 +3618,20 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
               {applied && editErrors.length > 0 ? (
                 <div className="cmux-tab-grouping-error">{editErrors[0]}</div>
               ) : null}
-              {!applied && displayedCompiled?.ok && edited ? (
+              {!reviewApplied && !applied && displayedCompiled?.ok && edited ? (
                 <div className="cmux-tab-grouping-summary">
                   <div>
                     {tabGroupingStrings.confirmSummary(
                       displayedCompiled.transaction.expected.movedTabIds.length,
-                      edited.groups.filter((group) => group.adopted && group.disposition === "reorganize" && group.destination.kind === "new_workspace").length,
-                      displayedCompiled.transaction.expected.keptTabIds.length,
+                      displayedCompiled.transaction.expected.newWorkspaceIds.length,
+                      displayedCompiled.transaction.expected.keptTabIds.length + keptMenus,
                     )}
                   </div>
                   <div>{tabGroupingStrings.confirmSummaryNote}</div>
-                  {displayedCompiled.transaction.expected.emptyWorkspaceIds.length > 0 ? (
-                    <div>{tabGroupingStrings.emptyWorkspaces(displayedCompiled.transaction.expected.emptyWorkspaceIds.length)}</div>
-                  ) : null}
+                  {kindPlanShown ? kindNotes.map((note) => <div key={note}>{note}</div>)
+                    : displayedCompiled.transaction.expected.emptyWorkspaceIds.length > 0 ? (
+                      <div>{tabGroupingStrings.emptyWorkspaces(displayedCompiled.transaction.expected.emptyWorkspaceIds.length)}</div>
+                    ) : null}
                 </div>
               ) : null}
               {confirmView === "side-by-side" ? (
@@ -3397,9 +3639,9 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                   key={`side-by-side-${confirmationMovedTabIds.size}`}
                   before={previewCurrent}
                   after={previewAfter}
-                  plan={edited}
+                  plan={reviewApplied ? null : edited}
+                  byKind={byKind}
                   highlightMoved={highlightMoved}
-                  attentionCategoryByTabId={attentionCategoryByTabId}
                   applyAnimationEnabled={applyMotionEnabled}
                   startApplyAnimationRef={startApplyAnimationRef}
                   landingDraftRef={landingDraftRef}
@@ -3412,11 +3654,10 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                 <PreviewWorkspaces
                   workspaces={previewWorkspaces}
                   current={previewCurrent}
-                  plan={edited}
+                  plan={reviewApplied ? null : edited}
                   view={confirmView}
                   highlightMoved={confirmView !== "current" && highlightMoved}
                   movedTabIds={confirmView === "current" ? new Set<string>() : confirmationMovedTabIds}
-                  attentionCategoryByTabId={attentionCategoryByTabId}
                 />
               )}
             </div>
@@ -3431,14 +3672,22 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
 
         <footer className="cmux-tab-grouping-footer">
           <div className="cmux-tab-grouping-footer-left">
-            <button type="button" className="cmux-tab-grouping-button" disabled={analyzing || applying} onClick={() => void analyze(true, { keepCurrent: plans.length > 0 })}>
+            <button type="button" className="cmux-tab-grouping-button" disabled={analyzing || kindLocked || (preset === "kind" && kindGrouping.asking && !kindDraftChanged)} onClick={async () => {
+              if (preset !== "kind") {
+                void analyze(true, { keepCurrent: plans.length > 0 });
+                return;
+              }
+              if (editsMade && !await confirmDiscard(tabGroupingStrings.kindDiscardEdits)) return;
+              startOver();
+              kindGrouping.reanalyze();
+            }}>
               {tabGroupingStrings.analyzeAgain}
             </button>
             {availableAnalysis ? (
               <button
                 type="button"
                 className="cmux-tab-grouping-button"
-                disabled={analyzing || applying || Boolean(applied)}
+                disabled={analyzing || kindLocked}
                 title={tabGroupingStrings.showReadyPlansHint}
                 onClick={() => hydrateAnalysis(availableAnalysis.analysis, "fresh", availableAnalysis.generatedAt)}
               >
@@ -3446,9 +3695,22 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
               </button>
             ) : null}
             <div className="cmux-tab-grouping-note">
-              {mode === "compare" && currentPlanStats ? `${tabGroupingStrings.planMoveNote(currentPlanStats.moved)} / ` : ""}
-              {preset === "attribute" ? tabGroupingStrings.attributeAnalysisNote(aiEnabled, aiProvider, attributeModel)
+              {mode === "compare" && currentPlanStats && preset !== "kind" ? `${tabGroupingStrings.planMoveNote(expectedMoves?.length ?? currentPlanStats.moved)} / ` : ""}
+              {preset === "kind" ? (
+                <>
+                  {mode === "confirm" ? null : kindNotes.map((note) => <div key={note}>{note}</div>)}
+                  {kindBlocked || (kindPlanShown && displayedCompiled && !displayedCompiled.ok) ? (
+                    <div className="cmux-tab-grouping-error">
+                      {kindBlocked ?? (displayedCompiled && !displayedCompiled.ok ? displayedCompiled.errors.join(" / ") : "")}
+                    </div>
+                  ) : null}
+                  {aiEnabled && !reviewApplied && !kindDraftChanged && (kindGrouping.asking || kindGrouping.askFailed)
+                    ? <div>{tabGroupingStrings.attributeAnalysisNote(true, aiProvider, attributeModel)}</div> : null}
+                </>
+              ) : preset === "attribute" ? tabGroupingStrings.attributeAnalysisNote(aiEnabled, aiProvider, attributeModel)
                 : `案件登録・作業フォルダ・会話の題名から配置案を作ります。${jevEnabled && aiEnabled ? `役割の判定には ${jevModel} を使います。` : ""}`}
+              {preset === "kind" && kindGrouping.saveFailed && !reviewApplied ? <div>{tabGroupingStrings.kindSaveFailed}</div> : null}
+              {undo?.status === "expired" ? <div>{tabGroupingStrings.kindUndoExpired}</div> : null}
               {editErrors.length > 0 ? ` / ${editErrors.join(" / ")}` : ""}
               {status !== tabGroupingStrings.ticketInvalidated && stale.length > 0
                 ? ` / ${stale.map((issue) => issue.message).join(" / ")}`
@@ -3463,16 +3725,35 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
           </div>
           <div className="cmux-tab-grouping-actions">
             {canReviewUndo ? (
-              <button type="button" className="cmux-tab-grouping-button" onClick={undoGrouping}>
+              <button type="button" className="cmux-tab-grouping-button" disabled={applying} onClick={undoGrouping}>
                 {tabGroupingStrings.undo}
               </button>
             ) : null}
             {canReviewApplied ? (
-              <button type="button" className="cmux-tab-grouping-button" onClick={() => { setReviewApplied(true); setMode("confirm"); }}>
+              <button type="button" className="cmux-tab-grouping-button" disabled={applying} onClick={() => {
+                cancelJudge();
+                setAnalyzing(false);
+                setTicket(null);
+                setPreparedPlan(null);
+                setPreparedLayoutRevision(null);
+                setReviewApplied(true);
+                setMode("confirm");
+              }}>
                 {tabGroupingStrings.undoReview}
               </button>
             ) : null}
-            {previousStep ? (
+            {reviewApplied && !applied && edited ? (
+              <button
+                type="button"
+                className="cmux-tab-grouping-button"
+                onClick={() => {
+                  setReviewApplied(false);
+                  setMode("compare");
+                }}
+              >
+                {tabGroupingStrings.backToProposal}
+              </button>
+            ) : previousStep ? (
               <button
                 type="button"
                 className="cmux-tab-grouping-button"
@@ -3487,7 +3768,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                 <button
                   type="button"
                   className="cmux-tab-grouping-button is-primary"
-                  disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || applying || Boolean(applied) || plans.length === 0 || Boolean(parseError) || editErrors.length > 0 || Boolean(displayedCompiled && !displayedCompiled.ok) || (displayedCompiled?.ok === true && displayedCompiled.transaction.expected.movedTabIds.length === 0)}
+                  disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || kindLocked || plans.length === 0 || Boolean(parseError) || editErrors.length > 0 || Boolean(displayedCompiled && !displayedCompiled.ok) || Boolean(kindBlocked) || (preset !== "kind" && nothingToApply)}
                   onClick={() => enterMode("confirm")}
                 >
                   {tabGroupingStrings.confirmPlan}
@@ -3495,7 +3776,7 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
                 <button
                   type="button"
                   className="cmux-tab-grouping-button"
-                  disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || applying || Boolean(applied) || plans.length === 0 || Boolean(parseError)}
+                  disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || kindLocked || plans.length === 0 || Boolean(parseError)}
                   onClick={() => enterMode("edit")}
                 >
                   {tabGroupingStrings.editPlan}
@@ -3505,9 +3786,9 @@ export function TabGroupingPanel({ open, visible, closing = false, intent = null
               <button
                 type="button"
                 className="cmux-tab-grouping-button is-primary"
-                disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || applying || Boolean(applied) || plans.length === 0 || Boolean(parseError) || editErrors.length > 0 || (mode === "confirm" && (!ticket || preparedPlan !== edited || confirmationInvalidated)) || Boolean(displayedCompiled && !displayedCompiled.ok) || (displayedCompiled?.ok === true && displayedCompiled.transaction.expected.movedTabIds.length === 0)}
+                disabled={resultReadOnly || !edited || emptyPresetPlan || analyzingWithoutPlan || kindLocked || plans.length === 0 || Boolean(parseError) || editErrors.length > 0 || (mode === "confirm" && (!ticket || preparedPlan !== edited || confirmationInvalidated)) || Boolean(displayedCompiled && !displayedCompiled.ok) || Boolean(kindBlocked) || ((mode === "confirm" || preset !== "kind") && nothingToApply)}
                 onClick={() => {
-                  if (mode === "confirm") apply();
+                  if (mode === "confirm") void apply();
                   else if (nextStep) enterMode(nextStep);
                 }}
               >

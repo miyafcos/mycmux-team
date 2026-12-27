@@ -11,7 +11,7 @@ export interface PresendReading {
   provider: PresendReadingProvider;
 }
 export type PresendResult = PresendReading | {
-  disposition: "attempted" | "superseded";
+  disposition: "attempted" | "superseded" | "model_unavailable";
   attempted?: boolean;
 };
 
@@ -66,12 +66,15 @@ export interface PresendRevision {
   target: ComposerTarget;
   revision: number;
   provider: PresendReadingProvider;
+  /** The model and effort in use; see `aiSetKey`. */
+  setKey?: string;
   ptyRevision?: number;
   conversationKey?: string;
 }
 export function samePresendRevision(request: PresendRevision, current: PresendRevision): boolean {
   return request.sessionId === current.sessionId && request.draft === current.draft
     && request.revision === current.revision && request.provider === current.provider
+    && request.setKey === current.setKey
     && request.target === current.target && request.ptyRevision === current.ptyRevision
     && request.conversationKey === current.conversationKey;
 }

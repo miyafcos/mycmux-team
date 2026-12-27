@@ -1,4 +1,6 @@
-import { getSessionOutputSnapshot, type SessionOutputSnapshot } from "./ipc";
+import { getSessionOutputSnapshot, resumeTerminalReconnects, terminalReconnectSuppression, type SessionOutputSnapshot } from "./ipc";
+import { terminalPaneStrings } from "../components/workspace/terminalPaneStrings";
+import { useToastStore } from "../stores/toastStore";
 import { withTerminalDeadline } from "./terminalDeadline";
 import { currentPtyRead, type PtyReadGeneration } from "./ptyReadGeneration";
 
@@ -13,7 +15,6 @@ export class TerminalStreamHealth {
   private visibleSince: number | null = null;
   private lastAppliedAt: number;
   private lastAppliedElapsed: number;
-  private lastReceivedElapsed: number;
   private unparsedSince: number | null = null;
   private progress?: { source: PtyReadGeneration; generation: number; receivedEnd: number };
   private parsedPosition?: { source: PtyReadGeneration; generation: number | undefined; end: number };
@@ -25,18 +26,17 @@ export class TerminalStreamHealth {
   private parseAdvanceAt: number | null = null;
   private firstPaintPairAt: number | null = null;
   private lastPaintPairAt: number | null = null;
-  private attempts: number[] = [];
+  private readonly attempts: number[] = [];
   private readonly now: () => number;
   private readonly elapsed: () => number;
   constructor(clock?: () => number) {
     this.now = clock ?? (() => Date.now());
     this.elapsed = clock ?? (() => performance.now());
     this.lastAppliedAt = this.now();
-    this.lastAppliedElapsed = this.lastReceivedElapsed = this.elapsed();
+    this.lastAppliedElapsed = this.elapsed();
   }
   received(unparsed = true): void {
-    this.lastReceivedElapsed = this.elapsed();
-    if (unparsed) this.unparsedSince ??= this.lastReceivedElapsed;
+    if (unparsed) this.unparsedSince ??= this.elapsed();
   }
   applied(): void {
     this.lastAppliedAt = this.now();
@@ -72,7 +72,6 @@ export class TerminalStreamHealth {
     this.progress = undefined;
     this.parsedPosition = undefined;
     this.unparsedSince = null;
-    this.lastReceivedElapsed = this.lastAppliedElapsed;
   }
   private matchedParse() {
     const sample = this.progress;
@@ -90,6 +89,11 @@ export class TerminalStreamHealth {
       generation: sample.generation, received_end: sample.receivedEnd,
       ...(parsed ? { parsed_end: parsed.end } : {}),
     };
+  }
+  get receivedEnd(): number | undefined { return this.progress?.receivedEnd; }
+  parsedEnd(source: PtyReadGeneration): number | undefined {
+    if (this.progress?.source === source) return this.matchedParse()?.end;
+    return this.parsedPosition?.source === source ? this.parsedPosition.end : undefined;
   }
   get renderCount(): number { return this.paintCount; }
   private resetPaintEvidence(): void {
@@ -128,20 +132,22 @@ export class TerminalStreamHealth {
   }
   attached(): void {
     this.applied();
-    this.lastReceivedElapsed = this.lastAppliedElapsed;
   }
-  inspect(visible: boolean, backendOutputAt: number | null | undefined): "channel-stall" | "write-stall" | null {
+  inspect(
+    visible: boolean, backendOutputAt: number | null | undefined, missedOutput = false, attempts = this.attempts,
+  ): "channel-stall" | "write-stall" | null {
     if (!visible) { this.visibleSince = null; return null; }
     const elapsed = this.elapsed();
     this.visibleSince ??= elapsed;
     const stalledSince = Math.max(this.visibleSince, this.lastAppliedElapsed, this.unparsedSince ?? 0);
-    if (backendOutputAt == null || backendOutputAt <= this.lastAppliedAt
+    // A present PTY may have saved scrollback but no live output timestamp yet.
+    if (backendOutputAt === undefined || (!missedOutput && (backendOutputAt === null || backendOutputAt <= this.lastAppliedAt))
       || elapsed - stalledSince < TERMINAL_STREAM_STALE_MS) return null;
-    this.attempts = this.attempts.filter(at => elapsed - at < TERMINAL_RECOVERY_WINDOW_MS);
-    if (this.attempts.length >= TERMINAL_RECOVERY_LIMIT
-      || (this.attempts.length > 0 && elapsed - this.attempts[this.attempts.length - 1] < TERMINAL_RECOVERY_COOLDOWN_MS)) return null;
-    this.attempts.push(elapsed);
-    return elapsed - this.lastReceivedElapsed >= TERMINAL_STREAM_STALE_MS ? "channel-stall" : "write-stall";
+    while (attempts.length && elapsed - attempts[0] >= TERMINAL_RECOVERY_WINDOW_MS) attempts.shift();
+    if (attempts.length >= TERMINAL_RECOVERY_LIMIT
+      || (attempts.length > 0 && elapsed - attempts[attempts.length - 1] < TERMINAL_RECOVERY_COOLDOWN_MS)) return null;
+    attempts.push(elapsed);
+    return this.unparsedSince === null ? "channel-stall" : "write-stall";
   }
 }
 
@@ -149,6 +155,7 @@ type Watch = {
   sessionId: string;
   visible: () => boolean;
   health: TerminalStreamHealth;
+  resync?: () => "retrying" | "missed" | undefined;
   paint?: { sized: () => boolean; repair: () => void };
   recover: (reason: "channel-stall" | "write-stall") => Promise<void>;
 };
@@ -156,13 +163,45 @@ type Watch = {
 /** One snapshot IPC per window/poll, only when at least one pane is writable. */
 export class TerminalHealthMonitor {
   private watches = new Set<Watch>();
+  // A tab can lose its mounted parser while its PTY keeps running.
+  private readonly attemptsBySession = new Map<string, number[]>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private recovering = false;
   private reconnectAfter = 0;
-  constructor(private readonly snapshot: () => Promise<SessionOutputSnapshot> = getSessionOutputSnapshot) {}
-  deferReconnects(delayMs: number): void {
-    this.reconnectAfter = Math.max(this.reconnectAfter, performance.now() + delayMs);
+  private reloadWait?: { id: string; until: number };
+  private lastHeld?: string;
+  constructor(private readonly snapshot: () => Promise<SessionOutputSnapshot> = () => getSessionOutputSnapshot()) {}
+  get suppressedMs(): number {
+    return Math.max(0, Math.ceil(Math.max(this.reconnectAfter, this.reloadWait?.until ?? 0) - performance.now()));
+  }
+  deferReconnects(delayMs: number, reload?: { documentId: string; requestId: string }): void {
+    const until = performance.now() + delayMs;
+    if (reload) {
+      const id = `${reload.documentId}:${reload.requestId}`;
+      // The event and the rejected invoke can arrive in either order.
+      if (id !== this.lastHeld) this.reloadWait = { id, until };
+    } else {
+      this.reconnectAfter = Math.max(this.reconnectAfter, until);
+    }
+  }
+  reloadHeld(documentId: string, requestId: string): void {
+    this.lastHeld = `${documentId}:${requestId}`;
+    if (this.reloadWait?.id === this.lastHeld) this.reloadWait = undefined;
+  }
+  notifyPause(until: number): void {
+    useToastStore.getState().pushToast(terminalPaneStrings.reconnectPaused, "warning", {
+      label: terminalPaneStrings.reconnect,
+      run: () => {
+        const wait = this.reloadWait;
+        void resumeTerminalReconnects(until).then(resumed => {
+          if (!resumed) return;
+          this.reconnectAfter = 0;
+          if (this.reloadWait === wait) this.reloadWait = undefined;
+          return this.poll();
+        }).catch(() => useToastStore.getState().pushToast(terminalPaneStrings.reconnectFailed, "warning"));
+      },
+    }, undefined, Infinity);
   }
   watch(watch: Watch): () => void {
     this.watches.add(watch);
@@ -190,11 +229,29 @@ export class TerminalHealthMonitor {
         if (!this.watches.has(watch)) continue;
         const visible = watch.visible();
         if (watch.paint) paintVisibility.set(watch, visible);
-        if (performance.now() < this.reconnectAfter) continue;
-        const reason = watch.health.inspect(visible, output[watch.sessionId]);
+        if (this.suppressedMs > 0) continue;
+        const resync = watch.resync?.();
+        const attempts = this.attemptsBySession.get(watch.sessionId) ?? [];
+        const reason = watch.health.inspect(visible, resync === "retrying" ? null : output[watch.sessionId],
+          resync === "missed", attempts);
         if (!reason) continue;
+        const now = attempts[attempts.length - 1];
+        for (const [id, history] of this.attemptsBySession) {
+          if (!history.length || now - history[history.length - 1] >= TERMINAL_RECOVERY_WINDOW_MS) {
+            this.attemptsBySession.delete(id);
+          }
+        }
+        this.attemptsBySession.set(watch.sessionId, attempts);
         this.recovering = true;
-        void watch.recover(reason).catch(() => {}).finally(() => { this.recovering = false; });
+        void watch.recover(reason).catch(error => {
+          const wait = terminalReconnectSuppression(error);
+          if (!wait) return;
+          // Only this poll owns an attempt while recovering is set.
+          attempts.pop();
+          if (wait.reload) this.deferReconnects(wait.delayMs, wait.reload);
+          else this.deferReconnects(wait.delayMs);
+          if (wait.pauseUntil) this.notifyPause(wait.pauseUntil);
+        }).finally(() => { this.recovering = false; });
         break;
       }
       if (!this.recovering) {

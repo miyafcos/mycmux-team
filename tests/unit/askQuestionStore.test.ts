@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { scanAskQuestion } from "../../src/lib/askQuestionScan";
+import { rowsOf } from "./fixtures/askDialog";
 import {
+  checkedOptionIndexes,
   ingestAskQuestionLines,
   questionKey,
   useAskQuestionStore,
@@ -140,6 +142,29 @@ describe("askQuestionStore", () => {
     const state = useAskQuestionStore.getState().bySession[sessionId];
     expect(state.drafts).toEqual({});
     expect(state.confirmedKeys).toEqual([]);
+  });
+
+  it("knows the request that was answered here until the next question comes up", () => {
+    const answered = () => useAskQuestionStore.getState().bySession[sessionId].answered;
+    ingestAskQuestionLines(sessionId, rowsOf("written"), 10, 7);
+    expect(answered()).toBeNull();
+    useAskQuestionStore.getState().noteAnswered(sessionId, "ask:1");
+    useAskQuestionStore.getState().clearScreen(sessionId, null, 11);
+    ingestAskQuestionLines(sessionId, ["⏺ 答えのとおりに直しました。"], 12, 8);
+    expect(answered()).toMatchObject({ attentionId: "ask:1" });
+    ingestAskQuestionLines(sessionId, rowsOf("lines"), 13, 9);
+    expect(answered()).toBeNull();
+  });
+
+  it("keeps the answers while the terminal takes a text of its own, and does not count that text as a tick", () => {
+    ingestAskQuestionLines(sessionId, rowsOf("severalWritten"), 10, 7);
+    const key = questionKey(scanAskQuestion(rowsOf("severalWritten"))!);
+    useAskQuestionStore.getState().setDraftChecked(sessionId, key, [1]);
+    ingestAskQuestionLines(sessionId, rowsOf("severalWritten", 6), 11, 8);
+    const state = useAskQuestionStore.getState().bySession[sessionId];
+    expect(state.draftChecked).toEqual({ [key]: [1] });
+    expect(state.screen?.options[4]).toMatchObject({ role: "typeSomething", checked: true });
+    expect(checkedOptionIndexes(state.screen!)).toEqual([1]);
   });
 
   it("drops ended sessions so an old question cannot linger", () => {

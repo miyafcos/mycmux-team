@@ -9,6 +9,7 @@ export const launcherStrings = {
   searchPlaceholder: "入力で検索 / 一覧から選択",
   launch: "新規に起動",
   terminal: "端末",
+  browser: "ブラウザ",
   runInTerminal: (command: string) => `端末で実行: ${command}`,
   commandSingleLine: "改行や制御文字は使えません。1 行で入力してください。",
   commandTooLong: "入力は 4,096 文字までにしてください",
@@ -42,6 +43,8 @@ export const launcherStrings = {
   subagentTooltip: "Claude がサブエージェントを起動するときに、仕事に合わせて選ぶモデルの候補",
   collabLabel: "併用",
   collabNone: "なし",
+  collabSearching: "併用できる AI を探しています",
+  collabCheckFailed: "併用できる AI を確認できませんでした",
   collabMissing: (tool: string) => tool + " が見つかりません",
   saveCombination: "この組み合わせを保存",
   savedCombinations: "よく使う組み合わせ",
@@ -65,25 +68,28 @@ export const launcherStrings = {
   changeCwd: "変更",
   changeCwdTooltip: "起動先を変える (開発・案件をすべて開く)",
   resume: "続きから",
+  resumeLoading: "履歴を読み込み中…",
   resumeEmpty: "再開できるセッションがありません",
   // 取得に失敗したときは 0 件と言い切らない (2026-09-17)。
   // Mac で一覧が空だったのは履歴が無かったからではなく読めなかったからで、
   // 同じ文言だったので原因にたどり着けなかった。理由は次の行に添える。
   resumeFailed: "履歴を読めませんでした",
+  resumeCheckFailed: "会話を確認できませんでした。もう一度選んでください。",
+  resumeWrongAccount: "アカウントが違うため開けません。使うアカウントのタブで会話を選んでください。",
+  resumeTabWithoutAgent: "この会話は、前に出たタブにあります。AI が動いていないときは、そのタブを閉じてから、もう一度選んでください。",
   resumeSettingsUnreadable:
     "保存済みの設定を読めなかったため、画面に表示中の設定を使います。",
   continuePreview: "直前の会話を再開",
-  // The history list reads Claude Code, Codex and claude-codex records only.
+  // The last-conversation shortcut remains available even without individual rows.
   listScopeContinueRows: (services: readonly ("grok" | "agy")[]) => `${unlistedNames(services)} の会話は一覧に出ません。直前の会話は上の行から再開できます。`,
   listScopeNotListed: (services: readonly ("grok" | "agy")[]) => `${unlistedNames(services)} の会話はこの一覧に出ません。`,
   listScopeContinueElsewhere: (services: readonly ("grok" | "agy")[]) =>
     `${unlistedNames(services)} の会話はこの一覧に出ません。直前の会話はランチャータブの「続きから」で再開できます。`,
-  listScopeCodexAccount:
-    "アカウントを指定したタブの Codex の会話は一覧に出ません。同じアカウントで Codex を起動し、/resume で選んでください。",
+  listScopeAccount: "アカウントを指定したタブの会話は出ません",
   // セクションに登録が無いとき (2026-09-05)。候補の件数は Phase 2 で足す。
   dirEmpty: "登録なし —",
   dirEmptyAction: "設定で登録",
-  dirEmptyTooltip: "設定 → ランチャーと再開 を開く",
+  dirEmptyTooltip: "設定 → 起動メニューと再開 を開く",
   // 候補があるときだけ件数を添える (Phase 2)。
   dirEmptyCandidates: (n: number) => `(候補 ${n} 件)`,
   // 右端に収まる長さで。日付より「どれくらい前か」の方が探しやすい。

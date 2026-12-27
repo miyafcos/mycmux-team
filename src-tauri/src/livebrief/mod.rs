@@ -6,7 +6,9 @@
 
 mod adapter;
 mod display_records;
-pub(crate) use display_records::init_display_records;
+pub(crate) use display_records::{enabled as reads_live_records, init_display_records};
+#[cfg(test)]
+pub(crate) use display_records::LIVE_FOR_TEST;
 mod archive_images;
 pub(crate) mod world_state;
 pub(crate) mod archive_projection;
@@ -32,6 +34,13 @@ mod native_ids;
 mod reducer;
 pub(crate) mod naming;
 mod telemetry;
+// What a record says for the seat, for dormancy and for resuming.
+pub(crate) mod record_failure;
+pub(crate) mod record_lookup;
+#[cfg_attr(not(test), allow(dead_code))] // The list of cut-off conversations calls it.
+pub(crate) mod midway;
+pub(crate) mod seat_reader;
+pub(crate) mod waiting_work;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -574,6 +583,7 @@ impl LiveBriefService {
                 None => reused.push(session_id.clone()),
             }
         }
+        telemetry::refresh_indexed_costs(&priors, &mut next, &mut reused);
         // RefreshInProgress excludes other writers. Release the reader's
         // handle before updating timestamps so the map stays unique.
         drop(priors);
@@ -862,10 +872,13 @@ impl LiveBriefService {
 
     /// Builds an excerpt from already-cached data without refreshing transcripts.
     pub(crate) fn context_excerpt(&self, pty_session_id: &str, max_chars: usize) -> Option<ContextExcerpt> {
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snapshot = state.sessions.get(pty_session_id)?;
-        let events = snapshot.events.iter().cloned().collect::<Vec<_>>();
-        excerpt::build_context_excerpt(&snapshot.brief, &events, max_chars)
+        let (brief, events) = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let snapshot = state.sessions.get(pty_session_id)?;
+            (snapshot.brief.clone(), snapshot.events.iter().cloned().collect::<Vec<_>>())
+        };
+        // Masking takes time, so it runs with the state unlocked.
+        excerpt::build_context_excerpt(&brief, &events, max_chars)
     }
 
     /// Read briefs and their evidence from the same sweep, without waking it.
@@ -1327,12 +1340,18 @@ fn clamp_event_limit(limit: Option<usize>) -> usize {
 
 /// How long an agent session with no transcript on disk stays "not found".
 const MISSING_TRANSCRIPT_TTL: Duration = Duration::from_secs(30);
+/// A directory that changed a moment ago looks the same after one more change. A
+/// CLI makes its directories as it starts, so its first record is searched for
+/// again as soon as their stamps can be told apart.
+const STAMP_SETTLES: Duration = Duration::from_secs(2);
+const SETTLING_TRANSCRIPT_TTL: Duration = Duration::from_secs(3);
 
 /// Recent misses retain the directory stamps observed before discovery. A new
 /// record invalidates the miss on the next existing read, including nested
 /// projects and newly created directories; no extra polling loop is needed.
 #[derive(Default)]
 struct MissingTranscripts {
+    /// When to search again.
     seen: HashMap<(String, String), Instant>,
     directories: HashMap<(String, String), Vec<(PathBuf, Option<SystemTime>)>>,
     paths: HashMap<(String, String), (PathBuf, Instant)>,
@@ -1342,20 +1361,19 @@ impl MissingTranscripts {
     fn suppressed(&self, kind: &str, session_id: &str, now: Instant) -> bool {
         self.seen
             .get(&(kind.to_string(), session_id.to_string()))
-            .is_some_and(|at| now.saturating_duration_since(*at) < MISSING_TRANSCRIPT_TTL)
+            .is_some_and(|again| now < *again)
     }
 
-    fn record(&mut self, kind: &str, session_id: &str, found: bool, now: Instant) {
+    fn record(&mut self, kind: &str, session_id: &str, found: bool, now: Instant, wait: Duration) {
         let key = (kind.to_string(), session_id.to_string());
         if found {
             self.seen.remove(&key);
             self.directories.remove(&key);
             return;
         }
-        self.seen
-            .retain(|_, at| now.saturating_duration_since(*at) < MISSING_TRANSCRIPT_TTL);
+        self.seen.retain(|_, again| now < *again);
         self.directories.retain(|key, _| self.seen.contains_key(key));
-        self.seen.insert(key, now);
+        self.seen.insert(key, now + wait);
     }
 }
 
@@ -1372,9 +1390,14 @@ const CODEX_TRANSCRIPT_STAMP_DEPTH: usize = 3;
 // Grok: <root>/<group>/<id>/updates.jsonl.
 const GROK_TRANSCRIPT_STAMP_DEPTH: usize = 2;
 
-/// Watch only directories that can directly contain this provider's records.
+struct TranscriptStamps {
+    entries: Vec<(PathBuf, Option<SystemTime>)>,
+    retry_after: Duration,
+}
+
+/// Watch the provider's directory layout, including missing files in fresh projects.
 /// An unusable snapshot retains the original thirty-second miss suppression.
-fn transcript_directory_stamps(kind: &str, roots: &[PathBuf], max_directories: usize) -> Option<Vec<(PathBuf, Option<SystemTime>)>> {
+fn transcript_directory_stamps(kind: &str, session_id: &str, roots: &[PathBuf], max_directories: usize) -> Option<TranscriptStamps> {
     let max_depth = match kind {
         "claude" | "claude-codex" => CLAUDE_TRANSCRIPT_STAMP_DEPTH,
         "codex" => CODEX_TRANSCRIPT_STAMP_DEPTH,
@@ -1384,6 +1407,9 @@ fn transcript_directory_stamps(kind: &str, roots: &[PathBuf], max_directories: u
     let mut pending: Vec<_> = roots.iter().cloned().map(|path| (path, 0)).collect();
     let mut visited = HashSet::new();
     let mut stamps = Vec::new();
+    // A session-scoped lookup appends the selected record roots to its cache key.
+    let id = session_id.split_once('\0').map_or(session_id, |(id, _)| id);
+    let mut retry_after = MISSING_TRANSCRIPT_TTL;
     while let Some((path, depth)) = pending.pop() {
         if stamps.len() >= max_directories { return None; }
         if !crate::agent_home_roots::record_path_allowed(&path) { continue; }
@@ -1398,9 +1424,22 @@ fn transcript_directory_stamps(kind: &str, roots: &[PathBuf], max_directories: u
         if !metadata.is_dir() { return None; }
         if !visited.insert(path.canonicalize().ok()?) { continue; }
         let modified = metadata.modified().ok()?;
-        // A new child can share a recent directory's coarse Windows mtime
-        // tick. As with the mapping index, only old stamps are reusable.
-        if !SystemTime::now().duration_since(modified).is_ok_and(|age| age >= Duration::from_secs(2)) { return None; }
+        if SystemTime::now().duration_since(modified).ok()? < STAMP_SETTLES {
+            // A recent directory can still reveal a change before the fallback retry.
+            retry_after = SETTLING_TRANSCRIPT_TTL;
+            // The first file may share the project's timestamp on coarse filesystems.
+            if depth == max_depth && archive::safe_id(kind, id) {
+                let record = match kind {
+                    "claude" | "claude-codex" => Some(path.join(format!("{id}.jsonl"))),
+                    "grok" if path.file_name().and_then(|s| s.to_str()) == Some(id) => Some(path.join("updates.jsonl")),
+                    _ => None,
+                };
+                if let Some(record) = record {
+                    stamps.push((record, None));
+                    continue;
+                }
+            }
+        }
         stamps.push((path.clone(), Some(modified)));
         if depth >= max_depth { continue; }
         for entry in std::fs::read_dir(&path).ok()? {
@@ -1412,11 +1451,11 @@ fn transcript_directory_stamps(kind: &str, roots: &[PathBuf], max_directories: u
             }
         }
     }
-    Some(stamps)
+    Some(TranscriptStamps { entries: stamps, retry_after })
 }
 
 fn transcript_discovery_roots(kind: &str) -> Vec<PathBuf> {
-    if crate::test_profile::is_active() {
+    if crate::test_profile::has_own_records() {
         return crate::test_profile::agent_projects_dir(kind).into_iter().collect();
     }
     if let Some(provider) = crate::agent_home_roots::provider(kind) {
@@ -1475,10 +1514,11 @@ fn locate_with_miss_cache_in_roots_limited(
     if let Some(path) = cached {
         if path.is_file() { return Some(path); }
     }
-    let directories = transcript_directory_stamps(kind, roots, max_directories);
+    let directories = transcript_directory_stamps(kind, session_id, roots, max_directories);
     let found = locate(kind, session_id);
     let mut cache = missing_transcripts().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.record(kind, session_id, found.is_some(), now);
+    let wait = directories.as_ref().map_or(MISSING_TRANSCRIPT_TTL, |snapshot| snapshot.retry_after);
+    cache.record(kind, session_id, found.is_some(), now, wait);
     if let Some(path) = &found {
         // Bound memory over long pane churn; eviction only costs a future walk.
         if cache.paths.len() >= 512 && !cache.paths.contains_key(&key) {
@@ -1489,14 +1529,14 @@ fn locate_with_miss_cache_in_roots_limited(
     } else {
         cache.paths.remove(&key);
         cache.directories.remove(&key);
-        if let Some(directories) = directories { cache.directories.insert(key, directories); }
+        if let Some(snapshot) = directories { cache.directories.insert(key, snapshot.entries); }
     }
     found
 }
 
 pub(crate) fn locate_transcript_for_session(kind: &str, session_id: &str, pty: &str) -> Result<Option<PathBuf>, String> {
     if let Some(provider) = crate::agent_home_roots::provider(kind) {
-        if crate::agent_home_roots::is_registered() && !crate::test_profile::is_active() {
+        if crate::agent_home_roots::is_registered() && !crate::test_profile::has_own_records() {
             let roots = crate::agent_home_roots::for_session(provider, pty)?;
             let key = format!("{session_id}\0{:?}", roots.iter().map(|root| &root.path).collect::<Vec<_>>());
             let mut error = None;
@@ -1507,7 +1547,7 @@ pub(crate) fn locate_transcript_for_session(kind: &str, session_id: &str, pty: &
                 }
             });
             if let Some(error) = error {
-                missing_transcripts().lock().unwrap_or_else(|p|p.into_inner()).record(kind, &key, true, Instant::now());
+                missing_transcripts().lock().unwrap_or_else(|p|p.into_inner()).record(kind, &key, true, Instant::now(), Duration::ZERO);
                 return Err(error);
             }
             return Ok(found.filter(|path| roots.iter().any(|root|path.starts_with(&root.path)) && crate::agent_home_roots::record_path_allowed(path)));
@@ -1518,7 +1558,7 @@ pub(crate) fn locate_transcript_for_session(kind: &str, session_id: &str, pty: &
 
 pub(crate) fn locate_record(kind: &str, session_id: &str) -> Result<Option<PathBuf>, String> {
     if let Some(provider) = crate::agent_home_roots::provider(kind) {
-        let roots = if crate::test_profile::is_active() {
+        let roots = if crate::test_profile::has_own_records() {
             crate::test_profile::agent_projects_dir(kind).map(|path| vec![crate::agent_home_roots::RecordRoot { origin: crate::agent_home_roots::Origin::Global, path }]).unwrap_or_default()
         } else { crate::agent_home_roots::all(provider) };
         return locate_record_in_roots(&roots, provider, session_id);
@@ -1536,7 +1576,7 @@ fn locate_record_in_roots(roots: &[crate::agent_home_roots::RecordRoot], provide
 
 fn locate_transcript(kind: &str, session_id: &str) -> Option<PathBuf> {
     if crate::agent_home_roots::provider(kind).is_some() { return locate_record(kind, session_id).ok().flatten(); }
-    let root = if crate::test_profile::is_active() {
+    let root = if crate::test_profile::has_own_records() {
         crate::test_profile::agent_projects_dir(kind)?
     } else { match kind {
         "claude" => crate::ailog::claude_root()?,
@@ -1657,7 +1697,9 @@ pub(crate) fn write_dormancy_record(
 /// Bounded read for a saved conversation; never creates a PTY or a live binding.
 pub(crate) fn read_dormancy_record_events(path: &Path, kind: &str, session_id: &str, pty: &str) -> Result<LiveSessionEvents, String> {
     let binding = dormancy_binding(kind, session_id, pty);
-    let snapshot = bootstrap_transcript(path, kind, &binding, "dormant-record")?;
+    let snapshot = bootstrap_transcript(path, kind, &binding, "dormant-record").map_err(|_| {
+        if matches!(path.try_exists(), Ok(false)) { "recordMissing" } else { "recordUnreadable" }
+    })?;
     Ok(LiveSessionEvents {
         pty_session_id: pty.into(),
         brief_revision: snapshot.brief.brief_revision,
@@ -1688,7 +1730,8 @@ fn bootstrap_transcript_seeded(
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat transcript: {error}"))?;
     crate::perf_timeline::mark("livebrief.bootstrap.enter", Some(&binding.pty_session_id));
     let window = read_conversation_window(path, kind, metadata.len(), max_bootstrap_bytes)?;
-    let base_offset = window.start;
+    let images = codex_rows(path, kind, &window, Some(max_bootstrap_bytes))?;
+    let base_offset = images.first().map_or(window.start, |row| row.range.start.min(window.start));
     crate::perf_timeline::mark_value("livebrief.bootstrap.bytes", Some(&binding.pty_session_id), Some(window.end - base_offset));
     let file_identity = file_identity(path, &metadata);
     // A missing first record carries only ongoing process work across polls.
@@ -1706,7 +1749,7 @@ fn bootstrap_transcript_seeded(
     if let Some(old) = same_conversation { reducer.inherit_open_work(&old.reducer); }
     let mut events = VecDeque::new();
     let mut history_events = Vec::new();
-    let parsed = window.parsed();
+    let parsed = parsed_window(&window, &images);
     let observed_end = window.end;
     reducer.naming_source(base_offset, observed_end, base_offset > 0 || parsed.skipped > 0, parsed.committed_end < observed_end);
     let (source_revision, decode_skipped) = apply_decoded_records(
@@ -1734,6 +1777,7 @@ fn bootstrap_transcript_seeded(
     warn_skipped_lines(path, parsed.skipped.saturating_add(decode_skipped));
     // History is best-effort only: a corrupt or locked history.db must never
     // stop livebrief's transcript poll or prevent its snapshot from updating.
+    restore_image_hashes(&images, &mut history_events);
     history.record(path, binding, history_events);
     let mut binding = binding.clone();
     binding.source_revision = source_revision;
@@ -1770,7 +1814,8 @@ fn transcript_user_prompts(
     let metadata = std::fs::metadata(path).map_err(|error| format!("stat transcript: {error}"))?;
     let window = read_conversation_window(path, kind, metadata.len(), MAX_PROMPT_SCAN_BYTES)?;
     let mut adapter = AgentAdapter::new(kind)?;
-    let parsed = window.parsed();
+    let images = codex_rows(path, kind, &window, Some(MAX_PROMPT_SCAN_BYTES))?;
+    let parsed = parsed_window(&window, &images);
     let mut prompts: VecDeque<TranscriptPrompt> = VecDeque::new();
     let mut source_revision = 0u64;
     for (raw, range) in parsed.records {
@@ -1828,6 +1873,81 @@ fn read_conversation_window(path: &Path, kind: &str, len: u64, budget: u64) -> R
     }
     let (bytes, start) = read_bootstrap_window_limited(path, len, budget)?;
     Ok(world_state::Window::plain(bytes, start))
+}
+
+// A large Codex image may be either a gap marker or the line cut by
+// the bootstrap window. Revisit just those spans, never a whole transcript.
+fn codex_rows(
+    path: &Path, kind: &str, window: &world_state::Window, budget: Option<u64>,
+) -> Result<Vec<archive_images::CodexRow>, String> {
+    if kind != "codex" { return Ok(Vec::new()); }
+    let cut = window.start > 0 && budget.is_some_and(|limit|
+        window.end - window.start + (MAX_LINE_BYTES as u64) < limit);
+    if !cut && !window.bytes.contains(&0xff) { return Ok(Vec::new()); }
+    let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path)
+        .map_err(|e| format!("open transcript image: {e}"))?;
+    let mut rows = Vec::new();
+    if cut {
+        let mut scan = archive_scan::Scan::older(window.start);
+        let mut scanner = archive_scan::Scanner::new(&mut file, window.start);
+        loop {
+            match scanner.next(&mut scan, &mut archive_scan::Budget::new())? {
+                archive_scan::Next::Pending => continue,
+                archive_scan::Next::End => break,
+                archive_scan::Next::Record(span) => {
+                    if span.end - span.start > MAX_LINE_BYTES as u64 {
+                        let range = ByteRange { start: span.start, end: span.end };
+                        if let Some(row) = archive_images::read_codex_row(&mut file, range)
+                            .map_err(|e| format!("read transcript image: {e}"))? { rows.push(row); }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (range, line) in window.lines() {
+        if line == b"\xff\n" && range.end - range.start > MAX_LINE_BYTES as u64 {
+            if let Some(row) = archive_images::read_codex_row(&mut file, range)
+                .map_err(|e| format!("read transcript image: {e}"))? { rows.push(row); }
+        }
+    }
+    Ok(rows)
+}
+
+fn parsed_window<'a>(window: &'a world_state::Window, rows: &'a [archive_images::CodexRow]) -> ParsedRecords<'a> {
+    let mut parsed = window.parsed();
+    if rows.is_empty() { return parsed; }
+    // Recompute the last gap: earlier malformed lines still break coverage.
+    let mut ordinary = std::mem::take(&mut parsed.records).into_iter().peekable();
+    let mut images = rows.iter().peekable();
+    parsed.skipped = 0;
+    parsed.gap_before = None;
+    if let Some(row) = images.next_if(|r| r.range.start < window.start) {
+        if row.text.is_empty() { parsed.committed_end = row.range.start; }
+        else { parsed.records.push((row.text.as_str(), row.range)); }
+    }
+    for (range, line) in window.lines() {
+        if range.end > parsed.committed_end { break; }
+        if let Some(record) = ordinary.next_if(|(_, r)| *r == range) {
+            parsed.records.push(record);
+        } else if let Some(row) = images.next_if(|r| r.range == range) {
+            if row.text.is_empty() { parsed.committed_end = range.start; break; }
+            parsed.records.push((row.text.as_str(), range));
+        } else if line != b"\n" && line != b"\r\n" {
+            parsed.skipped += 1;
+            parsed.gap_before = Some(parsed.records.len());
+        }
+    }
+    parsed
+}
+
+fn restore_image_hashes(rows: &[archive_images::CodexRow], events: &mut [JournalEvent]) {
+    if rows.is_empty() { return; }
+    for event in events {
+        if let Ok(i) = rows.binary_search_by_key(&event.envelope.source_byte_start, |row| row.range.start) {
+            rows[i].restore_hashes(event);
+        }
+    }
 }
 
 /// Read at most `max_bytes` from the end of the file. If the window starts
@@ -2012,13 +2132,45 @@ fn advance_transcript_with_history(
     };
     // This is the physical end actually read, even if the file grew since
     // the stat or a metadata row was elided from the decoding buffer.
+    let overflow = window.end.saturating_sub(snapshot.cursor.read_offset) > MAX_BOOTSTRAP_BYTES;
+    let mut prefix = None;
+    let (window, images) = if overflow {
+        // Preserve the send fence and the current turn when a single image
+        // spans the tail limit. Other oversized appends still need a bootstrap.
+        let error = "transcript tail exceeds bootstrap window";
+        if binding.agent_kind != "codex" || !window.bytes.ends_with(b"\xff\n") {
+            return Err(error.into());
+        }
+        let path = &snapshot.cursor.path;
+        let tail = read_conversation_window(path, "codex", metadata.len(), MAX_BOOTSTRAP_BYTES)?;
+        let rows = codex_rows(path, "codex", &tail, Some(MAX_BOOTSTRAP_BYTES))?;
+        let image = rows.first().filter(|r| r.range.end == tail.start && r.range.start >= base)
+            .ok_or(error)?;
+        let before = image.range.start - base;
+        if before + (tail.end - tail.start) > MAX_BOOTSTRAP_BYTES { return Err(error.into()); }
+        if before > 0 {
+            let mut file = crate::transcript_io::TranscriptFile::open("livebrief", path).map_err(archive_scan::io_error)?;
+            file.seek(SeekFrom::Start(base)).map_err(archive_scan::io_error)?;
+            let head = world_state::Window::append(file.take(before), Vec::new(), base).map_err(archive_scan::io_error)?;
+            if head.end != image.range.start { return Err(error.into()); }
+            prefix = Some(head);
+        }
+        (tail, rows)
+    } else {
+        let rows = codex_rows(&snapshot.cursor.path, &binding.agent_kind, &window, None)?;
+        (window, rows)
+    };
     let read_end = window.end;
     let appended = read_end.saturating_sub(snapshot.cursor.read_offset);
-    if appended > MAX_BOOTSTRAP_BYTES {
-        return Err("transcript tail exceeds bootstrap window".to_string());
-    }
     crate::perf_timeline::mark_value("livebrief.tail.bytes", Some(&binding.pty_session_id), Some(appended));
-    let parsed = window.parsed();
+    let mut parsed = parsed_window(&window, &images);
+    if let Some(head) = &prefix {
+        let mut prior = head.parsed();
+        if prior.committed_end != head.end || prior.skipped > 0 { return Err("incomplete image prefix".into()); }
+        parsed.gap_before = parsed.gap_before.map(|i| prior.records.len() + i);
+        prior.records.append(&mut parsed.records);
+        parsed.records = prior.records;
+    }
     snapshot.reducer.naming_source(0, read_end, parsed.skipped > 0, parsed.committed_end < read_end);
     let mut history_events = Vec::new();
     let committed_offset = parsed.committed_end;
@@ -2033,6 +2185,7 @@ fn advance_transcript_with_history(
     )?;
     warn_skipped_lines(&snapshot.cursor.path, parsed.skipped.saturating_add(decode_skipped));
     let pending_bytes = parsed.pending_bytes;
+    restore_image_hashes(&images, &mut history_events);
     history.record(&snapshot.cursor.path, binding, history_events);
     let mut binding = binding.clone();
     binding.source_revision = source_revision;
@@ -2169,6 +2322,14 @@ struct ParsedRecords<'a> {
 /// Keep source hashes and offsets over the original borrowed slice. Only the
 /// compact, structurally verified image envelope may bypass MAX_LINE_BYTES.
 fn live_record(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if raw.len() > MAX_LINE_BYTES && (raw.contains(r#""image_url""#) || raw.contains(r#""images""#)) {
+        let mut line = archive_images::Line::codex();
+        if line.feed(raw.as_bytes()) {
+            if let Some(record) = line.finish() {
+                return Some(std::borrow::Cow::Owned(record.value.to_string()));
+            }
+        }
+    }
     if raw.contains(r#""image""#) && raw.contains(r#""data""#) {
         if let Some(record) = archive_images::compact(raw.as_bytes()) {
             return serde_json::to_string(&record.value).ok()
@@ -2199,7 +2360,10 @@ fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
             continue;
         }
         match std::str::from_utf8(line) {
-            Ok(text) if line.len() <= MAX_LINE_BYTES || (line.len() as u64 <= archive_images::MAX_IMAGE_LINE
+            Ok(text) if line.len() <= MAX_LINE_BYTES
+                || (text.contains(r#""input_image""#) && text.contains(r#""image_url""#))
+                || (text.contains(r#""user_message""#) && text.contains(r#""images""#))
+                || (line.len() as u64 <= archive_images::MAX_IMAGE_LINE
                 && text.contains(r#""image""#) && text.contains(r#""data""#)) => records.push((text, range)),
             _ => {
                 skipped += 1;
@@ -2214,7 +2378,9 @@ fn complete_line_records(bytes: &[u8], base_offset: u64) -> ParsedRecords<'_> {
         tail.to_vec()
     } else {
         let deferred = (tail.len() as u64) < MAX_BOOTSTRAP_BYTES
-            && tail[..MAX_LINE_BYTES].windows(6).any(|w| w == br#""data""#);
+            && (tail[..MAX_LINE_BYTES].windows(6).any(|w| w == br#""data""#)
+                || tail[..MAX_LINE_BYTES].windows(11).any(|w| w == br#""image_url""#)
+                || tail[..MAX_LINE_BYTES].windows(8).any(|w| w == br#""images""#));
         if !deferred {
             committed_end = committed_end.saturating_add(tail.len() as u64);
             skipped += 1;
@@ -3110,6 +3276,85 @@ mod tests {
     }
 
     #[test]
+    fn codex_large_user_event_keeps_its_caption_and_waits_for_lf() {
+        let event = serde_json::json!({"type":"event_msg","payload":{"type":"user_message",
+            "images":[format!("data:image/png;base64,{}", "A".repeat(MAX_LINE_BYTES + 32))],
+            "message":"[Image #1] look"}});
+        let bytes = format!("{event}\n");
+        let pending = complete_line_records(&bytes.as_bytes()[..bytes.len()-1], 101);
+        assert_eq!((pending.skipped, pending.committed_end), (0, 101));
+        assert!(pending.pending_bytes.is_empty());
+        let parsed = complete_line_records(bytes.as_bytes(), 101);
+        assert_eq!(parsed.skipped, 0);
+        let (text, range) = parsed.records[0];
+        let compact = live_record(text).unwrap();
+        assert!(compact.len() < 1024);
+        let mut adapter = AgentAdapter::new("codex").unwrap();
+        let events = adapter.decode_record(&compact, range, 1).unwrap();
+        assert!(matches!(&events[0].kind, SemanticEventKind::UserMessage { text, .. } if text == "look"));
+        assert_eq!(events[0].source_byte_end, 101 + bytes.len() as u64);
+    }
+
+    #[test]
+    fn codex_image_live_tail_replays_once_with_original_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("rollout.jsonl");
+        let header = "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn\"}}\n";
+        let line = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<image name=[Image #1] path=/tmp/example.png>"},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{}", "A".repeat(MAX_LINE_BYTES*4))},
+            {"type":"input_text","text":"</image>"},{"type":"input_text","text":"[Image #1] look"}]}}).to_string();
+        let split = MAX_LINE_BYTES + 64;
+        std::fs::write(&path, format!("{header}{}", &line[..split])).unwrap();
+        let binding = test_binding();
+        let prior = bootstrap_transcript(&path, "codex", &binding, "epoch").unwrap();
+        assert!(prior.cursor.pending_bytes.is_empty());
+        assert_eq!(prior.cursor.committed_offset, header.len() as u64);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}\r", &line[split..]).unwrap();
+        let full = advance_transcript_with_history(prior, &path.metadata().unwrap(), &binding, "epoch", &mut TranscriptHistory::default()).unwrap();
+        assert_eq!(user_message_texts(&full), ["look"]);
+        assert_eq!(full.events[0].source_byte_start, header.len() as u64);
+        assert_eq!(full.events[0].source_byte_end, path.metadata().unwrap().len());
+        let range = ByteRange { start: header.len() as u64, end: full.cursor.committed_offset };
+        let mut input = std::fs::File::open(&path).unwrap();
+        let row = archive_images::read_codex_row(&mut input, range).unwrap().unwrap();
+        let expected = JournalEvent::from_raw_line(full.events[0].clone(), &line);
+        let mut journal = JournalEvent::from_raw_line(full.events[0].clone(), &row.text);
+        row.restore_hashes(&mut journal);
+        assert_eq!(journal.raw_hash, expected.raw_hash);
+        assert_eq!(journal.source_hash, expected.source_hash);
+        // The initial tail can begin inside an image.
+        let cut = bootstrap_transcript_windowed(&path, "codex", &binding, "epoch", 2 * MAX_LINE_BYTES as u64).unwrap();
+        assert_eq!(user_message_texts(&cut), ["look"]);
+        write!(file, "{}", codex_user_line("look")).unwrap();
+        let restored = bootstrap_transcript(&path, "codex", &binding, "epoch").unwrap();
+        assert_eq!(user_message_texts(&restored), ["look"]);
+        assert_eq!(restored.cursor.committed_offset, path.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn codex_image_beyond_viewer_limit_preserves_the_live_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("rollout.jsonl");
+        let binding = test_binding();
+        std::fs::write(&path, codex_user_line("before")).unwrap();
+        let prior = bootstrap_transcript(&path, "codex", &binding, "epoch").unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"turn_context","payload":{"turn_id":"turn"}})).unwrap();
+        file.write_all(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,"#).unwrap();
+        let block = vec![b'A'; archive_scan::BLOCK];
+        for _ in 0..=archive_images::MAX_IMAGE_LINE / block.len() as u64 { file.write_all(&block).unwrap(); }
+        file.write_all(br#""},{"type":"input_text","text":"look"}]}}"#).unwrap();
+        writeln!(file, "\n{}", codex_user_line("look").trim_end()).unwrap();
+        let next = advance_transcript_with_history(prior, &path.metadata().unwrap(), &binding, "epoch", &mut TranscriptHistory::default()).unwrap();
+        assert_eq!(user_message_texts(&next), ["before", "look"]);
+        assert_eq!(next.cursor.committed_offset, path.metadata().unwrap().len());
+    }
+
+    #[test]
     fn image_live_tail_resumes_a_large_unterminated_record_without_carrying_data() {
         let dir = tempfile::tempdir().unwrap();
         let _unit_home = crate::unit_test_dirs::fixture_home(&dir);
@@ -3217,8 +3462,8 @@ mod tests {
             fix1_age_transcript_tree(&root);
             let roots = [root.clone()];
             let limit = 3;
-            let stamps = transcript_directory_stamps(kind, &roots, limit)
-                .expect("auxiliary directories below project depth must not consume the limit");
+            let stamps = transcript_directory_stamps(kind, "test", &roots, limit)
+                .expect("auxiliary directories below project depth must not consume the limit").entries;
             assert_eq!(stamps.len(), 2);
             assert!(stamps.iter().all(|(path, _)| path == &root || path == &project));
             let id = Uuid::new_v4().to_string();
@@ -3257,8 +3502,8 @@ mod tests {
                 for component in &components { deepest.push(component); }
                 std::fs::create_dir_all(deepest.join("auxiliary").join("ignored")).unwrap();
                 fix1_age_transcript_tree(&root);
-                let stamps = transcript_directory_stamps(kind, &[root.clone()], components.len() + 1)
-                    .expect("only record-layout directories count toward the limit");
+                let stamps = transcript_directory_stamps(kind, "test", &[root.clone()], components.len() + 1)
+                    .expect("only record-layout directories count toward the limit").entries;
                 assert_eq!(stamps.len(), components.len() + 1);
                 assert!(stamps.iter().any(|(path, _)| path == &deepest));
                 assert!(stamps.iter().all(|(path, _)| path.strip_prefix(&root).unwrap().components().count() <= components.len()));
@@ -3268,7 +3513,7 @@ mod tests {
 
     #[test]
     fn fix1_b01_unavailable_stamps_keep_the_thirty_second_miss_suppression() {
-        for case in ["over-limit", "recent", "not-a-directory"] {
+        for case in ["over-limit", "ahead-of-the-clock", "not-a-directory"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("projects");
             let limit = 2;
@@ -3278,14 +3523,14 @@ mod tests {
                     std::fs::create_dir_all(root.join("project-b")).unwrap();
                     fix1_age_transcript_tree(&root);
                 }
-                "recent" => {
+                "ahead-of-the-clock" => {
                     std::fs::create_dir_all(&root).unwrap();
-                    fix1_set_directory_mtime(&root, SystemTime::now());
+                    fix1_set_directory_mtime(&root, SystemTime::now() + Duration::from_secs(3_600));
                 }
                 _ => std::fs::write(&root, b"synthetic non-directory").unwrap(),
             }
             let roots = [root];
-            assert!(transcript_directory_stamps("claude", &roots, limit).is_none(), "{case}");
+            assert!(transcript_directory_stamps("claude", "test", &roots, limit).is_none(), "{case}");
             let id = Uuid::new_v4().to_string();
             let walks = Cell::new(0);
             let locate = |_: &str, _: &str| -> Option<PathBuf> {
@@ -3322,7 +3567,8 @@ mod tests {
                 options.open(&root).unwrap().set_times(std::fs::FileTimes::new().set_modified(time)).unwrap();
             };
             stamp(modified);
-            assert_eq!(transcript_directory_stamps("claude", &[root.clone()], MAX_TRANSCRIPT_STAMP_DIRECTORIES).is_some(), stable);
+            let snapshot = transcript_directory_stamps("claude", "test", &[root.clone()], MAX_TRANSCRIPT_STAMP_DIRECTORIES).unwrap();
+            assert_eq!(snapshot.retry_after, if stable { MISSING_TRANSCRIPT_TTL } else { SETTLING_TRANSCRIPT_TTL });
             let id = Uuid::new_v4().to_string();
             let path = root.join(format!("{id}.jsonl"));
             let walks = Cell::new(0);
@@ -3340,10 +3586,38 @@ mod tests {
                 if stable { Some(path.clone()) } else { None });
             assert_eq!(walks.get(), if stable { 2 } else { 1 });
             if !stable {
+                assert_eq!(locate_with_miss_cache_in_roots("claude", &id, &[root.clone()],
+                    now + Duration::from_secs(1), &locate), None);
+                assert_eq!(walks.get(), 1);
                 assert_eq!(locate_with_miss_cache_in_roots("claude", &id, &[root],
-                    now + MISSING_TRANSCRIPT_TTL, &locate), Some(path));
-                assert_eq!(walks.get(), 2, "a recent mtime uses the original TTL fallback");
+                    now + SETTLING_TRANSCRIPT_TTL, &locate), Some(path));
+                assert_eq!(walks.get(), 2, "a directory made a moment ago is searched again once it settles");
             }
+        }
+    }
+
+    #[test]
+    fn fresh_projects_reveal_the_first_record_on_the_next_lookup() {
+        for kind in ["claude", "claude-codex", "grok"] {
+            let dir = tempfile::tempdir().unwrap();
+            let _home = crate::unit_test_dirs::fixture_home(&dir);
+            let id = Uuid::new_v4().to_string();
+            let project = match kind {
+                "claude" => crate::ailog::claude_root().unwrap().join("project"),
+                "claude-codex" => crate::ailog::claude_codex_root().unwrap().join("project"),
+                _ => crate::ailog::grok_root().unwrap().join("group").join(&id),
+            };
+            std::fs::create_dir_all(&project).unwrap();
+            let recent = SystemTime::now() - Duration::from_millis(500);
+            fix1_set_directory_mtime(&project, recent);
+            let lookup = || locate_transcript_for_session(kind, &id, "target").unwrap();
+            assert_eq!(lookup(), None);
+            let path = if kind == "grok" { project.join("updates.jsonl") }
+                else { project.join(format!("{id}.jsonl")) };
+            std::fs::write(&path, b"{}\n").unwrap();
+            // Creating the first record may not advance a new project's coarse stamp.
+            fix1_set_directory_mtime(&project, recent);
+            assert_eq!(lookup(), Some(path), "{kind}");
         }
     }
 
@@ -3443,18 +3717,18 @@ mod tests {
         // every time.
         let start = Instant::now();
         let mut missing = MissingTranscripts::default();
-        missing.record("claude", "s1", false, start);
+        missing.record("claude", "s1", false, start, MISSING_TRANSCRIPT_TTL);
         assert!(missing.suppressed("claude", "s1", start + Duration::from_secs(29)));
         assert!(!missing.suppressed("claude", "s1", start + MISSING_TRANSCRIPT_TTL), "the walk comes back");
         // Neither another session nor the same id under another agent is covered.
         assert!(!missing.suppressed("claude", "s2", start));
         assert!(!missing.suppressed("codex", "s1", start));
         // Finding it forgets the miss at once.
-        missing.record("claude", "s1", true, start);
+        missing.record("claude", "s1", true, start, MISSING_TRANSCRIPT_TTL);
         assert!(!missing.suppressed("claude", "s1", start));
         // Aged-out rows do not pile up, one per session id ever seen.
-        missing.record("claude", "gone", false, start);
-        missing.record("claude", "s3", false, start + MISSING_TRANSCRIPT_TTL);
+        missing.record("claude", "gone", false, start, MISSING_TRANSCRIPT_TTL);
+        missing.record("claude", "s3", false, start + MISSING_TRANSCRIPT_TTL, MISSING_TRANSCRIPT_TTL);
         assert_eq!(missing.seen.len(), 1);
     }
 

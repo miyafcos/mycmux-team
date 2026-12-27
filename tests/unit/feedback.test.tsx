@@ -16,7 +16,7 @@ vi.mock("../../src/components/feedback/feedbackImages", () => ({ normalizeFeedba
 vi.mock("../../src/stores/toastStore", () => ({ useToastStore: { getState: () => ({ pushToast: mocks.toast }) } }));
 import { FeedbackButton } from "../../src/components/feedback/FeedbackButton";
 import { FeedbackDialog } from "../../src/components/feedback/FeedbackDialog";
-import { feedbackStrings } from "../../src/components/feedback/feedbackStrings";
+import { feedbackErrorMessage, feedbackStrings } from "../../src/components/feedback/feedbackStrings";
 import { confirmFeedbackWindowClose } from "../../src/components/feedback/feedbackWindowClose";
 import { FeedbackDestinationSection } from "../../src/components/feedback/FeedbackDestinationSection";
 
@@ -298,6 +298,13 @@ describe("feedback entry and draft", () => {
     expect(localStorage.getItem("mycmux.feedback.draft.v1")).toBeNull();
     await open();
     expect(field("困っていること").value).toBe("");
+  });
+  it("shows the token error and settings destination when Rust rejects a revoked token", async () => {
+    mocks.send.mockRejectedValueOnce("送り先の鍵が使えません。設定の『改善の要望の送り先』を確かめてください。");
+    await open(); await fill(); await click("送る");
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain("送り先の API トークンが使えません。設定の『改善の要望の送り先』を確かめてください。");
+    expect(field("困っていること").value).toBe("表示が重なって読めません。");
   });
   it("does not display raw rejected errors and keeps the draft", async () => {
     mocks.send.mockRejectedValue(new Error("private-server-detail"));
@@ -592,8 +599,8 @@ describe("feedback review regressions", () => {
   });
   it("trims the destination and key before client validation and sending", async () => {
     await act(async () => { root.render(createElement(FeedbackDestinationSection)); });
-    await click("設定する");
-    await setField("Slack の鍵", "  xoxb-test-fake  ");
+    await click("変える");
+    await setField("Slack の API トークン", "  xoxb-test-fake  ");
     await setField("届け先", "  U000TEST1  ");
     await click("保存");
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith("xoxb-test-fake", "U000TEST1");
@@ -602,10 +609,10 @@ describe("feedback review regressions", () => {
     mocks.status.mockRejectedValue(new Error("unreadable"));
     await act(async () => { root.render(createElement(FeedbackDestinationSection)); });
     expect(button("外す").disabled).toBe(false);
-    await click("設定する"); await click("取消");
+    await click("設定する"); await click("やめる");
     expect(document.querySelector('[role="status"]')?.textContent).toBe("送り先を確かめられませんでした。");
     await click("設定する");
-    await setField("Slack の鍵", "xoxb-test-fake"); await setField("届け先", "C000TEST1"); await click("保存");
+    await setField("Slack の API トークン", "xoxb-test-fake"); await setField("届け先", "C000TEST1"); await click("保存");
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith("xoxb-test-fake", "C000TEST1");
     expect(document.body.textContent).toContain("設定済み");
   });
@@ -638,8 +645,10 @@ describe("feedback destination settings", () => {
     expect(document.body.textContent).toContain("改善の要望の送り先");
     expect(document.body.textContent).toContain("未設定");
     await click("設定する");
-    expect(field("Slack の鍵").getAttribute("type")).toBe("password");
-    await setField("Slack の鍵", "xoxb-test-fake");
+    expect(field("Slack の API トークン").getAttribute("type")).toBe("password");
+    expect(field("Slack の API トークン").style.fontSize).toBe("var(--cmux-text-13)");
+    expect(field("届け先").style.fontSize).toBe("var(--cmux-text-13)");
+    await setField("Slack の API トークン", "xoxb-test-fake");
     await setField("届け先", "C000TEST1");
     await click("保存");
     expect(mocks.save).toHaveBeenCalledExactlyOnceWith("xoxb-test-fake", "C000TEST1");
@@ -647,18 +656,23 @@ describe("feedback destination settings", () => {
     expect(document.body.innerHTML).not.toContain("xoxb-test-fake");
     expect(document.body.innerHTML).not.toContain("C000TEST1");
     expect(Object.values(localStorage).join("")).not.toContain("xoxb-test-fake");
-    await click("設定する");
-    expect(field("Slack の鍵").value).toBe("");
+    await click("変える");
+    expect(field("Slack の API トークン").value).toBe("");
     expect(field("届け先").value).toBe("");
+  });
+  it("translates only the exact destination error from Rust", () => {
+    const reason = "鍵と届け先の形を確かめてください。";
+    expect(feedbackErrorMessage(reason)).toBe("API トークンと届け先の形を確かめてください。");
+    expect(feedbackErrorMessage(reason + "private detail")).toBe("送れませんでした。");
   });
   it("validates key and destination locally and never sends them to status", async () => {
     await act(async () => { root.render(createElement(FeedbackDestinationSection)); });
-    await click("設定する");
-    await setField("Slack の鍵", "xoxp-test-wrong"); await setField("届け先", "C000TEST1"); await click("保存");
+    await click("変える");
+    await setField("Slack の API トークン", "xoxp-test-wrong"); await setField("届け先", "C000TEST1"); await click("保存");
     expect(mocks.save).not.toHaveBeenCalled();
-    await setField("Slack の鍵", "xoxb-test-fake"); await setField("届け先", "https://example.test"); await click("保存");
+    await setField("Slack の API トークン", "xoxb-test-fake"); await setField("届け先", "https://example.test"); await click("保存");
     expect(mocks.save).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("鍵と届け先の形を確かめてください。");
+    expect(document.body.textContent).toContain("API トークンと届け先の形を確かめてください。");
     expect(mocks.status.mock.calls.every(call => call.length === 0)).toBe(true);
   });
   it("requires confirmation before removal and restores unset status", async () => {

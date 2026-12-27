@@ -1,6 +1,7 @@
 """Singleton dispatch supervisor: ensure | run | once | stop | doctor."""
 from __future__ import annotations
 import argparse
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
@@ -17,9 +18,10 @@ from dispatch_send import load_bridge, load_agent_cli
 from guard_classify import Observation, Verdict, classify, current_input_line, input_body, screen_fingerprint, pending_matches
 from guard_actions import (Actions, root_path, read_json, atomic_json, append_json, stamp,
                            json_rows, pending_by_session, resolve_pending, hidden_kwargs, OPS, append_json_capped,
-                           STATE_CHANGED)
+                           SEND_TIMEOUT_SECONDS, STATE_CHANGED)
 
 AGENTS = {"claude", "codex", "grok"}
+ASK_TIMEOUT_SECONDS = 10
 
 #: Actions that cannot change anything by being repeated. Re-running them only
 #: re-writes audit rows: the escalation itself is deduplicated for 30 minutes
@@ -174,7 +176,7 @@ def ensure(root=None, *, input_scope=None, dry_run=None, wait_sec=25):
 def pending_asks():
     try:
         result = subprocess.run([sys.executable, "-X", "utf8", str(OPS), "list", "--asks"],
-            capture_output=True, text=True, encoding="utf-8", timeout=10, **hidden_kwargs())
+            capture_output=True, text=True, encoding="utf-8", timeout=ASK_TIMEOUT_SECONDS, **hidden_kwargs())
         if result.returncode:
             return None
         return {cols[2] for line in result.stdout.splitlines()[1:]
@@ -245,6 +247,15 @@ class Guard:
 
     def cycle(self, session=None, *, operate_once=False):
         cycle_start = time.monotonic()
+        # Leave a second to commit the heartbeat before the 30-second lease expires.
+        self.actions.cycle_deadline = cycle_start + 29.0
+        self.deferred = False
+        try:
+            return self._cycle(cycle_start, session, operate_once)
+        finally:
+            self.actions.cycle_deadline = None
+
+    def _cycle(self, cycle_start, session, operate_once):
         now = self.now()
         dry_run = self.dry_run and not operate_once
         self.actions.begin_cycle()
@@ -284,15 +295,33 @@ class Guard:
         if session:
             targets &= {session}
         pending = pending_by_session(self.root)
-        asks = set() if dry_run else self.asks()
+        asks = set() if dry_run else None
+        if not dry_run and time.monotonic() + ASK_TIMEOUT_SECONDS <= self.actions.cycle_deadline:
+            asks = self.asks()
         # Only tabs actually seen alive after monitoring started generate disappearance alerts.
         seen_alive = set(self.state.get("seen_alive_sessions", []))
         if "initial_alive_sessions" not in self.state:
             self.state["initial_alive_sessions"] = sorted(sid for sid, t in all_tabs.items()
                                                          if t.get("lifecycle", "alive") == "alive")
         seen_alive.update(sid for sid, t in all_tabs.items() if t.get("lifecycle", "alive") == "alive")
-        records = dict(self.state["targets"]) if session else {}
-        for sid in sorted(targets):
+        records = {sid: record for sid, record in self.state["targets"].items() if session or sid in targets}
+        ordered = sorted(targets)
+        resume = self.state.pop("next_session", None) if not session else None
+        if resume:
+            pivot = bisect_left(ordered, resume)
+            ordered = ordered[pivot:] + ordered[:pivot]
+
+        def defer(sid):
+            if time.monotonic() + SEND_TIMEOUT_SECONDS <= self.actions.cycle_deadline:
+                return False
+            self.deferred = True
+            if not session:
+                self.state["next_session"] = sid
+            return True
+
+        for sid in ordered:
+            if defer(sid):
+                break
             tab, child = all_tabs.get(sid), children.get(sid)
             old = self.state["targets"].get(sid, {})
             counters = dict(old.get("counters", {}))
@@ -380,6 +409,12 @@ class Guard:
                                   "Continue after the observed denial", [], {})
             if not tab and sid not in seen_alive:
                 verdict = Verdict("tab_gone", "mark_lost", "Initial ledger reconciliation", [], {})
+            # Reads can consume the remaining budget. Keep the old attempt count on deferral.
+            if defer(sid):
+                # A consistently slow first tab must not starve the rest.
+                if sid == resume and len(ordered) > 1:
+                    self.state["next_session"] = ordered[1]
+                break
             terminal = old.get("terminal")
             settled = (terminal is not None
                        and terminal.get("cls") == verdict.cls
@@ -423,7 +458,7 @@ class Guard:
                 "counters": counters, "present": obs.present}
         alerts = {"cards": 0, "events": 0} if dry_run else self.actions.flush_escalations()
         current = read_json(self.root / "state.json", {}) or {}
-        self.state.update(pid=os.getpid(), last_cycle_at=stamp(), cycle_epoch=now,
+        self.state.update(pid=os.getpid(), last_cycle_at=stamp(), cycle_epoch=self.now(),
                           input_scope=self.input_scope, dry_run=self.dry_run, targets=records,
                           seen_alive_sessions=sorted(seen_alive), alerts=alerts,
                           cycle_duration_sec=round(time.monotonic() - cycle_start, 3),
@@ -448,7 +483,13 @@ def run(args):
                      lease_token=lock.token, cycle_epoch=time.time())
         atomic_json(root / "state.json", state)
         cli = load_agent_cli()
-        bridge = load_bridge().Bridge(cli.send_request)
+
+        def transport(cmd, args):
+            if not hasattr(cli, "send_request_until"):
+                raise RuntimeError("Update the mycmux agent CLI before starting the guard")
+            return cli.send_request_until(cmd, args, guard.actions.deadline)
+
+        bridge = load_bridge().Bridge(transport)
         guard = Guard(bridge, input_scope=args.input_scope, dry_run=args.dry_run, ledger_path=Path(
             os.environ.get("DISPATCH_LEDGER", str(ledger.DEFAULT_LEDGER))))
         guard.actions.lease_check = lock.owns
@@ -456,10 +497,14 @@ def run(args):
         while True:
             if not lock.owns():
                 return 0
-            if (read_json(root / "state.json", {}) or {}).get("stop_requested"):
+            current = read_json(root / "state.json", {}) or {}
+            if current.get("stop_requested") or current.get("lease_token") != lock.token:
                 return 0
             start = time.monotonic()
             try:
+                # The poll interval and a slow cycle together can exceed the lease.
+                current["cycle_epoch"] = time.time()
+                atomic_json(root / "state.json", current)
                 requests = list(json_rows(root / "once_requests.jsonl"))
                 last_id = guard.state.get("last_once", {}).get("id")
                 unhandled = requests
@@ -471,7 +516,7 @@ def run(args):
                 guard.cycle(args.session if args.command == "once" else request.get("session") if request else None,
                             operate_once=(bool(request) and not request.get("dry_run")) or
                                          (args.command == "once" and not args.dry_run))
-                if request:
+                if request and not guard.deferred:
                     guard.state["last_once"] = dict(request, completed_at=stamp())
                     atomic_json(root / "state.json", guard.state)
                 outage_since = None

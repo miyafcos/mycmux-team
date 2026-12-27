@@ -58,6 +58,7 @@ export function applyTabAccountToLaunchEnv(env: Record<string, string>, kind: st
   for (const key of Object.keys(env)) {
     if (["CLAUDE_CODE_OAUTH_TOKEN", "MYCMUX_LAUNCH_ACCOUNT", "CODEX_HOME", "GROK_HOME", "CODEX_SQLITE_HOME", "GROK_AUTH_PATH", "GROK_LEADER_SOCKET", "MYCMUX_ACCOUNT_HOME_KIND"].includes(key.toUpperCase())) delete env[key];
   }
+  if (kind === "grok-resume") kind = "grok";
   // Saved IDs are validated by the backend: a corrupt ID must fail, not fall back.
   if (kind && ["claude", "codex", "grok"].includes(kind) && accountId !== undefined) {
     env.MYCMUX_LAUNCH_ACCOUNT = accountId;
@@ -109,9 +110,21 @@ function nextCodexPositional(args: string[], start = 0, pastTerminator = false):
   return null;
 }
 
+// A restored tab can retain the selected Codex record after launch flags have been cleared.
+export function matchesCodexListSource(source: string | undefined, id: string | undefined): boolean {
+  if (!source || !id || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return false;
+  return source.endsWith(id + ".jsonl") || source.endsWith(id + ".jsonl.zst");
+}
+
 export function buildAgentRecoveryLaunch(params: TerminalLaunchParams, kind: string, sessionId: string, fresh: boolean): TerminalLaunchParams {
   const env: Record<string, string> = { ...params.launchEnv, MYCMUX_AGENT_KIND: kind, MYCMUX_SESSION_ID: sessionId, MYCMUX_RESUME: kind };
   applyTabAccountToLaunchEnv(env, kind, params.agentAccountId ?? params.launchEnv?.MYCMUX_LAUNCH_ACCOUNT);
+  if (!fresh && kind === "codex" && matchesCodexListSource(env.MYCMUX_CODEX_LIST_SOURCE, sessionId)) {
+    env.MYCMUX_LAUNCH_KIND = "list-resume";
+  } else {
+    delete env.MYCMUX_CODEX_LIST_SOURCE;
+  }
+  if (fresh && env.MYCMUX_LAUNCH_KIND === "list-resume") delete env.MYCMUX_LAUNCH_KIND;
   const prefix = recoveryAgentPrefix(params.command, params.args);
   let args = [...params.args];
   if (prefix !== null) {
@@ -136,6 +149,9 @@ export function buildAgentRecoveryLaunch(params: TerminalLaunchParams, kind: str
       args.splice(promptStart < 0 ? args.length : promptStart, 0, fresh ? "--session-id" : "--resume", sessionId);
     }
     args = [...executableArgs, ...args];
+  }
+  // List resumes use the validated session ID even when the command is a shell.
+  if (prefix !== null || env.MYCMUX_LAUNCH_KIND === "list-resume") {
     delete env.MYCMUX_LAUNCH_TARGET;
   } else {
     // The existing launcher owns shell quoting and provider-specific options.

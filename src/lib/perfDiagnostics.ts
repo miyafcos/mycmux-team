@@ -176,6 +176,12 @@ function dominantFrameWork(frame: LongAnimationFrame): { workKind: RendererWork;
 
 let rendererHeartbeatCleanup: (() => void) | null = null;
 let lastLongTaskMs: number | null = null;
+type ReadyDocument = [string, number];
+let sendReadyHeartbeat: ((id: ReadyDocument) => void) | undefined;
+
+export function reportRendererReady(publisher: string | undefined, generation: number): void {
+  if (Number.isSafeInteger(generation)) sendReadyHeartbeat?.([publisher ?? "", generation]);
+}
 
 export function rendererHeapUsedMib(): number | null {
   const heap = globalThis.performance ? readHeapSnapshot(globalThis.performance) : null;
@@ -237,9 +243,10 @@ export function initializeRendererHeartbeat(): () => void {
 
   const input = observeRendererInput();
   let previousHeapMib: number | null = null;
+  let readyDocument: ReadyDocument | undefined;
   let heartbeatId: ReturnType<typeof globalThis.setInterval>;
   try {
-    heartbeatId = globalThis.setInterval(() => {
+    const send = () => {
       try {
         const heapMib = rendererHeapUsedMib();
         const heapAlert = heapMib !== null && (heapMib >= 600 || (previousHeapMib !== null && previousHeapMib > 0 && heapMib >= previousHeapMib * 2));
@@ -263,6 +270,7 @@ export function initializeRendererHeartbeat(): () => void {
           visibility,
           focus: document.hasFocus(),
           input: input?.take(),
+          ...(readyDocument && { readyDocument }),
           heapAlert, ...counts,
           progress: {
             timerDelayMs,
@@ -279,7 +287,14 @@ export function initializeRendererHeartbeat(): () => void {
       } catch {
         // Older backends can lack the command, and metrics are optional.
       }
-    }, RENDERER_HEARTBEAT_INTERVAL_MS);
+    };
+    heartbeatId = globalThis.setInterval(send, RENDERER_HEARTBEAT_INTERVAL_MS);
+    sendReadyHeartbeat = id => {
+      if (readyDocument) return;
+      readyDocument = id;
+      // Do not spend up to half the recovery deadline waiting for the next tick.
+      send();
+    };
   } catch {
     try { observer?.disconnect(); } catch { /* optional diagnostics */ }
     input?.stop();
@@ -294,6 +309,7 @@ export function initializeRendererHeartbeat(): () => void {
     clearHeartbeat(heartbeatId);
     input?.stop();
     try { observer?.disconnect(); } catch { /* optional diagnostics */ }
+    sendReadyHeartbeat = undefined;
     rendererHeartbeatCleanup = null;
   };
   import.meta.hot?.dispose(rendererHeartbeatCleanup);

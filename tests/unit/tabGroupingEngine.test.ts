@@ -83,17 +83,17 @@ function initialLayout(): Workspace[] {
 
 function applyCapacityViolation(
   workspaces: Workspace[],
-  kind: "five-columns" | "five-panes",
+  kind: "five-columns" | "eleven-columns" | "five-panes",
   workspaceIndex = 1,
 ): Workspace[] {
   const target = workspaces[workspaceIndex];
-  const panes = Array.from({ length: 5 }, (_, index) => (
+  const panes = Array.from({ length: kind === "eleven-columns" ? 11 : 5 }, (_, index) => (
     pane(`${target.id}-capacity-pane-${index}`, [tab(`${target.id}-capacity-tab-${index}`)])
   ));
   target.panes = panes;
-  target.splitColumns = kind === "five-columns"
-    ? panes.map((item) => [item.id])
-    : [panes.map((item) => item.id)];
+  target.splitColumns = kind === "five-panes"
+    ? [panes.map((item) => item.id)]
+    : panes.map((item) => [item.id]);
   target.gridTemplateId = "4x4";
   target.columnWidths = Array.from({ length: target.splitColumns.length }, () => 100);
   target.rowHeightsPerCol = target.splitColumns.map((column) => (
@@ -684,22 +684,31 @@ describe("Gate 1 deterministic allocation and identity", () => {
     expect(target?.splitColumns).toHaveLength(4);
   });
 
-  it("rejects layouts above the four-column and four-pane limits", () => {
+  it("takes ten columns and rejects layouts above the ten-column and four-pane limits", () => {
     const current = initialLayout();
-    current[0].panes[0].tabs.push(tab("t4"), tab("t5"));
-    const allIds = ["t1", "t2", "t3", "t4", "t5"];
+    current[0].panes[0].tabs.push(...Array.from({ length: 8 }, (_, index) => tab(`t${index + 4}`)));
+    const allIds = Array.from({ length: 11 }, (_, index) => `t${index + 1}`);
     const engine = createGroupingEngine();
-    const columnsPlan = planFor(allIds, allIds);
-    columnsPlan.groups[0].layout = {
-      columns: Array.from({ length: 5 }, (_, index) => ({
-        panes: [{ title: `列${index + 1}`, role: "worker", tabIds: [allIds[index]] }],
+    const columnsOfIds = (ids: string[]) => ({
+      columns: ids.map((id, index) => ({
+        panes: [{ title: `列${index + 1}`, role: "worker" as const, tabIds: [id] }],
       })),
-    };
+    });
+    const tenPlan = planFor(allIds, allIds.slice(0, 10), { destinationWorkspaceId: "ws-b" });
+    tenPlan.groups[0].layout = columnsOfIds(allIds.slice(0, 10).filter((id) => id !== "t3"));
+    tenPlan.groups[0].tabIds = allIds.slice(0, 10).filter((id) => id !== "t3");
+    tenPlan.groups[1].tabIds.push("t3");
+    const ten = engine.compileGroupingPlan(tenPlan, current, contextFor(current, "seed-ten"));
+    expect(ten.ok).toBe(true);
+    if (ten.ok) expect(ten.transaction.workspaces.find((item) => item.id === "ws-b")?.splitColumns).toHaveLength(10);
+
+    const columnsPlan = planFor(allIds, allIds);
+    columnsPlan.groups[0].layout = columnsOfIds(allIds);
     const columns = engine.compileGroupingPlan(columnsPlan, current, contextFor(current, "seed-columns"));
     expect(columns.ok).toBe(false);
-    if (!columns.ok) expect(columns.errors.join(" ")).toContain("横に並ぶ表示場所が4つを超えます");
+    if (!columns.ok) expect(columns.errors.join(" ")).toContain("横に並ぶ表示場所が10個を超えます");
 
-    const panesPlan = planFor(allIds, allIds);
+    const panesPlan = planFor(allIds, allIds.slice(0, 5));
     panesPlan.groups[0].layout = {
       columns: [{
         panes: Array.from({ length: 5 }, (_, index) => ({
@@ -833,7 +842,7 @@ describe("Gate 1 verified commit and rollback", () => {
     });
   });
 
-  it.each(["five-columns", "five-panes"] as const)(
+  it.each(["eleven-columns", "five-panes"] as const)(
     "rejects committed output with %s through the common validator",
     (kind) => {
       const { engine, current, plan, ticket } = prepare(`seed-output-${kind}`);

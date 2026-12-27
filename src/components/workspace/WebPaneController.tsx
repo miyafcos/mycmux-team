@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { folderAwareAssetUrl } from "../../lib/localAssetUrl";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -6,11 +6,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { usePaneDragStore } from "../../stores/paneDragStore";
 import { useKeybindingStore } from "../../stores/keybindingStore";
 import { useSavepointDragStore } from "../../stores/savepointDragStore";
-import { useWorkspaceListStore } from "../../stores/workspaceListStore";
+import { paneContainsSession, useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { useUiStore } from "../../stores/uiStore";
+import { focusController } from "../../lib/focusController";
+import { isNonTerminalEditor } from "../../lib/keybindings";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import {
   OCCLUDER_SELECTOR,
+  WEB_FOCUS_BLOCKERS,
   OPERATOR_FOCUS_ACCEPTED_EVENT,
   OPERATOR_FOCUS_EVENT,
   requestOperatorFocusInWindow,
@@ -195,7 +198,42 @@ function frameKey(bounds: WebPaneBounds | null): string {
     : "hidden";
 }
 
+function activeTerminalSession() {
+  const { activeWorkspaceId, workspaces } = useWorkspaceListStore.getState();
+  const session = useUiStore.getState().activePaneId;
+  const workspace = workspaces.find(item => item.id === activeWorkspaceId);
+  const pane = workspace?.panes.find(item => paneContainsSession(item, session));
+  const target = pane?.tabs.find(tab => tab.id === pane.activeTabId) ?? pane?.tabs[0];
+  return target && (target.type === undefined || target.type === "terminal") ? target.sessionId : null;
+}
+
+function isWebPaneInputBlocked() {
+  return useDashboardViewStore.getState().open || useUiStore.getState().isKeybindingsOpen
+    || document.querySelector(WEB_FOCUS_BLOCKERS) !== null;
+}
+
+// A checkbox of the resume panel holds no draft, so the terminal can take the input back from it.
+function holdsDraft(element: Element | null) {
+  return isNonTerminalEditor(element)
+    && !element?.matches("[data-pane-hover-focus-ignore='resume'] input[type='checkbox']");
+}
+
+function focusVisibleTerminal(session: string, alreadyRequested = false) {
+  // A native child can take input while the primary still remembers another draft.
+  const active = document.activeElement;
+  const composer = active?.closest<HTMLElement>("[data-composer-session]")?.dataset.composerSession;
+  if (composer === session) return;
+  if (composer && active instanceof HTMLElement) active.blur();
+  else if (alreadyRequested || holdsDraft(active)) return;
+
+  // Workspace history can point to a hidden tab in the same pane.
+  const ui = useUiStore.getState();
+  if (ui.activePaneId !== session) ui.setActivePaneId(session);
+  focusController.focusSessionSoon(session);
+}
+
 export default function WebPaneController() {
+  const [linkBlocked, setLinkBlocked] = useState(false);
   const blockedNotice = useOperatorFocusNoticeStore(({ notices }) =>
     Array.from(notices.values()).includes("blocked"));
   const workspaces = useWorkspaceListStore((state) => state.workspaces);
@@ -251,24 +289,36 @@ export default function WebPaneController() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void getCurrentWebview().listen<WebPaneForwardedKey>(WEB_PANE_KEYDOWN_EVENT, (event) => {
-      dispatchWebPaneKeydown(
+    const primary = getCurrentWebview();
+    void primary.listen<WebPaneForwardedKey>(WEB_PANE_KEYDOWN_EVENT, (event) => {
+      if (cancelled) return;
+      const previousWorkspace = useWorkspaceListStore.getState().activeWorkspaceId;
+      let accepted = false;
+      const handled = !dispatchWebPaneKeydown(
         event.payload,
         forwardedShortcutsRef.current,
         new Set(desiredRef.current.keys()),
         (tabId) => {
-          if (suspendedRef.current.has(tabId) || useDashboardViewStore.getState().open
-            || useUiStore.getState().isKeybindingsOpen
-            || document.querySelector(`${OCCLUDER_SELECTOR},#tab-sweep-panel`)) return false;
+          if (suspendedRef.current.has(tabId) || isWebPaneInputBlocked()) return false;
           const tab = displayedPaneShortcutSource(tabId);
           if (!tab || !(tab.type === "web" && tab.presetId
             || isChildWebviewPreview({ ...tab, previewPath: tab.previewPath ?? tab.htmlPath }))) return false;
           const ui = useUiStore.getState();
           if (ui.activePaneId === tab.sessionId) ui.bumpFocusRevision();
           ui.setActivePaneId(tab.sessionId);
+          accepted = true;
           return true;
         },
       );
+      // Only a consumed shortcut that actually selected a terminal gives up child input.
+      if (!accepted || !handled) return;
+      const session = activeTerminalSession();
+      if (!session) return;
+      void emit("mycmux:web-pane-return-focus", { owner: primary.label, tabId: event.payload.tabId }).catch(() => undefined);
+      // Pane and tab commands already schedule terminal focus. Workspace changes only select it.
+      const alreadyRequested = previousWorkspace === useWorkspaceListStore.getState().activeWorkspaceId
+        && useUiStore.getState().activePaneId === session;
+      focusVisibleTerminal(session, alreadyRequested);
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;
@@ -276,6 +326,54 @@ export default function WebPaneController() {
     return () => {
       unlisten?.();
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelFocusWait: (() => void) | undefined;
+    const primary = getCurrentWebview();
+    const returned = primary.listen("mycmux:web-pane-input-returned", () => {
+      cancelFocusWait?.();
+      if (cancelled || document.hidden || isWebPaneInputBlocked()) return;
+      const session = activeTerminalSession();
+      if (!session) return;
+      if (document.hasFocus()) {
+        focusVisibleTerminal(session);
+        return;
+      }
+
+      // Native acknowledgement can precede the primary window's focus event.
+      const revision = useUiStore.getState().focusRevision;
+      const previous = document.activeElement;
+      const onFocus = () => {
+        cancelFocusWait?.();
+        if (!document.hasFocus() || document.hidden || isWebPaneInputBlocked()
+          || useUiStore.getState().focusRevision !== revision || activeTerminalSession() !== session
+          || (document.activeElement !== previous && holdsDraft(document.activeElement))) return;
+        focusVisibleTerminal(session);
+      };
+      const expiry = window.setTimeout(() => cancelFocusWait?.(), 100);
+      cancelFocusWait = () => {
+        window.clearTimeout(expiry);
+        window.removeEventListener("focus", onFocus);
+        cancelFocusWait = undefined;
+      };
+      window.addEventListener("focus", onFocus, { once: true });
+    }).catch(() => undefined);
+    const subscription = primary.listen("web-pane-link-blocked", () => {
+      if (cancelled) return;
+      setLinkBlocked(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setLinkBlocked(false), 8_000);
+    }).catch(() => undefined);
+    return () => {
+      clearTimeout(timer);
+      cancelled = true;
+      cancelFocusWait?.();
+      void returned.then(unlisten => unlisten?.());
+      void subscription.then(unlisten => unlisten?.());
     };
   }, []);
 
@@ -672,17 +770,17 @@ export default function WebPaneController() {
     };
   }, [enqueue, forwardedShortcuts, shortcutsSignature, hasWebPanes]);
 
-  if (!blockedNotice) return null;
-  // The pane's strip sits below dialogs. This copy uses the root stacking
-  // context and leaves pointer input and assistive announcements to the UI below.
+  if (!blockedNotice && !linkBlocked) return null;
+  // Stay above the native pane. Only the operator notice is also announced in the strip.
   return createPortal(
-    <div data-operator-focus-blocked-notice aria-hidden="true" style={{
+    <div data-operator-focus-blocked-notice={blockedNotice || undefined}
+      aria-hidden={blockedNotice || undefined} role={blockedNotice ? undefined : "status"} style={{
       position: "fixed", zIndex: 10_001, top: 8, left: "50%", transform: "translateX(-50%)",
       maxWidth: "calc(100vw - 32px)", padding: "6px 10px", pointerEvents: "none",
-      fontSize: 12, color: "var(--cmux-text)", background: "var(--cmux-popover, #161616)",
+      fontSize: "var(--cmux-text-12)", color: "var(--cmux-text)", background: "var(--cmux-popover, #161616)",
       border: "1px solid var(--cmux-border)", borderRadius: 6,
     }}>
-      {webPaneStrings.operatorFocus.blocked}
+      {blockedNotice ? webPaneStrings.operatorFocus.blocked : webPaneStrings.linkBlocked}
     </div>,
     document.body,
   );

@@ -1,0 +1,16 @@
+{"t":-1000,"src":"session","id":"session_0001","made":true}
+{"t":-1000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":0,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:00.100Z"},"made":true}
+{"t":200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":8000,"src":"record","row":{"type":"assistant","isApiErrorMessage":true,"error":"server_error","message":{"id":"msg_e8","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:08.000Z"},"made":true}
+{"t":8200,"src":"record","row":{"type":"system","subtype":"turn_duration","timestamp":"2026-01-05T00:00:08.200Z"},"made":true}
+{"t":8400,"src":"own","status":"idle","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":30000,"src":"app","event":"done","value":true,"made":true}
+{"t":60000,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":60100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:01:00.100Z"},"made":true}
+{"t":60200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":70000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:01:10.000Z"},"made":true}
+{"t":70300,"src":"hook","event":"Stop","background_tasks":[],"made":true}
+{"t":71000,"src":"record","row":{"type":"system","subtype":"turn_duration","timestamp":"2026-01-05T00:01:11.000Z"},"made":true}
+{"t":71200,"src":"own","status":"idle","waitingFor":null,"pid":"p1","at":-10000000,"made":true}

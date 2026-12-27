@@ -14,9 +14,9 @@ interface DashboardParents {
 
 /** Supplement missing links in a scan or return the live links for the
  * dashboard. The dashboard never populates the rearrangement cache. */
-export function withGroupingParents(scan: GroupingScan, logged?: ReadonlyMap<string, string>): GroupingScan;
+export function withGroupingParents(scan: GroupingScan, logged?: ReadonlyMap<string, string>, includeOrigins?: boolean): GroupingScan;
 export function withGroupingParents(scan: DashboardParents, logged: ReadonlyMap<string, string>): Map<string, string>;
-export function withGroupingParents(scan: GroupingScan | DashboardParents, logged: ReadonlyMap<string, string> = recent) {
+export function withGroupingParents(scan: GroupingScan | DashboardParents, logged: ReadonlyMap<string, string> = recent, includeOrigins = false) {
   const live = new Set(scan.tabs.map(tab => tab.id));
   const dashboard = "bridgeClosed" in scan;
   const delegated = new Map((dashboard ? scan.tabs : scan.workspaces.flatMap(w => w.panes.flatMap(p => p.tabs)))
@@ -53,6 +53,12 @@ export function withGroupingParents(scan: GroupingScan | DashboardParents, logge
   let changed = false;
   const tabs = scan.tabs.map(tab => {
     const parentTabId = links.get(tab.id);
+    // A closed parent still identifies the opener, but cannot be a destination.
+    const recorded = logged.get(tab.id);
+    if (includeOrigins && !tab.origin && !parentTabId && recorded !== undefined && !live.has(recorded)) {
+      changed = true;
+      return { ...tab, origin: { kind: "agent" as const } };
+    }
     if (!parentTabId || tab.origin?.parentTabId || !valid(tab.id, parentTabId)) return tab;
     changed = true;
     return { ...tab, origin: { kind: "agent" as const, parentTabId } };
@@ -66,12 +72,12 @@ export async function readDashboardParents(tabIds: string[]): Promise<Map<string
   return new Map(Object.entries(records ?? {}));
 }
 
-export async function readGroupingParents(scan: GroupingScan): Promise<GroupingScan> {
-  if (scan.tabs.length < 2 || !scan.tabs.some(t => t.origin?.kind !== "human" && !t.origin?.parentTabId)) return scan;
+export async function readGroupingParents(scan: GroupingScan, includeOrigins = false): Promise<GroupingScan> {
+  if ((!includeOrigins && scan.tabs.length < 2) || !scan.tabs.some(t => t.origin?.kind !== "human" && !t.origin?.parentTabId)) return scan;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     const records = await Promise.race([
-      invoke<Record<string, string>>("read_grouping_spawn_parents", { tabIds: scan.tabs.map(t => t.id) }),
+      invoke<Record<string, string>>("read_grouping_spawn_parents", { tabIds: scan.tabs.map(t => t.id), includeOrigins }),
       new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 1000); }),
     ]);
     if (records) recent = new Map(Object.entries(records));
@@ -80,5 +86,5 @@ export async function readGroupingParents(scan: GroupingScan): Promise<GroupingS
   } finally {
     clearTimeout(timeout);
   }
-  return withGroupingParents(scan);
+  return withGroupingParents(scan, recent, includeOrigins);
 }

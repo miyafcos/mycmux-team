@@ -10,7 +10,7 @@ import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let host: HTMLDivElement, root: Root, answers: number;
-const target = (eventSeq: number, displayState: "done" | "running" = "done", sessionId = "fictional-session") => ({sessionId,eventSeq,displayState,questionActive:false,tabLabel:"Fictional review",cwd:null});
+const target = (eventSeq: number, displayState: "done" | "acknowledged" | "running" = "done", sessionId = "fictional-session") => ({sessionId,eventSeq,displayState,questionActive:false,tabLabel:"Fictional review",cwd:null});
 const result = (n: number) => ({oneLine:`Fictional plan ${n}`,completionAssessment:"Review",nextActions:[{label:`Fictional action ${n}`,prompt:`Inspect fictional sample ${n}`}]});
 const judgeCalls = () => transport.invoke.mock.calls.filter(([name]) => name === "run_next_action_judge");
 const tick = async (ms=1600) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -104,4 +104,16 @@ it("requires a new read for both immediate and prepared states of a later comple
   expect(host.querySelector('section')?.dataset.nextActionStatus).toBe('not-requested');
   expect(judgeCalls()).toHaveLength(2);await read();
   expect(host.textContent).toContain('Fictional action 2');expect(judgeCalls()).toHaveLength(2);
+});
+
+it.each(["ready", "in flight"] as const)("does not ask again when the conversation is opened with the answer %s", async phase => {
+  if (phase === "in flight") transport.invoke.mockImplementation((name: string) => name === "run_next_action_judge" ? new Promise(() => {}) : Promise.resolve(true));
+  observeAheadSessions([target(4)]); await tick();
+  const before = useBackgroundAiSuggestionStore.getState().bySession["fictional-session"];
+  // Opening it takes the "not opened" state off: the same reply, the same suggestion.
+  observeActiveSession(target(4, "acknowledged")); await tick(5000);
+  expect(judgeCalls()).toHaveLength(1);
+  expect(useBackgroundAiSuggestionStore.getState().bySession["fictional-session"]).toBe(before);
+  expect(before?.status).toBe(phase === "ready" ? "ready" : "loading");
+  expect(nextActionRequestKey(target(4, "acknowledged"))).toBe(before?.requestKey);
 });

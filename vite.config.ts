@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
+import { changelogSection } from "./src/lib/changelogSection";
 
 const appSource = normalizePath(fileURLToPath(new URL("./src/", import.meta.url)));
 const trackedCore = appSource + "lib/trackedTauriCore.ts";
@@ -8,9 +10,12 @@ const trackedCore = appSource + "lib/trackedTauriCore.ts";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "");
   const host = env.TAURI_DEV_HOST;
+  const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  const body = changelogSection(readFileSync(new URL("./CHANGELOG.md", import.meta.url), "utf8"), version);
   const isCmuxVariant = env.VITE_UI_VARIANT === "mycmux" || env.VITE_UI_VARIANT === "cmux";
 
   return {
+    define: { __MYCMUX_RELEASE_NOTES__: JSON.stringify({ version, body }) },
     plugins: [{
       name: "mycmux-track-app-invokes",
       enforce: "pre",

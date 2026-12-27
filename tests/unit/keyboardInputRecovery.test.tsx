@@ -105,7 +105,7 @@ it("keeps confirmation keys out of a pending shortcut rebind", async () => {
   try {
     await act(async () => root.render(<KeybindingsModal onClose={onClose} />));
     const panel = document.querySelector<HTMLElement>("[role=dialog]")!;
-    const rebind = [...panel.querySelectorAll("button")].find(button => button.textContent === keybindingStrings.rebind)!;
+    const rebind = panel.querySelector<HTMLButtonElement>("button[data-key]")!;
     await act(async () => rebind.click());
     expect(panel.textContent).toContain(keybindingStrings.pressKeys);
     const answer = confirm("Continue?");

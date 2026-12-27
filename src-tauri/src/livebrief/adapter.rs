@@ -11,6 +11,7 @@ use super::telemetry::{
     BillableTokens, CodexTotals, TelemetryDelta,
 };
 use super::{sha256_hex, unix_ms};
+use crate::ai::presend::scrub_for_reading;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +52,12 @@ pub enum SemanticEventKind {
         tool: String,
         target: Option<String>,
         ok: bool,
+        /// The call ran and is known to have failed: never a refused, interrupted or unknown one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        failed: bool,
+        // Retain the decision across cache reloads, never the unsafe output.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unmaskable_output: bool,
         summary: Option<String>,
     },
     Question {
@@ -131,7 +138,9 @@ pub struct AgentAdapter {
     seen_operator_message: bool,
     claude_billed: HashMap<String, BillableTokens>,
     codex_turn_id: Option<String>,
-    codex_unpaired_users: Vec<(bool, String)>,
+    codex_unpaired_users: Vec<(bool, String, Option<u64>)>,
+    // Only live send verification needs the image count at a user event's offset.
+    codex_image_inputs: std::collections::VecDeque<(u64, usize)>,
     // The message the last Grok chunk belonged to, and whether the record just
     // decoded continued it.
     grok_chunk: Option<(bool, Option<String>)>,
@@ -175,6 +184,7 @@ impl AgentAdapter {
             claude_billed: HashMap::new(),
             codex_turn_id: None,
             codex_unpaired_users: Vec::new(),
+            codex_image_inputs: Default::default(),
             grok_chunk: None,
             grok_continues: false,
             grok_trailing_space: String::new(),
@@ -207,7 +217,8 @@ impl AgentAdapter {
             open_questions: self.open_questions.clone(),
             open_tools: self.open_tools.clone(),
             codex_turn_id: self.codex_turn_id.clone(),
-            codex_unpaired_users: self.codex_unpaired_users.clone(),
+            codex_unpaired_users: self.codex_unpaired_users.iter()
+                .map(|(form, digest, _)| (*form, digest.clone())).collect(),
         }
     }
 
@@ -215,7 +226,9 @@ impl AgentAdapter {
         self.open_questions.clone_from(&state.open_questions);
         self.open_tools.clone_from(&state.open_tools);
         self.codex_turn_id.clone_from(&state.codex_turn_id);
-        self.codex_unpaired_users.clone_from(&state.codex_unpaired_users);
+        self.codex_unpaired_users = state.codex_unpaired_users.iter()
+            .map(|(form, digest)| (*form, digest.clone(), None)).collect();
+        self.codex_image_inputs.clear();
     }
 
     pub fn take_telemetry_delta(&mut self) -> Option<TelemetryDelta> {
@@ -275,7 +288,7 @@ impl AgentAdapter {
         let occurred_at = recorded_at.unwrap_or_else(unix_ms);
         if !already_observed { self.autonomy.observe(&self.kind, &value, occurred_at, recorded_at.is_some()); }
         let mut kinds = match self.kind.as_str() {
-            "codex" => self.decode_codex(&value),
+            "codex" => self.decode_codex(&value, byte_range.start),
             "grok" => self.decode_grok(&value),
             _ => self.decode_claude(&value),
         };
@@ -377,8 +390,8 @@ impl AgentAdapter {
                 out.push(SemanticEventKind::QuestionResolved { prompt_event_id, provider_call_id: id.clone() });
             }
             if let Some((tool, target)) = self.open_tools.remove(&id) {
-                out.push(SemanticEventKind::ToolEnd { call_id: id, tool, target, ok: false,
-                    summary: Some("Previous agent process ended".to_string()) });
+                out.push(SemanticEventKind::ToolEnd { call_id: id, tool, target, ok: false, failed: false,
+                    unmaskable_output: false, summary: Some("Previous agent process ended".to_string()) });
             }
         }
         out
@@ -428,7 +441,8 @@ impl AgentAdapter {
         let mut tools: Vec<_> = self.open_tools.drain().collect();
         tools.sort_by(|a, b| a.0.cmp(&b.0));
         out.extend(tools.into_iter().map(|(call_id, (tool, target))| SemanticEventKind::ToolEnd {
-            call_id, tool, target, ok: false, summary: Some("Turn interrupted".to_string()),
+            call_id, tool, target, ok: false, failed: false,
+            unmaskable_output: false, summary: Some("Turn interrupted".to_string()),
         }));
         out
     }
@@ -458,7 +472,11 @@ impl AgentAdapter {
         }
     }
 
-    fn decode_codex(&mut self, value: &Value) -> Vec<SemanticEventKind> {
+    pub(super) fn codex_image_count(&self, start: u64) -> Option<usize> {
+        self.codex_image_inputs.iter().rev().find(|(at, _)| *at == start).map(|(_, count)| *count)
+    }
+
+    fn decode_codex(&mut self, value: &Value, start: u64) -> Vec<SemanticEventKind> {
         let payload = value.get("payload").unwrap_or(value);
         let outer = value
             .get("type")
@@ -491,18 +509,15 @@ impl AgentAdapter {
             return self.interrupt_current_turn();
         }
         match (outer, inner) {
-            ("event_msg", "user_message") => payload
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|text| !is_codex_injected_block(text))
-                .and_then(|text| self.codex_user_message(text, true))
+            ("event_msg", "user_message") => codex_event_user_text(payload)
+                .and_then(|text| self.codex_user_message(text, true, start, codex_input_images(payload)))
                 .into_iter()
                 .collect(),
             ("response_item", "message")
                 if payload.get("role").and_then(Value::as_str) == Some("user") =>
             {
                 collect_codex_user_text(payload.get("content"))
-                    .and_then(|text| self.codex_user_message(&text, false))
+                    .and_then(|text| self.codex_user_message(&text, false, start, codex_input_images(payload)))
                     .into_iter()
                     .collect()
             }
@@ -530,19 +545,27 @@ impl AgentAdapter {
         }
     }
 
-    fn codex_user_message(&mut self, text: &str, event_form: bool) -> Option<SemanticEventKind> {
+    fn codex_user_message(&mut self, text: &str, event_form: bool, start: u64, images: usize) -> Option<SemanticEventKind> {
         // Pair two representations once, only inside a proven provider turn.
         // Same-form repeats and all inputs without a turn id remain visible.
+        let mut offset = Some(start);
+        let mut paired = false;
         if self.codex_turn_id.is_some() {
             let digest = sha256_hex(text.as_bytes());
             if let Some(index) = self.codex_unpaired_users.iter()
-                .position(|(form, seen)| *form != event_form && seen == &digest) {
-                self.codex_unpaired_users.remove(index);
-                return None;
+                .position(|(form, seen, _)| *form != event_form && seen == &digest) {
+                paired = true;
+                offset = self.codex_unpaired_users.remove(index).2;
+            } else {
+                self.codex_unpaired_users.push((event_form, digest, offset));
             }
-            self.codex_unpaired_users.push((event_form, digest));
         }
-        Some(self.user_message(text))
+        // In an event-first pair the later message can supply the only image evidence.
+        if let Some(at) = offset.filter(|_| images > 0 && (!paired || !event_form)) {
+            self.codex_image_inputs.push_back((at, images));
+            if self.codex_image_inputs.len() > super::RING_CAPACITY { self.codex_image_inputs.pop_front(); }
+        }
+        (!paired).then(|| self.user_message(text))
     }
 
     fn decode_claude(&mut self, value: &Value) -> Vec<SemanticEventKind> {
@@ -565,7 +588,7 @@ impl AgentAdapter {
             "user" => self.claude_user(value, message),
             "attachment" => claude_human_queued_command(value).map(|text| self.user_message(text)).into_iter().collect(),
             "assistant" => self.claude_assistant(message),
-            "tool_result" => self.claude_tool_result(value),
+            "tool_result" => self.claude_tool_result(value, value),
             _ => Vec::new(),
         }
     }
@@ -579,7 +602,7 @@ impl AgentAdapter {
     }
 
     /// The last record was a further chunk of the Grok message before it.
-    pub(super) fn grok_continues(&self) -> bool {
+    pub(crate) fn grok_continues(&self) -> bool {
         self.grok_continues
     }
 
@@ -696,13 +719,18 @@ impl AgentAdapter {
             .open_tools
             .remove(&call_id)
             .unwrap_or_else(|| ("unknown".to_string(), None));
-        let summary = grok_summary(update).and_then(|text| short(&text));
+        let output = grok_summary(update);
+        let failed = matches!(status.as_str(), "failed" | "error" | "errored")
+            && !output.as_deref().is_some_and(codex_not_run);
+        let safe = scrub_for_reading(output.as_deref().unwrap_or_default());
         vec![SemanticEventKind::ToolEnd {
             call_id,
             tool,
             target,
             ok,
-            summary,
+            failed,
+            unmaskable_output: safe.is_none(),
+            summary: safe.as_deref().and_then(short),
         }]
     }
 
@@ -729,7 +757,7 @@ impl AgentAdapter {
                 }
                 for block in blocks {
                     if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                        out.extend(self.claude_tool_result(block));
+                        out.extend(self.claude_tool_result(record, block));
                     }
                 }
             }
@@ -776,7 +804,8 @@ impl AgentAdapter {
         self.open_tools
             .insert(call_id.clone(), (tool.clone(), target.clone()));
         if matches!(tool.as_str(), "request_user_input" | "request_permissions") {
-            let (prompt, kind, options) = parse_question(raw);
+            let (prompt, mut kind, options) = parse_question(raw);
+            if tool == "request_permissions" { kind = PendingInputKind::Permission; }
             let prompt_event_id = format!("question:{call_id}");
             self.open_questions
                 .insert(call_id.clone(), prompt_event_id.clone());
@@ -819,6 +848,7 @@ impl AgentAdapter {
             tool,
             target,
             !has_nonzero_exit_code(&output),
+            codex_output_failed(&output),
             &output,
         )
     }
@@ -880,7 +910,7 @@ impl AgentAdapter {
         out
     }
 
-    fn claude_tool_result(&mut self, value: &Value) -> Vec<SemanticEventKind> {
+    fn claude_tool_result(&mut self, record: &Value, value: &Value) -> Vec<SemanticEventKind> {
         let call_id = value
             .get("tool_use_id")
             .or_else(|| value.get("toolUseId"))
@@ -907,6 +937,7 @@ impl AgentAdapter {
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            claude_result_failed(record, value),
             &output,
         )
     }
@@ -917,7 +948,7 @@ impl AgentAdapter {
             !self.open_questions.is_empty(),
             self.seen_operator_message,
         );
-        self.seen_operator_message = true;
+        if !text.trim().is_empty() { self.seen_operator_message = true; }
         SemanticEventKind::UserMessage {
             kind,
             text: text.trim().to_string(),
@@ -1106,7 +1137,7 @@ pub(super) struct CodexInjectionProbe {
     invalid: bool,
 }
 
-const CODEX_CONTEXT_TAGS: [(&str, &str); 7] = [
+const CODEX_CONTEXT_TAGS: [(&str, &str); 8] = [
     ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
     ("<user_instructions>", "</user_instructions>"),
     ("<environment_context>", "</environment_context>"),
@@ -1114,6 +1145,7 @@ const CODEX_CONTEXT_TAGS: [(&str, &str); 7] = [
     ("<plan_mode>", "</plan_mode>"),
     ("<system_reminder>", "</system_reminder>"),
     ("<skill>", "</skill>"),
+    ("<turn_aborted>", "</turn_aborted>"),
 ];
 
 impl CodexInjectionProbe {
@@ -1166,14 +1198,129 @@ pub(super) fn is_codex_injected_block(text: &str) -> bool {
     probe.is_injected()
 }
 
+fn image_number_suffix(text: &str) -> Option<&str> {
+    let number = text.strip_prefix("[Image #")?;
+    let tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    if tail.len() == number.len() { return None; }
+    tail.strip_prefix(']')
+}
+
+fn codex_image_envelope(parts: &[Value]) -> bool {
+    let [open, image, close] = parts else { return false; };
+    if open["type"] != "input_text" || image["type"] != "input_image"
+        || close["type"] != "input_text" || close["text"] != "</image>" {
+        return false;
+    }
+    open["text"].as_str().and_then(|s| s.strip_prefix("<image name="))
+        .and_then(image_number_suffix).is_some_and(|rest| rest == ">"
+            || (rest.starts_with(" path=") && rest.ends_with('>') && !rest[..rest.len()-1].contains(['<', '>', '\n'])))
+}
+
+fn codex_image_caption(mut text: &str, count: usize) -> Option<&str> {
+    // Markers can run together on image-only sends. Keep a separator before actual prose.
+    let mut rest = text;
+    for _ in 0..count {
+        let Some(tail) = image_number_suffix(rest.trim_start()) else { break; };
+        rest = tail;
+    }
+    if rest.trim().is_empty() { return (count > 0).then_some(""); }
+
+    for _ in 0..count {
+        let Some(tail) = image_number_suffix(text) else { break; };
+        let Some(rest) = tail.strip_prefix(' ').or_else(|| tail.strip_prefix("\r\n"))
+            .or_else(|| tail.strip_prefix('\n')) else { break; };
+        text = rest;
+    }
+    (!is_codex_injected_block(text)).then_some(text)
+}
+
+// The CLI writes the spans on the UserMessage immediately after its rollout
+// message. They refer to UTF-8 offsets in the original text, before prefix cleanup.
+pub(super) fn codex_completed_caption(completed: &Value, shown: &str, source: &Value) -> Option<String> {
+    let count = codex_input_images(source);
+    let p = &completed["payload"];
+    let item = &p["item"];
+    if count == 0 || completed["type"] != "event_msg" || p["type"] != "item_completed"
+        || item["type"] != "UserMessage" { return None; }
+    let mut blocks = item["content"].as_array()?.iter().filter(|part| part["type"] == "text");
+    let block = blocks.next()?;
+    let text = block["text"].as_str()?;
+    let same_text = source["message"].as_str() == Some(text) || source["content"].as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["text"].as_str() == Some(text)));
+    if !same_text || blocks.next().is_some() || codex_image_caption(text, count)? != shown { return None; }
+    if let Some(turn) = source["turn_id"].as_str() {
+        if p["turn_id"].as_str().is_some_and(|other| turn != other) { return None; }
+    }
+
+    let mut caption = String::new();
+    let mut end = 0;
+    let mut removed = 0;
+    for element in block["text_elements"].as_array()? {
+        let range = &element["byte_range"];
+        let start = usize::try_from(range["start"].as_u64()?).ok()?;
+        let stop = usize::try_from(range["end"].as_u64()?).ok()?;
+        let label = text.get(start..stop)?;
+        if image_number_suffix(label) != Some("") { continue; }
+        if removed >= count || element["placeholder"].as_str().is_some_and(|s| s != label) { return None; }
+        let gap = text.get(end..start)?;
+        if removed == 0 || gap != " " { caption.push_str(gap); }
+        end = stop;
+        removed += 1;
+    }
+    let tail = &text[end..];
+    if removed > 0 && caption.is_empty() {
+        caption.push_str(tail.strip_prefix(' ').or_else(|| tail.strip_prefix("\r\n"))
+            .or_else(|| tail.strip_prefix('\n')).unwrap_or(tail));
+    } else {
+        caption.push_str(tail);
+    }
+    Some(caption)
+}
+
+pub(super) fn codex_input_images(payload: &Value) -> usize {
+    if payload["type"] == "user_message" {
+        return ["images", "local_images"].iter()
+            .filter_map(|key| payload[*key].as_array()).flatten()
+            .filter(|v| v.as_str().is_some_and(|s| !s.is_empty())).count();
+    }
+    payload["content"].as_array().map_or(0, |items| codex_content_images(items))
+}
+
+fn codex_content_images(items: &[Value]) -> usize {
+    items.iter()
+        .filter(|part| part["type"] == "input_image" && part["image_url"].as_str().is_some_and(|url|
+            url.starts_with("data:image/") && url.split_once(";base64,").is_some_and(|(_, data)| !data.is_empty())))
+        .count()
+}
+
+// Older rollouts can also mirror the caption in a user_message event.
+// Without attachment metadata the same leading characters are operator text.
+pub(super) fn codex_event_user_text(payload: &Value) -> Option<&str> {
+    codex_image_caption(payload["message"].as_str()?, codex_input_images(payload))
+}
+
 /// Filter each user block before joining, so mixed records keep operator text.
 pub(super) fn collect_codex_user_text(value: Option<&Value>) -> Option<String> {
     if let Some(Value::Array(items)) = value {
-        let text = items.iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .filter(|text| !is_codex_injected_block(text))
-            .collect::<Vec<_>>().join("\n");
-        (!text.trim().is_empty()).then_some(text)
+        let mut parts = items.as_slice();
+        let mut injected = false;
+        let mut blocks = Vec::new();
+        while let Some((item, rest)) = parts.split_first() {
+            // A typed tag outside a complete three-part envelope is ordinary text.
+            if parts.get(..3).is_some_and(codex_image_envelope) {
+                parts = &parts[3..];
+                continue;
+            }
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if is_codex_injected_block(text) { injected = true; }
+                else { blocks.push(text); }
+            }
+            parts = rest;
+        }
+        let text = blocks.join("\n");
+        let body = codex_image_caption(&text, codex_content_images(items))?;
+        if injected && body.is_empty() { return None; }
+        if body.len() == text.len() { Some(text) } else { Some(body.to_owned()) }
     } else {
         collect_text(value).filter(|text| !text.trim().is_empty() && !is_codex_injected_block(text))
     }
@@ -1197,14 +1344,18 @@ fn terminal_events(
     tool: String,
     target: Option<String>,
     ok: bool,
+    failed: bool,
     output: &str,
 ) -> Vec<SemanticEventKind> {
-    let summary = short(output);
+    let safe = scrub_for_reading(output);
+    let summary = safe.as_deref().and_then(short);
     let mut events = vec![SemanticEventKind::ToolEnd {
         call_id,
         tool: tool.clone(),
         target: target.clone(),
         ok,
+        failed,
+        unmaskable_output: safe.is_none(),
         summary: summary.clone(),
     }];
     if ok {
@@ -1218,7 +1369,7 @@ fn terminal_events(
         }
     }
     if !ok {
-        let detail = clear_error_line(output)
+        let detail = safe.as_deref().and_then(clear_error_line)
             .map(str::to_string)
             .or(summary)
             .unwrap_or_else(|| "failed".to_string());
@@ -1301,6 +1452,78 @@ fn has_nonzero_exit_code(output: &str) -> bool {
     })
 }
 
+/// Whether a Claude tool result says that the call ran and failed. A refused, interrupted or
+/// cancelled call carries `is_error` too.
+pub(super) fn claude_result_failed(record: &Value, block: &Value) -> bool {
+    if block.get("is_error").and_then(Value::as_bool) != Some(true)
+        || record.get("toolDenialKind").is_some_and(|kind| !kind.is_null())
+    {
+        return false;
+    }
+    let text = collect_text(block.get("content")).unwrap_or_default();
+    let text = text.trim_start();
+    let text = text.strip_prefix("<tool_use_error>").unwrap_or(text);
+    let text = text.strip_prefix("Error: ").unwrap_or(text);
+    ![
+        "The user doesn't want to proceed with this tool use",
+        "The user doesn't want to take this action right now",
+        "[Request interrupted by user",
+        "Request was aborted",
+        "Permission for this action ",
+        "Permission to use ",
+        "PreToolUse:",
+        "Cancelled: ",
+        "Sibling tool call errored",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
+}
+
+fn codex_not_run(text: &str) -> bool {
+    ["rejected by user", "aborted by user", "blocked by policy", "declined by user"]
+        .iter()
+        .any(|mark| text.contains(mark))
+}
+
+/// Whether a Codex tool output says that the call ran and failed. Only the lines before
+/// "Output:" are Codex's own; the rest is what the command printed.
+pub(super) fn codex_output_failed(output: &str) -> bool {
+    // The shell tool of older versions writes one JSON object.
+    if let Ok(value) = serde_json::from_str::<Value>(output) {
+        if let Some(code) = value["metadata"]["exit_code"].as_i64() {
+            return code != 0 && !codex_not_run(value["output"].as_str().unwrap_or_default());
+        }
+    }
+    let head: Vec<&str> = output.lines().map(str::trim).take(8).collect();
+    let Some(first) = head.first() else { return false };
+    if head.iter().any(|line| codex_not_run(line)) {
+        return false;
+    }
+    if *first == "Script failed" {
+        return !codex_not_run(output);
+    }
+    first.starts_with("apply_patch verification failed")
+        || first.starts_with("exec_command failed")
+        || head.iter().take_while(|line| **line != "Output:").any(|line| {
+            line.strip_prefix("Exit code:")
+                .or_else(|| line.strip_prefix("Process exited with code"))
+                .and_then(|code| code.trim().parse::<i64>().ok())
+                .is_some_and(|code| code != 0)
+        })
+}
+
+/// A finished Codex item that ran and failed. In code mode the commands a script ran are
+/// recorded only here: the script's own output says that the script completed.
+pub(super) fn codex_item_failed(item: &Value) -> bool {
+    let status = item["status"].as_str().unwrap_or_default();
+    let failed = status == "failed" || item["exit_code"].as_i64().is_some_and(|code| code != 0);
+    failed
+        && status != "declined"
+        && !item["aggregated_output"]
+            .as_str()
+            .is_some_and(|text| text.lines().take(2).any(codex_not_run))
+}
+
 fn clear_error_line(output: &str) -> Option<&str> {
     output.lines().map(str::trim).find(|line| {
         line.starts_with("error:")
@@ -1312,10 +1535,16 @@ fn clear_error_line(output: &str) -> Option<&str> {
 
 pub(super) fn parse_question(raw: &str) -> (String, PendingInputKind, Vec<PendingOption>) {
     let value = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+    // AskUserQuestion and request_user_input carry a list. Its choices are picked
+    // on the screen, so they are not returned as something to type.
+    let listed = value.get("questions").and_then(|questions| questions.get(0));
     let prompt = value
         .get("question")
+        .or_else(|| listed.and_then(|first| first.get("question")))
         .or_else(|| value.get("prompt"))
         .or_else(|| value.get("message"))
+        // request_permissions states why it asks instead of asking a question.
+        .or_else(|| value.get("reason"))
         .and_then(Value::as_str)
         .unwrap_or("Input required")
         .to_string();
@@ -1346,7 +1575,9 @@ pub(super) fn parse_question(raw: &str) -> (String, PendingInputKind, Vec<Pendin
                 .collect()
         })
         .unwrap_or_default();
-    let kind = if options.is_empty() {
+    let offers_choices = !options.is_empty() || value["questions"].as_array().into_iter().flatten()
+        .any(|question| question["options"].as_array().is_some_and(|items| !items.is_empty()));
+    let kind = if !offers_choices {
         PendingInputKind::FreeText
     } else {
         PendingInputKind::Choice
@@ -1696,6 +1927,85 @@ mod tests {
     }
 
     #[test]
+    fn codex_completed_caption_only_removes_exact_recorded_utf8_ranges() {
+        use serde_json::json;
+        let text = "[Image #1] 日本語 [Image #1]です。[Image #1]";
+        let start = text.rfind("[Image #1]").unwrap();
+        let completion = |from: usize, to: usize| json!({"type":"event_msg","payload":{
+            "type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":text,
+                "text_elements":[{"byte_range":{"start":from,"end":to},"placeholder":"[Image #1]"}]}]}}});
+        let shown = codex_image_caption(text, 1).unwrap();
+        let valid = completion(start, text.len());
+        let source = json!({"type":"user_message","message":text,"local_images":["/tmp/example.png"]});
+        assert_eq!(codex_completed_caption(&valid, shown, &source).as_deref(), Some(&text[..start]));
+        assert_eq!(codex_completed_caption(&valid, "a different prompt", &source), None);
+        let mut different = source.clone();
+        different["message"] = json!(shown);
+        assert_eq!(codex_completed_caption(&valid, shown, &different), None);
+        assert_eq!(codex_completed_caption(&valid, shown, &json!({"type":"user_message","message":text})), None);
+        for invalid in [completion(start + 1, start), completion(12, text.len()), completion(start, text.len() + 1)] {
+            assert_eq!(codex_completed_caption(&invalid, shown, &source), None);
+        }
+    }
+
+    #[test]
+    fn codex_image_only_inputs_need_attachments_and_do_not_replace_the_first_task() {
+        use serde_json::json;
+        let photo = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+        let injected = "<environment_context>synthetic</environment_context>";
+        let event = |message: &str| json!({"type":"user_message","message":message,"images":["data:image/png;base64,AAAA"]});
+        for message in ["", " ", "[Image #1]"] {
+            assert_eq!(codex_event_user_text(&event(message)), Some(""));
+        }
+        assert_eq!(codex_event_user_text(&event(injected)), None);
+        let markers = json!([photo, photo, photo, {"text":"[Image #2] \n [Image #3][Image #4]"}]);
+        assert_eq!(collect_codex_user_text(Some(&markers)).as_deref(), Some(""));
+        assert_eq!(codex_event_user_text(&event("[Image #1]look")), Some("[Image #1]look"));
+        assert_eq!(codex_event_user_text(&event("[Image #1] [Image #2]")), Some("[Image #2]"));
+        assert_eq!(collect_codex_user_text(Some(&json!([photo, {"text":injected}]))), None);
+        assert_eq!(collect_codex_user_text(Some(&json!([{"type":"input_image","image_url":"data:image/png;base64,"}]))), None);
+        assert_eq!(collect_codex_user_text(Some(&json!([{"text":"[Image #1]"}]))).as_deref(), Some("[Image #1]"));
+
+        let records = codex_records(vec![
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[photo]}}),
+            codex_input(true, None, "2026-11-08T00:00:00Z"),
+        ]);
+        assert_eq!(records.len(), 2);
+        assert!(matches!(&records[0].kind, SemanticEventKind::UserMessage { text, .. } if text.is_empty()));
+        assert!(matches!(&records[1].kind, SemanticEventKind::UserMessage { kind: UserMessageKind::TaskStart, .. }));
+    }
+
+    #[test]
+    fn codex_image_mirrors_pair_in_both_orders_without_stripping_typed_tags() {
+        use serde_json::json;
+        let typed = "<image name=[Image #1] path=/tmp/sample.png>\n</image>";
+        for count in [1, 3] {
+            let mut content = Vec::new();
+            let mut prefix = String::new();
+            for n in 1..=count {
+                content.extend([
+                    json!({"type":"input_text","text":format!("<image name=[Image #{n}] path=/tmp/sample.png>")}),
+                    json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"}),
+                    json!({"type":"input_text","text":"</image>"}),
+                ]);
+                prefix.push_str(&format!("[Image #{n}] "));
+            }
+            content.push(json!({"type":"input_text","text":typed}));
+            let response = json!({"type":"response_item","payload":{"role":"user","type":"message","content":content}});
+            let event = json!({"type":"event_msg","payload":{"type":"user_message",
+                "message":format!("{prefix}{typed}"),"local_images":vec!["/tmp/sample.png"; count]}});
+            for (first, second) in [(&event, &response), (&response, &event)] {
+                let events = codex_records(vec![json!({"type":"turn_context","payload":{"turn_id":"one"}}),
+                    first.clone(), second.clone()]);
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0].kind, SemanticEventKind::UserMessage { text, .. } if text == typed));
+            }
+        }
+        let literal = json!({"message":"[Image #1] typed","images":[]});
+        assert_eq!(codex_event_user_text(&literal), Some("[Image #1] typed"));
+    }
+
+    #[test]
     fn codex_filtered_mirrors_pair_across_injection_without_changing_turn_boundaries() {
         for reverse in [false, true] {
             for event_form in [false, true] {
@@ -1877,6 +2187,8 @@ mod tests {
                 tool,
                 target,
                 ok: true,
+                failed: false,
+                unmaskable_output: false,
                 summary,
             } if call_id == "grok-call-1"
                 && tool == "Read"
@@ -2289,6 +2601,26 @@ mod tests {
             end[0].kind,
             SemanticEventKind::QuestionResolved { .. }
         ));
+    }
+
+    #[test]
+    fn a_listed_question_shows_its_own_words_and_offers_nothing_to_type() {
+        use serde_json::json;
+        let listed = |options: Value, later: Value| json!({"questions":[
+            {"header":"Order","question":"Which order?","multiSelect":false,"options":options},
+            {"header":"Size","question":"Which size?","options":later}]});
+        let choices = json!([{"label":"By date","description":"oldest first"},{"label":"By name"}]);
+        for (input, kind) in [
+            (listed(choices.clone(), json!([])), PendingInputKind::Choice),
+            (listed(json!([]), choices), PendingInputKind::Choice),
+            (listed(json!([]), json!([])), PendingInputKind::FreeText),
+        ] {
+            let (prompt, asked, options) = parse_question(&input.to_string());
+            assert_eq!((prompt.as_str(), asked, options.len()), ("Which order?", kind, 0));
+        }
+        let (prompt, asked, options) = parse_question(r#"{"question":"Proceed?","options":["Yes","No"]}"#);
+        assert_eq!((prompt.as_str(), asked, options.len()), ("Proceed?", PendingInputKind::Choice, 2));
+        assert_eq!(parse_question(r#"{"questions":[]}"#).0, "Input required");
     }
 
     #[test]

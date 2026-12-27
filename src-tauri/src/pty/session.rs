@@ -1,4 +1,5 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -18,6 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Notify};
+
+mod queries;
 
 const SCROLLBACK_CAP: usize = 256 * 1024; // 256 KB
 const FRONTEND_QUEUE_CAP: usize = 256;
@@ -259,10 +262,204 @@ impl ScrollbackSnapshot {
     }
 }
 
+// The PTY survives a renderer reload. Keep input numbers, lengths and the
+// monotonic time the writer finished, never a copy of the user's text.
+#[derive(Default)]
+struct InputGate {
+    revision: AtomicU64,
+    shell: Arc<super::monitor::ShellActivity>,
+    state: Mutex<InputState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputKind {
+    Key,
+    TerminalReply,
+    Body,
+    Answer,
+}
+
+#[derive(Default)]
+struct InputState {
+    queries: queries::LiveQueries,
+    last_enter_revision: Option<u64>,
+    last_enter_at: Option<u64>,
+    last_prompt_at: Option<u64>,
+    prompt_chars: usize,
+    line_chars: Option<usize>,
+    draft: Option<MessageDraft>,
+    codex: Option<CodexInput>,
+    monitor: Option<Arc<super::monitor::MonitorWake>>,
+}
+
+struct MessageDraft {
+    revision: u64,
+    written_at: Option<Instant>,
+}
+
+impl MessageDraft {
+    fn blocks(&self, revision: u64) -> bool {
+        self.revision == revision
+            && self.written_at.is_none_or(|at| at.elapsed() < Duration::from_secs(70))
+    }
+}
+
+// A reload loses the renderer's draft. Count only edits we can follow without
+// retaining text; an unknown edit stays unknown until an actual submit.
+fn edited_line_length(mut length: Option<usize>, data: &[u8]) -> Option<usize> {
+    // Shift+Tab, left, right, Home and End put nothing into an empty editor. Up and down recall a message.
+    let still: [&[u8]; 10] = [b"\x1b[Z", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F",
+        b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF", b"\t"];
+    if data == b"\x1b" || data == b"\x0c" || length == Some(0) && still.contains(&data) { return length; }
+    for ch in std::str::from_utf8(data).ok()?.chars() {
+        length = match ch {
+            // Ctrl+C empties the editor, whatever could not be followed before.
+            '\x03' => Some(0),
+            '\x15' => length.map(|_| 0),
+            '\x08' | '\x7f' => length.map(|length| length.saturating_sub(1)),
+            _ if ch.is_control() => None,
+            _ => length.map(|length| length + 1),
+        };
+    }
+    length
+}
+
+// Navigation and paste delimiters are not text. This estimate must never
+// serve as proof that a draft was erased for the send guard.
+fn prompt_length(mut length: usize, data: &[u8]) -> usize {
+    let mut chars = std::str::from_utf8(data).unwrap_or_default().chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                if matches!(chars.next(), Some('[' | 'O')) {
+                    chars.find(|c| ('@'..='~').contains(c));
+                }
+            }
+            '\x08' | '\x7f' => length = length.saturating_sub(1),
+            '\x03' | '\x15' => length = 0,
+            _ if !ch.is_control() && (length > 0 || !ch.is_whitespace()) => length += 1,
+            _ => {}
+        }
+    }
+    length
+}
+
+impl InputGate {
+    // A direct launch can receive its first prompt before the monitor sees the process.
+    fn for_launch(command: &str, target: Option<&str>) -> Self {
+        let codex = target == Some("codex")
+            || Path::new(command).file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("codex"));
+        let state = InputState { codex: codex.then(CodexInput::default), ..Default::default() };
+        Self { state: Mutex::new(state), ..Default::default() }
+    }
+
+    fn observe_read(
+        &self, data: &[u8], conpty: bool, writer: &mpsc::WeakSender<QueuedInput>, pending: &Arc<AtomicUsize>,
+        osc7: &mut Osc7Parser, at: u64,
+    ) -> Option<String> {
+        let cwd = osc7.feed(data);
+        let Ok(mut state) = self.state.lock() else { return cwd };
+        // Order prompts with accepted input, even when the directory did not change.
+        let prompt = osc7.prompt_end.map(|end| end < data.len());
+        self.shell.note_output(at, prompt, state.monitor.as_deref());
+        state.queries.observe(data, conpty, |reply| {
+            let Some(tx) = writer.upgrade() else { return false };
+            QueuedInput::reserve(reply, pending).is_ok_and(|input| tx.try_send(input).is_ok())
+        });
+        cwd
+    }
+
+    #[cfg(test)]
+    fn observe_output(
+        &self, data: &[u8], conpty: bool, writer: &mpsc::WeakSender<QueuedInput>, pending: &Arc<AtomicUsize>,
+    ) {
+        let _ = self.observe_read(data, conpty, writer, pending, &mut Osc7Parser::new(), epoch_millis());
+    }
+
+    fn advance(&self, state: &mut InputState, kind: InputKind, data: &[u8], queued_at: Option<u64>) {
+        let at = queued_at.unwrap_or_else(epoch_millis);
+        self.shell.note_input(at);
+        let prompt_chars = prompt_length(state.prompt_chars, data);
+        if let Some(input) = state.codex.as_mut() {
+            // Timed input counts only once the writer accepts it, never on expiry.
+            input.note(data, at, prompt_chars > 0);
+        }
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let body = kind == InputKind::Body;
+        state.draft = body.then_some(MessageDraft { revision, written_at: None });
+        if revision == 1 { state.line_chars = Some(0); }
+        // Claude restores the same editor after the dialog. Even Enter belongs
+        // to the dialog, so leave both the length and the last submit intact.
+        if kind == InputKind::Answer { return; }
+        state.prompt_chars = prompt_chars;
+        // The terminal can batch the last few keystrokes with Enter.
+        if !body && data.ends_with(b"\r") {
+            state.last_enter_revision = Some(revision);
+            state.last_enter_at = Some(at);
+            self.shell.note_enter(at);
+            if let Some(monitor) = &state.monitor { monitor.request(); }
+            if std::mem::take(&mut state.prompt_chars) > 0 {
+                state.last_prompt_at = state.last_enter_at;
+            }
+            state.line_chars = Some(0);
+        } else if body {
+            state.line_chars = None;
+        } else {
+            state.line_chars = edited_line_length(state.line_chars, data);
+        }
+    }
+}
+
 struct QueuedInput {
     data: Vec<u8>,
+    timed: Option<(Instant, u64, InputKind)>,
+    body_revision: Option<u64>,
     pending_bytes: Arc<AtomicUsize>,
     completion: Option<std_mpsc::Sender<Result<(), String>>>,
+}
+
+impl QueuedInput {
+    fn reserve(data: &[u8], pending_bytes: &Arc<AtomicUsize>) -> Result<Self, String> {
+        let bytes = data.len();
+        pending_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                pending
+                    .checked_add(bytes)
+                    .filter(|next| *next <= INPUT_QUEUE_BYTE_CAP)
+            })
+            .map_err(|_| {
+                "PTY_INPUT_BACKPRESSURE: terminal input queue byte limit reached".to_string()
+            })?;
+
+        Ok(Self {
+            data: data.to_vec(),
+            pending_bytes: pending_bytes.clone(),
+            timed: None,
+            body_revision: None,
+            completion: None,
+        })
+    }
+
+    // A timed frame may still expire in the FIFO. Consume its revision only
+    // when it reaches the writer, so a refused Enter can be retried.
+    fn begin_write(&self, gate: &InputGate) -> Result<(), String> {
+        let Some((deadline, expected, kind)) = self.timed else { return Ok(()); };
+        let mut state = gate.state.lock().map_err(|_| "input gate is poisoned".to_string())?;
+        if Instant::now() >= deadline { return Err("send_deadline".into()); }
+        if gate.revision.load(Ordering::Acquire) != expected { return Err("input_revision".into()); }
+        gate.advance(&mut state, kind, &self.data, None);
+        Ok(())
+    }
+
+    fn finish_write(&self, gate: &InputGate) {
+        if let Some(revision) = self.body_revision {
+            if let Ok(mut state) = gate.state.lock() {
+                if let Some(body) = state.draft.as_mut().filter(|body| body.revision == revision) {
+                    body.written_at = Some(Instant::now());
+                }
+            }
+        }
+    }
 }
 
 impl Drop for QueuedInput {
@@ -327,6 +524,8 @@ struct FrontendFlow {
     diagnostic_drop: FrontendDropSample,
     inner: Mutex<FrontendFlowState>,
     notify: Notify,
+    #[cfg(test)]
+    ack_before_wait: Option<(u64, u64, usize)>,
     queued_bytes: AtomicUsize,
 }
 
@@ -365,12 +564,16 @@ impl FrontendFlow {
                 closing: false,
             }),
             notify: Notify::new(),
+            #[cfg(test)]
+            ack_before_wait: None,
             queued_bytes: AtomicUsize::new(0),
         }
     }
 
     async fn reserve(&self, bytes: usize) -> FlowPermit {
         loop {
+            // An ACK can call notify_waiters as soon as the capacity lock is released.
+            let notified = self.notify.notified();
             let sleep = tokio::time::sleep(FRONTEND_ACK_TIMEOUT);
             tokio::pin!(sleep);
             {
@@ -416,8 +619,12 @@ impl FrontendFlow {
                 }
             }
 
+            #[cfg(test)]
+            if let Some((generation, seq, bytes)) = self.ack_before_wait {
+                self.ack(generation, seq, bytes);
+            }
             tokio::select! {
-                _ = self.notify.notified() => {}
+                _ = notified => {}
                 _ = &mut sleep => {
                     if let Ok(mut st) = self.inner.lock() {
                         Self::forgive_expired_locked(&mut st);
@@ -655,6 +862,140 @@ impl SessionExitState {
     }
 }
 
+/// A Codex without a confirmed identity compares its first submission with a rollout.
+/// Keep a digest in memory, never a copy of the prompt.
+#[derive(Clone, Copy)]
+pub(super) struct CodexSubmission {
+    pub at: u64,
+    digest: Option<[u8; 32]>,
+    pub retry: bool,
+}
+
+impl CodexSubmission {
+    pub const WINDOW_MS: u64 = 5_000;
+
+    pub fn edited(&self) -> bool {
+        self.digest.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn from_input(at: u64, frame: &[u8]) -> Self {
+        let mut input = CodexInput::default();
+        input.note(frame, at, prompt_length(0, frame) > 0);
+        input.sent.unwrap()
+    }
+
+    pub fn waiting_for_enters(&self, now: u64) -> bool {
+        self.edited() && now <= self.at.saturating_add(Self::WINDOW_MS)
+    }
+
+    pub fn matches(&self, text: &str, at: u64) -> bool {
+        if text.trim().is_empty() { return false; }
+        match self.digest {
+            Some(digest) => (self.at..=self.at.saturating_add(Self::WINDOW_MS)).contains(&at)
+                && <[u8; 32]>::from(Sha256::digest(text.as_bytes())) == digest,
+            None => self.at.abs_diff(at) <= Self::WINDOW_MS,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexInput {
+    process: Option<(u32, u64)>,
+    body: Sha256,
+    undo: VecDeque<Sha256>,
+    sent: Option<CodexSubmission>,
+    edited: bool,
+    recalled: bool,
+    enters: VecDeque<u64>,
+}
+
+impl CodexInput {
+    // Keep bounded digest checkpoints for Backspace, even across input frames.
+    fn append(&mut self, bytes: &[u8]) {
+        const HISTORY: usize = 16;
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            self.undo.clear();
+            self.body.update(bytes);
+            return;
+        };
+        let start = text.char_indices().rev().nth(HISTORY - 1).map_or(0, |(i, _)| i);
+        if start > 0 {
+            self.undo.clear();
+            self.body.update(&bytes[..start]);
+        }
+        for ch in text[start..].chars() {
+            if self.undo.len() == HISTORY { self.undo.pop_front(); }
+            self.undo.push_back(self.body.clone());
+            self.body.update(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+
+    // Cursor edits and history change the line without telling the PTY its final text.
+    fn note_edits(&mut self, keys: &[u8]) {
+        let keys = if let Some(i) = keys.iter().rposition(|&key| matches!(key, 3 | 0x15)) {
+            self.recalled = false;
+            self.edited = keys[i] == 0x15;
+            &keys[i + 1..]
+        } else { keys };
+        self.edited |= keys.iter().any(|&key| matches!(key, 0x0b | 0x17));
+        for key in keys.split(|&key| key == 0x1b).skip(1) {
+            match key {
+                [b'[' | b'O', rest @ ..] => {
+                    let end = rest.iter().copied().find(|b| (b'@'..=b'~').contains(b));
+                    self.recalled |= matches!(end, Some(b'A' | b'B'));
+                    self.edited |= matches!(end, Some(b'A'..=b'D' | b'H' | b'F'))
+                        || matches!(rest, [b'1' | b'3' | b'4' | b'7' | b'8', b'~' | b';', ..])
+                        || end == Some(b'u') && rest.windows(3).any(|w| w == b";3u");
+                }
+                // Alt sends an Escape prefix.
+                [_, ..] => self.edited = true,
+                [] => {}
+            }
+        }
+    }
+
+    fn note(&mut self, data: &[u8], at: u64, has_text: bool) {
+        let body = data.strip_suffix(b"\r").unwrap_or(data);
+        let submitted = body.len() != data.len();
+        if let Some(paste) = body.strip_prefix(b"\x1b[200~").and_then(|v| v.strip_suffix(b"\x1b[201~")) {
+            self.append(paste);
+        } else {
+            self.note_edits(body);
+            // Shift+Enter is a newline in the rollout, including when keys are batched.
+            const SHIFT_ENTER: &[u8] = b"\x1b[13;2u";
+            for part in body.split_inclusive(|&key| matches!(key, 8 | 127)) {
+                let mut text = part.strip_suffix(b"\x08").or_else(|| part.strip_suffix(b"\x7f")).unwrap_or(part);
+                let erased = text.len() != part.len();
+                while let Some(i) = text.windows(SHIFT_ENTER.len()).position(|w| w == SHIFT_ENTER) {
+                    self.append(&text[..i]);
+                    self.append(b"\n");
+                    text = &text[i + SHIFT_ENTER.len()..];
+                }
+                self.append(text);
+                if erased {
+                    if let Some(previous) = self.undo.pop_back() { self.body = previous; }
+                    else { self.body.update(b"\x7f"); }
+                }
+            }
+        }
+        if submitted {
+            self.undo.clear();
+            let digest = self.body.finalize_reset().into();
+            let retry = self.sent.is_some_and(|sent| sent.edited() || sent.retry);
+            let edited = self.edited && (has_text || self.recalled);
+            self.sent = Some(CodexSubmission { at, retry, digest: (!edited).then_some(digest) });
+            self.edited = false;
+            self.recalled = false;
+            // Cover a hidden window's 20 s sweep and both sides of the 5 s window.
+            while self.enters.front().is_some_and(|&t| at.saturating_sub(t) > 30_000) {
+                self.enters.pop_front();
+            }
+            if self.enters.back() != Some(&at) { self.enters.push_back(at); }
+        }
+    }
+}
+
 pub struct PtySession {
     id: String,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -667,8 +1008,7 @@ pub struct PtySession {
     write_tx: mpsc::Sender<QueuedInput>,
     write_pending_bytes: Arc<AtomicUsize>,
     writer_failed: Arc<AtomicBool>,
-    input_gate: Mutex<()>,
-    input_revision: AtomicU64,
+    input_gate: Arc<InputGate>,
     pub broadcast: broadcast::Sender<OutputChunk>,
     scrollback: Arc<Mutex<VecDeque<u8>>>,
     scrollback_end: Arc<AtomicU64>,
@@ -722,6 +1062,36 @@ fn is_focus_report(data: &[u8]) -> bool {
         && data.chunks(3).all(|report| report == b"\x1b[I" || report == b"\x1b[O")
 }
 
+// Only whole replies to a live parser request are exempt. A keyboard event
+// can have exactly the same bytes as a cursor report (e.g. Shift+F3).
+fn is_query_reply(data: &[u8]) -> bool {
+    if data.len() > 256 { return false; }
+    let Ok(report) = std::str::from_utf8(data) else { return false; };
+    let decimal = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    let pair = |params: &str| params.split_once(';').is_some_and(|(a, b)| decimal(a) && decimal(b));
+    if let Some(csi) = report.strip_prefix("\x1b[") {
+        let params = csi.strip_prefix('?').unwrap_or(csi);
+        if csi == "0n" || params.strip_suffix('R').is_some_and(pair)
+            || params.strip_suffix("$y").is_some_and(pair) {
+            return true;
+        }
+        if let Some(attrs) = csi.strip_prefix('?').or_else(|| csi.strip_prefix('>')) {
+            return attrs.strip_suffix('c').is_some_and(|s| s.split(';').all(decimal));
+        }
+        return csi.strip_suffix('t').and_then(|s| s.split_once(';'))
+            .is_some_and(|(kind, size)| matches!(kind, "4" | "6" | "8") && pair(size));
+    }
+    let Some(payload) = report.strip_suffix("\x1b\\") else { return false; };
+    if let Some(dcs) = payload.strip_prefix("\x1bP") {
+        return (dcs.starts_with(">|") || dcs.starts_with("1$r") || dcs.starts_with("0$r"))
+            && dcs.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    }
+    let Some((id, rgb)) = payload.strip_prefix("\x1b]").and_then(|s| s.split_once(";rgb:")) else { return false; };
+    (matches!(id, "10" | "11" | "12") || id.strip_prefix("4;").is_some_and(decimal))
+        && rgb.split('/').count() == 3
+        && rgb.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl PtySession {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -748,10 +1118,6 @@ impl PtySession {
             pixel_height: 0,
         };
 
-        let pair = pty_system
-            .openpty(size)
-            .map_err(|e| format!("Failed to open PTY: {e}"))?;
-
         let mut cmd = CommandBuilder::new(command);
         scrub_account_home_parent_env(&mut cmd, env.as_ref());
         cmd.args(args);
@@ -776,6 +1142,11 @@ impl PtySession {
                 cmd.cwd(home);
             }
         }
+
+        // Build the command before starting ConPTY's device query timeout.
+        let pair = pty_system
+            .openpty(size)
+            .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
         let child = pair
             .slave
@@ -803,12 +1174,21 @@ impl PtySession {
         let (write_tx, mut write_rx) = mpsc::channel::<QueuedInput>(INPUT_QUEUE_MESSAGE_CAP);
         let write_pending_bytes = Arc::new(AtomicUsize::new(0));
         let writer_failed = Arc::new(AtomicBool::new(false));
+        let target = env.as_ref().and_then(|env| env.get("MYCMUX_LAUNCH_TARGET")).map(String::as_str);
+        let input_gate = Arc::new(InputGate::for_launch(command, target));
+        let writer_gate = input_gate.clone();
         let writer_failed_thread = writer_failed.clone();
         let writer_failed_session_id = session_id.clone();
         thread::spawn(move || {
             let mut writer = writer;
             while let Some(input) = write_rx.blocking_recv() {
                 let mut input = input;
+                if let Err(reason) = input.begin_write(&writer_gate) {
+                    if let Some(completion) = input.completion.take() {
+                        let _ = completion.send(Err(reason));
+                    }
+                    continue;
+                }
                 let mut broken = false;
                 // Chunk writes to avoid PTY buffer overflow (conpty ~4KB limit).
                 for chunk in input.data.chunks(INPUT_WRITE_CHUNK_BYTES) {
@@ -830,6 +1210,7 @@ impl PtySession {
                     );
                     break;
                 }
+                input.finish_write(&writer_gate);
                 if let Some(completion) = input.completion.take() {
                     let _ = completion.send(Ok(()));
                 }
@@ -847,7 +1228,9 @@ impl PtySession {
         let scrollback_dirty = Arc::new(AtomicBool::new(false));
         let last_output_at = Arc::new(AtomicU64::new(0));
         let session_epoch = next_session_epoch();
-        let observation_owner = super::monitor::ObservationOwner::new(session_epoch, session_id.clone(), metadata_store.clone());
+        let observation_owner = super::monitor::ObservationOwner::new(
+            session_epoch, session_id.clone(), metadata_store.clone(), input_gate.shell.clone(),
+        );
         let exit_state = Arc::new(SessionExitState::default());
         let reader_exit_state = exit_state.clone();
         let broadcast_tx_clone = broadcast_tx.clone();
@@ -1081,6 +1464,9 @@ impl PtySession {
         let metrics_reader = metrics.clone();
         let reader_flow = frontend_flow.clone();
         let reader_owner = observation_owner.clone();
+        let reader_gate = input_gate.clone();
+        let reply_tx = write_tx.downgrade();
+        let reply_bytes = write_pending_bytes.clone();
         thread::spawn(move || {
             use std::sync::atomic::Ordering;
             let mut buf = [0u8; 4096]; // 4KB — matches OS page size
@@ -1091,7 +1477,7 @@ impl PtySession {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        record_last_output_at(&last_output_at_reader, epoch_millis());
+                        let at = epoch_millis();
                         let read_micros = read_start.elapsed().as_micros();
                         let process_trace = flow_start();
                         record_flow(
@@ -1105,9 +1491,12 @@ impl PtySession {
                             .read_micros_total
                             .fetch_add(read_micros as u64, Ordering::Relaxed);
 
-                        // OSC 7: side-channel CWD observation. Bytes are NOT stripped —
-                        // xterm.js ignores unknown OSCs, so passing them through is safe.
-                        if let Some(cwd_raw) = osc7.feed(&buf[..n]) {
+                        let cwd = reader_gate.observe_read(
+                            &buf[..n], cfg!(windows), &reply_tx, &reply_bytes, &mut osc7, at,
+                        );
+                        record_last_output_at(&last_output_at_reader, at);
+                        // OSC 7 remains in the stream sent to the renderer.
+                        if let Some(cwd_raw) = cwd {
                             let cwd = cwd_raw
                                 .trim_end_matches(['\n', '\r'])
                                 .trim_end_matches('/')
@@ -1262,8 +1651,7 @@ impl PtySession {
             write_tx,
             write_pending_bytes,
             writer_failed,
-            input_gate: Mutex::new(()),
-            input_revision: AtomicU64::new(0),
+            input_gate,
             broadcast: broadcast_tx,
             scrollback,
             scrollback_end,
@@ -1311,18 +1699,34 @@ impl PtySession {
         (generation == self.frontend_generation()).then_some((generation, end))
     }
 
+    /// Where its own output ends; `None` while there is only what was restored.
+    pub fn output_end(&self) -> Option<u64> {
+        self.progress_snapshot().map(|(_, end)| end).filter(|end| *end > self.persisted_scrollback_end)
+    }
+
+    /// A detached or hidden terminal cannot report that a prompt disappeared.
+    pub(crate) fn frontend_visible(&self) -> bool {
+        self.frontend_flow.inner.lock().is_ok_and(|st| st.attached && st.visible)
+    }
+
     pub fn set_frontend_visible(&self, visible: bool, channel_id: Option<u32>) {
         self.frontend_flow.set_visible_for_channel(visible, channel_id);
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        let _input_guard = self
-            .input_gate
-            .lock()
+        self.write_terminal_input(data, InputKind::Key)
+    }
+
+    pub(super) fn write_terminal_input(&self, data: &[u8], kind: InputKind) -> Result<(), String> {
+        let mut state = self.input_gate.state.lock()
             .map_err(|_| "PTY_INPUT_WRITER_FAILED: input gate is poisoned".to_string())?;
-        self.enqueue_input(data, None)?;
+        if kind == InputKind::TerminalReply && is_query_reply(data) {
+            return state.queries.reply(data, || self.enqueue_input(data, None, None, None));
+        }
+        let at = Some(epoch_millis());
+        self.enqueue_input(data, None, None, None)?;
         if !is_focus_report(data) {
-            self.input_revision.fetch_add(1, Ordering::AcqRel);
+            self.input_gate.advance(&mut state, kind, data, at);
         }
         Ok(())
     }
@@ -1331,6 +1735,8 @@ impl PtySession {
         &self,
         data: &[u8],
         completion: Option<std_mpsc::Sender<Result<(), String>>>,
+        timed: Option<(Instant, u64, InputKind)>,
+        body_revision: Option<u64>,
     ) -> Result<(), String> {
         // Reserve bytes before the non-blocking enqueue. QueuedInput::drop
         // releases the reservation after either consumption or rejection.
@@ -1341,22 +1747,10 @@ impl PtySession {
             return Err("PTY_INPUT_WRITER_FAILED: PTY writer thread has exited".to_string());
         }
 
-        let bytes = data.len();
-        self.write_pending_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                pending
-                    .checked_add(bytes)
-                    .filter(|next| *next <= INPUT_QUEUE_BYTE_CAP)
-            })
-            .map_err(|_| {
-                "PTY_INPUT_BACKPRESSURE: terminal input queue byte limit reached".to_string()
-            })?;
-
-        let input = QueuedInput {
-            data: data.to_vec(),
-            pending_bytes: self.write_pending_bytes.clone(),
-            completion,
-        };
+        let mut input = QueuedInput::reserve(data, &self.write_pending_bytes)?;
+        input.timed = timed;
+        input.body_revision = body_revision;
+        input.completion = completion;
         match self.write_tx.try_send(input) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1385,25 +1779,114 @@ impl PtySession {
         expected_revision: u64,
         data: &[u8],
     ) -> Result<std_mpsc::Receiver<Result<(), String>>, String> {
-        let _input_guard = self
-            .input_gate
-            .lock()
+        self.write_checked_input(expected_session_epoch, expected_revision, data, InputKind::Key, None)
+    }
+
+    pub(super) fn last_enter_revision(&self, epoch: u64) -> Option<u64> {
+        if epoch != self.session_epoch { return None; }
+        self.input_gate.state.lock().ok()?.last_enter_revision
+    }
+
+    pub(super) fn last_enter_at(&self, epoch: u64) -> Option<u64> {
+        if epoch != self.session_epoch { return None; }
+        self.input_gate.state.lock().ok()?.last_enter_at
+    }
+
+    /// When Enter last submitted text to this terminal (Unix ms).
+    pub(crate) fn entered_at(&self) -> Option<u64> {
+        self.input_gate.state.lock().ok()?.last_prompt_at
+    }
+
+    pub(super) fn cleared_input_revision(&self, epoch: u64) -> Option<u64> {
+        if epoch != self.session_epoch { return None; }
+        let state = self.input_gate.state.lock().ok()?;
+        let revision = self.input_revision();
+        (state.line_chars == Some(0) && state.last_enter_revision != Some(revision)).then_some(revision)
+    }
+
+    pub(super) fn message_in_progress(&self, epoch: u64, revision: u64) -> bool {
+        epoch == self.session_epoch && self.input_gate.state.lock()
+            .is_ok_and(|state| state.draft.as_ref().is_some_and(|body| body.blocks(revision)))
+    }
+
+    pub(super) fn write_checked_input(
+        &self,
+        expected_session_epoch: Option<u64>,
+        expected_revision: u64,
+        data: &[u8],
+        kind: InputKind,
+        deadline_ms: Option<u64>,
+    ) -> Result<std_mpsc::Receiver<Result<(), String>>, String> {
+        let mut state = self.input_gate.state.lock()
             .map_err(|_| "PTY_INPUT_WRITER_FAILED: input gate is poisoned".to_string())?;
         if expected_session_epoch.is_some_and(|expected| expected != self.session_epoch) {
             return Err(format!("PTY_SESSION_EPOCH_CONFLICT:{}", self.session_epoch));
         }
-        let actual = self.input_revision.load(Ordering::Acquire);
+        let actual = self.input_revision();
         if actual != expected_revision {
             return Err(format!("PTY_INPUT_REVISION_CONFLICT:{actual}"));
         }
+        let body = kind == InputKind::Body;
+        if body && state.draft.as_ref().is_some_and(|held| held.blocks(actual)) {
+            return Err("send_in_progress".into());
+        }
+        let timed = if let Some(deadline) = deadline_ms {
+            let now = Instant::now();
+            let remaining = deadline.saturating_sub(epoch_millis());
+            if remaining == 0 { return Err("send_deadline".into()); }
+            Some((now + Duration::from_millis(remaining.min(10_000)), actual, kind))
+        } else { None };
         let (completion_tx, completion_rx) = std_mpsc::channel();
-        self.enqueue_input(data, Some(completion_tx))?;
-        self.input_revision.fetch_add(1, Ordering::AcqRel);
+        let at = Some(epoch_millis());
+        self.enqueue_input(data, Some(completion_tx), timed, body.then_some(actual.wrapping_add(1)))?;
+        if timed.is_none() { self.input_gate.advance(&mut state, kind, data, at); }
         Ok(completion_rx)
     }
 
+    pub(super) fn wake_monitor_on_enter(&self, monitor: Option<&Arc<super::monitor::MonitorWake>>) {
+        if let Ok(mut state) = self.input_gate.state.lock() {
+            state.monitor = monitor.cloned();
+        }
+    }
+
+    pub(super) fn watch_codex_input(&self, process: Option<(u32, u64)>) {
+        let Ok(mut state) = self.input_gate.state.lock() else { return };
+        if let Some(input) = state.codex.as_mut() {
+            // The launcher's shell can be visible for several sweeps before Codex starts.
+            if input.process == process { return; }
+            if input.process.is_none() {
+                input.process = process;
+                return;
+            }
+        }
+        state.codex = process.map(|_| CodexInput { process, ..Default::default() });
+    }
+
+    pub(super) fn stop_watching_codex_input(&self) {
+        if let Ok(mut state) = self.input_gate.state.lock() { state.codex = None; }
+    }
+
+    pub(super) fn pending_codex_enters(&self, process: Option<(u32, u64)>) -> Option<VecDeque<u64>> {
+        if self.exit_state.has_exited() { return None; }
+        let state = self.input_gate.state.lock().ok()?;
+        let input = state.codex.as_ref()?;
+        if process.is_some() && input.process.is_some() && input.process != process { return None; }
+        Some(input.enters.iter().copied().filter(|&at| process.is_none_or(|(_, start)| at >= start)).collect())
+    }
+
+    pub(super) fn codex_submission(&self, process: (u32, u64)) -> Option<CodexSubmission> {
+        // A retained PTY may wake the monitor to report its exit once.
+        if self.exit_state.reported.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.input_gate.state.lock().ok()?;
+        let watch = state.codex.as_mut()?;
+        if *watch.process.get_or_insert(process) != process { return None; }
+        watch.sent.filter(|sent| sent.at >= process.1)
+    }
+
     pub fn input_revision(&self) -> u64 {
-        self.input_revision.load(Ordering::Acquire)
+        self.input_gate.revision.load(Ordering::Acquire)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -1411,10 +1894,17 @@ impl PtySession {
         // must not publish dimensions the PTY never accepted.
         let mut geometry = self.scrollback_geometry.lock().map_err(|e| format!("Lock failed: {e}"))?;
         let master = self.master.lock().map_err(|e| format!("Lock failed: {e}"))?;
-        geometry.resize_with(cols, rows, |cols, rows| {
+        let shell = &self.input_gate.shell;
+        let previous = (geometry.cols != cols || geometry.rows != rows)
+            .then(|| shell.note_resize(epoch_millis()));
+        let result = geometry.resize_with(cols, rows, |cols, rows| {
             master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                 .map_err(|e| format!("Resize failed: {e}"))
-        })
+        });
+        if let Some(previous) = previous {
+            shell.note_resize(if result.is_ok() { epoch_millis() } else { previous });
+        }
+        result
     }
 
     pub fn size(&self) -> Result<(u16, u16), String> {
@@ -1431,6 +1921,10 @@ impl PtySession {
     pub fn kill(&self) -> Result<(), String> {
         self.frontend_flow.close();
         let mut child = self.child.lock().map_err(|e| format!("Lock failed: {e}"))?;
+        // EOF alone does not prove exit, and a reaped PID may already belong to another process.
+        if self.confirm_child_exit(&mut child)? {
+            return Ok(());
+        }
         child.kill().map_err(|e| format!("Kill failed: {e}"))
     }
 
@@ -1438,9 +1932,7 @@ impl PtySession {
     pub fn poll_exited(&self) -> bool {
         if !self.exit_state.has_exited() {
             if let Ok(mut child) = self.child.lock() {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    self.exit_state.mark_exited();
-                }
+                let _ = self.confirm_child_exit(&mut child);
             }
         }
         self.exit_state.has_exited()
@@ -1534,6 +2026,10 @@ impl PtySession {
         }
     }
 
+    pub(super) fn activity_output_at(&self) -> Option<u64> {
+        self.observation_owner.activity_output(self.last_output_at())
+    }
+
     pub fn last_output_at(&self) -> Option<u64> {
         read_last_output_at(&self.last_output_at)
     }
@@ -1558,9 +2054,9 @@ impl Drop for PtySession {
 // still retire flow and observations through its ordinary path; the exited
 // child cannot be signalled again after its PID has been released.
 #[derive(Clone, Debug)]
-struct ConfirmedTrialExit(portable_pty::ExitStatus);
+struct ConfirmedChildExit(portable_pty::ExitStatus);
 
-impl portable_pty::ChildKiller for ConfirmedTrialExit {
+impl portable_pty::ChildKiller for ConfirmedChildExit {
     fn kill(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -1570,7 +2066,7 @@ impl portable_pty::ChildKiller for ConfirmedTrialExit {
     }
 }
 
-impl Child for ConfirmedTrialExit {
+impl Child for ConfirmedChildExit {
     fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
         Ok(Some(self.0.clone()))
     }
@@ -1594,7 +2090,7 @@ impl PtySession {
     /// terminal lifecycle gate. Keep the channel usable on failed stops.
     pub(crate) fn request_trial_stop(&self) -> Result<(), String> {
         let mut child = self.child.lock().map_err(|_| "PTY child lock failed")?;
-        if self.confirm_trial_exit(&mut child)? {
+        if self.confirm_child_exit(&mut child)? {
             return Ok(());
         }
         child.kill().map_err(|error| format!("PTY stop failed: {error}"))
@@ -1603,14 +2099,14 @@ impl PtySession {
     /// A read error or EOF can end output before the owned child exits.
     pub(crate) fn trial_stop_confirmed(&self) -> Result<bool, String> {
         let mut child = self.child.lock().map_err(|_| "PTY child lock failed")?;
-        self.confirm_trial_exit(&mut child)
+        self.confirm_child_exit(&mut child)
     }
 
-    fn confirm_trial_exit(&self, child: &mut Box<dyn Child + Send + Sync>) -> Result<bool, String> {
+    fn confirm_child_exit(&self, child: &mut Box<dyn Child + Send + Sync>) -> Result<bool, String> {
         let Some(status) = child.try_wait().map_err(|error| format!("PTY exit check failed: {error}"))? else {
             return Ok(false);
         };
-        *child = Box::new(ConfirmedTrialExit(status));
+        *child = Box::new(ConfirmedChildExit(status));
         self.exit_state.mark_exited();
         Ok(true)
     }
@@ -1896,6 +2392,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserve_sees_an_ack_between_checking_capacity_and_waiting() {
+        let mut flow = FrontendFlow::new(test_channel());
+        let bytes = FRONTEND_MAX_INFLIGHT_BYTES;
+        let (generation, seq) = expect_send(flow.reserve(bytes).await);
+        flow.ack_before_wait = Some((generation, seq, bytes));
+
+        // A lost wakeup would leave the first poll pending until the ACK timeout.
+        tokio::select! {
+            biased;
+            permit = flow.reserve(1) => assert_eq!(expect_send(permit), (generation, seq + 1)),
+            _ = std::future::ready(()) => panic!("reserve missed the ACK"),
+        }
+        assert_eq!(flow_snapshot(&flow), (generation, seq + 2, 1, 1, true, 0));
+    }
+
+    #[tokio::test]
     async fn ack_from_stale_generation_is_ignored() {
         let flow = FrontendFlow::new(test_channel());
         let (old_generation, old_seq) = expect_send(flow.reserve(256).await);
@@ -2102,6 +2614,8 @@ mod tests {
         {
             let _input = QueuedInput {
                 data: vec![1, 2, 3],
+                timed: None,
+                body_revision: None,
                 pending_bytes: pending.clone(),
                 completion: None,
             };
@@ -2302,6 +2816,416 @@ mod focus_report_tests {
     use super::*;
 
     #[test]
+    fn what_was_restored_is_not_the_output_of_the_new_terminal() {
+        let mut session = PtySession::fixture_owner(
+            "restored", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        session.persisted_scrollback_end = 100;
+        session.scrollback_end.store(100, Ordering::Relaxed);
+        assert_eq!(session.output_end(), None);
+        session.scrollback_end.store(101, Ordering::Relaxed);
+        assert_eq!(session.output_end(), Some(101));
+    }
+
+    #[test]
+    fn message_hold_survives_frontend_reattachment_and_expires_after_the_write() {
+        let mut session = PtySession::fixture_owner(
+            "draft", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let epoch = session.session_epoch;
+        let (tx, mut rx) = mpsc::channel(2);
+        session.write_tx = tx;
+        let body = |rev| session.write_checked_input(Some(epoch), rev, b"body", InputKind::Body, None);
+        let _receipt = body(0).unwrap();
+        let frame = rx.try_recv().unwrap();
+        frame.finish_write(&session.input_gate);
+        let original = session.input_gate.state.lock().unwrap().draft.as_ref().unwrap().written_at.unwrap();
+        // A new renderer knows only the current PTY epoch and input revision.
+        assert_eq!(body(session.input_revision()).unwrap_err(), "send_in_progress");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.input_revision(), 1);
+        assert!(session.message_in_progress(epoch, 1));
+        assert!(!session.message_in_progress(epoch + 1, 1));
+        let mut state = session.input_gate.state.lock().unwrap();
+        assert_eq!(state.draft.as_ref().unwrap().written_at, Some(original));
+        state.draft.as_mut().unwrap().written_at = original.checked_sub(Duration::from_secs(70));
+        drop(state);
+        let _next = body(1).unwrap();
+        rx.try_recv().unwrap().finish_write(&session.input_gate);
+        session.write(b"x").unwrap();
+        assert!(!session.message_in_progress(epoch, 3));
+        assert!(body(3).is_ok());
+    }
+
+    #[test]
+    fn expired_guard_enter_in_the_fifo_leaves_the_draft_and_revision_untouched() {
+        let mut session = PtySession::fixture_owner(
+            "deadline", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let epoch = Some(session.session_epoch);
+        let (tx, mut rx) = mpsc::channel(2);
+        session.write_tx = tx;
+        let process = (42, 1_000);
+        session.watch_codex_input(Some(process));
+        let _body = session.write_checked_input(epoch, 0, b"draft", InputKind::Body, None).unwrap();
+        rx.try_recv().unwrap().finish_write(&session.input_gate);
+        let enter = |deadline| session.write_checked_input(epoch, 1, b"\r", InputKind::Key, Some(deadline));
+        assert_eq!(enter(0).unwrap_err(), "send_deadline");
+        let _queued = enter(epoch_millis() + 10_000).unwrap();
+        let mut frame = rx.try_recv().unwrap();
+        frame.timed.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(frame.begin_write(&session.input_gate).unwrap_err(), "send_deadline");
+        assert_eq!(session.input_revision(), 1);
+        assert!(session.message_in_progress(session.session_epoch, 1));
+        assert!(session.codex_submission(process).is_none());
+        let _retry = enter(epoch_millis() + 10_000).unwrap();
+        rx.try_recv().unwrap().begin_write(&session.input_gate).unwrap();
+        let sent = session.codex_submission(process).unwrap();
+        assert!(sent.matches("draft", sent.at));
+        assert_eq!(session.input_revision(), 2);
+        assert!(!session.message_in_progress(session.session_epoch, 2));
+    }
+
+    #[test]
+    fn a_reported_codex_exit_cannot_keep_waking_the_monitor() {
+        let mut session = PtySession::fixture_owner(
+            "exiting", 42, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        session.write_tx = tx;
+        let process = (42, 1_000);
+        session.watch_codex_input(Some(process));
+        session.write(b"/quit\r").unwrap();
+        session.exit_state.mark_exited();
+        assert!(session.codex_submission(process).is_some());
+        assert!(session.exit_state.report_once(|| {}));
+        assert!(session.codex_submission(process).is_none());
+    }
+
+    #[test]
+    fn codex_launch_keeps_input_across_sweeps_before_the_cli_appears() {
+        let mut session = PtySession::fixture_owner(
+            "early", 42, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        session.input_gate = Arc::new(InputGate::for_launch("pwsh", Some("codex")));
+        session.watch_codex_input(None);
+        session.fixture_enter(b"first ", 1_000);
+        session.watch_codex_input(None);
+        session.fixture_enter(b"request\r", 1_200);
+        session.watch_codex_input(None);
+        let process = (43, 500);
+        let sent = session.codex_submission(process).unwrap();
+        assert!(sent.matches("first request", 1_300));
+        session.watch_codex_input(Some(process));
+        session.watch_codex_input(None);
+        assert!(session.codex_submission(process).is_none(), "back at the shell");
+    }
+
+    #[test]
+    fn another_cli_discards_unassigned_codex_launch_input() {
+        let mut session = PtySession::fixture_owner(
+            "another", 42, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        session.input_gate = Arc::new(InputGate::for_launch("codex", None));
+        session.fixture_enter(b"old request\r", 1_400);
+        assert_eq!(session.pending_codex_enters(None).unwrap().back(), Some(&1_400));
+        session.stop_watching_codex_input();
+        assert!(session.codex_submission((43, 500)).is_none());
+    }
+
+    #[test]
+    fn codex_launch_matches_an_edited_prompt_before_the_first_process_check() {
+        let mut session = PtySession::fixture_owner(
+            "early", 42, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        session.input_gate = Arc::new(InputGate::for_launch("codex", None));
+        let gate = &session.input_gate;
+        for data in ["first\u{6587}x".as_bytes(), b"\x7f\x08", b" line\r"] {
+            gate.advance(&mut gate.state.lock().unwrap(), InputKind::Key, data, Some(1_000));
+        }
+        let process = (42, 500);
+        let sent = session.codex_submission(process).unwrap();
+        assert!(sent.matches("first line", 1_050));
+        assert!(!sent.matches("different", 1_050));
+        session.watch_codex_input(Some(process));
+        assert!(session.codex_submission(process).is_some());
+        assert!(session.codex_submission((43, 500)).is_none());
+        assert!(session.codex_submission((42, 700)).is_none());
+    }
+
+    #[test]
+    fn codex_only_matches_submitted_input_of_the_observed_process() {
+        let mut session = PtySession::fixture_owner(
+            "new", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        session.write_tx = tx;
+        let process = (42, 1_000);
+        session.watch_codex_input(Some(process));
+        session.write(b"first ").unwrap();
+        session.input_gate.observe_output(b"\x1b[6n", false, &session.write_tx.downgrade(), &session.write_pending_bytes);
+        session.write_terminal_input(b"\x1b[1;2R", InputKind::TerminalReply).unwrap();
+        session.write(b"message").unwrap();
+        assert!(session.codex_submission(process).is_none());
+        session.write(b"\r").unwrap();
+        let entered = session.codex_submission(process).unwrap();
+        assert!(entered.matches("first message", entered.at));
+        assert!(!entered.matches("other", entered.at));
+        assert!(!entered.matches("first message", entered.at - 1));
+        session.write_intervention_if_revision(None, 3, b"\x1b[200~next\x1b[201~").unwrap();
+        session.write_intervention_if_revision(None, 4, b"\r").unwrap();
+        let sent = session.codex_submission(process).unwrap();
+        assert!(sent.matches("next", sent.at));
+        session.watch_codex_input(Some((42, 2_000)));
+        assert!(session.codex_submission(process).is_none());
+        assert!(session.codex_submission((42, 2_000)).is_none());
+    }
+
+    #[test]
+    fn only_an_enter_with_text_counts_as_a_prompt() {
+        let session = PtySession::fixture_owner(
+            "prompt", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let input = |at, body, data: &[u8]| {
+            let gate = &session.input_gate;
+            let kind = if body { InputKind::Body } else { InputKind::Key };
+            gate.advance(&mut gate.state.lock().unwrap(), kind, data, Some(at));
+        };
+        input(1, false, b"\r");
+        assert_eq!(session.entered_at(), None);
+        assert_eq!(session.last_enter_at(session.session_epoch), Some(1));
+        input(2, false, b"\x1b[B");
+        input(3, false, b"\r");
+        input(4, false, b"   \r");
+        input(5, false, b"x\x7f\r");
+        assert_eq!(session.entered_at(), None);
+        input(6, false, "文".as_bytes());
+        input(7, false, b"\r");
+        input(8, false, b"\r");
+        assert_eq!(session.entered_at(), Some(7));
+        input(9, false, b"last keys\r");
+        assert_eq!(session.entered_at(), Some(9));
+        input(10, true, b"message\nbody");
+        input(11, false, b"\r");
+        assert_eq!(session.entered_at(), Some(11));
+        input(12, false, b"\x1b[200~paste\ntext\x1b[201~");
+        input(13, false, b"\r");
+        assert_eq!(session.entered_at(), Some(13));
+    }
+
+    #[test]
+    fn last_enter_belongs_to_one_pty_and_does_not_follow_later_edits() {
+        let mut session = PtySession::fixture_owner(
+            "editor", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        session.write_tx = tx;
+        let epoch = session.session_epoch;
+        assert_eq!(session.last_enter_revision(epoch), None);
+        session.write(b"first\r").unwrap();
+        session.input_gate.observe_output(b"\x1b[6n", false, &session.write_tx.downgrade(), &session.write_pending_bytes);
+        session.write_terminal_input(b"\x1b[1;2R", InputKind::TerminalReply).unwrap();
+        session.write(b"\x1b[O").unwrap();
+        assert_eq!(session.last_enter_revision(epoch), Some(session.input_revision()));
+        assert_eq!(session.last_enter_revision(epoch + 1), None);
+        session.write_checked_input(Some(epoch), 1, b"second", InputKind::Body, None).unwrap();
+        assert_eq!(session.last_enter_revision(epoch), Some(1));
+        session.write_checked_input(Some(epoch), 2, b"\r", InputKind::Key, None).unwrap();
+        assert_eq!(session.last_enter_revision(epoch), Some(3));
+        session.write(b"Ask a follow-up question").unwrap();
+        assert_eq!(session.input_revision(), 4);
+        assert_eq!(session.last_enter_revision(epoch), Some(3));
+        assert_eq!(session.write_checked_input(Some(epoch), 3, b"\r", InputKind::Key, None).unwrap_err(),
+            "PTY_INPUT_REVISION_CONFLICT:4");
+        assert_eq!(session.input_revision(), 4);
+    }
+
+    #[test]
+    fn claude_answers_advance_the_revision_but_preserve_the_previous_editor() {
+        let mut session = PtySession::fixture_owner(
+            "answer", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        session.write_tx = tx;
+        let epoch = session.session_epoch;
+        let answer = |data: &[u8]| session.write_terminal_input(data, InputKind::Answer).unwrap();
+        answer(b"1");
+        assert_eq!(session.cleared_input_revision(epoch), Some(1));
+        session.write(b"first\r").unwrap();
+        answer(b"2");
+        assert_eq!(session.cleared_input_revision(epoch), Some(3));
+        session.write("本文".as_bytes()).unwrap();
+        answer(b"\x1b[B");
+        answer(b"yes");
+        answer(b"\x1b");
+        answer(b"\r");
+        assert_eq!(session.input_revision(), 8);
+        assert_eq!(session.last_enter_revision(epoch), Some(2));
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        session.write(b"\x7f").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        session.write(b"\x7f").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(10));
+        session.write(b"1").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None, "a digit in the editor is text");
+        session.write(b"\x1b[A").unwrap();
+        answer(b"\r");
+        assert_eq!(session.cleared_input_revision(epoch), None, "a recalled draft stays unknown");
+        assert_eq!(session.last_enter_revision(epoch), Some(2));
+
+        let _receipt = session.write_checked_input(
+            Some(epoch), 13, b"\r", InputKind::Answer, Some(epoch_millis() + 10_000),
+        ).unwrap();
+        assert_eq!(session.input_revision(), 13);
+        while let Ok(frame) = rx.try_recv() { frame.begin_write(&session.input_gate).unwrap(); }
+        assert_eq!(session.input_revision(), 14);
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        assert_eq!(session.last_enter_revision(epoch), Some(2));
+    }
+
+    #[test]
+    fn guarded_ctrl_l_preserves_the_editor_length() {
+        let mut session = PtySession::fixture_owner(
+            "repaint", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        session.write_tx = tx;
+        let epoch = session.session_epoch;
+        let _receipt = session.write_checked_input(Some(epoch), 0, b"\x0c", InputKind::Key, None).unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(1));
+        assert_eq!(session.last_enter_revision(epoch), None);
+        assert!(!session.message_in_progress(epoch, 1));
+        assert_eq!(edited_line_length(Some(2), b"\x0c"), Some(2));
+        assert_eq!(edited_line_length(None, b"\x0c"), None);
+        assert_eq!(edited_line_length(Some(0), b"\x0ca"), None);
+    }
+
+    #[test]
+    fn empty_edits_are_proven_only_at_the_current_pty_revision() {
+        let mut session = PtySession::fixture_owner(
+            "editor", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        session.write_tx = tx;
+        let epoch = session.session_epoch;
+        session.write(b"\x1b").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(1));
+        assert_eq!(session.cleared_input_revision(epoch + 1), None);
+        assert_eq!(session.last_enter_revision(epoch), None);
+        session.write(b"first\r").unwrap();
+        session.write("a文\x7f".as_bytes()).unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        session.write(b"\x7f").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(4));
+        assert_eq!(session.last_enter_revision(epoch), Some(2));
+        session.write(b"Ask a follow-up question").unwrap();
+        session.write(b"\x1b").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        session.write(b"\x15").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(7));
+        session.write(b"\x1b[Z").unwrap();
+        session.write(b"\x1b[D").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(9));
+        session.write(b"\x1b[A").unwrap();
+        session.write(b"\x1b").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None);
+        session.write(b"\x15").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), None, "the recalled message can have more lines");
+        session.write(b"\x03").unwrap();
+        assert_eq!(session.cleared_input_revision(epoch), Some(13));
+    }
+
+    #[tokio::test]
+    async fn conpty_answers_startup_once_before_any_window_parses_the_scrollback() {
+        let mut session = PtySession::fixture_owner(
+            "restore", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        session.write_tx = tx;
+        let da = b"\x1b[?1;2c";
+        // A saved query must not authorize a reply in the next process.
+        session.write_terminal_input(da, InputKind::TerminalReply).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(session.fixture_output(b"\x1b[?9001h\x1b[").await);
+        assert!(rx.try_recv().is_err());
+        assert!(session.fixture_output(b"c\x1b[?1004h").await);
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), da);
+        session.write_terminal_input(da, InputKind::TerminalReply).unwrap();
+        session.replace_data_channel(Channel::new(|_| Ok(()))).unwrap();
+        session.write_terminal_input(da, InputKind::TerminalReply).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.input_revision(), 0);
+
+        // A later request with the same answer is a different request.
+        assert!(session.fixture_output(b"prompt\x1b[0c").await);
+        session.write_terminal_input(da, InputKind::TerminalReply).unwrap();
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), da);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_cursor_reply_cannot_precede_the_first_shell_command_after_reattach() {
+        let mut session = PtySession::fixture_owner(
+            "shell", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        session.write_tx = tx;
+        assert!(session.fixture_output(b"\x1b[c").await);
+        session.write_terminal_input(b"\x1b[?1;2c", InputKind::TerminalReply).unwrap();
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"\x1b[?1;2c");
+        assert!(session.fixture_output(b"$ \x1b[6n").await);
+        session.write_terminal_input(b"\x1b[1;3R", InputKind::TerminalReply).unwrap();
+        session.replace_data_channel(Channel::new(|_| Ok(()))).unwrap();
+        session.write_terminal_input(b"\x1b[?1;2c", InputKind::TerminalReply).unwrap();
+        session.write_terminal_input(b"\x1b[24;3R", InputKind::TerminalReply).unwrap();
+        let epoch = Some(session.session_epoch());
+        let _body = session.write_checked_input(epoch, 0, b"echo ready", InputKind::Body, None).unwrap();
+        let _enter = session.write_checked_input(epoch, 1, b"\r", InputKind::Key, None).unwrap();
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"\x1b[1;3R");
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"echo ready");
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"\r");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.input_revision(), 2);
+        session.write(b"\x1b[1;2R").unwrap(); // Shift+F3
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"\x1b[1;2R");
+        assert_eq!(session.input_revision(), 3);
+    }
+
+    #[test]
+    fn startup_queries_reach_the_pty_without_invalidating_the_send_guard() {
+        let mut session = PtySession::fixture_owner(
+            "startup", 0, Duration::ZERO, crate::pty::monitor::new_metadata_store(),
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        session.write_tx = tx;
+        session.input_gate.observe_output(
+            b"\x1b[5n\x1b[6n\x1b[?6n\x1b[c\x1b[>c", false, &session.write_tx.downgrade(), &session.write_pending_bytes,
+        );
+        for reply in [
+            "\x1b[0n", "\x1b[1;2R", "\x1b[?20;40R", "\x1b[?1;2c", "\x1b[>0;276;0c",
+            "\x1b[?25;1$y", "\x1b[4;2$y", "\x1b[8;24;80t", "\x1bP1$r0m\x1b\\",
+            "\x1bP>|xterm.js(6.0.0)\x1b\\", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+            "\x1b]4;1;rgb:ff/00/00\x1b\\",
+        ] {
+            session.write_terminal_input(reply.as_bytes(), InputKind::TerminalReply).unwrap();
+            assert_eq!(rx.try_recv().unwrap().data.as_slice(), reply.as_bytes());
+            assert_eq!(session.input_revision(), 0);
+        }
+        session.write_intervention_if_revision(None, 0, b"prompt").unwrap();
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"prompt");
+        session.write(b"\x1b[1;2R").unwrap();
+        assert_eq!(rx.try_recv().unwrap().data.as_slice(), b"\x1b[1;2R");
+        assert_eq!(session.input_revision(), 2);
+        assert!(session.write_intervention_if_revision(None, 1, b"\r").is_err());
+        for mixed in ["\x1b[1;2R\r", "x\x1b[0n", "\x1b[?1;2c\x1b[A", "\x1b]10;rgb:ff/00/00\x1b\\x", "\x1b[A", "\r"] {
+            let before = session.input_revision();
+            session.write_terminal_input(mixed.as_bytes(), InputKind::TerminalReply).unwrap();
+            assert_eq!(rx.try_recv().unwrap().data.as_slice(), mixed.as_bytes());
+            assert_eq!(session.input_revision(), before + 1);
+        }
+    }
+
+    #[test]
     fn only_whole_focus_reports_leave_the_input_revision_alone() {
         for data in ["\x1b[I", "\x1b[O", "\x1b[O\x1b[I"] {
             assert!(is_focus_report(data.as_bytes()), "{data:?}");
@@ -2315,7 +3239,25 @@ mod focus_report_tests {
 #[cfg(test)]
 impl PtySession {
 
+    pub(crate) fn fixture_last_output(&self, at: u64) {
+        record_last_output_at(&self.last_output_at, at);
+    }
+
+    pub(crate) fn fixture_read(&self, parser: &mut Osc7Parser, data: &[u8], at: u64) {
+        let _ = self.input_gate.observe_read(
+            data, true, &self.write_tx.downgrade(), &self.write_pending_bytes, parser, at,
+        );
+        self.fixture_last_output(at);
+    }
+
+    pub(crate) fn fixture_enter(&self, frame: &[u8], at: u64) {
+        let mut state = self.input_gate.state.lock().unwrap();
+        self.input_gate.advance(&mut state, InputKind::Key, frame, Some(at));
+    }
+
     pub(crate) async fn fixture_output(&self, data: &[u8]) -> bool {
+        // Exercise the ConPTY reader on every test platform.
+        self.input_gate.observe_output(data, true, &self.write_tx.downgrade(), &self.write_pending_bytes);
         let FlowPermit::Send { generation, seq, resync } = self.frontend_flow.reserve(data.len()).await else { return false; };
         let batch = FrontendDataBatch { generation, seq, resync, scrollback_start: 0,
             scrollback_end: data.len() as u64, data: data.to_vec() };
@@ -2340,15 +3282,17 @@ impl PtySession {
         }
         let (write_tx, _) = mpsc::channel(1);
         let session_epoch = next_session_epoch();
+        let input_gate = Arc::new(InputGate::default());
+        let observation_owner = super::monitor::ObservationOwner::new(session_epoch, id.into(), store, input_gate.shell.clone());
         Self {
             id: id.into(), child: Mutex::new(Box::new(FixtureChild(pid))), master: Mutex::new(native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap().master),
             exit_state: Arc::new(SessionExitState::default()), scrollback_geometry: Mutex::new(ScrollbackGeometry::new(80, 24)),
             write_tx, write_pending_bytes: Arc::new(AtomicUsize::new(0)), writer_failed: Arc::new(AtomicBool::new(false)),
-            input_gate: Mutex::new(()), input_revision: AtomicU64::new(0), broadcast: broadcast::channel(1).0,
+            input_gate, broadcast: broadcast::channel(1).0,
             scrollback: Arc::new(Mutex::new(VecDeque::new())), scrollback_end: Arc::new(AtomicU64::new(0)),
             persisted_scrollback_end: 0,
             scrollback_dirty: Arc::new(AtomicBool::new(false)), scrollback_flush_gate: Mutex::new(()), scrollback_written: Mutex::new(None),
-            last_output_at: Arc::new(AtomicU64::new(0)), session_epoch, observation_owner: super::monitor::ObservationOwner::new(session_epoch, id.into(), store),
+            last_output_at: Arc::new(AtomicU64::new(0)), session_epoch, observation_owner,
             frontend_flow: Arc::new(FrontendFlow::new(Channel::new(|_| Ok(())))), created_at: Instant::now() - age,
             metrics: Arc::new(PtyMetrics::default()),
         }

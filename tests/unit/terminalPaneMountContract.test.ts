@@ -13,8 +13,8 @@ const socketCommandsSource = readFileSync(
   new URL("../../src/components/layout/socketCommands.ts", import.meta.url),
   "utf8",
 );
-const askQuestionRoutingSource = readFileSync(
-  new URL("../../src/components/dashboard/askQuestionRouting.ts", import.meta.url),
+const askQuestionKeysSource = readFileSync(
+  new URL("../../src/components/dashboard/askQuestionKeys.ts", import.meta.url),
   "utf8",
 );
 const paneTabBarSource = readFileSync(
@@ -52,7 +52,7 @@ describe("terminal tab mount contract", () => {
   });
 
   it("bypasses cached renderers for AskUserQuestion send preflight reads", () => {
-    expect(askQuestionRoutingSource).toContain("readPaneTail(sessionId, lines, true)");
+    expect(askQuestionKeysSource).toContain("readPaneTail(sessionId, lines, true)");
   });
 
   it("rebinds artifact links when a cached terminal is attached", () => {

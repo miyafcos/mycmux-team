@@ -16,8 +16,11 @@ vi.mock("../../src/components/layout/TabSweepPanel", () => ({
 }));
 
 import { TabSweepButton } from "../../src/components/layout/TabSweepButton";
+import { LayoutMinimapPanel } from "../../src/components/dashboard/LayoutMinimapPanel";
+import { isMacPlatform } from "../../src/lib/keybindings";
 import { TAB_SWEEP_OPEN_EVENT, openTabSweepInDashboard } from "../../src/components/layout/tabSweep";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
+import { useUiStore } from "../../src/stores/uiStore";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -25,6 +28,7 @@ let root: Root;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.runAutoSweep.mockClear();
+  useDashboardViewStore.setState({ open: false, minimapCollapsed: false });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -40,7 +44,11 @@ afterEach(async () => {
 
 function DashboardSweepHost() {
   const dashboardOpen = useDashboardViewStore((state) => state.open);
-  return dashboardOpen ? <TabSweepButton /> : null;
+  const collapsed = useDashboardViewStore((state) => state.minimapCollapsed);
+  return dashboardOpen ? (
+    <LayoutMinimapPanel collapsed={collapsed} workspaces={[]} displayStateByTabId={new Map()}
+      selectedTabId={null} activePaneSessionId={null} onSelect={() => {}} />
+  ) : null;
 }
 
 describe("TabSweepButton", () => {
@@ -64,8 +72,63 @@ describe("TabSweepButton", () => {
     await act(async () => openTabSweepInDashboard());
     expect(useDashboardViewStore.getState().open).toBe(true);
 
-    await act(async () => { await vi.runAllTimersAsync(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(container.querySelector("[data-tab-sweep-panel-mock='true']")?.getAttribute("data-open")).toBe("true");
+  });
+
+  it.each([false, true])("opens the manual sweep with the map still collapsed (dashboard already open: %s)", async alreadyOpen => {
+    vi.useFakeTimers();
+    useDashboardViewStore.setState({ open: alreadyOpen, minimapCollapsed: true });
+    await act(async () => root.render(<DashboardSweepHost />));
+    if (alreadyOpen) {
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "K", code: "KeyK", ctrlKey: !isMacPlatform(), metaKey: isMacPlatform(),
+          shiftKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+    } else {
+      await act(async () => openTabSweepInDashboard());
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(useDashboardViewStore.getState().minimapCollapsed).toBe(true);
+    expect(container.querySelector(".cmux-minimap-footer")).toBeNull();
+    expect(container.querySelector("[data-tab-sweep-panel-mock]")?.getAttribute("data-open")).toBe("true");
+    expect(mocks.runAutoSweep).not.toHaveBeenCalled();
+  });
+
+  it("does not intercept the sweep shortcut from a title bar dialog", async () => {
+    await act(async () => root.render(<>
+      <TabSweepButton />
+      <div data-cmux-hide-during-pane-zoom="true">
+        <div role="dialog" className="cmux-popover-panel" tabIndex={-1} />
+      </div>
+    </>));
+    const dialog = container.querySelector<HTMLElement>("[role=dialog]")!;
+    dialog.focus();
+    await act(async () => {
+      dialog.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "K", code: "KeyK", ctrlKey: !isMacPlatform(), metaKey: isMacPlatform(), shiftKey: true, bubbles: true,
+      }));
+    });
+    expect(container.querySelector("[data-tab-sweep-panel-mock]")?.getAttribute("data-open")).toBe("false");
+  });
+
+  it.each([true, false])("answers its shortcut over the setup screen only from an open dashboard (open=%s)", async open => {
+    useDashboardViewStore.setState({ open });
+    useUiStore.setState({ workspaceSetupVisible: true });
+    try {
+      await act(async () => root.render(<TabSweepButton />));
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "K", code: "KeyK", ctrlKey: !isMacPlatform(), metaKey: isMacPlatform(), shiftKey: true, bubbles: true,
+        }));
+      });
+      expect(container.querySelector("[data-tab-sweep-panel-mock]")?.getAttribute("data-open")).toBe(String(open));
+    } finally {
+      useUiStore.setState({ workspaceSetupVisible: false });
+      useDashboardViewStore.setState({ open: false });
+    }
   });
 
   it("keeps an open dashboard open while delivering the sweep event", async () => {
@@ -74,7 +137,7 @@ describe("TabSweepButton", () => {
     await act(async () => root.render(<DashboardSweepHost />));
 
     await act(async () => openTabSweepInDashboard());
-    await act(async () => { await vi.runAllTimersAsync(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 
     expect(useDashboardViewStore.getState().open).toBe(true);
     expect(container.querySelector("[data-tab-sweep-panel-mock='true']")?.getAttribute("data-open")).toBe("true");

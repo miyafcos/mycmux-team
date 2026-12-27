@@ -166,22 +166,27 @@ import { stripTerminalMouseModeControlSequencesForSession } from "../../src/comp
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useAgentTabViewStore, AGENT_TAB_VIEW_KEY } from "../../src/stores/agentTabViewStore";
+import { beginTerminalVisit } from "../../src/components/terminal/useTerminalVisit";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { handleSocketCommand } from "../../src/components/layout/socketCommands";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import type { LiveSessionBrief } from "../../src/lib/livebrief";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { focusController } from "../../src/lib/focusController";
-import { agentTabStrings } from "../../src/components/terminal/agentTabStrings";
+import { endReplyStop } from "../../src/lib/interruptConversation";
+import PaneTabBar from "../../src/components/workspace/PaneTabBar";
 vi.mock("../../src/stores/liveBriefStore", async original => ({
   ...await original<typeof import("../../src/stores/liveBriefStore")>(), holdDetailSession: vi.fn(() => () => {}), connectLiveBriefStore: vi.fn(() => () => {}),
 }));
 vi.mock("../../src/components/layout/socketCommands", () => ({ handleSocketCommand: vi.fn() }));
 let host: HTMLDivElement, root: Root, sequence = 0, sessionId: string, tabId: string;
-async function render(visible = true) {
+async function render(visible = true, withHeader = false) {
   await act(async () => root.render(<div data-agent-tab-surface="true" style={{ position: "relative", height: 800, width: 720 }}>
+    {withHeader && <PaneTabBar pane={useWorkspaceListStore.getState().workspaces[0].panes[0]} workspaceId="w" hasTerminalBuffer={() => true} />}
     <XTermWrapper workspaceId="w" sessionId={sessionId} command="powershell.exe" args={[]} agentId="shell-starter" agentKind="grok" historyVisible={visible} />
   </div>));
 }
@@ -211,10 +216,10 @@ beforeEach(() => {
     return undefined;
   });
   useSettingsStore.setState({ agentTabContent: "terminal", conversationHistoryMode: "legacy", terminalRenderer: "dom", notificationsEnabled: false });
-  useAgentTabViewStore.setState({ views: {} });
+  useAgentTabViewStore.setState({ views: {}, visits: {} });
   usePaneMetadataStore.setState({ metadata: {}, volatileMetadata: {}, lastLog: {}, lastLogAt: {} });
   useDashboardViewStore.setState({ open: false }); useLiveBriefStore.getState().reset();
-  useSessionAttentionStore.setState({ attentionBySession: {}, statusSignalsBySession: {} });
+  useSessionAttentionStore.setState({ attentionBySession: {}, statusSignalsBySession: {}, seatBySession: {} });
   useUiStore.setState({ activePaneId: sessionId, focusRevision: 0 });
   useWorkspaceListStore.setState({ activeWorkspaceId: "w", workspaces: [{ id: "w", name: "Fixture", gridTemplateId: "1x1", status: "running", createdAt: 1,
     panes: [{ id: "p", sessionId, agentId: "shell-starter", activeTabId: tabId, tabs: [{ id: tabId, sessionId, agentId: "shell-starter", type: "terminal", agentKind: "grok" }] }] }] });
@@ -226,7 +231,7 @@ afterEach(async () => {
 });
 describe("conversation overlay keeps the running terminal", () => {
   it("switches without recreating/unmounting xterm or resizing the PTY, and routes registered focus to the reply", async () => {
-    await render();
+    await render(true, true);
     await vi.waitFor(() => expect(mocks.invoke.mock.calls.filter(([command]) => command === "create_session")).toHaveLength(1), { timeout: 5000 });
     await act(async () => new Promise(resolve => setTimeout(resolve, 150)));
     const input = host.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!;
@@ -247,16 +252,36 @@ describe("conversation overlay keeps the running terminal", () => {
     await act(async () => focusController.request("tab-click", { sessionId, focus: true }));
     await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
     expect(document.activeElement).toBe(host.querySelector(".cmux-dashboard-composer-input"));
-    await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${agentTabStrings.toTerminal}"]`)!.click());
+    const switches = () => [...host.querySelectorAll<HTMLButtonElement>(".pane-agent-content-switch > button")];
+    expect(switches().map(button => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+      ["端末", "false"], ["会話", "true"],
+    ]);
+    expect(host.querySelector(".terminal-transcript-panel--tab .pane-agent-content-switch")).toBeNull();
+    await act(async () => switches()[0].click());
     await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
     expect(host.querySelector(".terminal-transcript-panel--tab")).toBeNull();
+    expect(switches().map(button => button.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
     expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
     expect(host.querySelector(".xterm-helper-textarea")).toBe(input);
     expect(input.parentElement!.parentElement!.hasAttribute("inert")).toBe(false);
     expect(instance.dispose).not.toHaveBeenCalled();
     expect(mocks.terminalInstances).toHaveLength(1); expect(counts()).toEqual(before);
   });
-  it("persists the terminal choice and focuses the running xterm after an unconfirmed slash command", async () => {
+  it("keeps the unsent reply across a switch to the terminal and back while the setting stays on the terminal", async () => {
+    publishConversation(); useComposerStore.setState({ draftBySession: {} });
+    await render();
+    await act(async () => useAgentTabViewStore.getState().setView(tabId, "conversation"));
+    await act(async () => { await import("../../src/components/terminal/AgentTabConversationControls"); });
+    const reply = () => host.querySelector<HTMLTextAreaElement>(".cmux-dashboard-composer-input");
+    await vi.waitFor(() => expect(reply()).not.toBeNull(), { timeout: 5000 });
+    await act(async () => useComposerStore.getState().setDraft(sessionId, "half written"));
+    await act(async () => useAgentTabViewStore.getState().setView(tabId, "terminal"));
+    expect(reply()).toBeNull();
+    await act(async () => useAgentTabViewStore.getState().setView(tabId, "conversation"));
+    await vi.waitFor(() => expect(reply()?.value).toBe("half written"), { timeout: 5000 });
+    expect(mocks.terminalInstances).toHaveLength(1);
+  });
+  it("shows the running xterm for a slash command, and comes back with the next reply", async () => {
     publishConversation(); useSettingsStore.setState({ agentTabContent: "conversation" });
     useComposerStore.setState({ draftBySession: {}, dashboardOptimisticMessagesBySession: {}, dashboardRetryBySession: {} });
     await render();
@@ -270,15 +295,16 @@ describe("conversation overlay keeps the running terminal", () => {
     send.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     await act(async () => useComposerStore.getState().setDraft(sessionId, "/cost"));
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="送信"]')!.click());
-    expect(send).toHaveBeenCalledExactlyOnceWith("pane.send_text", { sessionId, text: "\x1b[200~/cost\x1b[201~", enter: true });
+    expect(send).toHaveBeenCalledExactlyOnceWith("pane.send_text", { sessionId, text: "\x1b[200~/cost\x1b[201~", enter: true,
+      expectedAgentKind: "grok", expectedAgentSessionId: "agent" });
     expect(host.querySelector(".terminal-transcript-panel--tab")).not.toBeNull();
     expect(host.querySelector("[data-dashboard-optimistic-message]")).toBeNull();
     expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
     await act(async () => complete({ confirmed: false, reason: "submit_unconfirmed" }));
     await vi.waitFor(() => expect(host.querySelector(".terminal-transcript-panel--tab")).toBeNull(), { timeout: 5000 });
     await vi.waitFor(() => expect(document.activeElement).toBe(terminalInput), { timeout: 5000 });
-    expect(useAgentTabViewStore.getState().views[tabId]).toBe("terminal");
-    expect(JSON.parse(localStorage.getItem(AGENT_TAB_VIEW_KEY)!)).toContainEqual([tabId, "terminal"]);
+    expect(useAgentTabViewStore.getState().views[tabId]).toBeUndefined();
+    expect(localStorage.getItem(AGENT_TAB_VIEW_KEY) ?? "").not.toContain(tabId);
     expect(useComposerStore.getState().dashboardOptimisticMessagesBySession[sessionId] ?? []).toHaveLength(0);
     expect(useComposerStore.getState().draftBySession[sessionId] ?? "").toBe("");
     expect(host.querySelector(".xterm-helper-textarea")).toBe(terminalInput);
@@ -287,6 +313,61 @@ describe("conversation overlay keeps the running terminal", () => {
     expect(mocks.terminalInstances).toHaveLength(1);
     expect(mocks.invoke.mock.calls.filter(([command]) => command === "create_session")).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => useSessionAttentionStore.setState({
+      seatBySession: { [sessionId]: sampleSeat("working", { turn_active: true, turn_started_at: Date.now() }) },
+    }));
+    await vi.waitFor(() => expect(host.querySelector(".terminal-transcript-panel--tab")).not.toBeNull(), { timeout: 5000 });
+    // The keyboard was in the terminal that is covered now.
+    await vi.waitFor(() => expect(document.activeElement).toBe(host.querySelector(".cmux-dashboard-composer-input")), { timeout: 5000 });
+    expect(mocks.terminalInstances).toHaveLength(1);
+  });
+  it("reads what a hidden terminal missed as soon as the conversation is taken off it", async () => {
+    const hide = document.head.appendChild(document.createElement("style"));
+    // From themeBackground.css, which this test does not load.
+    hide.textContent = '[data-hanabi-terminal-surface][aria-hidden="true"] { visibility: hidden; }';
+    const reads = () => mocks.invoke.mock.calls.filter(([command]) => command === "get_session_scrollback").length;
+    try {
+      await render();
+      await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true), { timeout: 5000 });
+      await act(async () => { publishConversation(); useSettingsStore.getState().setAgentTabContent("conversation"); });
+      await vi.waitFor(() => expect(host.querySelector(".terminal-transcript-panel--tab")).not.toBeNull(), { timeout: 5000 });
+      await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
+      expect(isTerminalParsingCurrentOutput(sessionId)).toBe(false);
+      const before = reads();
+      await act(async () => beginTerminalVisit(tabId, sessionId));
+      // The health check would notice after ten seconds; the person is looking now.
+      await vi.waitFor(() => expect(isTerminalParsingCurrentOutput(sessionId)).toBe(true), { timeout: 1000 });
+      expect(reads()).toBeGreaterThan(before);
+    } finally { hide.remove(); }
+  });
+  it("does not take the keyboard from elsewhere when a visit to the terminal ends", async () => {
+    publishConversation(); useSettingsStore.setState({ agentTabContent: "conversation" });
+    await render();
+    await vi.waitFor(() => expect(host.querySelector(".terminal-transcript-panel--tab")).not.toBeNull(), { timeout: 5000 });
+    const visit = async () => {
+      await act(async () => beginTerminalVisit(tabId, sessionId));
+      await vi.waitFor(() => expect(host.querySelector(".terminal-transcript-panel--tab")).toBeNull(), { timeout: 5000 });
+      await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
+      elsewhere.focus();
+    };
+    const back = async () => {
+      await vi.waitFor(() => expect(host.querySelector(".cmux-dashboard-composer-input")).not.toBeNull(), { timeout: 5000 });
+      await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
+    };
+    const elsewhere = document.body.appendChild(document.createElement("input"));
+    try {
+      await visit();
+      await act(async () => useSessionAttentionStore.setState({
+        seatBySession: { [sessionId]: sampleSeat("working", { turn_active: true, turn_started_at: Date.now() }) },
+      }));
+      await back();
+      expect(document.activeElement).toBe(elsewhere);
+      // A person who chooses the conversation during a visit goes to its reply field.
+      await visit();
+      await act(async () => useAgentTabViewStore.getState().setView(tabId, "conversation"));
+      await back();
+      expect(document.activeElement).toBe(host.querySelector(".cmux-dashboard-composer-input"));
+    } finally { elsewhere.remove(); }
   });
   it("routes a click through the PTY queue only when the running terminal accepts input", async () => {
     await render();
@@ -338,14 +419,17 @@ describe("conversation overlay keeps the running terminal", () => {
     await act(async () => { panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
   };
   const turnStart = Date.now();
-  const attend = (uiState: string, kind = "none", health = "fresh", turn: number | null = uiState === "working" ? turnStart : null) => useSessionAttentionStore.setState({
+  const running = (at = turnStart) => sampleSeat("working", { turn_active: true, turn_started_at: at });
+  const attend = (seat: ReturnType<typeof sampleSeat>, uiState: string, kind = "none", health = "fresh",
+    hookTurnActiveAt: number | null = uiState === "working" ? turnStart : null) => useSessionAttentionStore.setState({
     attentionBySession: { [sessionId]: { sessionId, sessionEpoch: 1, attentionId: null, kind, detail: null,
       sessionRevision: 1, uiState, stateSince: Date.now(), occurrenceOrder: 1 } as never },
     statusSignalsBySession: { [sessionId]: { activity: "running_silent", health, lastOutputAt: Date.now(),
-      lastMonitorAt: Date.now(), lastEvidenceAt: Date.now(), processStartedAt: null, hookTurnActiveAt: turn } as never },
+      lastMonitorAt: Date.now(), lastEvidenceAt: Date.now(), processStartedAt: null, hookTurnActiveAt } as never },
+    seatBySession: { [sessionId]: seat },
   });
   it("blocks hidden-terminal data and cancels a running grok turn with one Ctrl+C", async () => {
-    publishConversation(); attend("working"); useSettingsStore.setState({ agentTabContent: "conversation" });
+    publishConversation(); attend(running(), "working"); useSettingsStore.setState({ agentTabContent: "conversation" });
     await render();
     await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
     const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
@@ -360,31 +444,41 @@ describe("conversation overlay keeps the running terminal", () => {
     expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x03" }]]);
     // The turn that was stopped may still read as working: no time makes a second Ctrl+C right for it.
     const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_000);
-    await act(async () => attend("working"));
+    await act(async () => attend(running(), "working", "none", "fresh", turnStart + 2_000));
     await escape(panel);
     expect(writes()).toHaveLength(1);
-    await act(async () => attend("working", "none", "fresh", turnStart + 3_000));
+    // A new reply is cancellable even if the old notification has not caught up.
+    await act(async () => attend(running(turnStart + 3_000), "done", "done", "stale"));
     await escape(panel);
     expect(writes()).toHaveLength(2);
     now.mockRestore();
   });
+  it("cancels a grok reply once when approval is pending but the turn is still active", async () => {
+    publishConversation();
+    attend(sampleSeat("needs_answer", {
+      turn_active: true, turn_started_at: turnStart, ask: { kind: "approval", blocking: true, count: 1, since: turnStart },
+    }), "waiting", "approval");
+    useSettingsStore.setState({ agentTabContent: "conversation" });
+    await render();
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
+    const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+    await escape(panel);
+    await escape(panel);
+    expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x03" }]]);
+  });
   // The brief keeps operationalState "running" in every case, as Rust does after a finished turn.
   it.each([
-    ["the turn ended", () => attend("done", "done")],
-    ["the turn ended and the signals are stale", () => attend("done", "done", "stale")],
+    ["the turn ended", () => attend(sampleSeat("ended"), "done", "done")],
+    ["the turn ended and the signals are stale", () => attend(sampleSeat("ended"), "done", "done", "stale")],
     ["there is no attention", () => {}],
-    ["it only printed something, and no turn was reported", () => attend("working", "none", "fresh", null)],
-    ["the record was last read over 30 seconds ago", () => {
-      attend("working");
-      useLiveBriefStore.setState({ observationsBySession: { [sessionId]: { serviceEpoch: "epoch", ptySessionId: sessionId,
-        agentKind: "grok", agentSessionId: "agent", ptyGeneration: 1, ptyInstanceId: "instance",
-        lastSuccessfulReadAt: Date.now() - 31_000 } as never } });
-    }],
-    ["the brief is of another conversation", () => {
-      attend("working");
-      usePaneMetadataStore.setState({ metadata: { [sessionId]: { agentKind: "grok", agentSessionId: "other" } } });
-    }],
-    ["grok is asking a question", () => attend("waiting", "approval")],
+    ["it only printed something, and no turn was reported", () => attend(sampleSeat("idle"), "working", "none", "fresh", null)],
+    ["the seat says no turn runs, whatever the notification still says", () => attend(sampleSeat("ended"), "working")],
+    ["grok is awaiting approval", () => attend(sampleSeat("needs_answer", {
+      turn_active: false, turn_started_at: turnStart, ask: { kind: "approval", blocking: true, count: 1, since: turnStart },
+    }), "waiting", "approval")],
+    ["only background work is left despite the old running signal", () => attend(sampleSeat("background", {
+      turn_active: false, turn_started_at: turnStart, work: { count: null, shown: null, kinds: [] },
+    }), "working")],
   ])("sends grok nothing when %s", async (_case, arrange) => {
     publishConversation(); arrange(); useSettingsStore.setState({ agentTabContent: "conversation" });
     await render();
@@ -400,8 +494,41 @@ describe("conversation overlay keeps the running terminal", () => {
     await render();
     await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
     const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+    // Before the session has a state, only its record may tell of a question.
+    const asks = (patch: object) => act(async () => useLiveBriefStore.setState(({ briefsBySession }) => ({
+      briefsBySession: { [sessionId]: { ...briefsBySession[sessionId], agentKind: kind, ...patch } as LiveSessionBrief },
+    })));
+    await asks({ pendingInputKind: "permission", pendingPrompt: null });
+    await escape(panel);
+    await asks({ pendingInputKind: null, pendingPrompt: "どちらにしますか？" });
+    await escape(panel);
+    expect(writes()).toEqual([]);
+    await asks({ pendingInputKind: null, pendingPrompt: null });
     await escape(panel);
     expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x1b" }]]);
+  });
+  it.each(["claude", "claude-codex", "codex"])("does not turn down what %s asks with ESC, and stops a reply once", async (kind) => {
+    publishConversation(); attend(running(), "working"); useSettingsStore.setState({ agentTabContent: "conversation" });
+    usePaneMetadataStore.setState({ volatileMetadata: { [sessionId]: { ptyAlive: true, liveAgentKind: kind } } });
+    await render();
+    await vi.waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === "create_session")).toBe(true), { timeout: 5000 });
+    const panel = host.querySelector<HTMLElement>(".terminal-transcript-panel--tab")!;
+    for (const [ask, attention] of [["input", "input"], ["approval", "approval"]] as const) {
+      await act(async () => attend(sampleSeat("needs_answer", { turn_active: true, turn_started_at: turnStart,
+        ask: { kind: ask, blocking: true, count: 1, since: turnStart } }), "waiting", attention));
+      await escape(panel);
+    }
+    // The seat hears of a question later than the notice does.
+    await act(async () => attend(running(), "waiting", "input"));
+    await escape(panel);
+    await act(async () => attend(sampleSeat("ended"), "done", "done"));
+    await escape(panel);
+    expect(writes()).toEqual([]);
+    await act(async () => attend(running(), "working"));
+    await escape(panel);
+    await escape(panel);
+    expect(writes()).toEqual([["write_to_session", { sessionId, data: "\x1b" }]]);
+    endReplyStop(sessionId);
   });
   it("detects an agent started inside a shell and releases the full view when the shell returns", async () => {
     useSettingsStore.setState({ agentTabContent: "conversation" });

@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 // Window close and application quit use different paths to the native stop confirmation.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cancelTrialClose, prepareTrialClose } from "../../src/lib/agentWireProduct";
+import { cancelTrialClose, prepareTrialClose, quitLastTrialWindow } from "../../src/lib/agentWireProduct";
 import { reconcileTrialConversation } from "../../src/lib/agentWireConversation";
 import {
-  editTrialDraft, openTrialConversation, retainTrialWindow, submitTrialDraft, useTrialConversationStore,
+  editTrialDraft, openTrialConversation, retainTrialWindow, submitTrialDraft, trialWindowCloseError, useTrialConversationStore,
 } from "../../src/stores/trialConversationStore";
 import { acpStatus, bootOf, native, projectionOf, resetStore } from "./agentWireC3aS6Fixtures";
 
@@ -64,6 +64,20 @@ afterEach(() => {
   resetStore();
 });
 
+it("can hand the last window to quit without first reading a locked ledger", async () => {
+  native.invoke.mockResolvedValueOnce(true);
+  expect(await quitLastTrialWindow()).toBe(true);
+  expect(native.invoke).toHaveBeenCalledWith("quit_last_trial_window", expect.objectContaining({
+    document: { proof: "fixture-proof" },
+  }));
+  expect(trace).toHaveLength(0);
+  native.invoke.mockResolvedValueOnce(false);
+  expect(await quitLastTrialWindow()).toBe(false);
+  delete window.__MYCMUX_AGENT_WIRE_BOOT__;
+  expect(await quitLastTrialWindow()).toBe(false);
+  expect(native.invoke).toHaveBeenCalledTimes(2);
+});
+
 function delayedWrites(failSecond: boolean) {
   let start!: () => void, finish!: () => void;
   const started = new Promise<void>(done => { start = done; });
@@ -101,7 +115,10 @@ it.each([false, true])("keeps drafts held and tells the native window close abou
 it("preserves the draft and releases the window on refusal when a save failed but Codex stopped", async () => {
   allowWindow = false;
   save = async () => { throw new Error("trial_store_unavailable"); };
-  await expect(prepareTrialClose({ kind: "window" }, [], false)).rejects.toThrow("trial_close_save_failed");
+  const closing = prepareTrialClose({ kind: "window" }, [], false);
+  await expect(closing).rejects.toThrow("trial_close_save_failed");
+  await expect(closing.catch(trialWindowCloseError)).resolves.toContain("保存できませんでした。もう一度お試しください。");
+  expect(trialWindowCloseError("trial_store_unconfirmed")).toContain("起動し直してください");
   expect(state().entries[first.tabId]).toMatchObject({ closing: false, draftDirty: true, draft: "一つ目の書きかけ" });
   expect(trace.some(event => event.action === "confirm")).toBe(false);
 });

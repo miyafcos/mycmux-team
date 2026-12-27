@@ -112,7 +112,6 @@ function rowCard(activityText: string | null): DashboardCardModel {
     lastLogAtBySession: { "s-1": now },
     attentionBySession: {},
     seenAttentionByTab: new Map(),
-    doneMarkByTab: new Map(),
     stallsBySession: {},
     briefsBySession: { "s-1": brief({ activityText }) },
     now,

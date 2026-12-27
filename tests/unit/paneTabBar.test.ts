@@ -398,8 +398,8 @@ describe("resolvePaneTabBarActions", () => {
 
 describe("formatHiddenTabCount", () => {
   it("shows hidden counts at wide widths", () => {
-    expect(formatHiddenTabCount(1, "full")).toBe("裏 1");
-    expect(formatHiddenTabCount(5, "slim")).toBe("裏 5");
+    expect(formatHiddenTabCount(1, "full")).toBe("ほか 1");
+    expect(formatHiddenTabCount(5, "slim")).toBe("ほか 5");
   });
   it("keeps counts compact at narrow widths", () => {
     expect(formatHiddenTabCount(1, "compact2")).toBe("+1");

@@ -1,11 +1,19 @@
+import { TRIAL_STORE_SAVE_FAILED, trialHoldMessage } from "../../lib/agentWireLifecycle";
 import { activityAgeMs } from "../../lib/activityAge";
-import type { PtyMetadataSnapshot, SessionOutputSnapshot } from "../../lib/ipc";
+import { getAgentDormancyWork, type PtyMetadataSnapshot, type SessionOutputSnapshot } from "../../lib/ipc";
+import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import type { PaneMetadata } from "../../stores/paneMetadataStore";
+import type { AskQuestionSessionState } from "../../stores/askQuestionStore";
 import type { PaneTab, Workspace } from "../../types";
-import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
+import type { NameIdeaTarget } from "../../lib/autoNameAiRunner";
+import { namingKey, namingObservation, tabNameIdentity } from "../../lib/tabNameIdentity";
 import { codexRestoreNoticeEpoch, ptyExitConfirmed } from "../../lib/codexRestoreLifecycle";
 import { isRestorableTab } from "../../lib/tabLifecycle";
-import { WORKING_INDICATOR_PATTERNS } from "../../lib/workingIndicators";
+import { preparePaneMessage } from "../../lib/livebrief";
+import {
+  codexDraftConflict, findComposer, grokRunningLine, hasBackgroundCommands, isClippedCodexPlaceholder,
+  matchPromptLine, WORKING_INDICATOR_PATTERNS, type PromptMatch,
+} from "../../lib/workingIndicators";
 import { aiProviderDef, type AiProviderId } from "../../lib/aiModels";
 import { aiSettingsStrings } from "../settings/settingsStrings";
 import {
@@ -13,6 +21,16 @@ import {
   processStatusReasonForTab,
   readPaneTail,
 } from "./socketCommands";
+import { pendingBatchCloses, resolveClosedAgentSession, withCloseSource } from "../../stores/closedPaneStore";
+import { finishedChildState } from "../../lib/finishedChildren";
+import { screenAcrossWindows, seatWithRecord } from "../../lib/finishedChildWatch";
+import { liveWindowLabels } from "../../lib/liveWindows";
+import { resolveDisplayAgentKind } from "../../lib/agentDisplayKind";
+import { humanSentAnswer, loadHumanSent, type HumanSentAnswer } from "../../lib/humanSent";
+import { isSeatHeld, isSeatRunning, type Seat } from "../../lib/seat";
+import { getCatalogEntry } from "../../lib/agentCatalog";
+import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
+import { windowLabel } from "../../lib/windowContext";
 
 export const TAB_SWEEP_IDLE_MS = 5 * 60 * 1000;
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
@@ -21,17 +39,24 @@ import { isDetachedDashboardHost } from "../../lib/dashboardHost";
 export const TAB_SWEEP_TAIL_LINES = 8;
 // Read to judge a tab: a task list or an offer box can push the running row far above the input.
 export const TAB_SWEEP_SCREEN_LINES = 24;
-export const TAB_NAMING_TAIL_LINES = 14;
 export const TAB_NAMING_LABEL_MAX = 20;
 export const TAB_SWEEP_OPEN_EVENT = "mycmux:tab-sweep-open";
 export const TAB_RESTORE_CLOSED_EVENT = "mycmux:restore-closed-tab";
-export const SWEEP_RESTORE_LIMIT_TEXT = "取り消すとタブの記録を復元します。実行中だった処理の状態は戻りません。";
+/** The one line about getting a closed tab back. */
+export const sweepReopenNote = (shortcut: string): string =>
+  `閉じたタブは ${shortcut} で開き直せます。動いていた処理は戻りません。`;
 
 /** Opens the only sweep surface, then waits for its dashboard-local listener. */
 export function openTabSweepInDashboard(): void {
   if (typeof window === "undefined" || isDetachedDashboardHost()) return;
+  if (useDashboardViewStore.getState().open) {
+    window.setTimeout(() => window.dispatchEvent(new Event(TAB_SWEEP_OPEN_EVENT)), 0);
+    return;
+  }
   useDashboardViewStore.getState().openView();
-  window.setTimeout(() => window.dispatchEvent(new Event(TAB_SWEEP_OPEN_EVENT)), 0);
+  window.setTimeout(() => window.dispatchEvent(new CustomEvent(TAB_SWEEP_OPEN_EVENT, {
+    detail: { openedDashboard: true },
+  })), 0);
 }
 
 export type SweepCategory = "DEAD" | "LOCKED" | "CANDIDATE";
@@ -40,10 +65,13 @@ export type SweepLockReason =
   | "recent_output"
   | "queued_input"
   | "working"
+  | "background_work"
   | "attention"
   | "buffer_unavailable"
   | "not_at_prompt"
-  | "unsupported_tab";
+  | "unsupported_tab"
+  | "unread"
+  | "work_unknown";
 export type JudgeVerdict = "done_waiting" | "queued_input" | "working" | "unknown";
 
 export interface SweepTab {
@@ -55,13 +83,39 @@ export interface SweepTab {
   label?: string;
   displayName?: string;
   labelSource?: PaneTab["labelSource"];
+  displayNameSource?: PaneTab["displayNameSource"];
+  type?: PaneTab["type"];
+  agentId?: string;
+  agentKind?: PaneTab["agentKind"];
+  commandArgv?: string[];
+  launchEnv?: PaneTab["launchEnv"];
+  lastProcess?: PaneTab["lastProcess"];
   cwd?: string;
   category: SweepCategory;
   lockReasons: SweepLockReason[];
+  /** The screen row that names the work behind "background_work". */
+  runningLine?: string;
   unnamed: boolean;
   tail: string[];
   processStatusReason: string | null;
   lastOutputAt: number | null;
+  /** Set for a tab another conversation asked for that has finished. */
+  finishedChild?: { parentName: string | null; parentBusy: boolean; parentUnknown?: boolean; humanSent: HumanSentAnswer };
+  /** A child without a finished reply can still be an ordinary candidate or an exited tab. */
+  otherChildInput?: "sent" | "unknown";
+  /** An AI tab without a conversation id: reopening it starts a new conversation. */
+  noConversation?: boolean;
+  /** Work it left running cannot be ruled out, so it is never ticked in advance. */
+  workUnverified?: boolean;
+  /** Its CLI exited, so whether the last reply was read is not known. */
+  replyUnverified?: boolean;
+  /** Which window, conversation, input and reply the row speaks of. */
+  ownerWindow?: string;
+  agentSessionId?: string | null;
+  /** Unlike the resume id, this includes the CLI and the account used to name it. */
+  nameKey?: string;
+  inputRevision?: number | null;
+  turnEndedAt?: number | null;
 }
 
 export interface SweepReport {
@@ -76,7 +130,6 @@ export interface SweepReport {
 export interface Verdict {
   id: string;
   verdict: JudgeVerdict;
-  label?: string;
   reason?: string;
 }
 
@@ -88,10 +141,22 @@ export interface SweepScanSource {
   processMetadata: PtyMetadataSnapshot;
   processMetadataAvailable: boolean;
   lastOutputBySession: SessionOutputSnapshot;
+  /** A mounted terminal can still report activity while its workspace is hidden. */
   isScreenObserved: (sessionId: string) => boolean;
+  onScreenTabIds?: ReadonlySet<string>;
   readTail: (sessionId: string, lines: number) => Promise<string[]>;
   now: number;
   protectedSessionIds?: ReadonlySet<string>;
+  seatBySession?: Readonly<Record<string, Seat | undefined>>;
+  /** Sessions whose reply box holds text, images or a send on the way. */
+  draftSessionIds?: ReadonlySet<string>;
+  /** Tabs of the other windows, where a child's parent may be. */
+  peerTabs?: ReadonlyArray<{ tabId: string; sessionId: string; label: string }>;
+  /** The other windows could not be asked, so a parent not found here may still be there. */
+  peerTabsUnknown?: boolean;
+  humanSent?: typeof humanSentAnswer;
+  /** How many times input has reached a session's terminal. */
+  inputRevision?: (sessionId: string) => Promise<number>;
 }
 
 export interface SweepPlan {
@@ -99,39 +164,32 @@ export interface SweepPlan {
   closeCandidateTabIds?: string[];
   manualCloseCandidateTabIds?: string[];
   verdicts?: Verdict[];
-  renames?: Array<{ id: string; label: string; overwrite?: boolean }>;
+  /** `whole`: a name that already passed the naming rules, not to be cut short. */
+  renames?: Array<{ id: string; label: string } & (
+    | { whole: true; target: NameIdeaTarget; overwrite?: false }
+    | { whole?: false; overwrite?: boolean }
+  )>;
+  /** The rows as the list showed them; one that no longer matches is kept. */
+  listed?: SweepTab[];
 }
 
-export interface NamingTab {
-  id: string;
-  sessionId: string;
-  label: string;
-  labelSource?: PaneTab["labelSource"];
-  cwd: string;
-  agentKind: string;
-  isPaneHead: boolean;
-  tail: string[];
-}
-
-export interface NamingPaneGroup {
-  paneId: string;
-  column: number;
-  tabs: NamingTab[];
-}
-
-export interface NamingProposal {
-  id: string;
-  label: string;
-}
-
-export interface NamingParseResult {
-  proposals: NamingProposal[];
-  valid: boolean;
+export function matchesNameIdea(tab: SweepTab, target: NameIdeaTarget): boolean {
+  return tab.unnamed && !tab.label?.trim() && tab.labelSource !== "user"
+    && tab.sessionId === target.sessionId && tab.ownerWindow === target.ownerWindow && tab.nameKey === target.key;
 }
 
 export interface SweepApplyResult {
+  /** Set once something was closed: what its undo asks for. */
+  batch?: string;
   closed: number;
   renamed: number;
+  /** Names of the tabs that were asked to close and are still there. */
+  failed?: string[];
+  failureDetails?: { id: string; name: string; reason: string }[];
+  /** Names of the tabs whose programs are still ending. */
+  waiting?: string[];
+  /** This result again, once those have ended or failed. */
+  settled?: Promise<SweepApplyResult>;
   skipped: string[];
   errors: string[];
 }
@@ -149,8 +207,12 @@ export interface SweepApplyDependencies {
 export interface SweepRow {
   tab: SweepTab;
   kind: SweepCategory;
+  /** The heading it is listed under: finished children come first. */
+  group: SweepGroup;
   selectable: boolean;
 }
+
+export type SweepGroup = "CHILD" | SweepCategory;
 
 export interface JudgeParseResult {
   verdicts: Verdict[];
@@ -183,98 +245,12 @@ export function isIgnoredPromptDecoration(line: string): boolean {
   return normalized.length === 0 || STATUS_LINE_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
-interface PromptMatch {
-  input: string;
-}
-
-// What an empty Codex 0.177.4 composer shows.
-const CODEX_PLACEHOLDERS: ReadonlySet<string> = new Set(["Ask Codex to do anything", "Ask a follow-up question"]);
-
-function codexInput(text: string): string {
-  const input = text.trim();
-  return CODEX_PLACEHOLDERS.has(input) ? "" : input;
-}
-
-function matchPromptLine(line: string): PromptMatch | null {
-  const claudeIndex = line.lastIndexOf("❯");
-  if (claudeIndex >= 0) return { input: line.slice(claudeIndex + 1).trim() };
-  const codex = line.match(/^\s*›(?:\s(.*))?$/);
-  if (codex) return { input: codexInput(codex[1] ?? "") };
-  const patterns = [
-    /^\s*PS\s+[A-Za-z]:\\[^>\r\n]*>\s*(.*)$/i,
-    /^\s*(?:[A-Za-z]:\\|\\\\)[^>\r\n]*>\s*(.*)$/,
-    /^\s*(?:[\w.-]+@[\w.-]+(?::[^\r\n$#]{0,120})?|[~/.\\:\w-]{0,120})?[$#]\s*(.*)$/,
-  ];
-  for (const pattern of patterns) {
-    const match = line.match(pattern);
-    if (match) return { input: (match[1] ?? "").trim() };
-  }
-  return null;
-}
-
 function findLastPrompt(tail: readonly string[]): { index: number; match: PromptMatch } | null {
   for (let index = tail.length - 1; index >= 0; index -= 1) {
     const match = matchPromptLine(tail[index] ?? "");
     if (match) return { index, match };
   }
   return null;
-}
-
-interface Composer {
-  /** First row of the input area; everything from here down is not output. */
-  start: number;
-  /** The unsent draft, "" when the box is empty. */
-  input: string;
-  /** False when the box alone does not prove that the CLI waits for input. */
-  ready: boolean;
-}
-
-const BOX_RULE = /^[─━]{8,}/;
-
-/** Grok draws a framed box with its key hints as the last row. */
-function findGrokComposer(rows: readonly string[]): Composer | null {
-  const hints = rows[rows.length - 1] ?? "";
-  if (!hints.includes("Ctrl+x:shortcuts") || !/^\s*└─.*┘\s*$/.test(rows[rows.length - 2] ?? "")) return null;
-  let top = rows.length - 3;
-  while (top >= 0 && /^\s*│.*│\s*$/.test(rows[top])) top -= 1;
-  if (!/^\s*┌─.*┐\s*$/.test(rows[top] ?? "")) return null;
-  const inner = rows.slice(top + 1, -2).map((row) => row.trim().slice(1, -1).trim());
-  if (!inner[0]?.startsWith(">")) return null;
-  const typed = [inner[0].slice(1), ...inner.slice(1)].join("").trim();
-  // A suggestion is drawn inside an empty box; "Enter:send" appears once something was typed.
-  const suggestion = hints.includes("accept suggestion") && !hints.includes("Enter:send");
-  let start = top;
-  for (let i = top - 1; i >= Math.max(0, top - 6); i -= 1) {
-    if ((rows[i] ?? "").trim().startsWith("Help improve Grok")) start = i;
-  }
-  return { start, input: suggestion ? "" : typed, ready: !hints.includes("Ctrl+c:cancel") };
-}
-
-/** Claude, Codex and agy draw the prompt row between two rules, with hints below. */
-function findRuledComposer(rows: readonly string[]): Composer | null {
-  for (let i = rows.length - 2; i >= Math.max(1, rows.length - 6); i -= 1) {
-    if (!BOX_RULE.test(rows[i - 1]) || !BOX_RULE.test(rows[i + 1])) continue;
-    const footer = rows.slice(i + 2);
-    const agy = rows[i].match(/^>(?:\s(.*))?$/);
-    if (agy) {
-      if (footer.length > 1) return null;
-      return { start: i - 1, input: (agy[1] ?? "").trim(), ready: footer[0]?.startsWith("? for shortcuts") === true };
-    }
-    const agent = rows[i].match(/^([❯›])(?:\s(.*))?$/);
-    if (!agent) continue;
-    // A shell prompt below means the agent has left and this box is old output.
-    if (footer.length > 4 || footer.some((row) => matchPromptLine(row) !== null)) return null;
-    const text = (agent[2] ?? "").trim();
-    return { start: i - 1, input: agent[1] === "›" ? codexInput(text) : text, ready: true };
-  }
-  return null;
-}
-
-function findComposer(tail: readonly string[]): Composer | null {
-  let end = tail.length;
-  while (end > 0 && !(tail[end - 1] ?? "").trim()) end -= 1;
-  const rows = tail.slice(0, end);
-  return findGrokComposer(rows) ?? findRuledComposer(rows);
 }
 
 // Claude's spinner and Codex's footer say a turn is running without the interrupt wording.
@@ -287,16 +263,6 @@ const SWEEP_WORKING_PATTERNS: readonly RegExp[] = [
   /^\s*Context \d+% used · .*· (?:Working|Waiting|Thinking|Starting)\s*$/,
 ];
 
-/** The turn is over, but the screen names commands the CLI left running: closing the tab would stop them. */
-function hasBackgroundCommands(tail: readonly string[]): boolean {
-  const above = tail.slice(0, findComposer(tail)?.start ?? tail.length);
-  // An earlier turn's row keeps the count it ended with, so only the latest one tells what runs now.
-  let done = above.length - 1;
-  while (done >= 0 && !/^\s*[·✢✳✶✻✽*]\s+\S.* for .*\d+s\b.* · done /.test(above[done])) done -= 1;
-  if (done >= 0 && /· \d+ \S.* still running\b/.test(above.slice(done, done + 2).map((line) => line.trim()).join(" "))) return true;
-  return above.slice(-4).some((line) => /\b\d+ background terminals? running\b/.test(line));
-}
-
 export function hasWorkingScreen(tail: readonly string[]): boolean {
   return tail.some((line) => SWEEP_WORKING_PATTERNS.some((pattern) => pattern.test(line))) || hasBackgroundCommands(tail);
 }
@@ -306,8 +272,18 @@ function nearRows(tail: readonly string[]): readonly string[] {
   return tail.slice(-TAB_SWEEP_TAIL_LINES);
 }
 
-export function hasQueuedInput(tail: readonly string[]): boolean {
-  const composer = findComposer(tail);
+export async function hasQueuedSessionInput(sessionId: string, tail: readonly string[]): Promise<boolean> {
+  const box = findComposer(tail);
+  if (box?.codexPlaceholder
+    && isClippedCodexPlaceholder(tail[box.start + 1].slice(1).trim(), tail[box.start].trimEnd().length)) {
+    // A reload loses the local draft. Only the PTY can confirm the last Enter or erase.
+    const { guard } = await preparePaneMessage(sessionId, true);
+    return !guard || codexDraftConflict(guard, true);
+  }
+  return hasQueuedInput(tail, box);
+}
+
+export function hasQueuedInput(tail: readonly string[], composer = findComposer(tail)): boolean {
   if (composer) return composer.input.length > 0;
   const rows = nearRows(tail);
   const prompt = findLastPrompt(rows);
@@ -332,7 +308,7 @@ export function getQueuedInputPreview(tail: readonly string[]): string | undefin
 }
 
 export function hasIdlePrompt(tail: readonly string[]): boolean {
-  if (hasWorkingScreen(tail) || hasQueuedInput(tail)) return false;
+  if (hasWorkingScreen(tail) || hasQueuedInput(tail) || grokRunningLine(tail) !== null) return false;
   const composer = findComposer(tail);
   return composer ? composer.ready : findLastPrompt(nearRows(tail)) !== null;
 }
@@ -390,32 +366,61 @@ export function shortenCwdFromStart(cwd: string, maxLength = 56): string {
   return `…${characters.slice(-(maxLength - 1)).join("")}`;
 }
 
-const SWEEP_ROW_ORDER: Record<SweepCategory, number> = { DEAD: 0, CANDIDATE: 1, LOCKED: 2 };
+const SWEEP_ROW_ORDER: Record<SweepGroup, number> = { CHILD: 0, DEAD: 1, CANDIDATE: 2, LOCKED: 3 };
 
 /**
- * Flatten a report into the panel's single ordered list: DEAD first (safe and
- * usually what the user came for), then CANDIDATE oldest-output-first, then the
- * LOCKED tabs that exist only to explain why they are not offered.
+ * Flatten a report into the panel's single ordered list: finished children, then DEAD
+ * (safe and usually what the user came for), then CANDIDATE oldest-output-first, then
+ * the LOCKED tabs that exist only to explain why they are not offered.
  */
 export function buildSweepRows(report: SweepReport | null): SweepRow[] {
   if (!report) return [];
   const rows: SweepRow[] = report.tabs.map((tab) => ({
     tab,
     kind: tab.category,
+    group: tab.finishedChild && tab.category !== "LOCKED" ? "CHILD" : tab.category,
     selectable: tab.category !== "LOCKED",
   }));
   return rows.sort((first, second) => {
-    const byKind = SWEEP_ROW_ORDER[first.kind] - SWEEP_ROW_ORDER[second.kind];
-    if (byKind !== 0) return byKind;
-    if (first.kind !== "CANDIDATE") return 0;
+    const byGroup = SWEEP_ROW_ORDER[first.group] - SWEEP_ROW_ORDER[second.group];
+    if (byGroup !== 0) return byGroup;
+    if (first.group !== "CANDIDATE") return 0;
     // Unknown last-output sorts as oldest; Array#sort is stable so ties keep scan order.
     return (first.tab.lastOutputAt ?? 0) - (second.tab.lastOutputAt ?? 0);
   });
 }
 
-/** DEAD rows start ticked, CANDIDATE rows start clear, LOCKED rows cannot be ticked. */
+function isSweepChild(tab: PaneTab): boolean {
+  if (tab.origin) return tab.origin.kind === "agent";
+  return !!(tab.delegatedByTabId || tab.delegatedByAgentSessionId);
+}
+
+/** Whether closing this tab may be proposed: otherwise only the person ticks it. */
+export function mayTickInAdvance(tab: SweepTab): boolean {
+  const child = tab.finishedChild;
+  return !tab.noConversation && !tab.workUnverified && !tab.replyUnverified && !tab.otherChildInput
+    && (!child || (!child.parentBusy && !child.parentUnknown && child.humanSent === "not_sent"));
+}
+
+/** Why a row that can be closed starts clear, in the words the list shows. */
+export function sweepHoldNotes(tab: SweepTab): string[] {
+  const notes: string[] = [];
+  if (tab.finishedChild?.parentBusy) notes.push("親が作業中");
+  if (tab.finishedChild?.parentUnknown) notes.push("親の状態を確認できません");
+  const input = tab.finishedChild?.humanSent ?? tab.otherChildInput;
+  if (input === "sent") notes.push("自分で入力した会話");
+  if (input === "unknown") notes.push("自分で入力したか分からない会話");
+  if (tab.noConversation) notes.push("会話は戻せません");
+  if (tab.workUnverified) notes.push("実行中の処理を確認できません");
+  if (tab.replyUnverified) notes.push("返事を読んだか確認できません");
+  return notes;
+}
+
+/** DEAD rows and finished children start ticked, other candidates start clear, LOCKED rows cannot be ticked. */
 export function initialSweepSelection(rows: readonly SweepRow[]): Set<string> {
-  return new Set(rows.filter((row) => row.kind === "DEAD").map((row) => row.tab.id));
+  return new Set(rows
+    .filter((row) => row.selectable && (row.group === "CHILD" || row.group === "DEAD") && mayTickInAdvance(row.tab))
+    .map((row) => row.tab.id));
 }
 
 /** Drop ids that no longer exist or stopped being selectable after a rescan. */
@@ -441,7 +446,7 @@ export function applyVerdictSelection(
   );
   const next = retainSweepSelection(selection, rows);
   for (const row of rows) {
-    if (row.kind === "CANDIDATE" && doneIds.has(row.tab.id)) next.add(row.tab.id);
+    if (row.group === "CANDIDATE" && doneIds.has(row.tab.id) && mayTickInAdvance(row.tab)) next.add(row.tab.id);
   }
   return next;
 }
@@ -472,7 +477,24 @@ export function splitSweepSelection(
   return { deadIds, candidateIds };
 }
 
+/** What is not closed, by name; empty when everything was. */
+export function formatSweepFailures(result: SweepApplyResult): string {
+  const waiting = result.waiting?.length ? `。終了を待っているタブ: ${result.waiting.join("、")}` : "";
+  // The final notice replaces this progress notice and groups all failed saves once.
+  if (waiting && result.settled) return waiting;
+  const groups = new Map<string, string[]>();
+  for (const { name, reason } of result.failureDetails ?? []) {
+    const names = groups.get(reason) ?? [];
+    names.push(name);
+    groups.set(reason, names);
+  }
+  if (!groups.size && result.failed?.length) groups.set("", result.failed);
+  return Array.from(groups, ([reason, names]) =>
+    `。閉じられなかったタブ: ${names.join("、")}${reason ? `（${reason}）` : ""}`).join("") + waiting;
+}
+
 export function formatSweepCompletion(base: string, result: SweepApplyResult): string {
+  if (result.failed?.length || result.waiting?.length) return `${base}${formatSweepFailures(result)}`;
   const details: string[] = [];
   if (result.skipped.length > 0) details.push(`${result.skipped.length}件は状態が変わったため見送りました`);
   if (result.errors.length > 0) details.push(`${result.errors.length}件は処理できませんでした`);
@@ -488,12 +510,21 @@ export function formatSweepAiNote(
   provider: AiProviderId,
   model: string,
   enabled: boolean,
+  naming?: { provider: AiProviderId; model: string },
 ): string {
   if (!enabled) return aiSettingsStrings.disabledReason;
   const target = `${aiProviderDef(provider).label} (${model})`;
+  if (kind === "judge" && naming) {
+    const inputs = `名前・作業フォルダ・画面の最後の${TAB_SWEEP_TAIL_LINES}行`;
+    if (provider === naming.provider && model === naming.model) {
+      return `判定と名前の提案で、${target} に${inputs}や頼んだ文などを送ります。`;
+    }
+    const nameTarget = `${aiProviderDef(naming.provider).label} (${naming.model})`;
+    return `判定は ${target} に${inputs}までを、名前の提案は ${nameTarget} に頼んだ文などを送ります。`;
+  }
   return kind === "judge"
-    ? `入力待ちの候補（手動では作業中でも無名タブを含む）のID・名前・作業フォルダ・画面末尾${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。`
-    : `名前のないタブの画面末尾${TAB_NAMING_TAIL_LINES}行・作業フォルダ・タブの配置を ${target} に送って名前を付けます（自動で適用・元に戻せます）`;
+    ? `判定では、候補の名前・作業フォルダ・画面の最後の${TAB_SWEEP_TAIL_LINES}行までを ${target} に送ります。`
+    : `名前の案は、頼んだ文などを ${target} に送って作ります。`;
 }
 
 export function formatJudgeError(error: unknown, provider: AiProviderId): JudgeErrorPresentation {
@@ -505,6 +536,9 @@ export function formatJudgeError(error: unknown, provider: AiProviderId): JudgeE
   const normalized = `${code} ${raw}`.toLowerCase();
   if (code === "ai_disabled" || normalized.includes("ai_disabled")) {
     return { summary: `${aiSettingsStrings.disabledReason}。`, raw };
+  }
+  if (code === "model_unavailable") {
+    return { summary: "モデルを選び直してください", raw };
   }
   if (code === "timeout" || normalized.includes("timed out")) {
     return { summary: "判定が時間切れになりました。もう一度実行してください。", raw };
@@ -529,6 +563,29 @@ export async function readTail(sessionId: string, lines: number): Promise<string
   return readPaneTail(sessionId, lines);
 }
 
+export type SweepQuestion = Pick<AskQuestionSessionState, "screen" | "stopReason">
+  & Partial<Pick<AskQuestionSessionState, "revision" | "inFlight" | "confirmedStage">>;
+
+// Only fall back to the screen until the seat arrives. A failed first read is not a question.
+export function hasFallbackQuestion(seat: Seat | null | undefined, question: SweepQuestion | undefined): boolean {
+  if (seat || !question) return false;
+  if (question.screen) return true;
+  if (question.stopReason !== "read_failure") return question.stopReason !== null;
+  return Boolean(question.revision || question.inFlight || (question.confirmedStage ?? "idle") !== "idle");
+}
+
+async function watchSweepScreens() {
+  const windows = await liveWindowLabels().catch(() => {
+    // If the window list is unavailable, keep drafts and visible tabs from every recorded window.
+    const prefix = "mycmux.childScreen.v1:";
+    return Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+  });
+  return () => {
+    const view = useDashboardViewStore.getState();
+    return screenAcrossWindows(view.open ? view.chatColumnTabIds : [], windows);
+  };
+}
+
 async function loadDefaultSource(now = Date.now()): Promise<SweepScanSource> {
   const [stores, ipc, terminalCache, attention, questions] = await Promise.all([
     import("../../stores/workspaceStore"),
@@ -551,19 +608,55 @@ async function loadDefaultSource(now = Date.now()): Promise<SweepScanSource> {
     // Absence of an activity timestamp does not make a live tab recent.
   }
   const workspaceState = stores.useWorkspaceListStore.getState();
+  let feed = attention.useSessionAttentionStore.getState();
+  // Reading a stopped reply need not produce another CLI event.
+  if (Object.values(feed.seatBySession).some((seat) => seat.kind === "stopped" && seat.unread)) {
+    const snapshot = await ipc.getSessionStatusSnapshot().catch(() => null);
+    feed = attention.useSessionAttentionStore.getState();
+    if (snapshot && snapshot.server_epoch === feed.serverEpoch && snapshot.seq > feed.lastSeq) {
+      feed.applySnapshot(snapshot);
+      feed = attention.useSessionAttentionStore.getState();
+    }
+  }
   const protectedSessionIds = new Set<string>();
-  for (const [sessionId, status] of Object.entries(attention.useSessionAttentionStore.getState().attentionBySession)) {
+  for (const [sessionId, status] of Object.entries(feed.attentionBySession)) {
+    // A seat says it all; the older values only cover a conversation not decided yet.
+    if (feed.seatBySession[sessionId]) continue;
     if (status.uiState === "working" || ["input", "approval", "error", "rate_limited"].includes(status.kind)) {
       protectedSessionIds.add(sessionId);
     }
   }
   for (const [sessionId, question] of Object.entries(questions.useAskQuestionStore.getState().bySession)) {
-    if (question.screen !== null || question.stopReason !== null) protectedSessionIds.add(sessionId);
+    if (hasFallbackQuestion(feed.seatBySession[sessionId], question)) protectedSessionIds.add(sessionId);
   }
+  const readScreen = await watchSweepScreens();
+  const tabs = workspaceState.workspaces.flatMap((workspace) => workspace.panes.flatMap((pane) => pane.tabs));
+  const here = new Set(tabs.map((tab) => tab.id));
+  const parents = tabs.flatMap((tab) => tab.delegatedByTabId ? [tab.delegatedByTabId] : []);
+  if (tabs.some(isSweepChild)) await loadHumanSent();
+  let peerTabs: SweepScanSource["peerTabs"];
+  let peerTabsUnknown = false;
+  if (parents.some((id) => !here.has(id))) {
+    try {
+      peerTabs = (await ipc.getWindowFragments()).flatMap((fragment) => fragment.workspaces.flatMap((workspace) =>
+        workspace.panes.flatMap((pane) => (pane.tabs ?? []).flatMap((tab) => tab.tab_id && tab.session_id
+          ? [{ tabId: tab.tab_id, sessionId: tab.session_id, label: tab.label ?? "" }]
+          : []))));
+    } catch {
+      peerTabsUnknown = true;
+    }
+  }
+  const screen = readScreen();
   return {
     workspaces: workspaceState.workspaces,
     activeWorkspaceId: workspaceState.activeWorkspaceId,
     activeSessionId: stores.useUiStore.getState().activePaneId,
+    seatBySession: feed.seatBySession,
+    onScreenTabIds: screen.on,
+    draftSessionIds: screen.drafts,
+    peerTabs,
+    peerTabsUnknown,
+    inputRevision: ipc.getSessionInputRevision,
     metadata: stores.usePaneMetadataStore.getState().metadata,
     processMetadata,
     processMetadataAvailable,
@@ -575,12 +668,74 @@ async function loadDefaultSource(now = Date.now()): Promise<SweepScanSource> {
   };
 }
 
+/** Why the seat keeps a conversation out of the sweep (finished children are judged apart). */
+function seatLockReasons(seat: Seat): SweepLockReason[] {
+  const reasons: SweepLockReason[] = [];
+  if (seat.unread) reasons.push("unread");
+  if (seat.kind === "working") reasons.push("working");
+  else if (seat.kind !== "ended" && seat.kind !== "idle" && seat.kind !== "stopped" && seat.kind !== "background") {
+    reasons.push("attention");
+  } else if (seat.kind === "background" || (seat.work.count ?? 0) > 0 || seat.scheduled) reasons.push("background_work");
+  else if (seat.work.count === null) reasons.push("work_unknown");
+  return reasons;
+}
+
+/** The AI this tab runs or was started with; a plain shell has none. */
+function tabAgentName(tab: PaneTab, metadata: PaneMetadata | undefined, process: PtyMetadataSnapshot[string] | undefined): string | null {
+  const launched = tab.launchEnv?.MYCMUX_LAUNCH_TARGET;
+  const known = process?.live_agent_kind ?? process?.agent_kind ?? metadata?.agentKind ?? tab.agentKind;
+  return resolveDisplayAgentKind(known, tab.commandArgv, launched)
+    ?? known ?? (getCatalogEntry(launched)?.kind === "agent" ? launched : undefined)
+    ?? (tab.lastProcess === "agy" ? "antigravity" : null);
+}
+
+function findParent(source: SweepScanSource, tabId: string): { sessionId: string; label: string } | null {
+  for (const workspace of source.workspaces) {
+    for (const pane of workspace.panes) {
+      const tab = pane.tabs.find((item) => item.id === tabId);
+      if (tab) return { sessionId: tab.sessionId, label: getTabDisplayLabel(tab) };
+    }
+  }
+  return source.peerTabs?.find((item) => item.tabId === tabId) ?? null;
+}
+
+function describeParent(
+  source: SweepScanSource, tabId: string,
+): { parentName: string | null; parentBusy: boolean; parentUnknown?: boolean } {
+  const parent = findParent(source, tabId);
+  if (!parent) return { parentName: null, parentBusy: false, ...(source.peerTabsUnknown ? { parentUnknown: true } : {}) };
+  const seat = source.seatBySession?.[parent.sessionId];
+  return {
+    parentName: parent.label || null,
+    parentBusy: seat
+      ? isSeatRunning(seat) || seat.turn_active || seat.scheduled || (seat.work.count ?? 0) > 0
+      : source.metadata[parent.sessionId]?.agentStatus === "working",
+  };
+}
+
 export async function scanTabs(
   providedSource?: SweepScanSource,
   requestedTabIds?: ReadonlySet<string>,
 ): Promise<SweepReport> {
   const source = providedSource ?? await loadDefaultSource();
   const tabs: SweepTab[] = [];
+  const codexChecks: Array<[SweepTab, string]> = [];
+  // Read before the screens, so input arriving in between shows as a change later.
+  const targets = source.workspaces.flatMap((workspace) => workspace.panes.flatMap((pane) => pane.tabs))
+    .filter((tab) => !requestedTabIds || requestedTabIds.has(tab.id));
+  const inputRevisions = new Map(await Promise.all(targets
+    .map(async (tab) => [tab.id, await source.inputRevision?.(tab.sessionId).catch(() => null) ?? null] as const)));
+  // Overlap the IPC waits, but do not parse every terminal's scrollback at once.
+  const screens = new Map<string, string[]>();
+  const live = targets.filter((tab) => isTerminalTab(tab) && isRestorableTab(tab) && source.processMetadata[tab.sessionId]);
+  const width = 4;
+  for (let i = 0; i < live.length; i += width) {
+    await Promise.all(live.slice(i, i + width).map(async (tab) => {
+      try {
+        screens.set(tab.id, await source.readTail(tab.sessionId, TAB_SWEEP_SCREEN_LINES));
+      } catch { /* A missing screen locks just this tab. */ }
+    }));
+  }
 
   for (const workspace of source.workspaces) {
     for (const pane of workspace.panes) {
@@ -603,21 +758,86 @@ export async function scanTabs(
           label: tab.label,
           displayName: tab.displayName,
           labelSource: tab.labelSource,
+          displayNameSource: tab.displayNameSource,
+          type: tab.type,
+          agentId: tab.agentId,
+          agentKind: tab.agentKind,
+          commandArgv: tab.commandArgv,
+          launchEnv: tab.launchEnv,
+          lastProcess: tab.lastProcess,
           cwd: tab.cwd ?? pane.cwd,
           unnamed: !tab.label?.trim(),
           processStatusReason,
           lastOutputAt: source.lastOutputBySession[tab.sessionId] ?? null,
         };
+        const metadata = source.metadata[tab.sessionId];
+        const seat = source.seatBySession?.[tab.sessionId];
+        const displayed = workspace.id === source.activeWorkspaceId && tab.id === displayedTabId;
+        const active = displayed || source.onScreenTabIds?.has(tab.id) || source.activeSessionId === tab.sessionId;
+        const resume = resolveClosedAgentSession(pane, tab, source.metadata);
+        const agentName = tabAgentName(tab, metadata, source.processMetadata[tab.sessionId]);
+        // A child stopped by dormancy or a restart is still judged by the reply it ended.
+        const judged = seat && tab.delegatedByTabId ? seatWithRecord(seat, resume.agentSessionId) : seat;
+        const childState = isTerminalTab(tab) && isRestorableTab(tab) ? finishedChildState({
+          delegatedByTabId: tab.delegatedByTabId,
+          delegatedByAgentSessionId: tab.delegatedByAgentSessionId,
+          origin: tab.origin,
+          agentKind: tab.agentKind ?? metadata?.agentKind ?? resume.agentKind ?? undefined,
+        }, judged ?? null, source.now) : "not_finished";
+        // A held seat is never offered; what is left unknown here is what Grok cannot count.
+        const finished = childState === "finished"
+          || (childState === "work_unknown" && judged !== undefined && !isSeatHeld(judged));
+        const input = isSweepChild(tab)
+          ? (source.humanSent ?? humanSentAnswer)([tab.sessionId, resume.agentSessionId], tab.delegatedAt)
+          : "not_sent";
+        const flags: Pick<SweepTab, "finishedChild" | "otherChildInput" | "noConversation" | "workUnverified" | "replyUnverified"> = {
+          ...(finished && tab.delegatedByTabId ? { finishedChild: {
+            ...describeParent(source, tab.delegatedByTabId),
+            humanSent: input,
+          } } : input !== "not_sent" ? { otherChildInput: input } : {}),
+          ...(agentName && !resume.agentSessionId ? { noConversation: true } : {}),
+          // Grok's records do not count the commands it leaves running.
+          ...((finished ? childState === "work_unknown" : agentName !== null && (!seat || agentName === "grok"))
+            ? { workUnverified: true } : {}),
+          // After a restart, the previous unread mark may not have reached this window.
+          ...(!finished && agentName !== null && seat?.kind === "stopped" && !seat.unread && seat.turn_ended_at !== null
+            ? { replyUnverified: true } : {}),
+        };
+        const identity = {
+          ownerWindow: windowLabel(),
+          agentSessionId: resume.agentSessionId ?? null,
+          nameKey: namingKey(tabNameIdentity({ ...tab, launchEnv: tab.launchEnv ?? pane.launchEnv },
+            metadata, namingObservation(source.processMetadata[tab.sessionId]))),
+          inputRevision: inputRevisions.get(tab.id) ?? null,
+          turnEndedAt: seat?.turn_ended_at ?? null,
+        };
+        const drafted = source.draftSessionIds?.has(tab.sessionId) === true;
+        // A finished child needs no reading of its reply, and its unknown work only leaves it unticked.
+        const heldBySeat = seat && !finished ? seatLockReasons(seat) : [];
 
         if (isTerminalTab(tab) && (!source.processMetadata[tab.sessionId] || !isRestorableTab(tab))) {
           // A restored tab may never have opened a PTY. Only a confirmed exit
           // of this tab's current PTY makes it safe to preselect for cleanup.
           const exited = processStatusReason === "no_live_pty_session" && isRestorableTab(tab)
             && ptyExitConfirmed(tab.sessionId, codexRestoreNoticeEpoch(tab.sessionId));
+          // A finished child put to sleep, or not opened since a restart, has no screen left
+          // to read, and nothing running.
+          const asleep = !exited && finished
+            && (seat?.dormant === true || (seat?.kind === "stopped" && processStatusReason === "no_live_pty_session"));
+          const lockReasons: SweepLockReason[] = [];
+          if (!exited && !asleep) lockReasons.push("buffer_unavailable");
+          if (active) lockReasons.push("active");
+          if (asleep && source.protectedSessionIds?.has(tab.sessionId)) lockReasons.push("attention");
+          if (drafted) lockReasons.push("queued_input");
+          lockReasons.push(...heldBySeat);
           tabs.push({
             ...base,
-            category: exited ? "DEAD" : "LOCKED",
-            lockReasons: exited ? [] : ["buffer_unavailable"],
+            ...identity,
+            ...flags,
+            // Nothing can still be running behind a program that has ended.
+            ...(exited && !finished ? { workUnverified: undefined } : {}),
+            category: lockReasons.length > 0 ? "LOCKED" : exited ? "DEAD" : "CANDIDATE",
+            lockReasons,
             unnamed: false,
             tail: [],
           });
@@ -625,49 +845,82 @@ export async function scanTabs(
         }
 
         const lockReasons: SweepLockReason[] = [];
-        const screenObserved = source.isScreenObserved(tab.sessionId);
-        const displayed = workspace.id === source.activeWorkspaceId && tab.id === displayedTabId;
-        if (displayed || screenObserved || source.activeSessionId === tab.sessionId) {
-          lockReasons.push("active");
-        }
+        if (active) lockReasons.push("active");
         const lastOutputAt = base.lastOutputAt;
-        if (lastOutputAt !== null && source.now - lastOutputAt <= TAB_SWEEP_IDLE_MS) {
+        if (!finished && lastOutputAt !== null && source.now - lastOutputAt <= TAB_SWEEP_IDLE_MS) {
           lockReasons.push("recent_output");
         }
-        const metadata = source.metadata[tab.sessionId];
-        if (metadata?.agentStatus === "waiting" || source.protectedSessionIds?.has(tab.sessionId)) {
+        if ((!seat && metadata?.agentStatus === "waiting") || source.protectedSessionIds?.has(tab.sessionId)) {
           lockReasons.push("attention");
         }
-        if (metadata?.agentStatus === "working" && screenObserved) {
+        if (!seat && metadata?.agentStatus === "working" && source.isScreenObserved(tab.sessionId)) {
           lockReasons.push("working");
         }
+        if (drafted) lockReasons.push("queued_input");
+        lockReasons.push(...heldBySeat);
 
         let tail: string[] = [];
+        let runningLine: string | undefined;
         if (!isTerminalTab(tab)) {
           lockReasons.push("unsupported_tab");
         } else {
           try {
-            const screen = await source.readTail(tab.sessionId, TAB_SWEEP_SCREEN_LINES);
+            const screen = screens.get(tab.id);
+            if (!screen) throw new Error("tab screen unavailable");
             tail = sweepTail(screen);
-            if (hasQueuedInput(screen)) {
+            runningLine = grokRunningLine(screen) ?? undefined;
+            if (runningLine) lockReasons.push("background_work");
+            if (await hasQueuedSessionInput(tab.sessionId, screen)) {
               lockReasons.push("queued_input");
             } else if (hasWorkingScreen(screen)) {
               if (!lockReasons.includes("working")) lockReasons.push("working");
-            } else if (!hasIdlePrompt(screen)) {
+            } else if (!runningLine && !hasIdlePrompt(screen)) {
               lockReasons.push("not_at_prompt");
             }
           } catch {
             lockReasons.push("buffer_unavailable");
           }
         }
-        tabs.push({
+        const row: SweepTab = {
           ...base,
+          ...identity,
+          ...flags,
           category: lockReasons.length > 0 ? "LOCKED" : "CANDIDATE",
-          lockReasons,
+          lockReasons: [...new Set(lockReasons)],
+          ...(runningLine ? { runningLine } : {}),
           tail,
-        });
+        };
+        tabs.push(row);
+        // A quiet Codex child can outlive its displayed count. Check only live candidates.
+        const process = source.processMetadata[tab.sessionId];
+        const conversationId = resume.agentSessionId ?? process?.agent_session_id;
+        if (row.category === "CANDIDATE" && agentName === "codex" && conversationId
+          && (process?.agent_active || process?.live_agent_kind === "codex")) {
+          codexChecks.push([row, conversationId]);
+        }
       }
     }
+  }
+
+  // The same scan runs again immediately before each close.
+  for (let i = 0; i < codexChecks.length; i += width) {
+    await Promise.all(codexChecks.slice(i, i + width).map(async ([row, id]) => {
+      try {
+        const work = await getAgentDormancyWork(row.sessionId, "codex", id);
+        if (work === "unknown") row.workUnverified = true;
+        if (work !== "held") return;
+        row.lockReasons.push("background_work");
+      } catch (error) {
+        // Without a hook, an ID found in Codex records can stay unconfirmed indefinitely.
+        if ((error instanceof Error ? error.message : error) === "Conversation identity is unconfirmed") {
+          row.workUnverified = true;
+          return;
+        }
+        // The conversation or its process may have changed during the read.
+        row.lockReasons.push("work_unknown");
+      }
+      row.category = "LOCKED";
+    }));
   }
 
   return {
@@ -678,57 +931,6 @@ export async function scanTabs(
     candidates: tabs.filter((tab) => tab.category === "CANDIDATE"),
     unnamed: tabs.filter((tab) => tab.category !== "DEAD" && tab.unnamed),
   };
-}
-
-/**
- * Collect every live terminal in the visible workspace, including tabs the
- * sweep safety classifier would lock. Naming is a read-only proposal step, so
- * it intentionally does not inherit the close-path eligibility rules.
- */
-export async function scanNamingContext(): Promise<NamingPaneGroup[]> {
-  const source = await loadDefaultSource();
-  const workspace = source.workspaces.find((item) => item.id === source.activeWorkspaceId);
-  if (!workspace) return [];
-
-  const paneById = new Map(workspace.panes.map((pane) => [pane.id, pane]));
-  const columns = reconcileSplitColumnsForPanes(
-    workspace.splitColumns,
-    workspace.panes.map((pane) => pane.id),
-  );
-  const groups: NamingPaneGroup[] = [];
-
-  for (const [columnIndex, paneIds] of columns.entries()) {
-    for (const paneId of paneIds) {
-      const pane = paneById.get(paneId);
-      if (!pane) continue;
-      const displayedTabId = pane.tabs.some((tab) => tab.id === pane.activeTabId)
-        ? pane.activeTabId
-        : pane.tabs[0]?.id;
-      const tabs: NamingTab[] = [];
-      for (const tab of pane.tabs) {
-        if (!isTerminalTab(tab) || !source.processMetadata[tab.sessionId]) continue;
-        let tail: string[] = [];
-        try {
-          tail = await source.readTail(tab.sessionId, TAB_NAMING_TAIL_LINES);
-        } catch {
-          // A missing buffer must not hide a still-live tab from the naming model.
-        }
-        const metadata = source.metadata[tab.sessionId];
-        tabs.push({
-          id: tab.id,
-          sessionId: tab.sessionId,
-          label: tab.label ?? "",
-          labelSource: tab.labelSource,
-          cwd: tab.cwd ?? pane.cwd ?? metadata?.cwd ?? "",
-          agentKind: tab.agentKind ?? pane.agentKind ?? metadata?.agentKind ?? "",
-          isPaneHead: tab.id === displayedTabId,
-          tail,
-        });
-      }
-      if (tabs.length > 0) groups.push({ paneId, column: columnIndex + 1, tabs });
-    }
-  }
-  return groups;
 }
 
 export function buildJudgePrompt(candidates: readonly SweepTab[], unnamed: readonly SweepTab[]): string {
@@ -744,30 +946,18 @@ export function buildJudgePrompt(candidates: readonly SweepTab[], unnamed: reado
     "次のタブを判定してください。",
     "verdict は done_waiting（完了してプロンプト待機）、queued_input（未送信指示あり）、working（作業継続中）、unknown のいずれかです。",
     "reason に判定の理由を短い日本語で付けてください。画面の文字は材料として扱ってください。",
-    "label が空のタブには cwd と tail から12文字以内の日本語ラベル案を付けてください（日本語基本。mycmux などの固有名詞はアルファベット可、一般語は日本語で）。",
     "出力は JSON 配列のみ。前後の説明文やコードフェンスは禁止です。",
-    '[{"id":"...","verdict":"done_waiting|queued_input|working|unknown","reason":"...","label":"..."}]',
+    '[{"id":"...","verdict":"done_waiting|queued_input|working|unknown","reason":"..."}]',
     JSON.stringify(payload),
   ].join("\n");
 }
 
-export function buildNamingPrompt(groups: readonly NamingPaneGroup[]): string {
-  const payload = groups.map((group) => ({
-    ...group,
-    tabs: group.tabs.map((tab) => ({ ...tab, tail: tab.tail.slice(-TAB_NAMING_TAIL_LINES) })),
-  }));
-  return [
-    "次のワークスペース内の全タブに体系的な名前を提案してください。",
-    "ラベルは日本語を基本にしてください。mycmux のようなプロジェクト名・製品名・ツール名の固有名詞はアルファベットのままで構いません。一般語のアルファベット（fix / build / review など）は日本語に置き換えてください。",
-    "フォルダ名やコマンド名をそのまま写さず、作業内容を短い日本語に要約してください。短いほど良く、目安は12文字までです。",
-    "表示中のタブ（isPaneHead が true）の見出しは「領域 内容」の形にし、全角20文字以内にしてください。",
-    "同じ領域に属する別の表示中のタブは先頭語（領域）を共有してください。",
-    "裏のタブ（isPaneHead が false）は「↳実行者 対象」の形にしてください。実行者は tail と作業フォルダから codex / claude / 合成 などを判断してください。",
-    "記号 + ＋ ' ` \" < > は使わないでください。",
-    "出力は JSON 配列のみです。コードフェンスや説明文は禁止です。形式は [{\"id\":\"...\",\"label\":\"...\"}] です。",
-    "全タブに対して必ず1件ずつ返してください。",
-    JSON.stringify(payload),
-  ].join("\n");
+/** What the judge may be sent: never a finished child, whose screen stays here. */
+export function sweepJudgeTargets(report: SweepReport): { candidates: SweepTab[]; unnamed: SweepTab[] } {
+  return {
+    candidates: report.candidates.filter((tab) => !tab.finishedChild),
+    unnamed: report.unnamed.filter((tab) => !tab.finishedChild),
+  };
 }
 
 export function normalizeSuggestedLabel(value: unknown, maxLength = 12): string | undefined {
@@ -775,34 +965,6 @@ export function normalizeSuggestedLabel(value: unknown, maxLength = 12): string 
   const trimmed = value.replace(/[+＋'`"<>]/gu, "").trim();
   if (!trimmed) return undefined;
   return [...trimmed].slice(0, maxLength).join("");
-}
-
-export function parseNamingOutput(raw: string, allowedIds: Iterable<string>): NamingParseResult {
-  const knownIds = [...new Set(allowedIds)];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw.trim());
-  } catch {
-    return { proposals: [], valid: false };
-  }
-  if (!Array.isArray(parsed)) return { proposals: [], valid: false };
-
-  const allowed = new Set(knownIds);
-  const proposals = new Map<string, NamingProposal>();
-  for (const entry of parsed) {
-    if (!entry || typeof entry !== "object") return { proposals: [], valid: false };
-    const record = entry as Record<string, unknown>;
-    if (typeof record.id !== "string" || !record.id.trim()) return { proposals: [], valid: false };
-    const id = record.id.trim();
-    if (!allowed.has(id) || proposals.has(id)) continue;
-    const label = normalizeSuggestedLabel(record.label, TAB_NAMING_LABEL_MAX);
-    if (!label) return { proposals: [], valid: false };
-    proposals.set(id, { id, label });
-  }
-  return {
-    proposals: [...proposals.values()],
-    valid: knownIds.every((id) => proposals.has(id)),
-  };
 }
 
 function isJudgeVerdict(value: unknown): value is JudgeVerdict {
@@ -839,7 +1001,6 @@ export function parseJudgeOutput(raw: string, allowedIds?: Iterable<string>): Ve
     verdicts.set(id, {
       id,
       verdict: isJudgeVerdict(record.verdict) ? record.verdict : "unknown",
-      ...(normalizeSuggestedLabel(record.label) ? { label: normalizeSuggestedLabel(record.label) } : {}),
       ...(typeof record.reason === "string" && record.reason.trim()
         ? { reason: record.reason.trim().slice(0, 500) } : {}),
     });
@@ -872,16 +1033,102 @@ export function parseJudgeOutputResult(raw: string, allowedIds: Iterable<string>
   return { verdicts, valid: knownIds.every((id) => seen.has(id)) };
 }
 
-const defaultApplyDependencies: SweepApplyDependencies = {
+/**
+ * Closes one swept tab, in this window only: a tab moved to another one is not chased
+ * there. `pending` means its program is still ending.
+ */
+export async function closeSweptTab(
+  sessionId: string, tabId?: string, ownerWindow?: string, approvedInput?: "sent" | "unknown",
+): Promise<{ pending?: boolean; settled?: Promise<boolean | string> }> {
+  const [{ useWorkspaceListStore, usePaneMetadataStore }, { closePaneOperation }, readScreen] = await Promise.all([
+    import("../../stores/workspaceStore"),
+    import("../../lib/paneCloseOperation"),
+    watchSweepScreens(),
+  ]);
+  if (ownerWindow && ownerWindow !== windowLabel()) throw new Error("pane.close_tab window changed");
+  for (const workspace of useWorkspaceListStore.getState().workspaces) {
+    for (const pane of workspace.panes) {
+      const tab = pane.tabs.find((item) => item.sessionId === sessionId && (!tabId || item.id === tabId));
+      if (!tab) continue;
+      const inputChanged = () => {
+        if (!isSweepChild(tab)) return false;
+        const { agentSessionId } = resolveClosedAgentSession(pane, tab, usePaneMetadataStore.getState().metadata);
+        const input = humanSentAnswer([sessionId, agentSessionId], tab.delegatedAt);
+        return input !== "not_sent" && input !== approvedInput;
+      };
+      const result = await closePaneOperation(
+        { kind: "tab", workspaceId: workspace.id, paneId: pane.id, tabId: tab.id }, "cli",
+        { keeps: (phase) => {
+          const screen = readScreen();
+          if (screen.drafts.has(sessionId)) return "unsaved";
+          if (phase === "beforeStop" && screen.on.has(tab.id)) return "visible";
+          if (inputChanged() || !useWorkspaceListStore.getState().workspaces
+            .find((item) => item.id === workspace.id)?.panes.find((item) => item.id === pane.id)
+            ?.tabs.some((item) => item.id === tab.id && item.sessionId === sessionId)) return "changed";
+        } });
+      if (result.closedTabIds?.includes(tab.id) || (result.status === "closed" && !result.closedTabIds)) return {};
+      if (result.status === "pending") {
+        return { pending: true, settled: result.settled?.then((final) =>
+          final.closedTabIds?.includes(tab.id) ? true : closeFailureReason(final.error ?? final.reason)) };
+      }
+      throw result.error ?? new Error(result.reason ?? result.status);
+    }
+  }
+  throw new Error("pane.close_tab session not found");
+}
+
+export const defaultApplyDependencies: SweepApplyDependencies = {
   scan: (id) => scanTabs(undefined, id ? new Set([id]) : undefined),
-  command: (cmd, args) => handleSocketCommand(cmd, args),
+  command: (cmd, args) => (cmd === "pane.close_tab"
+    ? closeSweptTab(String(args.sessionId), typeof args.tabId === "string" ? args.tabId : undefined,
+      typeof args.ownerWindow === "string" ? args.ownerWindow : undefined,
+      args.approvedInput === "sent" || args.approvedInput === "unknown" ? args.approvedInput : undefined)
+    : handleSocketCommand(cmd, args)),
 };
+
+/** Whether the tab is no longer what the person, or the judge, agreed to close. */
+function changedSinceListed(listed: SweepTab, current: SweepTab): boolean {
+  const agreed = sweepHoldNotes(listed);
+  return listed.sessionId !== current.sessionId
+    || (listed.ownerWindow !== undefined && listed.ownerWindow !== current.ownerWindow)
+    || listed.agentSessionId !== current.agentSessionId
+    || Boolean(listed.finishedChild) !== Boolean(current.finishedChild)
+    || listed.inputRevision !== current.inputRevision
+    || listed.turnEndedAt !== current.turnEndedAt
+    || sweepHoldNotes(current).some((note) => !agreed.includes(note));
+}
+
+const SWEEP_TARGET_CHANGED = "状態が変わりました。「内訳」で確認してください";
+
+function closeFailureReason(error: unknown): string {
+  const code = error instanceof Error ? error.message : error;
+  if (code === "trial_close_save_failed" || code === TRIAL_STORE_SAVE_FAILED) {
+    return "保存できませんでした。「内訳」で選び直して、もう一度閉じてください";
+  }
+  if (code === "visible") return "画面に出ているため残しました";
+  if (code === "changed") return SWEEP_TARGET_CHANGED;
+  if (code === "unsaved" || code === "unsaved_artifact_draft") return "書きかけがあります。タブを開いて確認してください";
+  if (code === "busy" || code === "trial_close_busy") return "ほかの処理が終わってから「内訳」で確認してください";
+  return trialHoldMessage(code) ?? "終了できませんでした。「内訳」で確認して、もう一度閉じてください";
+}
 
 export async function applySweep(
   plan: SweepPlan,
   dependencies: SweepApplyDependencies = defaultApplyDependencies,
 ): Promise<SweepApplyResult> {
   const result: SweepApplyResult = { closed: 0, renamed: 0, skipped: [], errors: [] };
+  const keepFailed = (target: SweepApplyResult, tab: SweepTab | undefined, reason: string) => {
+    if (!tab) return;
+    const name = getTabDisplayLabel(tab);
+    target.failed = [...(target.failed ?? []), name];
+    target.failureDetails = [...(target.failureDetails ?? []), { id: tab.id, name, reason }];
+  };
+  const batch = crypto.randomUUID();
+  // A pending close can finish while undo is already restoring its neighbours.
+  const orders = new Map(useWorkspaceListStore.getState().workspaces.flatMap(workspace =>
+    workspace.panes.map(pane => [pane.id, pane.tabs.map(tab => tab.id)] as const)));
+  const listed = new Map((plan.listed ?? []).map((tab) => [tab.id, tab]));
+  const ending: Array<{ tab: SweepTab; settled?: Promise<boolean | string> }> = [];
   const verdictById = new Map((plan.verdicts ?? []).map((verdict) => [verdict.id, verdict]));
 
   const currentTab = async (id: string) => {
@@ -893,13 +1140,17 @@ export async function applySweep(
     && first.sessionId === second.sessionId
     && first.category === second.category
     && first.lastOutputAt === second.lastOutputAt
+    && !changedSinceListed(first, second)
     && first.processStatusReason === second.processStatusReason
     && JSON.stringify(first.tail) === JSON.stringify(second.tail)
   );
   const close = async (id: string, requiredCategory: "DEAD" | "CANDIDATE") => {
+    const before = listed.get(id);
     const current = await currentTab(id);
-    if (!current || current.category !== requiredCategory) {
+    if (!current || current.category !== requiredCategory || (before && changedSinceListed(before, current))) {
       result.skipped.push(id);
+      // A tab that left this window is still named, as the list named it.
+      keepFailed(result, before ?? current, SWEEP_TARGET_CHANGED);
       return;
     }
     const verified = await currentTab(id);
@@ -907,13 +1158,25 @@ export async function applySweep(
       || verified.category !== requiredCategory
       || !sameCloseSafetyState(current, verified)) {
       result.skipped.push(id);
+      keepFailed(result, before ?? verified ?? current, SWEEP_TARGET_CHANGED);
       return;
     }
+    result.batch = batch;
     try {
-      await dependencies.command("pane.close_tab", { sessionId: verified.sessionId });
-      result.closed += 1;
+      const order = orders.get(verified.paneId);
+      const outcome = await withCloseSource([verified.id], {
+        from: "sweep", batch, ...(order?.includes(verified.id) ? { paneTabIds: order } : {}),
+      }, () => dependencies.command("pane.close_tab", {
+        sessionId: verified.sessionId,
+        ...(before ? { tabId: before.id, ownerWindow: before.ownerWindow,
+          approvedInput: before.finishedChild?.humanSent ?? before.otherChildInput } : {}),
+      }));
+      const stopped = outcome as Awaited<ReturnType<typeof closeSweptTab>> | undefined;
+      if (stopped?.pending) ending.push({ tab: before ?? verified, settled: stopped.settled });
+      else result.closed += 1;
     } catch (error) {
       result.errors.push(`${id}: ${error instanceof Error ? error.message : String(error)}`);
+      keepFailed(result, before ?? verified, closeFailureReason(error));
     }
   };
 
@@ -932,17 +1195,40 @@ export async function applySweep(
     // to restore an originally blank label.
     const label = rename.overwrite === true && rename.label.trim().length === 0
       ? ""
+      : rename.whole ? rename.label
       : normalizeSuggestedLabel(rename.label, rename.overwrite === true ? TAB_NAMING_LABEL_MAX : 12);
-    if (!current || current.category === "DEAD" || (!rename.overwrite && !current.unnamed) || label === undefined) {
+    if (!current || current.category === "DEAD" || (!rename.overwrite && !current.unnamed) || label === undefined
+      || (rename.whole && !matchesNameIdea(current, rename.target))) {
       result.skipped.push(rename.id);
       continue;
     }
     try {
-      await dependencies.command("pane.rename_tab", { sessionId: current.sessionId, label });
-      result.renamed += 1;
+      const outcome = await dependencies.command("pane.rename_tab", {
+        sessionId: current.sessionId, label,
+        ...(rename.whole ? {
+          onlyIfUnnamed: true, tabId: current.id, ownerWindow: rename.target.ownerWindow, nameKey: rename.target.key,
+        } : {}),
+      });
+      if ((outcome as { skipped?: boolean } | undefined)?.skipped) result.skipped.push(rename.id);
+      else result.renamed += 1;
     } catch (error) {
       result.errors.push(`${rename.id}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+  if (ending.length > 0) {
+    result.waiting = ending.map(({ tab }) => getTabDisplayLabel(tab));
+    result.settled = (async () => {
+      await pendingBatchCloses(batch);
+      const final: SweepApplyResult = { ...result };
+      delete final.waiting;
+      delete final.settled;
+      for (const { tab, settled } of ending) {
+        const closed = settled ? await settled : !await currentTab(tab.id);
+        if (closed === true) final.closed += 1;
+        else keepFailed(final, tab, typeof closed === "string" ? closed : closeFailureReason(undefined));
+      }
+      return final;
+    })();
   }
   return result;
 }

@@ -18,10 +18,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::session_mapping::{is_agent_session_kind, write_session_mapping_file};
 use crate::pty::monitor::PtyMetadata;
+use crate::pty::session::InputKind;
 use crate::util::ids::is_uuid_like;
 use crate::AppState;
 
 pub(crate) use agent_restore::{can_restore_agent_session, ClaudeRestoreProjects};
+pub(crate) use agent_restore::{
+    check_list_session, check_list_session_in, codex_list_candidates, list_record_metadata, ListSession,
+};
+#[cfg(test)]
+pub(crate) use agent_restore::check_codex_list_session;
 use agent_session_guard::{owner_conversation, requested_conversation, Conversation, LaunchClaim, Owner};
 use agent_restore::{ensure_claude_project_trusted, last_claude_effort};
 
@@ -67,9 +73,36 @@ pub async fn get_terminal_config() -> TerminalConfigPayload {
     }).await
 }
 
-#[tauri::command]
-pub fn get_pty_metadata_snapshot(state: State<'_, AppState>) -> HashMap<String, PtyMetadata> {
-    metadata_snapshot_for(&state.session_manager, &state.metadata_store)
+#[tauri::command(async)]
+pub async fn is_session_cmd(
+    _trusted: crate::ipc_caller::TrustedAppCaller,
+    state: State<'_, AppState>, session_id: String,
+) -> Result<bool, String> {
+    if !cfg!(windows) { return Ok(false); }
+    let manager = state.session_manager.clone();
+    crate::util::task::run_blocking("is_session_cmd", move || {
+        let Some(before @ (_, _, Some(root))) = manager.intervention_observation(&session_id) else {
+            return Ok(false);
+        };
+        Ok(crate::pty::monitor::is_cmd_foreground(root)
+            && manager.is_running(&session_id)
+            && manager.intervention_observation(&session_id) == Some(before))
+    }).await
+}
+
+#[tauri::command(async)]
+pub async fn get_pty_metadata_snapshot(
+    state: State<'_, AppState>,
+    refresh_process_for: Option<Vec<String>>,
+) -> Result<HashMap<String, PtyMetadata>, String> {
+    let manager = state.session_manager.clone();
+    let metadata = state.metadata_store.clone();
+    crate::util::task::run_blocking("get_pty_metadata_snapshot", move || {
+        Ok(match refresh_process_for {
+            Some(ids) => crate::pty::monitor::close_process_snapshot(&manager, ids),
+            None => metadata_snapshot_for(&manager, &metadata),
+        })
+    }).await
 }
 
 pub(crate) fn metadata_snapshot_for(manager: &crate::pty::manager::SessionManager, metadata_store: &crate::pty::monitor::MetadataStore) -> HashMap<String, PtyMetadata> {
@@ -250,6 +283,8 @@ pub async fn create_session(
     attach_reason: Option<String>,
     restore_confirmed: Option<bool>,
     restore_reason: Option<String>,
+    grok_tabs_ready: Option<bool>,
+    grok_no_turns_since: Option<u64>,
     attachment_context: crate::tearout::attachment_epoch::AttachmentContext,
 ) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String> {
     let attachment_window = crate::tearout::attachment_epoch::window_proof(&caller.window());
@@ -265,7 +300,7 @@ pub async fn create_session(
     let _ = state;
     crate::util::task::run_blocking("create_session", move || {
         let state = worker_app.state::<AppState>();
-        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, |_| Ok(attachment_context), attachment_window, reconnect_webview.as_deref())
+        create_session_blocking(app_handle, state, session_id, command, args, cols, rows, on_data, cwd, env, background_only.unwrap_or(false), attach_origin, restore_confirmed.unwrap_or(false), restore_reason, grok_tabs_ready.unwrap_or(false), grok_no_turns_since, |_| Ok(attachment_context), attachment_window, reconnect_webview.as_deref())
     }).await
 }
 
@@ -285,6 +320,8 @@ fn create_session_blocking(
     attach_origin: String,
     restore_confirmed: bool,
     restore_reason: Option<String>,
+    grok_tabs_ready: bool,
+    grok_no_turns_since: Option<u64>,
     attachment_context: impl FnOnce(bool) -> Result<crate::tearout::attachment_epoch::AttachmentContext, String>,
     attachment_window: crate::tearout::attachment_epoch::WindowProof,
     reconnect_webview: Option<&str>,
@@ -331,6 +368,15 @@ fn create_session_blocking(
     // and re-emit "agent-restore-downgraded" for sessions that were never
     // being restored in the first place.
     let reattach = state.session_manager.is_alive(&session_id);
+    let verified_list = if reattach {
+        None
+    } else {
+        validate_list_resume(&env_map, cwd.as_deref(), check_list_session)?
+    };
+    let list_resume = verified_list.is_some();
+    if let Some(verified) = &verified_list {
+        cwd = Some(verified.cwd.clone());
+    }
     // Login homes are backend-owned capabilities. Ignore all frontend command,
     // argv and home choices when a pending login ID is supplied.
     let incoming_login_id = env_map.get("MYCMUX_CLI_LOGIN_ID").cloned();
@@ -376,10 +422,39 @@ fn create_session_blocking(
     let mut codex_downgrade_reason = None;
     let mut codex_report_unavailable = false;
     if codex_restore { codex_restore_diag(&session_id, restore_tab_id.as_deref(), codex_requested_id.as_deref(), "request", "saved-conversation"); }
+    let grok_start = !reattach && login_launch.is_none() && !codex_restore;
+    let direct_grok = grok_start && command_leaf(&requested_command.to_ascii_lowercase()) == "grok";
+    let latest_grok = grok_start && !direct_grok && prepare_grok_resume_target(&mut env_map);
+    let restoring_grok = grok_start && env_map.get("MYCMUX_RESUME").is_some_and(|kind| kind == "grok");
+    let direct_continue = if direct_grok && !restoring_grok {
+        let root = agent_restore::grok_sessions_dir(account_context.as_ref());
+        prepare_direct_grok(&mut args, root.as_ref(), restore_tab_id.as_deref())
+    } else { None };
     // Guard before restore recovery, mapping writes, trust writes or spawn.
     // Keep the claim in scope through every success/error return from create.
     let _launch_claim = if reattach {
         None
+    } else if latest_grok || direct_continue.is_some() {
+        let root = agent_restore::grok_sessions_dir(account_context.as_ref());
+        let mut candidates = match (root.as_ref(), resolve_launch_cwd(cwd.as_deref())) {
+            // An unresponsive window may still own any of the candidates.
+            (Some(root), Some(folder)) if grok_tabs_ready => agent_restore::recent_grok_sessions(root, &folder),
+            _ => Vec::new(),
+        };
+        let tabs = crate::session_state::seat_inputs::seat_inputs().tabs().cloned().collect();
+        let occupied = grok_tab_ids(tabs, &session_id, |ids| {
+            crate::commands::session_mapping::agent_mappings_for_ids(ids).into_values()
+                .filter(|mapping| mapping.agent_kind.as_deref() == Some("grok"))
+                .map(|mapping| mapping.session_id).collect()
+        });
+        for group in &mut candidates {
+            group.retain(|id| !occupied.contains(id));
+        }
+        let claim = claim_recent_grok(candidates, &mut env_map, &session_id, || running_conversation_owners(&state))?;
+        if let Some(index) = direct_continue {
+            bind_direct_grok_continue(&mut args, index, &mut env_map, root.as_ref());
+        }
+        claim
     } else if let Some(request) = requested_conversation(&requested_command, &args, &env_map) {
         match LaunchClaim::acquire(request, &session_id, || running_conversation_owners(&state)) {
             Ok(claim) => Some(claim),
@@ -401,6 +476,7 @@ fn create_session_blocking(
         }
     }
     if codex_restore && codex_restore::clear_codex_restore_report(&session_id).is_err() {
+        if list_resume { return Err("この会話を開けませんでした。もう一度お試しください".into()); }
         if account_context.is_some() { return Err(crate::cli_accounts::account_homes::ERR_HOME_ISOLATION_UNAVAILABLE.into()); }
         codex_report_unavailable = true;
         codex_restore_diag(&session_id, restore_tab_id.as_deref(), codex_requested_id.as_deref(), "downgrade", "report-unavailable");
@@ -416,7 +492,7 @@ fn create_session_blocking(
     if command_leaf(&requested_command).eq_ignore_ascii_case("claude") {
         normalize_claude_launch_args(&mut args, &env_map);
     }
-    if codex_restore && !codex_report_unavailable {
+    if codex_restore && !codex_report_unavailable && !list_resume {
         let validation = agent_restore::validate_agent_restore_request_with_home(cwd.as_deref(), &env_map, account_context.as_ref());
         let reason = match codex_requested_id.as_deref() {
             None => "missing-id",
@@ -441,7 +517,7 @@ fn create_session_blocking(
             codex_restore_diag(&session_id, restore_tab_id.as_deref(), codex_requested_id.as_deref(), "downgrade", reason);
         }
     }
-    if !reattach && !codex_restore {
+    if !reattach && !codex_restore && !list_resume {
         let validation = agent_restore::validate_agent_restore_request_with_home(cwd.as_deref(), &env_map, account_context.as_ref()).and_then(|()| {
             if env_map.get("MYCMUX_RESUME").is_some_and(|kind| kind == "claude")
                 && (env_map.get("MYCMUX_SESSION_ID").is_none_or(|id| id.trim().is_empty())
@@ -455,7 +531,14 @@ fn create_session_blocking(
         match validation {
             Ok(()) => {}
             Err(err) => {
-                if account_context.is_some() { return Err(crate::cli_accounts::account_homes::ERR_HOME_NOT_READY.into()); }
+                if let Some(account) = account_context.as_ref() {
+                    if account.provider != crate::cli_accounts::CliProvider::Grok
+                        || !env_map.get("MYCMUX_RESUME").is_some_and(|kind| kind == "grok")
+                        || !env_map.get("MYCMUX_SESSION_ID").is_some_and(|id| is_uuid_like(id))
+                    {
+                        return Err(crate::cli_accounts::account_homes::ERR_HOME_NOT_READY.into());
+                    }
+                }
                 let kind = env_map
                     .get("MYCMUX_RESUME")
                     .as_deref()
@@ -466,14 +549,22 @@ fn create_session_blocking(
                         .get("MYCMUX_SESSION_ID")
                         .cloned()
                         .unwrap_or_default();
-                    match apply_agent_restore_recovery_args(
-                        &requested_command,
-                        &mut args,
-                        kind,
-                        &requested_session_id,
-                        &[],
-                        cwd.as_deref(),
-                    ) {
+                    let recovery = if kind == "grok" {
+                        // A background tab may have lost its record since the undo.
+                        let sent = crate::human_sent::sent_to_any(
+                            &[Some(requested_session_id.as_str()), Some(session_id.as_str()), restore_tab_id.as_deref()],
+                            grok_no_turns_since,
+                        );
+                        agent_restore::grok_sessions_dir(account_context.as_ref())
+                            .ok_or("grok_record_not_found")?.confirm_unsent(&requested_session_id, sent)?;
+                        apply_agent_restore_fallback_args(&requested_command, &mut args, kind);
+                        AgentRestoreRecovery::Downgrade
+                    } else {
+                        apply_agent_restore_recovery_args(
+                            &requested_command, &mut args, kind, &requested_session_id, &[], cwd.as_deref(),
+                        )
+                    };
+                    match recovery {
                         AgentRestoreRecovery::RequestedValid => {}
                         AgentRestoreRecovery::FreshUnderRequestedId if kind != "claude" => {}
                         AgentRestoreRecovery::FreshUnderRequestedId | AgentRestoreRecovery::Downgrade => {
@@ -481,17 +572,18 @@ fn create_session_blocking(
                                 failed_claude_resume = Some(crate::claude_launch::read_session(&crate::test_profile::runtime_dir()?, &requested_session_id)?);
                                 apply_agent_restore_fallback_args(&requested_command, &mut args, kind);
                             }
-                            eprintln!(
-                                "[mycmux] agent restore validation failed, starting a fresh session: {err}"
-                            );
-                            // Release builds have no stderr, so surface the fresh
-                            // session start to the frontend as a warning toast.
+                            let empty_grok = kind == "grok";
+                            if !empty_grok {
+                                eprintln!("[mycmux] agent restore validation failed, starting a fresh session: {err}");
+                            }
+                            // An unused Grok id still needs clearing even when no warning is due.
                             let _ = app_handle.emit(
                                 "agent-restore-downgraded",
                                 serde_json::json!({
                                     "session_id": &session_id,
                                     "kind": kind,
                                     "reason": &err,
+                                    "empty_grok": empty_grok,
                                 }),
                             );
                             if matches!(kind, "claude" | "claude-codex") {
@@ -526,6 +618,12 @@ fn create_session_blocking(
             }
         }
     }
+    // A new id has no history yet. Pass it to the launcher after restore validation.
+    let fresh_grok = if grok_start && !direct_grok && needs_fresh_grok_launcher_id(&env_map, latest_grok || restoring_grok)
+    {
+        let root = agent_restore::grok_sessions_dir(account_context.as_ref());
+        Some(set_fresh_grok_launcher_id(&mut env_map, root.as_ref()))
+    } else { None };
     crate::perf_timeline::mark("session.restore.checked", Some(&session_id));
     let launch_cwd = resolve_launch_cwd(cwd.as_deref());
     // Stash frontend-provided pane bookkeeping before sanitize_launch_env strips
@@ -573,10 +671,14 @@ fn create_session_blocking(
         env_map.insert((*key).into(), home.to_string_lossy().into_owned());
     }
     if !reattach && login_launch.is_none() {
-        grant_direct_hook_capability(&mut env_map, &requested_command, codex_restore, |provider| {
+        let tab = restore_tab_id.as_deref().or_else(|| {
+            let ids = session_id.strip_prefix("pty-")?;
+            ids.get(ids.len().checked_sub(36)?..)
+        });
+        grant_direct_hook_capability(&mut env_map, &requested_command, codex_restore, tab, |provider| {
             tauri::async_runtime::block_on(state.hook_service.issue_capability(
                 session_id.clone(), provider, crate::socket::pane_id_from_terminal_session(&session_id),
-            )).ok().map(|grant| grant.hook_cap)
+            )).map(|grant| grant.hook_cap).map_err(|error| error.reason.unwrap_or("unavailable"))
         });
     }
     if let Some(reason) = codex_downgrade_reason { env_map.insert("MYCMUX_CODEX_RESTORE_REASON".into(), reason.into()); }
@@ -663,6 +765,9 @@ fn create_session_blocking(
     if let Some(kind) = launch_kind_for_agent(&requested_command, &args) {
         env_map.insert("MYCMUX_LAUNCH_KIND".to_string(), kind.to_string());
     }
+    if let Some(verified) = verified_list {
+        mark_list_resume(&mut env_map, verified.codex_home.as_deref())?;
+    }
     // A launcher pane that starts the plain shell instead of the launcher looks
     // identical on screen to one whose CLI exited instantly, and the frontend
     // decides the command, so record what was actually spawned: it is the one
@@ -703,7 +808,7 @@ fn create_session_blocking(
     } else {
         command
     };
-    let launch_conversation = requested_conversation(&requested_command, &args, &env_map);
+    let launch_conversation = fresh_grok.or_else(|| requested_conversation(&requested_command, &args, &env_map));
     #[cfg(feature = "e2e")]
     {
         let capture_env = env_map.iter()
@@ -894,6 +999,14 @@ fn force_utf8_codepage_for_interactive_shell(command: &str, args: &mut Vec<Strin
     }
 }
 
+// Only a direct launch can use its imported transcript as a temporary resume target.
+pub(crate) fn codex_fork_copy<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
+    if command_leaf(&command.to_ascii_lowercase()) != "codex" {
+        return None;
+    }
+    crate::pty::monitor::codex_fork_source(args).filter(|id| args.last().is_some_and(|last| last == *id))
+}
+
 fn command_leaf(command: &str) -> &str {
     let leaf = command.rsplit(['/', '\\']).next().unwrap_or(command);
     leaf.strip_suffix(".exe")
@@ -901,6 +1014,131 @@ fn command_leaf(command: &str) -> &str {
         .or_else(|| leaf.strip_suffix(".bat"))
         .or_else(|| leaf.strip_suffix(".com"))
         .unwrap_or(leaf)
+}
+
+// An explicit picker must stay unbound until Grok reports which conversation was chosen.
+fn prepare_grok_resume_target(env: &mut HashMap<String, String>) -> bool {
+    if env.contains_key("MYCMUX_HANDOFF")
+        || env.get("MYCMUX_SESSION_ID").is_some_and(|id| !id.trim().is_empty())
+    {
+        return false;
+    }
+    if env.get("MYCMUX_RESUME").is_some_and(|kind| kind == "grok")
+        && env.get("MYCMUX_LAUNCH_TARGET").is_none_or(|t| t == "grok" || t == "grok-resume")
+    {
+        env.remove("MYCMUX_RESUME");
+        env.remove("MYCMUX_SESSION_ID");
+        env.remove("MYCMUX_AGENT_KIND");
+        env.insert("MYCMUX_LAUNCH_TARGET".into(), "grok-resume".into());
+        return false;
+    }
+    if env.get("MYCMUX_LAUNCH_TARGET").is_some_and(|target| target == "grok-resume") {
+        env.remove("MYCMUX_SESSION_ID");
+        return true;
+    }
+    false
+}
+
+fn grok_tab_ids(
+    tabs: Vec<crate::session_state::seat_inputs::SeatTab>,
+    requester: &str,
+    mapped: impl FnOnce(Vec<String>) -> Vec<String>,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for tab in tabs {
+        if tab.session_id == requester || tab.agent_kind.as_deref().is_some_and(|kind| kind != "grok") {
+            continue;
+        }
+        if let Some(id) = tab.agent_session_id.filter(|value| !value.is_empty()) {
+            ids.insert(id);
+        } else {
+            pending.push(tab.tab_id);
+        }
+    }
+    // Mapping files outlive closed tabs. Only consult them for tabs still listed.
+    ids.extend(mapped(pending));
+    ids
+}
+
+fn claim_recent_grok(
+    candidates: Vec<Vec<String>>,
+    env: &mut HashMap<String, String>,
+    requester: &str,
+    owners: impl FnMut() -> Vec<Owner>,
+) -> Result<Option<LaunchClaim<'static>>, String> {
+    if let Some((id, claim)) = LaunchClaim::acquire_recent_grok(candidates, requester, owners)? {
+        env.remove("MYCMUX_LAUNCH_TARGET");
+        env.insert("MYCMUX_RESUME".into(), "grok".into());
+        env.insert("MYCMUX_AGENT_KIND".into(), "grok".into());
+        env.insert("MYCMUX_SESSION_ID".into(), id);
+        return Ok(Some(claim));
+    }
+    env.remove("MYCMUX_SESSION_ID");
+    env.insert("MYCMUX_LAUNCH_TARGET".into(), "grok".into());
+    Ok(None)
+}
+
+fn bind_direct_grok_continue(
+    args: &mut Vec<String>, index: usize, env: &mut HashMap<String, String>,
+    root: Option<&agent_restore::GrokSessions>,
+) {
+    let identity = if let Some(id) = env.get("MYCMUX_SESSION_ID") {
+        ["--resume".into(), id.clone()]
+    } else {
+        // A fresh id belongs in argv only; a restore check would reject it.
+        env.remove("MYCMUX_LAUNCH_TARGET");
+        ["--session-id".into(), agent_restore::fresh_grok_id(root, None)]
+    };
+    args.splice(index..=index, identity);
+}
+
+// A verified unused tab requests a new id. Without a backend assignment the
+// launcher can reuse the tab id, which may be the abandoned conversation id.
+fn needs_fresh_grok_launcher_id(env: &HashMap<String, String>, recovering: bool) -> bool {
+    env.get("MYCMUX_LAUNCH_TARGET").is_some_and(|target| target == "grok")
+        && !env.contains_key("MYCMUX_RESUME")
+        && (recovering || (!env.contains_key("MYCMUX_AGENT_KIND") && !env.contains_key("MYCMUX_HANDOFF")
+            && env.get("MYCMUX_SESSION_ID").is_some_and(|id| is_uuid_like(id))))
+}
+
+// Only a backend-assigned fallback can stand in for a launch with no resume argv.
+fn set_fresh_grok_launcher_id(env: &mut HashMap<String, String>, root: Option<&agent_restore::GrokSessions>) -> Conversation {
+    let id = agent_restore::fresh_grok_id(root, None);
+    env.insert("MYCMUX_AGENT_KIND".into(), "grok".into());
+    env.insert("MYCMUX_SESSION_ID".into(), id.clone());
+    Conversation { kind: "grok".into(), agent_session_id: id }
+}
+
+// A command-line continue needs the same account and ownership checks as the launcher.
+fn prepare_direct_grok(args: &mut Vec<String>, root: Option<&agent_restore::GrokSessions>, tab: Option<&str>) -> Option<usize> {
+    let flags = args.split(|arg| arg == "--").next().unwrap_or_default();
+    if crate::agent_state::is_noninteractive_agent("grok", flags)
+        || flags.iter().any(|arg| matches!(arg.split('=').next(),
+            Some("--resume" | "--fork-session" | "--fork" | "--single" |
+                "--prompt-file" | "--prompt-json" | "--version" | "--help" | "-r" | "-s")))
+    {
+        return None;
+    }
+    if let Some(index) = flags.iter().position(|arg| matches!(arg.as_str(), "--continue" | "-c")) {
+        return (!flags.iter().any(|arg| arg == "--session-id" || arg.starts_with("--session-id="))).then_some(index);
+    }
+    if !flags.iter().any(|arg| arg == "--no-alt-screen")
+        || flags.iter().any(|arg| arg.starts_with("--continue=")) { return None; }
+    if let Some(index) = flags.iter().position(|arg| arg == "--session-id") {
+        if let Some(id) = args.get_mut(index + 1).filter(|value| is_uuid_like(value)) {
+            *id = agent_restore::fresh_grok_id(root, Some(id.as_str()));
+        }
+    } else if let Some(index) = flags.iter().position(|arg| arg.starts_with("--session-id=")) {
+        if let Some(id) = args[index].strip_prefix("--session-id=").filter(|id| is_uuid_like(id)) {
+            let fresh = agent_restore::fresh_grok_id(root, Some(id));
+            args[index] = format!("--session-id={fresh}");
+        }
+    } else {
+        // Options must precede the optional first prompt.
+        args.splice(..0, ["--session-id".into(), agent_restore::fresh_grok_id(root, tab)]);
+    }
+    None
 }
 
 fn launch_kind_for_agent(command: &str, args: &[String]) -> Option<&'static str> {
@@ -945,6 +1183,55 @@ pub(crate) fn is_launch_spec_value(value: &str) -> bool {
         && value.len() <= 128
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+}
+
+const LIST_RESUME: &str = "list-resume";
+
+const CODEX_LIST_SOURCE: &str = "MYCMUX_CODEX_LIST_SOURCE";
+
+// Ordinary list requests are one-shot. Only a Codex tab from a separate store
+// retains its source so a restart cannot silently fall back to the default home.
+fn validate_list_resume(
+    env: &HashMap<String, String>,
+    cwd: Option<&str>,
+    check: impl FnOnce(&str, &str, &str, Option<&Path>) -> Result<ListSession, crate::session_list::OpenCheck>,
+) -> Result<Option<ListSession>, String> {
+    use crate::session_list::OpenCheck;
+    let kind = env.get("MYCMUX_RESUME").map(String::as_str).unwrap_or_default();
+    let source = env.get(CODEX_LIST_SOURCE).filter(|_| kind == "codex").map(Path::new);
+    if env.get("MYCMUX_LAUNCH_KIND").map(String::as_str) != Some(LIST_RESUME) && source.is_none() {
+        return Ok(None);
+    }
+    let id = env.get("MYCMUX_SESSION_ID").map(String::as_str).unwrap_or_default();
+    if env.contains_key("MYCMUX_LAUNCH_ACCOUNT") || env.contains_key("MYCMUX_CLI_LOGIN_ID") {
+        return Err(OpenCheck::AccountMismatch.message(kind).to_owned());
+    }
+    if env.contains_key("MYCMUX_HANDOFF") || env.contains_key("MYCMUX_LAUNCH_TARGET")
+        || env.get("MYCMUX_AGENT_KIND").is_some_and(|value| value != kind)
+        || !is_agent_session_kind(kind) || !is_uuid_like(id)
+    {
+        return Err(OpenCheck::MissingRecord.message(kind).to_owned());
+    }
+    let verified = check(kind, id, cwd.unwrap_or_default(), source)
+        .map_err(|error| error.message(kind).to_owned())?;
+    if source.is_some() && verified.codex_home.is_none() {
+        return Err(OpenCheck::MissingRecord.message(kind).to_owned());
+    }
+    Ok(Some(verified))
+}
+
+// Only restore backend-owned values after sanitizing the frontend's environment.
+fn mark_list_resume(env: &mut HashMap<String, String>, home: Option<&Path>) -> Result<(), String> {
+    env.insert("MYCMUX_LAUNCH_KIND".into(), LIST_RESUME.into());
+    if env.get("MYCMUX_RESUME").is_some_and(|kind| kind == "codex") {
+        if let Some(home) = home {
+            let value = home.to_str().ok_or_else(|| {
+                crate::session_list::OpenCheck::MissingRecord.message("codex").to_owned()
+            })?;
+            env.insert("CODEX_HOME".into(), value.into());
+        }
+    }
+    Ok(())
 }
 
 /// Launch targets are fixed identifiers, never user command text.
@@ -1066,7 +1353,7 @@ fn wrap_restore_notice(command: &str, args: &mut Vec<String>) -> String {
         let invocation = std::iter::once(command).chain(args.iter().map(String::as_str))
             .map(quote).collect::<Vec<_>>().join(" ");
         *args = vec!["-NoLogo".into(), "-NoProfile".into(), "-Command".into(), format!(
-            "Write-Host '  Previous conversation could not be restored; starting a new session.'; & {invocation}; exit $LASTEXITCODE"
+            "Write-Host '  前の会話を開けませんでした。新しい会話を始めます。'; & {invocation}; exit $LASTEXITCODE"
         )];
         "powershell.exe".to_string()
     }
@@ -1074,7 +1361,7 @@ fn wrap_restore_notice(command: &str, args: &mut Vec<String>) -> String {
     {
         let mut wrapped = vec![
             "-c".to_string(),
-            "printf '%s\\n' '  Previous conversation could not be restored; starting a new session.'; exec \"$@\"".to_string(),
+            "printf '%s\\n' '  前の会話を開けませんでした。新しい会話を始めます。'; exec \"$@\"".to_string(),
             "mycmux-restore".to_string(), command.to_string(),
         ];
         wrapped.append(args);
@@ -1100,14 +1387,10 @@ fn apply_agent_restore_fallback_args(command: &str, args: &mut Vec<String>, kind
         }
         ("claude-codex", "claude-codex") => *args = Vec::new(),
         ("grok", "grok") => {
-            // A direct pane needs a new id of its own to be found again after
-            // the next restart. Grok refuses an id it already holds, so the
-            // missing one is not reused. The permission mode stays the user's
-            // own: this pane was not started from the menu.
-            *args = ["--no-alt-screen", "--session-id"]
-                .map(str::to_string)
-                .to_vec();
-            args.push(uuid::Uuid::new_v4().to_string());
+            *args = vec![
+                "--no-alt-screen".into(), "--session-id".into(), uuid::Uuid::new_v4().to_string(),
+                "--permission-mode".into(), "auto".into(),
+            ];
         }
         _ => {}
     }
@@ -1202,16 +1485,36 @@ fn direct_hook_provider(command: &str, codex_restore: bool) -> Option<crate::age
     }
 }
 
-/// Without a grant the CLI still starts; its hooks just stay silent.
+// Each request is bounded by the hook service's 500 ms deadline.
 fn grant_direct_hook_capability(
     env: &mut HashMap<String, String>,
     command: &str,
     codex_restore: bool,
-    issue: impl FnOnce(crate::agent_state::Provider) -> Option<String>,
+    tab_id: Option<&str>,
+    mut issue: impl FnMut(crate::agent_state::Provider) -> Result<String, &'static str>,
 ) {
-    if let Some(capability) = direct_hook_provider(command, codex_restore).and_then(issue) {
-        env.insert("MYCMUX_HOOK_CAP".to_string(), capability);
+    let Some(provider) = direct_hook_provider(command, codex_restore) else { return };
+    // A full queue may reject a launch immediately. Count time already spent waiting.
+    let started = std::time::Instant::now();
+    let mut reason = "unavailable";
+    for attempt in 0..2 {
+        if attempt == 1 {
+            if let Some(wait) = std::time::Duration::from_millis(300).checked_sub(started.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        reason = match issue(provider) {
+            Ok(capability) if !capability.trim().is_empty() => {
+                env.insert("MYCMUX_HOOK_CAP".to_string(), capability);
+                return;
+            }
+            Ok(_) => "invalid",
+            Err("queue_dropped" | "unavailable") => "unavailable",
+            Err(_) => "rejected",
+        };
     }
+    let tab = tab_id.filter(|id| is_uuid_like(id)).unwrap_or("unknown");
+    crate::diag::warn("hook", &format!("tab={tab} reason={reason}"));
 }
 
 /// Start Claude under a given id rather than resuming it.
@@ -1345,6 +1648,10 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
     // the existing legitimacy checks below, but strip every case alias before
     // handing the map to portable-pty where aliases would otherwise merge.
     env.retain(|key, _| {
+        // This tab's record path survives persistence but must never reach a child process.
+        if key.eq_ignore_ascii_case(CODEX_LIST_SOURCE) {
+            return false;
+        }
         const SELECTION: &[&str] = &[
             "MYCMUX_LAUNCH_COLLAB",
             "MYCMUX_LAUNCH_SUBAGENT_MODELS",
@@ -1403,10 +1710,51 @@ pub(crate) fn sanitize_launch_env(env: &mut HashMap<String, String>) {
     }
 }
 
+// A trial cannot check whether the installed app owns the CLI's most recent conversation.
+fn continues_in_folder<'a>(command: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let script;
+    let cli = match command_leaf(&lower) {
+        "node" | "bun" => {
+            script = args.next().unwrap_or_default().to_ascii_lowercase();
+            let mut path = script.rsplit(['/', '\\']);
+            match path.next().unwrap_or_default() {
+                "cli.js" | "wrapper.js" => path.next().unwrap_or_default(),
+                leaf => leaf.strip_suffix(".js").unwrap_or(leaf),
+            }
+        }
+        leaf => leaf,
+    };
+    let mut flags = args.take_while(|arg| *arg != "--");
+    match cli {
+        "codex" => flags.any(|arg| arg == "resume") && flags.any(|arg| arg == "--last"),
+        "claude" | "claude-code" | "claude-codex" | "claude-codex-native" | "grok" | "gork" =>
+            flags.any(|arg| matches!(arg, "--continue" | "-c" | "--continue=true")),
+        "agy" | "antigravity" | "gemini" | "hermes" | "omp" | "cursor-agent" =>
+            flags.any(|arg| arg == "--continue"),
+        _ => false,
+    }
+}
+
 /// Consume Codex/Grok selectors before any filesystem restore validation.
 /// Claude remains on its step-1a token injection path below.
 fn resolve_launch_account<T>(env: &mut HashMap<String, String>, command: &str, args: &[String], lookup: impl FnOnce(crate::cli_accounts::CliProvider, &str) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
     use crate::cli_accounts::{CliProvider, account_homes, ERR_LAUNCH_ACCOUNT_NOT_FOUND};
+    if crate::livebrief::reads_live_records() {
+        let latest = match env.get("MYCMUX_LAUNCH_TARGET").map(String::as_str) {
+            Some("grok-resume") => prepare_grok_resume_target(&mut env.clone()),
+            Some("agy-resume") => true,
+            Some("shell") => env.get("MYCMUX_LAUNCH_COMMAND").is_some_and(|line| {
+                let mut words = line.split_whitespace().map(|word| word.trim_matches(['\'', '"']));
+                words.next().is_some_and(|cli| continues_in_folder(cli, words))
+            }),
+            _ => false,
+        };
+        if latest || continues_in_folder(command, args.iter().map(String::as_str)) {
+            // The terminal translates this existing key into a provider-neutral history message.
+            return Err("grok_record_not_found".into());
+        }
+    }
     let Some(id) = env.get("MYCMUX_LAUNCH_ACCOUNT").cloned() else {
         env.retain(|key, _| !key.eq_ignore_ascii_case("MYCMUX_LAUNCH_ACCOUNT"));
         return Ok(None);
@@ -1622,8 +1970,13 @@ pub fn write_to_session(
     state: State<'_, AppState>,
     session_id: String,
     data: String,
+    terminal_reply: Option<bool>,
+    prompt_answer: Option<bool>,
 ) -> Result<(), String> {
-    state.session_manager.write(&session_id, data.as_bytes())
+    let kind = if terminal_reply == Some(true) { InputKind::TerminalReply }
+        else if prompt_answer == Some(true) { InputKind::Answer }
+        else { InputKind::Key };
+    state.session_manager.write_terminal_input(&session_id, data.as_bytes(), kind)
 }
 
 #[tauri::command(async)]
@@ -1644,7 +1997,19 @@ pub async fn write_to_session_guarded(
     expected_session_epoch: u64,
     expected_session_revision: u64,
     expected_input_revision: u64,
+    guard_deadline_ms: Option<u64>,
 ) -> Result<GuardedWriteResult, String> {
+    // A question card answers without passing through the terminal's keyboard handler.
+    // Use the seat only for an explicit answer to this exact prompt and revision.
+    let answer = expected_attention_id.is_some()
+        && state.metadata_store.get(&session_id).is_some_and(|meta| meta.session_epoch == expected_session_epoch
+            && matches!(meta.live_agent_kind.as_deref(), Some("claude" | "claude-codex")))
+        && state.session_state_store.current_projection(&session_id).is_some_and(|current| {
+            current.view.session_epoch == Some(expected_session_epoch)
+                && current.view.session_revision == expected_session_revision
+                && current.view.attention.attention_id == expected_attention_id
+                && current.seat.is_some_and(|seat| seat.ask.is_some())
+        });
     let guarded_write = state
         .session_state_store
         .with_current_view(&session_id, |current| {
@@ -1659,11 +2024,13 @@ pub async fn write_to_session_guarded(
             }
             state
                 .session_manager
-                .write_intervention_if_revision(
+                .write_guarded_key(
                     &session_id,
-                    Some(expected_session_epoch),
+                    expected_session_epoch,
                     expected_input_revision,
                     data.as_bytes(),
+                    if answer { InputKind::Answer } else { InputKind::Key },
+                    guard_deadline_ms,
                 )
                 .map(Ok)
         });
@@ -1681,6 +2048,9 @@ pub async fn write_to_session_guarded(
             });
         }
         Some(Ok(Ok(receiver))) => receiver,
+        Some(Err(error)) if error == "send_deadline" => {
+            return Ok(GuardedWriteResult { sent: false, reason: Some("send_deadline") });
+        }
         Some(Err(error)) if error.starts_with("PTY_INPUT_REVISION_CONFLICT:") => {
             return Ok(GuardedWriteResult {
                 sent: false,
@@ -1701,7 +2071,11 @@ pub async fn write_to_session_guarded(
         .await
         .map_err(|error| format!("PTY_INPUT_WRITER_FAILED: {error}"))?
         .map_err(|error| format!("PTY_INPUT_WRITER_FAILED: writer completion unavailable: {error}"))?;
-    write_result?;
+    match write_result {
+        Err(reason) if reason == "send_deadline" => return Ok(GuardedWriteResult { sent: false, reason: Some("send_deadline") }),
+        Err(reason) if reason == "input_revision" => return Ok(GuardedWriteResult { sent: false, reason: Some("input_revision") }),
+        result => result?,
+    }
     Ok(GuardedWriteResult {
         sent: true,
         reason: None,
@@ -1933,6 +2307,85 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn close_process_snapshot_sees_a_new_child_through_ipc_without_changing_cached_metadata() {
+        use serde_json::{json, Value};
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, OnceLock};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+
+        // Keep the shell as the PTY root and wait for its child to echo input.
+        let mut shell = Command::new("/bin/sh").args(["-c", "/bin/cat -u; :"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        shell.stdin.as_mut().unwrap().write_all(b"x\n").unwrap();
+        shell.stdout.as_mut().unwrap().read_exact(&mut [0; 2]).unwrap();
+        let mut idle = Command::new("/bin/sh").stdin(Stdio::piped())
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+
+        let manager = Arc::new(crate::pty::manager::SessionManager::new());
+        let metadata = crate::pty::monitor::new_metadata_store();
+        manager.install_fixture_owner("shell", shell.id(), Duration::ZERO, metadata.clone());
+        manager.install_fixture_owner("idle", idle.id(), Duration::ZERO, metadata.clone());
+        manager.install_fixture_owner("other", std::process::id(), Duration::ZERO, metadata.clone());
+        let epoch = manager.session_observation("shell").unwrap().0;
+        let mut cached = PtyMetadata::unobserved("shell".into());
+        cached.session_epoch = epoch;
+        cached.process_status = Some("idle".into());
+        cached.observed_at = Some(1);
+        metadata.insert("shell".into(), cached);
+        let store = crate::session_state::SessionStateStore::new();
+        let app = mock_builder()
+            .manage(AppState {
+                session_manager: manager.clone(),
+                scrollback_dir: OnceLock::new(),
+                session_state_store: store.clone(),
+                status_feed: crate::status_feed::StatusFeed::new(store.clone()),
+                frontend_visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                metadata_store: metadata.clone(),
+                livebrief_service: crate::livebrief::LiveBriefService::new(manager.clone(), metadata),
+                hook_service: crate::agent_state::HookService::with_session_manager(store, manager),
+                window_registry: crate::window_registry::WindowRegistry::new(),
+            })
+            .invoke_handler(tauri::generate_handler![super::get_pty_metadata_snapshot])
+            .build(mock_context(noop_assets())).unwrap();
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let snapshot = |args| {
+            get_ipc_response(&view, tauri::webview::InvokeRequest {
+                cmd: "get_pty_metadata_snapshot".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost/".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.into(),
+            }).unwrap().deserialize::<Value>().unwrap()
+        };
+
+        let saved = snapshot(json!({}));
+        let now_ms = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let start = now_ms();
+        let fresh = snapshot(json!({"refreshProcessFor": ["shell", "idle", "missing"]}));
+        let end = now_ms();
+        assert!(shell.wait().unwrap().success());
+        assert!(idle.wait().unwrap().success());
+        assert_eq!(saved["shell"]["process_status"], "idle");
+        assert!(saved.get("other").is_some());
+        assert_eq!(fresh.as_object().unwrap().len(), 2);
+        assert_eq!(fresh["idle"]["process_status"], "idle");
+        let row = &fresh["shell"];
+        assert_eq!(row["session_id"], "shell");
+        assert_eq!(row["session_epoch"], epoch);
+        assert_eq!(row["process_name"], "cat");
+        assert_eq!(row["process_status"], "working");
+        assert!((start..=end).contains(&row["observed_at"].as_u64().unwrap()));
+        assert_eq!(fresh["idle"]["observed_at"], row["observed_at"]);
+        assert_eq!(snapshot(json!({"refreshProcessFor": []})), json!({}));
+        assert_eq!(snapshot(json!({})), saved);
+    }
+
     #[test]
     fn si_t1_owner_commandline_refresh_excludes_foreign_processes_and_handles_cycles() {
         use sysinfo::Pid;
@@ -2034,6 +2487,110 @@ mod tests {
 
     fn launch_effort(env: &HashMap<String, String>) -> Option<&str> {
         env.get("MYCMUX_LAUNCH_EFFORT").map(String::as_str)
+    }
+
+    #[test]
+    fn list_resume_rechecks_the_record_and_keeps_the_selected_id_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let path = dir.path().join(format!("rollout-time-{RESUMED_CLAUDE_ID}.jsonl.zst"));
+        std::fs::write(&path, [0x28, 0xb5, 0x2f, 0xfd]).unwrap();
+        let mut launch = resume_env("codex");
+        launch.insert("MYCMUX_LAUNCH_KIND".into(), "list-resume".into());
+        let check = |kind: &str, id: &str, cwd: &str, _: Option<&Path>| {
+            check_list_session_in(kind, id, cwd, dir.path())
+        };
+        assert_eq!(validate_list_resume(&launch, Some(cwd), check).unwrap().unwrap().cwd, cwd);
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        let error = validate_list_resume(&launch, Some(cwd), check).unwrap_err();
+        assert!(error.contains("この会話の記録が見つかりません"));
+        assert_eq!(launch["MYCMUX_SESSION_ID"], RESUMED_CLAUDE_ID);
+        assert_eq!(launch["MYCMUX_RESUME"], "codex");
+    }
+
+    #[test]
+    fn list_resume_binds_the_configured_store_to_the_saved_id_and_rechecks_it_after_restart() {
+        let user = tempfile::tempdir().unwrap();
+        let normal = user.path().join(".codex/sessions");
+        let configured = user.path().join("chosen");
+        let sessions = configured.join("sessions");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let file = format!("rollout-{RESUMED_CLAUDE_ID}.jsonl.zst");
+        let source = sessions.join(&file);
+        let cwd = user.path().to_str();
+        let check = |_: &str, id: &str, cwd: &str, path: Option<&Path>| {
+            agent_restore::check_codex_list_session(id, cwd, path, Some(&normal), Some(&configured))
+        };
+        let mut launch = resume_env("codex");
+        launch.insert("MYCMUX_LAUNCH_KIND".into(), LIST_RESUME.into());
+        std::fs::write(normal.join(&file), [0x28, 0xb5, 0x2f, 0xfd]).unwrap();
+        let recent = validate_list_resume(&launch, cwd, check).unwrap().unwrap();
+        let mut initial = launch.clone();
+        sanitize_launch_env(&mut initial);
+        mark_list_resume(&mut initial, recent.codex_home.as_deref()).unwrap();
+        assert!(!initial.contains_key("CODEX_HOME"));
+
+        std::fs::write(&source, [0x28, 0xb5, 0x2f, 0xfd]).unwrap();
+        launch.insert(CODEX_LIST_SOURCE.into(), source.to_str().unwrap().into());
+        for restored in [false, true] {
+            if restored {
+                launch.remove("MYCMUX_LAUNCH_KIND");
+            }
+            let verified = validate_list_resume(&launch, cwd, check).unwrap().unwrap();
+            let mut spawn = launch.clone();
+            sanitize_launch_env(&mut spawn);
+            mark_list_resume(&mut spawn, verified.codex_home.as_deref()).unwrap();
+            assert_eq!(spawn["CODEX_HOME"], configured.to_str().unwrap());
+            assert_eq!(spawn["MYCMUX_LAUNCH_KIND"], LIST_RESUME);
+            assert!(!spawn.contains_key(CODEX_LIST_SOURCE));
+        }
+        let replaced = user.path().join("another");
+        assert!(validate_list_resume(&launch, cwd, |_, id, cwd, path| {
+            agent_restore::check_codex_list_session(id, cwd, path, Some(&normal), Some(&replaced))
+        }).is_err());
+        std::fs::rename(&source, sessions.join("moved")).unwrap();
+        assert!(validate_list_resume(&launch, cwd, check).is_err());
+        assert_eq!(launch["MYCMUX_SESSION_ID"], RESUMED_CLAUDE_ID);
+    }
+
+    #[test]
+    fn list_resume_is_one_shot_and_saved_restore_keeps_its_own_policy() {
+        for kind in ["claude", "claude-codex", "codex", "grok"] {
+            let mut launch = resume_env(kind);
+            assert!(validate_list_resume(&launch, None, |_, _, _, _| panic!("saved restore")).unwrap().is_none());
+            launch.insert("MYCMUX_LAUNCH_KIND".into(), "list-resume".into());
+            let error = validate_list_resume(&launch, None, |_, _, _, _| {
+                Err(crate::session_list::OpenCheck::MissingFolder)
+            }).unwrap_err();
+            assert!(error.contains("元のフォルダがありません"));
+            sanitize_launch_env(&mut launch);
+            assert!(!launch.contains_key("MYCMUX_LAUNCH_KIND"));
+            assert_eq!(launch["MYCMUX_SESSION_ID"], RESUMED_CLAUDE_ID);
+            launch.insert("MYCMUX_LAUNCH_KIND".into(), "resume".into());
+            mark_list_resume(&mut launch, Some(Path::new("selected"))).unwrap();
+            assert_eq!(launch["MYCMUX_LAUNCH_KIND"], "list-resume");
+            assert_eq!(launch.get("CODEX_HOME").map(String::as_str), (kind == "codex").then_some("selected"));
+        }
+    }
+
+    #[test]
+    fn list_resume_cannot_select_a_codex_home_from_the_tab_environment() {
+        let mut launch = resume_env("codex");
+        launch.insert("MYCMUX_LAUNCH_KIND".into(), "list-resume".into());
+        launch.insert("CODEX_HOME".into(), "untrusted".into());
+        assert!(validate_list_resume(&launch, Some("folder"), |_, _, cwd, _| Ok(ListSession::new(cwd))).unwrap().is_some());
+        sanitize_launch_env(&mut launch);
+        mark_list_resume(&mut launch, None).unwrap();
+        assert!(!launch.contains_key("CODEX_HOME"));
+    }
+
+    #[test]
+    fn list_resume_does_not_probe_the_default_store_for_another_account() {
+        let mut launch = resume_env("codex");
+        launch.insert("MYCMUX_LAUNCH_KIND".into(), "list-resume".into());
+        launch.insert("MYCMUX_LAUNCH_ACCOUNT".into(), "other".into());
+        assert!(validate_list_resume(&launch, None, |_, _, _, _| panic!("default store")).is_err());
     }
 
     #[test]
@@ -2172,7 +2729,223 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_grok_session_starts_under_a_new_id_that_can_be_tracked() {
+    fn live_trial_rejects_folder_continues_before_account_lookup() {
+        let check = |command: &str, args: &[&str], mut launch: HashMap<String, String>| {
+            let run = |env: &mut HashMap<String, String>| {
+                resolve_launch_account::<()>(env, command, &strings(args), |_, _| panic!("unexpected account lookup"))
+            };
+            assert!(run(&mut launch.clone()).is_ok());
+            crate::livebrief::LIVE_FOR_TEST.set(true);
+            let result = run(&mut launch);
+            crate::livebrief::LIVE_FOR_TEST.set(false);
+            result
+        };
+        for target in ["grok-resume", "agy-resume"] {
+            let launch = env(&[("MYCMUX_LAUNCH_TARGET", target)]);
+            assert_eq!(check("bash", &["launcher.sh"], launch).unwrap_err(), "grok_record_not_found");
+        }
+        let direct: &[(&str, &[&str])] = &[
+            ("grok", &["--no-alt-screen", "--continue"]), ("GROK.CMD", &["-c"]),
+            ("claude", &["--continue"]), ("claude-codex", &["-c"]), ("agy", &["--continue"]),
+            ("codex", &["--no-alt-screen", "resume", "--last"]), ("node", &["bin/codex.js", "resume", "--last"]),
+        ];
+        for &(command, args) in direct {
+            assert!(check(command, args, HashMap::new()).is_err());
+        }
+        assert!(check("pwsh", &["launcher.ps1"], env(&[
+            ("MYCMUX_LAUNCH_TARGET", "shell"), ("MYCMUX_LAUNCH_COMMAND", "claude --continue"),
+        ])).is_err());
+        assert!(check("bash", &["launcher.sh"], env(&[("MYCMUX_LAUNCH_TARGET", "grok")])).is_ok());
+        assert!(check("bash", &["launcher.sh"], env(&[
+            ("MYCMUX_LAUNCH_TARGET", "grok-resume"), ("MYCMUX_RESUME", "grok"),
+        ])).is_ok());
+        assert!(check("grok", &["--", "--continue"], HashMap::new()).is_ok());
+        assert!(check("codex", &["-c", "key=value", "resume", "--", "--last"], HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn grok_latest_skips_current_tabs_across_windows_and_reuses_a_closed_one() {
+        use crate::session_state::seat_inputs::{SeatInputs, SeatTab};
+        let tab = |n: u32| SeatTab {
+            tab_id: format!("tab-{n}"), session_id: format!("pty-{n}"),
+            agent_kind: Some("grok".into()), agent_session_id: Some(format!("talk-{n}")),
+            account_id: None, parent_tab_id: None, parent_agent_session_id: None, dormant: n == 44, human_wrote: false,
+        };
+        let mut inputs = SeatInputs::default();
+        inputs.set_tabs("main", (0..23).map(tab).collect());
+        inputs.set_tabs("other", (23..45).map(tab).collect());
+        let mut pending = tab(45);
+        pending.agent_session_id = None;
+        inputs.set_tabs("pending", vec![pending]);
+        let mappings = |ids: Vec<String>| {
+            assert_eq!(ids, ["tab-45"]);
+            vec!["talk-45".to_string()]
+        };
+        let ids = grok_tab_ids(inputs.tabs().cloned().collect(), "pty-0", mappings);
+        assert!(ids.contains("talk-44") && ids.contains("talk-43") && ids.contains("talk-45"));
+        assert!(!ids.contains("talk-0"));
+        inputs.set_tabs("other", (23..44).map(tab).collect());
+        let ids = grok_tab_ids(inputs.tabs().cloned().collect(), "pty-0", mappings);
+        assert!(!ids.contains("talk-44"));
+        assert!(ids.contains("talk-43"));
+    }
+
+    #[test]
+    fn grok_latest_claims_different_conversations_even_before_either_pty_exists() {
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let start = std::sync::Barrier::new(2);
+        let launch = |pty: &str| {
+            let mut env = env(&[("MYCMUX_LAUNCH_TARGET", "grok-resume")]);
+            start.wait();
+            let claim = claim_recent_grok(vec![vec![first.clone()], vec![second.clone()]], &mut env, pty, Vec::new)
+                .unwrap().unwrap();
+            sanitize_launch_env(&mut env);
+            let request = requested_conversation("bash", &[], &env).unwrap();
+            assert_eq!(request.kind, "grok");
+            assert!(!env.contains_key("MYCMUX_LAUNCH_TARGET"));
+            (request.agent_session_id, claim)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| launch("pty-first"));
+            let b = launch("pty-second");
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(a.0, b.0);
+        assert!([a.0, b.0].contains(&first));
+    }
+
+    #[test]
+    fn grok_latest_skips_the_previous_launch_after_its_claim_is_released() {
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let candidates = vec![vec![first.clone()], vec![second.clone()]];
+        let mut env = env(&[("MYCMUX_LAUNCH_TARGET", "grok-resume")]);
+        assert!(prepare_grok_resume_target(&mut env));
+        let claim = claim_recent_grok(candidates.clone(), &mut env, "first", Vec::new).unwrap().unwrap();
+        assert_eq!(env["MYCMUX_SESSION_ID"], first);
+        drop(claim);
+        let owner = || vec![Owner {
+            session_id: "first".into(), conversation: Conversation::new("grok", &first).unwrap(),
+            is_running: true,
+        }];
+        let mut next = HashMap::from([("MYCMUX_LAUNCH_TARGET".into(), "grok-resume".into())]);
+        let _claim = claim_recent_grok(candidates, &mut next, "next", owner).unwrap().unwrap();
+        assert_eq!(next["MYCMUX_SESSION_ID"], second);
+        assert!(!prepare_grok_resume_target(&mut next));
+    }
+
+    #[test]
+    fn grok_latest_with_no_free_history_starts_fresh_and_picker_keeps_its_identity_unknown() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut latest = env(&[("MYCMUX_LAUNCH_TARGET", "grok-resume"), ("MYCMUX_SESSION_ID", "")]);
+        assert!(prepare_grok_resume_target(&mut latest));
+        assert!(!latest.contains_key("MYCMUX_SESSION_ID"));
+        let owner = || vec![Owner {
+            session_id: "other".into(), conversation: Conversation::new("grok", &id).unwrap(),
+            is_running: true,
+        }];
+        assert!(claim_recent_grok(vec![vec![id.clone()]], &mut latest, "pty", owner).unwrap().is_none());
+        assert_eq!(latest["MYCMUX_LAUNCH_TARGET"], "grok");
+        set_fresh_grok_launcher_id(&mut latest, None);
+        sanitize_launch_env(&mut latest);
+        assert!(is_uuid_like(&latest["MYCMUX_SESSION_ID"]));
+        assert_ne!(latest["MYCMUX_SESSION_ID"], id);
+        assert!(!latest.contains_key("MYCMUX_RESUME"));
+
+        let mut picker = env(&[("MYCMUX_RESUME", "grok")]);
+        assert!(!prepare_grok_resume_target(&mut picker));
+        sanitize_launch_env(&mut picker);
+        assert_eq!(picker["MYCMUX_LAUNCH_TARGET"], "grok-resume");
+        assert!(!picker.contains_key("MYCMUX_SESSION_ID"));
+        assert!(requested_conversation("bash", &[], &picker).is_none());
+    }
+
+    #[test]
+    fn grok_direct_continue_skips_busy_history_and_binds_the_id_before_spawn() {
+        let busy = uuid::Uuid::new_v4().to_string();
+        let available = uuid::Uuid::new_v4().to_string();
+        let owner = || vec![Owner {
+            session_id: "other".into(), conversation: Conversation::new("grok", &busy).unwrap(),
+            is_running: true,
+        }];
+        for flag in ["--continue", "-c"] {
+            let mut args = strings(&["--no-alt-screen", flag, "--", "--continue"]);
+            let mut env = HashMap::new();
+            let index = prepare_direct_grok(&mut args, None, None).unwrap();
+            let candidates = vec![vec![busy.clone(), available.clone()]];
+            let _claim = claim_recent_grok(candidates, &mut env, "direct", owner).unwrap().unwrap();
+            bind_direct_grok_continue(&mut args, index, &mut env, None);
+            assert_eq!(args, ["--no-alt-screen", "--resume", &available, "--", "--continue"]);
+            assert_eq!(requested_conversation("grok", &args, &env).unwrap().agent_session_id, available);
+
+            let mut args = strings(&[flag]);
+            let mut env = HashMap::from([("MYCMUX_SESSION_ID".into(), busy.clone())]);
+            let index = prepare_direct_grok(&mut args, None, None).unwrap();
+            assert!(claim_recent_grok(vec![vec![busy.clone()]], &mut env, "new", owner).unwrap().is_none());
+            bind_direct_grok_continue(&mut args, index, &mut env, None);
+            assert_eq!(args[0], "--session-id");
+            assert!(is_uuid_like(&args[1]));
+            assert_ne!(args[1], busy);
+            assert_eq!(requested_conversation("grok", &args, &env).unwrap().agent_session_id, args[1]);
+        }
+        for mut args in [strings(&["--", "--continue"]), strings(&["-p", "--continue"])] {
+            assert!(prepare_direct_grok(&mut args, None, None).is_none());
+        }
+    }
+
+    #[test]
+    fn grok_fresh_direct_checks_the_account_and_preserves_the_prompt_and_explicit_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = agent_restore::GrokSessions::Account(root.path().to_owned());
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut args = strings(&["--no-alt-screen", "--permission-mode", "auto", "task"]);
+        let _ = prepare_direct_grok(&mut args, Some(&store), Some(&id));
+        assert_eq!(requested_conversation("grok", &args, &HashMap::new()).unwrap().agent_session_id, id);
+        assert_eq!(args.last().unwrap(), "task");
+        assert_eq!(args.iter().filter(|a| *a == "--permission-mode").count(), 1);
+
+        std::fs::create_dir_all(root.path().join("other").join(&id)).unwrap();
+        let mut another = strings(&["--no-alt-screen", "--permission-mode", "auto"]);
+        let _ = prepare_direct_grok(&mut another, Some(&store), Some(&id));
+        let new = requested_conversation("grok", &another, &HashMap::new()).unwrap();
+        assert!(is_uuid_like(&new.agent_session_id));
+        assert_ne!(new.agent_session_id, id);
+        let mut chosen = strings(&["--no-alt-screen", "--session-id", &id, "--permission-mode", "auto"]);
+        let _ = prepare_direct_grok(&mut chosen, Some(&store), None);
+        assert!(is_uuid_like(&chosen[2]));
+        assert_ne!(chosen[2], id);
+        let mut inline = vec!["--no-alt-screen".to_string(), format!("--session-id={id}")];
+        let _ = prepare_direct_grok(&mut inline, Some(&store), None);
+        assert_ne!(requested_conversation("grok", &inline, &HashMap::new()).unwrap().agent_session_id, id);
+        for original in [
+            strings(&["--no-alt-screen", "--resume", &id]),
+            strings(&["--no-alt-screen", "--continue"]),
+            strings(&["--no-alt-screen", "--resume", &id, "--fork-session", "--session-id", &id]),
+            strings(&["--no-alt-screen", "-p", "task"]),
+        ] {
+            let mut args = original.clone();
+            let _ = prepare_direct_grok(&mut args, Some(&store), Some(&id));
+            assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn grok_verified_new_launcher_gets_a_backend_id_before_env_cleanup() {
+        let mut launch = env(&[("MYCMUX_LAUNCH_TARGET", "grok"), ("MYCMUX_SESSION_ID", RESUMED_CLAUDE_ID)]);
+        assert!(needs_fresh_grok_launcher_id(&launch, false));
+        let fresh = set_fresh_grok_launcher_id(&mut launch, None);
+        sanitize_launch_env(&mut launch);
+        assert_ne!(fresh.agent_session_id, RESUMED_CLAUDE_ID);
+        assert_eq!(launch["MYCMUX_SESSION_ID"], fresh.agent_session_id);
+        assert!(!launch.contains_key("MYCMUX_RESUME"));
+        launch.insert("MYCMUX_RESUME".into(), "grok".into());
+        assert!(!needs_fresh_grok_launcher_id(&launch, true));
+        assert!(!needs_fresh_grok_launcher_id(&env(&[("MYCMUX_LAUNCH_TARGET", "grok")]), false));
+    }
+
+    #[test]
+    fn an_unused_grok_session_starts_under_a_new_id_that_can_be_tracked() {
         let mut args = strings(&["--no-alt-screen", "--resume", RESUMED_CLAUDE_ID]);
         apply_agent_restore_fallback_args("grok", &mut args, "grok");
 
@@ -2181,7 +2954,7 @@ mod tests {
         assert_ne!(request.agent_session_id, RESUMED_CLAUDE_ID);
         assert!(is_uuid_like(&request.agent_session_id));
         assert_eq!(args[..2], ["--no-alt-screen", "--session-id"]);
-        assert_eq!(args.len(), 3, "nothing is added about permissions");
+        assert_eq!(args[3..], ["--permission-mode", "auto"]);
     }
 
     #[test]
@@ -2193,6 +2966,79 @@ mod tests {
     }
 
     #[test]
+    fn direct_hook_retry_gives_a_busy_service_time_to_recover() {
+        let mut launch_env = HashMap::new();
+        let mut calls = 0;
+        let start = std::time::Instant::now();
+        grant_direct_hook_capability(&mut launch_env, "claude", false, None, |_| {
+            calls += 1;
+            if calls == 1 || start.elapsed() < std::time::Duration::from_millis(250) {
+                Err("queue_dropped")
+            } else {
+                Ok("recovered".into())
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(launch_env["MYCMUX_HOOK_CAP"], "recovered");
+    }
+
+    #[test]
+    fn direct_hook_retry_only_hands_the_cli_the_successful_grant() {
+        for command in ["claude", "claude-codex", "codex", "grok"] {
+            let mut launch_env = HashMap::new();
+            let mut calls = 0;
+            grant_direct_hook_capability(&mut launch_env, command, false, None, |_| {
+                calls += 1;
+                if calls == 1 { Err("queue_dropped") } else { Ok("second".into()) }
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(launch_env["MYCMUX_HOOK_CAP"], "second");
+            grant_direct_hook_capability(&mut launch_env, command, false, None, |_| {
+                calls += 1;
+                Ok("first".into())
+            });
+            assert_eq!(calls, 3);
+        }
+        for (command, supervisor) in [("bash", false), ("powershell", false), ("codex", true)] {
+            grant_direct_hook_capability(&mut HashMap::new(), command, supervisor, None, |_| {
+                panic!("the launcher asks once it knows which CLI it is starting")
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_hook_failure_keeps_launching_and_logs_only_the_tab_and_reason_once() {
+        let root = tempfile::tempdir().unwrap();
+        let tab = "11111111-2222-4333-8444-555555555555";
+        let mut launch_env = env(&[("MYCMUX_LAUNCH_MODEL", "unlogged")]);
+        let mut calls = 0;
+        crate::diag::with_test_dir(root.path().to_owned(), async {
+            grant_direct_hook_capability(&mut launch_env, "claude", false, Some(tab), |_| {
+                calls += 1;
+                Err("queue_dropped")
+            });
+        }).await;
+        assert_eq!(calls, 2);
+        assert_eq!(launch_env, env(&[("MYCMUX_LAUNCH_MODEL", "unlogged")]));
+        let log = std::fs::read_to_string(root.path().join("diag.log")).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert_eq!(log.trim_end().split_once(' ').unwrap().1, format!("[hook] tab={tab} reason=unavailable"));
+    }
+
+    #[test]
+    fn a_fresh_grok_fallback_is_known_to_layout_without_a_hook_but_a_picker_is_not() {
+        let mut launch = env(&[("MYCMUX_LAUNCH_TARGET", "grok")]);
+        let known = set_fresh_grok_launcher_id(&mut launch, None);
+        sanitize_launch_env(&mut launch);
+        assert_eq!(known.kind, "grok");
+        assert_eq!(known.agent_session_id, launch["MYCMUX_SESSION_ID"]);
+        let mut picker = env(&[("MYCMUX_RESUME", "grok")]);
+        assert!(!prepare_grok_resume_target(&mut picker));
+        sanitize_launch_env(&mut picker);
+        assert!(requested_conversation("bash", &[], &picker).is_none());
+    }
+
+    #[test]
     fn only_a_cli_started_from_here_is_handed_its_own_hook_grant() {
         use crate::agent_state::{parse_provider, Provider};
         for (command, provider) in [
@@ -2200,14 +3046,14 @@ mod tests {
             ("/usr/bin/grok", "grok"), ("codex", "codex"),
         ] {
             let mut launch_env = HashMap::new();
-            grant_direct_hook_capability(&mut launch_env, command, false, |asked| {
+            grant_direct_hook_capability(&mut launch_env, command, false, None, |asked| {
                 assert_eq!(Some(asked), parse_provider(provider), "{command}");
-                Some(format!("grant-{provider}"))
+                Ok(format!("grant-{provider}"))
             });
             assert_eq!(launch_env.get("MYCMUX_HOOK_CAP"), Some(&format!("grant-{provider}")));
 
             let mut refused = HashMap::new();
-            grant_direct_hook_capability(&mut refused, command, false, |_| None);
+            grant_direct_hook_capability(&mut refused, command, false, None, |_| Err("unavailable"));
             assert!(refused.is_empty(), "{command}");
         }
         for command in ["powershell.exe", "/bin/bash", "agy"] {

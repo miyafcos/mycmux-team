@@ -3,6 +3,8 @@ mod claude;
 mod codex;
 pub mod material;
 mod material_batch;
+pub mod name_material;
+pub mod name_store;
 mod naming_sources;
 
 use serde::{Deserialize, Serialize};
@@ -258,9 +260,17 @@ fn markdown_paths(prompt: &str) -> Vec<&str> {
     }
     found
 }
+/// mycmux names the files it hands a first prompt over in by the time.
+fn is_handover_file(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name).is_some_and(|name| name == "agent-prompts")
+}
+fn handed_over(prompt: &str) -> bool {
+    markdown_paths(prompt).into_iter().any(|path| is_handover_file(Path::new(path)))
+}
 fn task_file_name(path: &Path) -> Option<String> {
     if !path.is_file() || !path.extension()?.eq_ignore_ascii_case("md") { return None; }
     if let Some(value) = heading(path) { return Some(value); }
+    if is_handover_file(path) { return None; }
     let stem = path.file_stem()?.to_str()?;
     (!matches!(stem.to_ascii_lowercase().as_str(), "spec" | "readme" | "agents" | "instructions"))
         .then(|| stem.chars().take(160).collect())
@@ -415,6 +425,37 @@ mod tests {
         let prompt = format!("Read \"{}\"", f.path().display());
         // The suffix rule accepts only Markdown references.
         assert!(task_title("", Some(&prompt)).is_none());
+    }
+    #[test]
+    fn a_handed_over_prompt_is_named_by_its_heading_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("agent-prompts");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("20260102T030405Z-0a1b2c.md");
+        let prompt = format!("Read '{}' and follow the instructions in it.", path.display());
+        std::fs::write(&path, "Answer in two lines.\n").unwrap();
+        assert_eq!(explicit_task_title(&prompt), None);
+        std::fs::write(&path, "# Check the sample tables\n\nAnswer in two lines.\n").unwrap();
+        assert_eq!(explicit_task_title(&prompt).as_deref(), Some("Check the sample tables"));
+        let own = dir.path().join("20260102T030405Z-0a1b2c.md");
+        std::fs::write(&own, "Answer in two lines.\n").unwrap();
+        assert!(explicit_task_title(&format!("Read '{}'", own.display())).is_some());
+    }
+    #[test]
+    fn a_title_made_from_the_handover_line_is_not_taken() {
+        let file = tempfile::tempdir().unwrap().path().join("agent-prompts").join("20260102T030405Z-0a1b2c.md");
+        let handed = format!("Read '{}' and follow the instructions in it.", file.display());
+        let record = |prompt: &str, chosen: bool| {
+            let mut lines = vec![
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
+                serde_json::json!({"type": "ai-title", "aiTitle": "Agent prompt 20260102T030405Z-0a1b2c"}),
+            ];
+            if chosen { lines.push(serde_json::json!({"type": "custom-title", "customTitle": "chosen"})); }
+            fixture(lines.iter().map(|line| format!("{line}\n")).collect::<String>().as_bytes())
+        };
+        assert_eq!(claude::read(record(&handed, false).path()).title, None);
+        assert_eq!(claude::read(record(&handed, true).path()).title.as_deref(), Some("chosen"));
+        assert!(claude::read(record("Check the sample tables", false).path()).title.is_some());
     }
     #[test]
     fn absolute_markdown_with_spaces_precedes_cwd_and_reads_only_head() {

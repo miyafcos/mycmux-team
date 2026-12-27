@@ -17,8 +17,10 @@ import { recoveryProgress, recoveryFinished, recoveryFailed, recoveryBusy } from
 import { recordTearoutRefusal, rejectTearoutStart } from "./refusal";
 import { useToastStore } from "../../stores/toastStore";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { getAllWindows } from "@tauri-apps/api/window";
+import { liveWindowLabels } from "../liveWindows";
 import { installMacTearoutPrewarm } from "./macPrewarm";
+import { getTabDisplayLabel } from "../tabDisplayLabel";
+import { shownName } from "../autoNameOwnership";
 import { restoreTearoutSource, restoreTearoutGroup, removeTearoutTab, nativeDropAllowed, type Rect } from "./model";
 import { detachedOriginForDrag, detachedWorkspaceConfig, isTransferableTab, type DetachedReturnTarget } from "../detachedPane";
 import { restoreWorkspaceConfigs } from "../workspaceRestore";
@@ -34,6 +36,7 @@ import { useUiStore } from "../../stores/uiStore";
 import { evictTerminalCache } from "../../components/terminal/terminalCache";
 import { useComposerStore, type PaneSendDraft, type PaneSendTransfer } from "../../stores/composerStore";
 import { focusController } from "../focusController";
+import { isNonTerminalEditor } from "../keybindings";
 import { detachedDockTarget, useDetachedDockStore, type DockTarget } from "../../stores/detachedDockStore";
 import { TearoutReleaseReceiver, afterReleasePaint, type ReleasePoint, type ReleaseFrame, type ReleaseApproval } from "./release";
 import { TearoutPreview, sameDockTarget } from "./preview";
@@ -99,15 +102,17 @@ interface Adapter {
 let adapter: Adapter | null = null;
 let listenersReady: Promise<void> = Promise.resolve();
 const windowOpenings = new Map<string, AbortController>();
-export const TEAROUT_SPARE_IDLE_MS = 3000;
-const SPARE_REFILL_LIMIT_MS = 30000;
-// Backstop for the 30-second deadline, which normally expires first.
-const SPARE_REFILL_MAX_ATTEMPTS = 30;
+export const TEAROUT_SPARE_IDLE_MS = 5000;
+const SPARE_REFILL_RETRY_MS = 1000;
+// Someone who does not pause is asked for less often, but still gets a spare.
+const SPARE_REFILL_SLOW_AFTER_MS = 30000;
+const SPARE_REFILL_SLOW_RETRY_MS = 5000;
 let spareRefill: { request: () => void; activity: () => void } | null = null;
 const receipts = new Map<string, (receipt: Receipt) => void>();
 interface Incoming { delivery: Delivery; before: Workspace[]; revoked: boolean; workspace: string | null; session: string | null;
   zoom: string | null; remembered: Record<string, string>; settled: Promise<void>; settle: () => void; addedIds: Set<string>;
   failed: boolean; cancel: () => void; receiving: boolean; finalized: boolean; notices: Set<string>;
+  selectedTerminal?: string;
   restorePetHistory?: () => void;
   finishComposerSends?: (committed: boolean) => void }
 const incoming = new Map<string, Incoming>();
@@ -514,7 +519,9 @@ async function receive(delivery: Delivery & { receiverCreationId?: string }): Pr
       if (!workspace || !pane || !firstId) throw new Error("tearout_adoption_missing");
       owned.setActiveWorkspace(workspace.id);
       useWorkspaceLayoutStore.getState().setActivePaneTab(workspace.id, pane.id, firstId);
-      useUiStore.getState().setActivePaneId(selected?.session_id ?? pane.sessionId);
+      const session = selected?.session_id ?? pane.sessionId;
+      useUiStore.getState().setActivePaneId(session);
+      if (session && expected.includes(session)) entry.selectedTerminal = session;
     });
     stage("layout"); stage("attachment_wait");
     if (isMacTearoutPlatform()) {
@@ -560,6 +567,9 @@ function releaseIncomingReservation(token: string, entry: Incoming | undefined, 
   if (entry && (entry.failed || entry.revoked)) removeReceived(entry);
   else entry?.finishComposerSends?.(entry.finalized || reason === "sender_gone_settled");
   incoming.delete(token); finishIncomingTearout(token);
+  if (entry && !entry.failed && !entry.revoked && (entry.finalized || (entry.delivery.dock && reason === "sender_gone_settled"))) {
+    focusTearoutTerminal(entry.selectedTerminal);
+  }
   if (log) console.warn("[tearout] incoming reservation released", { token, reason });
   if (!incoming.size && !incomingTearoutTokens().length && incomingCheckTimer !== null) {
     window.clearTimeout(incomingCheckTimer); incomingCheckTimer = null;
@@ -584,12 +594,12 @@ async function clearAbandonedIncoming(trigger: "settled" | "registry" | "watchdo
   for (const token of tokens) if (!incoming.has(token)) releaseIncomingReservation(token, undefined, "missing_incoming_entry");
   if (!incoming.size) return;
   try {
-    const windows = await getAllWindows();
+    const windows = await liveWindowLabels();
     let backendClear: boolean | undefined;
     for (const token of tokens) {
       const entry = incoming.get(token);
       if (!entry) continue;
-      const senderGone = !windows.some(view => view.label === entry.delivery.source);
+      const senderGone = !windows.includes(entry.delivery.source);
       if (entry.receiving) {
         if (trigger === "watchdog" || trigger === "revoke_failed" || senderGone) retainIncoming(entry, "receive_not_settled");
         continue;
@@ -727,6 +737,30 @@ export async function sendTearoutWorkspaces(label: string, configs: WorkspaceCon
   composerSends?: PaneSendDraft[]): Promise<string> {
   return send(label, configs, undefined, undefined, token, activeSessionId, liveSessions, undefined, receiverCreationId, composerSends);
 }
+
+// Windows can deliver the native activation just after the transfer is finalized.
+function focusTearoutTerminal(sessionId: string | null | undefined): void {
+  if (!sessionId || !/^Win/i.test(navigator.platform) || useUiStore.getState().activePaneId !== sessionId) return;
+  const revision = useUiStore.getState().focusRevision;
+  const focusGuard = () => document.hasFocus() && !document.hidden && !isNonTerminalEditor(document.activeElement)
+    && useUiStore.getState().focusRevision === revision && useUiStore.getState().activePaneId === sessionId;
+  const focus = () => {
+    if (!focusGuard()) return;
+    const list = useWorkspaceListStore.getState();
+    const pane = list.workspaces.find(ws => ws.id === list.activeWorkspaceId)?.panes.find(pane =>
+      pane.tabs.some(tab => tab.id === pane.activeTabId && tab.sessionId === sessionId && (tab.type ?? "terminal") === "terminal"));
+    if (!pane) return;
+    if (useUiStore.getState().zoomedPaneId !== pane.id) useUiStore.getState().setZoomedPaneId(null);
+    focusController.request("drag", { sessionId, focus: false });
+    focusController.focusSessionSoon(sessionId, { requireRegisteredTarget: true, focusGuard });
+  };
+  if (document.hasFocus()) focus();
+  else {
+    window.addEventListener("focus", focus, { once: true });
+    window.setTimeout(() => window.removeEventListener("focus", focus), 100);
+  }
+}
+
 export function visitTearoutLocation(workspaceId: string, sessionId: string | null, label = windowLabel()): void {
   if (label !== windowLabel()) { void WebviewWindow.getByLabel(label).then(view => view?.setFocus()).catch(() => {}); return; }
   const list = useWorkspaceListStore.getState();
@@ -918,7 +952,7 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
     if (removed) {
       if (ownsOperation || request.requester === windowLabel()) restoringTearoutOperation();
       const name = before.flatMap(workspace => workspace.panes.flatMap(pane => pane.tabs))
-        .map(tab => tab.label || tab.displayName || "\u540d\u524d\u306e\u306a\u3044\u30bf\u30d6").join("\u3001") || "\u30bf\u30d6";
+        .map(tab => getTabDisplayLabel(tab)).join("\u3001") || "\u30bf\u30d6";
       const location = "\u5207\u308a\u96e2\u3057\u6e08\u307f\u306e\u30a6\u30a3\u30f3\u30c9\u30a6";
       const progress = recoveryProgress(name, location);
       rememberTearoutDormantSessions(sessions(configs), liveSessions);
@@ -935,6 +969,7 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
         const alive = await Promise.all(liveSessions.map(isSessionAlive));
         if (!alive.every(Boolean)) throw new TransferFailure("tearout_restore_session_not_alive", liveSessions.filter((_, index) => !alive[index]));
         await adapter!.publish();
+        focusTearoutTerminal(selection.session);
         if (reasonOf(error) !== "unsaved") {
           recoveryFinished(name, location, reasonOf(error), undefined, () => visitTearoutLocation(before[0]?.id ?? "", selection.session));
         }
@@ -954,6 +989,7 @@ async function dockOutgoing(request: DockRequest): Promise<void> {
               const alive = await Promise.all(liveSessions.map(isSessionAlive));
               if (!alive.every(Boolean)) throw new TransferFailure("tearout_restore_session_not_alive", liveSessions.filter((_, index) => !alive[index]));
               await adapter!.publish();
+              focusTearoutTerminal(selection.session);
               recoveryFinished(name, location);
             } catch (error) { failed(error); }
             finally { retry?.dispose(); useToastStore.getState().dismissToast(retryProgress); endTearoutOperation(); }
@@ -1078,83 +1114,98 @@ export function installTearoutRuntime(value: Adapter): () => void {
       }
     }),
   ];
+  const windows = /^Win/i.test(navigator.platform);
+  if (windows) registered.push(listen<string>("mycmux://tearout-spare-taken", ({ payload }) => {
+    if (payload === windowLabel()) return;
+    // The window that took it may close before refilling; the main one stays.
+    if (isMainWindow()) ownRefill.request();
+    else cancelRefill();
+  }));
   listenersReady = Promise.all(registered).then(() => {});
   const stopPrewarm = isTearoutChild() ? () => {} : installMacTearoutPrewarm(() => tearoutOperationBusy() || incoming.size > 0);
+  const refillDelay = windows ? TEAROUT_SPARE_IDLE_MS : 3000;
   let preference = nativePaneTearoutEnabled(useSettingsStore.getState().nativePaneTearoutEnabled);
   let refillTimer: number | null = null, refillStarted: number | null = null;
-  let refillIdleUntil = 0, refillAttempts = 0, refillEpoch = 0, refillPending = false;
-  let composing = false;
+  let refillIdleUntil = 0, refillEpoch = 0, refillPending = false;
+  let composing: boolean | undefined;
   const refillEligible = () => live && hydrated
     && nativePaneTearoutEnabled(useSettingsStore.getState().nativePaneTearoutEnabled);
   const cancelRefill = () => {
     if (refillTimer !== null) window.clearTimeout(refillTimer);
-    refillTimer = null; refillStarted = null; refillAttempts = 0; refillPending = false; refillEpoch++;
-  };
-  const giveUpRefill = (reason: unknown) => {
-    console.warn("[tearout] refill abandoned", reason);
-    cancelRefill();
+    refillTimer = null; refillStarted = null; refillPending = false; refillEpoch++;
   };
   const armRefill = (delay: number) => {
     if (refillTimer !== null) window.clearTimeout(refillTimer);
     if (refillStarted === null || refillPending) return;
-    const remaining = refillStarted + SPARE_REFILL_LIMIT_MS - Date.now();
-    refillTimer = window.setTimeout(runRefill, Math.max(0, Math.min(delay, remaining)));
+    refillTimer = window.setTimeout(runRefill, delay);
   };
   const runRefill = () => {
     refillTimer = null;
     if (refillStarted === null || !refillEligible()) { cancelRefill(); return; }
-    if (Date.now() >= refillStarted + SPARE_REFILL_LIMIT_MS || refillAttempts >= SPARE_REFILL_MAX_ATTEMPTS) {
-      giveUpRefill("tearout_warm_deferred: idle deadline or attempt limit"); return;
-    }
-    if (composing) { armRefill(SPARE_REFILL_LIMIT_MS); return; }
+    // The end of the composition arms it again.
+    if (composing) return;
     if (Date.now() < refillIdleUntil) { armRefill(refillIdleUntil - Date.now()); return; }
     const epoch = refillEpoch;
-    refillAttempts++; refillPending = true;
+    refillPending = true;
     void invoke("tearout_warm", { idleOnly: true }).then(() => {
       if (epoch === refillEpoch) cancelRefill();
     }).catch(error => {
       if (epoch !== refillEpoch) return;
       refillPending = false;
       if (!refillEligible()) { cancelRefill(); return; }
-      if (reasonOf(error) !== "tearout_warm_deferred" || refillAttempts >= SPARE_REFILL_MAX_ATTEMPTS
-        || Date.now() >= refillStarted! + SPARE_REFILL_LIMIT_MS) { giveUpRefill(error); return; }
-      armRefill(Math.max(1000, refillIdleUntil - Date.now()));
+      if (reasonOf(error) !== "tearout_warm_deferred") {
+        console.warn("[tearout] refill abandoned", error);
+        cancelRefill(); return;
+      }
+      const retry = !windows && Date.now() - refillStarted! < SPARE_REFILL_SLOW_AFTER_MS
+        ? SPARE_REFILL_RETRY_MS : SPARE_REFILL_SLOW_RETRY_MS;
+      armRefill(Math.max(retry, refillIdleUntil - Date.now()));
     });
   };
   const ownRefill = {
     request: () => {
       if (!refillEligible()) return;
       refillStarted ??= Date.now();
-      refillIdleUntil = Date.now() + TEAROUT_SPARE_IDLE_MS;
-      armRefill(TEAROUT_SPARE_IDLE_MS);
+      refillIdleUntil = Date.now() + refillDelay;
+      if (!windows || refillTimer === null) armRefill(refillDelay);
     },
     activity: () => {
       if (refillStarted === null) return;
-      refillIdleUntil = Date.now() + TEAROUT_SPARE_IDLE_MS;
-      armRefill(TEAROUT_SPARE_IDLE_MS);
+      refillIdleUntil = Date.now() + refillDelay;
+      if (!windows || refillTimer === null) armRefill(refillDelay);
     },
   };
   spareRefill = ownRefill;
   const stopRefillActivity = subscribeTearoutOperationStart(ownRefill.activity);
   const typing = new AbortController();
-  if (/^Win/i.test(navigator.platform)) {
+  if (windows) {
     const options = { capture: true, passive: true, signal: typing.signal };
-    const endComposition = () => {
-      if (!composing) return;
-      composing = false;
-      ownRefill.activity();
+    const setComposing = (active: boolean) => {
+      if (composing === active) return;
+      composing = active;
+      // Another window may be waiting to refill while this IME is open.
+      void invoke("window_input_composition", { active }).catch(error => console.warn("[tearout] IME state", error));
+      if (!active) ownRefill.activity();
     };
+    // A crashed renderer may have left this window marked as composing.
+    setComposing(false);
+    const endComposition = () => setComposing(false);
     window.addEventListener("keydown", ownRefill.activity, options);
     window.addEventListener("beforeinput", ownRefill.activity, options);
-    window.addEventListener("compositionstart", () => { composing = true; }, options);
+    window.addEventListener("compositionstart", () => setComposing(true), options);
     window.addEventListener("compositionend", endComposition, options);
     window.addEventListener("blur", endComposition, { signal: typing.signal });
+    window.addEventListener("pagehide", endComposition, { signal: typing.signal });
+    typing.signal.addEventListener("abort", endComposition, { once: true });
   }
   window.addEventListener("pagehide", cancelRefill);
   window.addEventListener("beforeunload", cancelRefill);
   const warm = () => {
     if (!hydrated) return;
-    if (nativePaneTearoutEnabled(preference) && !isMainWindow()) return;
+    if (nativePaneTearoutEnabled(preference)) {
+      if (!isMainWindow()) return;
+      if (windows) { ownRefill.request(); return; }
+    }
     void invoke(nativePaneTearoutEnabled(preference) ? "tearout_warm" : "tearout_release_spare")
       .catch((error) => console.warn("[tearout] spare maintenance failed", error));
   };
@@ -1215,6 +1266,8 @@ export function installTearoutRuntime(value: Adapter): () => void {
 }
 
 export async function markTearoutChildReady(): Promise<void> {
+  // Showing and focusing in separate IPC calls can steal input after an app switch.
+  if (!isTearoutChild()) return invoke<void>("tearout_child_ready", { ordinary: true });
   const restored = isRestoredWindow();
   // Clear before the first await: App's pending paint must use the original
   // shell kind as soon as its startup mask is removed.
@@ -1324,6 +1377,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
       else {
         if (payload.escaped) await invoke("tearout_restore_geometry", { label, geometry: payload.original });
         else await invoke("tearout_settle", { label });
+        focusTearoutTerminal(useUiStore.getState().activePaneId);
         await record!.finish(payload.escaped ? "esc_cancelled" : "kept_window");
       }
     })().catch(async (error) => {
@@ -1385,7 +1439,7 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
     record.failure(reasonOf(error), stage);
     try { await invoke("tearout_settle", { label }); }
     finally { await record.finish("failed_restored"); }
-    recoveryFinished(panes.flatMap(pane => pane.tabs).map(tab => tab.label || tab.displayName || "\u540d\u524d\u306e\u306a\u3044\u30bf\u30d6").join("\u3001"),
+    recoveryFinished(panes.flatMap(pane => pane.tabs).map(tab => getTabDisplayLabel(tab)).join("\u3001"),
       "\u5207\u308a\u96e2\u3057\u6e08\u307f\u306e\u30a6\u30a3\u30f3\u30c9\u30a6", reasonOf(error), undefined,
       () => visitTearoutLocation(workspaces[0].id, useUiStore.getState().activePaneId));
     throw error;
@@ -1395,7 +1449,16 @@ export async function regrabTearoutWindow(record?: TearoutRecord, onEnd?: (sampl
 async function takeSpare(rollbackToken: string): Promise<string> {
   const ready = await invoke<string | null>("tearout_take_spare", { rollbackToken });
   if (ready) return ready;
-  await invoke("tearout_warm");
+  let reserved = await invoke<string | null>("tearout_warm");
+  // A queued automatic build can still defer when the drag reaches the UI thread.
+  // Give the actual WebView its full startup interval after the reservation succeeds.
+  if (/^Win/i.test(navigator.platform) && reserved === null) {
+    const waitUntil = Date.now() + 6000;
+    while (reserved === null && Date.now() < waitUntil) {
+      await new Promise<void>(resolve => window.setTimeout(resolve, 16));
+      reserved = await invoke<string | null>("tearout_warm");
+    }
+  }
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     const label = await invoke<string | null>("tearout_take_spare", { rollbackToken });
@@ -1484,9 +1547,9 @@ export async function performNativePaneMove(
   let failureReason: string | undefined;
   let stage = "preparing";
   const paneNames = (ids?: string[]) => movedTabs.filter(tab => !ids?.length || ids.includes(tab.sessionId))
-    .map(tab => tab.label || tab.displayName || "\u540d\u524d\u306e\u306a\u3044\u30bf\u30d6").join("\u3001");
+    .map(tab => getTabDisplayLabel(tab)).join("\u3001");
   const name = paneNames() || item.label || "\u30bf\u30d6";
-  const location = `\u300c${source.name}\u300d\u306e\u5143\u306e\u8868\u793a\u5834\u6240`;
+  const location = `\u300c${shownName(source.name)}\u300d\u306e\u5143\u306e\u8868\u793a\u5834\u6240`;
   let progress: string | undefined;
   let failure: TearoutError = "prepare_failed";
   const deliveryToken = crypto.randomUUID();
@@ -1583,6 +1646,7 @@ export async function performNativePaneMove(
           await adapter!.publish();
         } finally { attachment.dispose(); }
       }
+      focusTearoutTerminal(sourceSelection.session);
       execution.mark("rolled_back");
     })();
     void restore.then(() => {

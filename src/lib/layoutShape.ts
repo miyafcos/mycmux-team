@@ -21,3 +21,10 @@ export function workspaceLayoutShape(workspaces: readonly Workspace[]): string {
   }
   return shape;
 }
+
+/** Compare IDs by position once the layout shape has been checked. */
+export function paneSelectionChanged(current: readonly Workspace[], previous: readonly Workspace[]): boolean {
+  return current.some((workspace, index) => workspace.panes.some((pane, position) =>
+    pane.activeTabId !== previous[index]?.panes[position]?.activeTabId,
+  ));
+}

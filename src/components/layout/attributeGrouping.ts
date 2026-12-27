@@ -149,7 +149,7 @@ export function attributeNameHasMaterial(name: string, tabs: readonly JudgedAttr
   });
 }
 
-function registeredAttribute(tab: AttributeTab, registry: readonly ProjectRegistration[]): ProjectAttribute {
+export function registeredAttribute(tab: AttributeTab, registry: readonly ProjectRegistration[]): ProjectAttribute {
   const registration = tab.registration ?? registry.find(entry => stripAttributeParenthesis(entry.label) === stripAttributeParenthesis(tab.fixedKey));
   return registration?.section === "anken" ? "編集・制作" : registration?.section === "dev" ? "アプリ・開発" : "不明";
 }

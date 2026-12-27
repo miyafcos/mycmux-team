@@ -23,6 +23,7 @@ import { createWorkspaceFromActiveFolder } from "../../lib/workspaceBootstrap";
 import { addMinimapTab } from "./minimapWorkspaceActions";
 import { buildGroups } from "../../lib/groupMembership";
 import { handleSocketCommand } from "../layout/socketCommands";
+import { withCloseSource } from "../../stores/closedPaneStore";
 import { TabSweepButton } from "../layout/TabSweepButton";
 import { TAB_GROUPING_ENTRY_ENABLED, TabGroupingButton } from "../layout/TabGroupingButton";
 import type { Workspace } from "../../types";
@@ -501,7 +502,8 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
     setClosing(true);
     setCloseError(null);
     try {
-      const result = await handleSocketCommand("pane.close_tabs", { tabIds: closeConfirmation.tabIds }) as {
+      const result = await withCloseSource(closeConfirmation.tabIds, { from: "button" },
+        () => handleSocketCommand("pane.close_tabs", { tabIds: closeConfirmation.tabIds })) as {
         closed?: string[]; unexecutedTabIds?: string[]; unknownTabIds?: string[]; reason?: string;
       };
       const unexecuted = result.unexecutedTabIds ?? [];
@@ -545,7 +547,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
     : null;
 
   const toggleTitle = collapsed ? dashboardStrings.layoutMinimapExpandTitle : dashboardStrings.layoutMinimapCollapseTitle;
-  const content = collapsed ? null : <>
+  const content = collapsed ? <TabSweepButton panelOnly /> : <>
     <div ref={stackRef} className={`cmux-minimap-stack${isMinimapDragging ? " is-minimap-dragging" : ""}`} onPointerDownCapture={handlePointerDown} onPointerMoveCapture={handlePointerMove} onPointerUpCapture={finishPointer} onPointerCancelCapture={cancelMarquee} onScroll={handleStackScroll}>
       {workspaces.map((workspace) => {
         const activePaneId = workspace.panes.find((pane) => paneContainsSession(pane, activePaneSessionId))?.id ?? null;
@@ -575,7 +577,7 @@ export const LayoutMinimapPanel = memo(function LayoutMinimapPanel({
       <TabSweepButton />
     </div>
     {!closeConfirmation && closeError ? <div role="alert">{closeError}</div> : null}
-    {closeConfirmation ? <section className="cmux-minimap-bundle-confirm" role="dialog" aria-modal="true" aria-label="選択したタブを閉じる確認" data-minimap-close-confirm="true">
+    {closeConfirmation ? <section className="cmux-minimap-bundle-confirm" role="dialog" aria-label="選択したタブを閉じる確認" data-minimap-close-confirm="true">
       <div>{`${closeConfirmation.tabIds.length}個のタブを閉じます`}</div>
       <ul>{closeConfirmation.labels.map((label, index) => <li key={`${closeConfirmation.tabIds[index]}-${label}`}>{label}</li>)}</ul>
       {closeError ? <div role="alert">{closeError}</div> : null}

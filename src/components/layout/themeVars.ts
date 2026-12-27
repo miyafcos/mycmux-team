@@ -1,6 +1,6 @@
 import type { CSSProperties } from "react";
 import type { ThemeBackgroundSettings, ThemeDefinition } from "../../types";
-import { UI_DENSITY_TOKENS, type UiDensity } from "../../stores/themeStore";
+import { CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN, UI_DENSITY_TOKENS, type UiDensity } from "../../stores/themeStore";
 import { lightnessLiftFor, macQuietTextOverrides, macSurfaceOverrides } from "../../lib/theme/macSurfaces";
 import { flattenOnto, isMediaBackgroundActive, resolveTheme, resolvedThemeToCssVars, type ResolvedTheme } from "../../lib/theme/resolveTheme";
 import { resolveAccentTextColor } from "../theme/colorContrast";
@@ -29,6 +29,35 @@ export function dashboardTypographyVars(
   };
 }
 
+/** The chrome's fixed text sizes at 100%. Components use `--cmux-text-<px>` (11.5 is `11-5`), never a px size of their own. */
+export const UI_TEXT_SIZES = [10, 11, 11.5, 12, 12.5, 13, 14, 15, 16, 17, 18, 19, 20] as const;
+
+/** Small text keeps its size down to 90% and only shrinks below that. */
+export function scaleUiText(px: number, scale: number): number {
+  if (scale === 1) return px;
+  const smallest = Math.min(px, 11) * Math.min(1, scale / 0.9);
+  return Math.max(Math.round(smallest), Math.round(px * scale));
+}
+
+/** The size the conversation slider shows: the chosen one, or the trial view's own until there is one. */
+export function conversationTextSize(chatFontSize: number | null, uiDensity: UiDensity, uiFontScale: number): number {
+  const md = scaleUiText(Number.parseFloat(UI_DENSITY_TOKENS[uiDensity].fontMd), uiFontScale);
+  return chatFontSize ?? Math.max(CHAT_FONT_SIZE_MIN, Math.min(CHAT_FONT_SIZE_MAX, Math.round((md * 14) / 13)));
+}
+
+/** The text sizes of the chrome, also used to hold one part still while the rest previews another scale. */
+export function uiTextVars(uiDensity: UiDensity, uiFontScale: number): Record<string, string> {
+  const densityTokens = UI_DENSITY_TOKENS[uiDensity];
+  const scalePx = (value: string) => `${scaleUiText(Number.parseFloat(value), uiFontScale)}px`;
+  return {
+    "--cmux-font-size-xs": scalePx(densityTokens.fontXs),
+    "--cmux-font-size-sm": scalePx(densityTokens.fontSm),
+    "--cmux-font-size-md": scalePx(densityTokens.fontMd),
+    ...Object.fromEntries(UI_TEXT_SIZES.map((px) =>
+      [`--cmux-text-${String(px).replace(".", "-")}`, `${scaleUiText(px, uiFontScale)}px`])),
+  };
+}
+
 /** macOS only; the arithmetic and its reasons live in macSurfaces. */
 function macQuietTextCompensation(
   resolved: ResolvedTheme,
@@ -46,6 +75,8 @@ export interface ThemeVarsInput {
   lineHeight: number;
   uiFontScale: number;
   uiFontSource?: string | null;
+  /** The chosen conversation size; unset takes conversationTextSize's default. */
+  chatFontSize?: number | null;
   /** Platform for the UI-font default and system stack. */
   isMac?: boolean;
   /**
@@ -71,10 +102,6 @@ export function buildThemeVars(input: ThemeVarsInput): CSSProperties {
 
   const densityTokens = UI_DENSITY_TOKENS[uiDensity];
   const densitySpace = (base: number) => `${Math.round(base * densityTokens.spaceScale)}px`;
-  const scalePx = (value: string) => {
-    if (uiFontScale === 1) return value;
-    return `${Math.max(11, Math.round(Number.parseFloat(value) * uiFontScale))}px`;
-  };
 
   const { resolved } = resolveTheme({ theme, background, mediaActive });
 
@@ -95,9 +122,9 @@ export function buildThemeVars(input: ThemeVarsInput): CSSProperties {
     "--cmux-font-mono": fontStackWithFallback(fontFamily, MONO_FONT_FALLBACK),
     // :root resolves aliases there, so re-declare this at the themed root too.
     "--cmux-dash-ui-font": uiFontFamily,
-    "--cmux-font-size-xs": scalePx(densityTokens.fontXs),
-    "--cmux-font-size-sm": scalePx(densityTokens.fontSm),
-    "--cmux-font-size-md": scalePx(densityTokens.fontMd),
+    ...uiTextVars(uiDensity, uiFontScale),
+    // Always set, so every conversation view and the settings slider agree on one size.
+    "--cmux-chat-text-size": `${conversationTextSize(input.chatFontSize ?? null, uiDensity, uiFontScale)}px`,
     "--cmux-line-height-ui": densityTokens.lineHeightUi,
     "--cmux-read-font-size": `${Math.min(22, Math.max(12, Math.round(14 * uiFontScale) + (uiDensity === "relaxed" ? 1 : 0)))}px`,
     "--cmux-read-line-height": "1.7",

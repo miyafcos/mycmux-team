@@ -54,7 +54,7 @@ def test_save_rejection_preserves_typed_error_and_diagnostic() -> None:
 
     assert "pub enum PersistentStorageError" in storage
     assert "UnsupportedSchema" in storage
-    assert "Result<(), storage::PersistentStorageError>" in command
+    assert "Result<storage::LayoutSave, storage::PersistentStorageError>" in command
     assert "unsupportedPersistentSchemaVersion" in ipc
     assert "保存データの形式（バージョン ${schemaVersion}）に対応していません。" in listener
 

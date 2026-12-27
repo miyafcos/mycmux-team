@@ -222,6 +222,55 @@ fn paths_for<'a>(
     }
 }
 
+/// Lets a test sign another account in between two reads of one login file.
+#[cfg(test)]
+mod between_reads {
+    use std::{cell::RefCell, fs, path::{Path, PathBuf}};
+
+    thread_local! {
+        static NEXT: RefCell<Option<(PathBuf, String)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn sign_in_after_next_read(path: &Path, login: &str) {
+        NEXT.with(|next| next.replace(Some((path.to_path_buf(), login.to_string()))));
+    }
+
+    pub(super) fn note(path: &Path) {
+        if let Some((_, login)) = NEXT.with(|next| next.borrow_mut().take_if(|(watched, _)| watched == path)) {
+            fs::write(path, login).expect("the synthetic login file");
+        }
+    }
+}
+
+/// Codex and Grok keep the name and the tokens in one file, so the live login
+/// comes with the copy to save. Claude splits them over two files: `None`.
+fn read_single_file_login(
+    provider: CliProvider,
+    codex_paths: &codex::CodexPaths,
+    grok_paths: Option<&grok::GrokPaths>,
+) -> Option<(CliLiveLogin, Option<snapshot::StoredSnapshot>)> {
+    match provider {
+        CliProvider::Claude => None,
+        CliProvider::Codex => {
+            let (live, copy) = codex::read_live_copy(codex_paths);
+            Some((live, copy.map(snapshot::StoredSnapshot::Codex)))
+        }
+        CliProvider::Grok => {
+            let (live, copy) = grok::read_live_copy(grok_paths.expect("grok path required"));
+            Some((live, copy.map(snapshot::StoredSnapshot::Grok)))
+        }
+    }
+}
+
+/// A saved copy that names somebody else is never written back. One that names
+/// nobody is restored as before.
+fn refuse_foreign_copy(saved: CliLiveLogin, target: &CliAccountProfile) -> Result<(), String> {
+    if saved.identity_key.is_some_and(|identity| identity != target.identity_key) {
+        return Err(ERR_SNAPSHOT_FOREIGN.to_string());
+    }
+    Ok(())
+}
+
 fn match_live(mut live: CliLiveLogin, profiles: &[CliAccountProfile]) -> CliLiveLogin {
     if let Some(key) = live.identity_key.as_deref() {
         live.matched_profile_id = profiles
@@ -363,6 +412,13 @@ pub(crate) fn classify_claude_live(
     }
 }
 
+/// What became of a verified login handed to its owner's saved copy.
+pub(crate) enum OwnerFiling {
+    Replaced,
+    /// The copy holds a login renewed in the app; it waits for its switch.
+    KeptNewer,
+}
+
 /// Keep the owner's original identity bytes; only the verified credentials move.
 /// The destination must itself name the owner: otherwise the move would pair
 /// the owner's tokens with somebody else's name, the very split being repaired.
@@ -371,7 +427,10 @@ fn replace_claude_credentials(
     profile_id: &str,
     owner_uuid: &str,
     credentials_text: &str,
-) -> Result<(), String> {
+) -> Result<OwnerFiling, String> {
+    let profile = registry::load(base).map_err(|_| ERR_ACCOUNTS_UNAVAILABLE.to_string())?
+        .profiles.into_iter().find(|profile| profile.id == profile_id)
+        .ok_or_else(|| ERR_PROFILE_NOT_FOUND.to_string())?;
     let mut stored = snapshot::load(base, profile_id)?;
     snapshot::metadata_from_stored(profile_id, &stored, false)?;
     match &mut stored {
@@ -379,12 +438,20 @@ fn replace_claude_credentials(
             if stored.provider == CliProvider::Claude
                 && claude_snapshot_names(stored, owner_uuid) =>
         {
+            let live = snapshot::StoredSnapshot::Claude(snapshot::ClaudeSnapshot {
+                credentials_text: credentials_text.to_string(),
+                ..stored.clone()
+            });
+            // Claude's login says when it ends, so no file times are needed.
+            if snapshot::saved_login_is_newer(base, &profile, &live, &[]) {
+                return Ok(OwnerFiling::KeptNewer);
+            }
             stored.credentials_text = credentials_text.to_string();
             stored.captured_at = Utc::now().to_rfc3339();
         }
         _ => return Err(ERR_SNAPSHOT_PROVIDER_MISMATCH.to_string()),
     }
-    snapshot::save(base, profile_id, &stored).map(|_| ())
+    snapshot::save(base, profile_id, &stored).map(|_| OwnerFiling::Replaced)
 }
 
 // capture reads the name more than once. If another process changes it in
@@ -584,36 +651,17 @@ fn switch_account_locked(
         .find(|profile| profile.id == profile_id && profile.provider == provider)
         .cloned()
         .ok_or_else(|| ERR_PROFILE_NOT_FOUND.to_string())?;
-    let live = match provider {
-        CliProvider::Claude => claude::read_live_identity(claude_paths),
-        CliProvider::Codex => codex::read_live_identity(codex_paths),
-        CliProvider::Grok => grok::read_live_identity(grok_paths.expect("grok path required")),
-    };
+    let (live, single_file_copy) = read_single_file_login(provider, codex_paths, grok_paths)
+        .unwrap_or_else(|| (claude::read_live_identity(claude_paths), None));
     let mut warnings = Vec::new();
     let mut wrote_back_to = None;
     let mut cleared_live_rejection = false;
     if live.present {
-        let (current, identity) = match provider {
-            CliProvider::Claude => {
-                let (stored, _) = claude::capture(claude_paths)?;
-                (
-                    snapshot::StoredSnapshot::Claude(stored),
-                    live.identity_key.clone(),
-                )
-            }
-            CliProvider::Codex => {
-                let (stored, _) = codex::capture(codex_paths)?;
-                (
-                    snapshot::StoredSnapshot::Codex(stored),
-                    live.identity_key.clone(),
-                )
-            }
-            CliProvider::Grok => {
-                let (stored, _) = grok::capture(grok_paths.expect("grok path required"))?;
-                (snapshot::StoredSnapshot::Grok(stored), live.identity_key.clone())
-            }
+        let current = match single_file_copy {
+            Some(copy) => copy,
+            None => snapshot::StoredSnapshot::Claude(claude::capture(claude_paths)?.0),
         };
-        if let Some(identity) = identity {
+        if let Some(identity) = live.identity_key.clone() {
             let filing = match &current {
                 snapshot::StoredSnapshot::Claude(stored) if claude_snapshot_names(stored, &identity) =>
                     classify_claude_live(&identity, &stored.credentials_text, &file.profiles, lookup),
@@ -625,13 +673,19 @@ fn switch_account_locked(
                 ClaudeLiveFiling::Claimed => {
                     if let Some(profile) = file.profiles.iter_mut()
                         .find(|profile| profile.provider == provider && profile.identity_key == identity) {
-                        snapshot::save(base, &profile.id, &current)
-                            .map_err(|_| ERR_REGISTRY_SAVE_FAILED.to_string())?;
-                        wrote_back_to = Some(profile.id.clone());
-                        cleared_live_rejection = clear_saved_token_flags(profile);
-                        if profile.id == target.id {
-                            warnings.push(WARN_ACTIVE_SNAPSHOT_REFRESHED.to_string());
+                        // A login renewed for the account in use waits in its saved copy for
+                        // this switch; the live file still holds the one it replaces.
+                        if !snapshot::saved_login_is_newer(base, profile, &current,
+                            &paths_for(provider, claude_paths, codex_paths, grok_paths)) {
+                            snapshot::save(base, &profile.id, &current)
+                                .map_err(|_| ERR_REGISTRY_SAVE_FAILED.to_string())?;
+                            cleared_live_rejection = clear_saved_token_flags(profile);
+                            if profile.id == target.id {
+                                warnings.push(WARN_ACTIVE_SNAPSHOT_REFRESHED.to_string());
+                            }
                         }
+                        // Also tells the caller which account was in use until now.
+                        wrote_back_to = Some(profile.id.clone());
                     } else {
                         snapshot::save_orphan(base, provider, &current)
                             .map_err(|_| ERR_REGISTRY_SAVE_FAILED.to_string())?;
@@ -640,14 +694,17 @@ fn switch_account_locked(
                 }
                 ClaudeLiveFiling::ToOwner { profile_id, owner } => {
                     let snapshot::StoredSnapshot::Claude(stored) = &current else { unreachable!() };
-                    if replace_claude_credentials(base, &profile_id, &owner.account_uuid, &stored.credentials_text).is_ok() {
-                        if let Some(profile) = file.profiles.iter_mut().find(|profile| profile.id == profile_id) {
-                            cleared_live_rejection = clear_saved_token_flags(profile);
+                    match replace_claude_credentials(base, &profile_id, &owner.account_uuid, &stored.credentials_text) {
+                        Ok(OwnerFiling::Replaced) => {
+                            if let Some(profile) = file.profiles.iter_mut().find(|profile| profile.id == profile_id) {
+                                cleared_live_rejection = clear_saved_token_flags(profile);
+                            }
+                            wrote_back_to = Some(profile_id);
+                            warnings.push(WARN_LIVE_TOKEN_FILED_TO_OWNER.to_string());
                         }
-                        wrote_back_to = Some(profile_id);
-                        warnings.push(WARN_LIVE_TOKEN_FILED_TO_OWNER.to_string());
-                    } else {
-                        warnings.push(WARN_LIVE_TOKEN_NOT_SAVED.to_string());
+                        // Nothing was saved and nothing failed; still say who was in use.
+                        Ok(OwnerFiling::KeptNewer) => wrote_back_to = Some(profile_id),
+                        Err(_) => warnings.push(WARN_LIVE_TOKEN_NOT_SAVED.to_string()),
                     }
                 }
                 ClaudeLiveFiling::ForeignUnregistered(_) => {
@@ -706,6 +763,7 @@ fn switch_account_locked(
             if value.get("tokens").is_none() {
                 return Err(ERR_SNAPSHOT_INVALID.to_string());
             }
+            refuse_foreign_copy(codex::identity_from_text(&stored.auth_text), &target)?;
         }
         (snapshot::StoredSnapshot::Grok(stored), CliProvider::Grok)
             if stored.provider == CliProvider::Grok =>
@@ -718,6 +776,7 @@ fn switch_account_locked(
             }
             serde_json::from_str::<serde_json::Value>(&stored.grok_auth_text)
                 .map_err(|_| ERR_SNAPSHOT_INVALID.to_string())?;
+            refuse_foreign_copy(grok::identity_from_text(&stored.grok_auth_text), &target)?;
         }
         _ => return Err(ERR_SNAPSHOT_PROVIDER_MISMATCH.to_string()),
     }

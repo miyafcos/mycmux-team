@@ -311,6 +311,7 @@ fn current_generations_have_their_own_published_rates() {
         ("claude-opus-5-6", "opus-5.6", 4.0, 20.0, 0.2, 5.0),
         ("claude-sonnet-5-6", "sonnet-5.6", 2.0, 10.0, 0.1, 2.5),
         ("claude-sonnet-5-5", "sonnet-5.5", 2.0, 10.0, 0.1, 2.5),
+        ("gpt-6.1-terra", "gpt-6.1", 1.0, 5.0, 0.05, 1.25),
         ("gpt-6.1-sol", "gpt-6.1", 2.0, 10.0, 0.1, 2.5),
         ("gpt-6-sol", "gpt-6", 2.0, 10.0, 0.2, 2.5),
         ("gpt-6-luna", "gpt-6", 0.1, 0.5, 0.01, 0.125),
@@ -351,6 +352,7 @@ fn snapshots_and_context_qualifiers_resolve_but_future_versions_do_not_inherit_p
         ("gpt-6.3[astra]", "gpt-6.3-astra"),
         ("gpt-6.2[sol]", "gpt-6.2-sol"),
         ("gpt-6.2-astra-2026-11-17", "gpt-6.2-astra"),
+        ("gpt-6.1-terra-2026-10-27", "gpt-6.1-terra"),
         ("gpt-6.1[sol]", "gpt-6.1-sol"),
         ("gpt-6.1-sol-2026-09-22", "gpt-6.1-sol"),
         ("gemini-3.8-flash-20260901", "gemini-3.8-flash"),
@@ -386,6 +388,7 @@ fn snapshots_and_context_qualifiers_resolve_but_future_versions_do_not_inherit_p
 fn long_context_rates_use_total_input_and_respect_the_boundary() {
     let table = PriceTable::from_defaults();
     for (model, input, output, cache_read, short_write, long_write) in [
+        ("gpt-6.1-terra", 1.0, 5.0, 0.05, 1.25, 2.50),
         ("gpt-6.1-sol", 2.0, 10.0, 0.10, 2.50, 2.50),
         ("gpt-6.2-sol", 2.0, 10.0, 0.10, 2.50, 5.00),
         ("gpt-6.2-astra", 8.0, 40.0, 0.40, 10.0, 20.0),

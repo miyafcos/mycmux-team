@@ -1,5 +1,6 @@
 import { reconcileSplitColumnsForPanes } from "../../lib/layoutColumns";
 import { attributeCombinedName } from "./attributeGroupingNames";
+import { named } from "../../lib/autoNameOwnership";
 import {
   TAB_GROUPING_MAX_COLUMNS, TAB_GROUPING_MAX_PANES_PER_COLUMN, TAB_GROUPING_NAME_MAX,
   type GroupingScan, type GroupingPlan, type GroupingLayout, type GroupingGroup,
@@ -221,7 +222,7 @@ function attributeLayout(scan: GroupingScan, incoming: JudgedAttributeTab[], mov
   for (const tab of incoming) {
     const column = columns.filter(candidate => candidate.rows + candidate.panes.length < TAB_GROUPING_MAX_PANES_PER_COLUMN)
       .sort((a, b) => a.rows + a.panes.length - b.rows - b.panes.length)[0];
-    const title = attributeNamePrefix(tab.title || tab.label || tab.project || "(なし)", TAB_GROUPING_NAME_MAX);
+    const title = attributeNamePrefix(named(tab.title) ?? (named(tab.label) || tab.project || "(なし)"), TAB_GROUPING_NAME_MAX);
     if (column) column.panes.push({ title, role: "unspecified", tabIds: [tab.tabId] });
     else {
       const own = columns.flatMap(candidate => candidate.panes)[0];

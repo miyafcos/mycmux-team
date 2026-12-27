@@ -1,7 +1,8 @@
 import { useSettingsStore } from "../../../stores/settingsStore";
 import { useUiStore } from "../../../stores/uiStore";
 import { notificationSettingsStrings } from "../settingsStrings";
-import { checkboxLabelStyle, checkboxLabelStyleFor, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
+import { SettingCard, SettingHeading, SettingRow, SettingScreenName, SettingSwitch } from "../SettingControls";
+import "./lookScreens.css";
 
 interface NotificationsTabProps {
   onNavigate?: (tab: "automation") => void;
@@ -24,72 +25,38 @@ export function NotificationsTab({ onNavigate }: NotificationsTabProps = {}) {
     else useUiStore.getState().requestSettingsTab("automation");
   };
 
+  const text = notificationSettingsStrings;
+  const off = !notificationsEnabled;
+
   return (
-    <div>
-      <div style={sectionHeadingStyle}>{notificationSettingsStrings.title}</div>
-      <label style={checkboxLabelStyle}>
-        <input
-          type="checkbox"
-          checked={notificationsEnabled}
-          onChange={(e) => setNotificationsEnabled(e.target.checked)}
-        />
-        <span>{notificationSettingsStrings.enabledLabel}</span>
-      </label>
-      <div style={{ color: "var(--cmux-text-dim)", fontSize: 12, marginTop: 4, marginBottom: 8 }}>
-        {notificationSettingsStrings.enabledHint}
-      </div>
-      <label style={checkboxLabelStyleFor(notificationsEnabled)}>
-        <input
-          type="checkbox"
-          checked={notificationSoundEnabled}
-          disabled={!notificationsEnabled}
-          onChange={(e) => setNotificationSoundEnabled(e.target.checked)}
-        />
-        <span>{notificationSettingsStrings.soundLabel}</span>
-      </label>
+    <div className="cmux-set-narrow">
+      <SettingScreenName>{text.title}</SettingScreenName>
 
-      <div style={{ ...sectionHeadingStyle, marginTop: 20 }}>
-        {notificationSettingsStrings.toastCategoryTitle}
-      </div>
-      <label style={checkboxLabelStyleFor(notificationsEnabled)}>
-        <input
-          type="checkbox"
-          checked={toastAiActivityEnabled}
-          disabled={!notificationsEnabled}
-          onChange={(e) => setToastAiActivityEnabled(e.target.checked)}
-        />
-        <span>{notificationSettingsStrings.toastAiActivityLabel}</span>
-      </label>
-      <label style={checkboxLabelStyleFor(notificationsEnabled)}>
-        <input
-          type="checkbox"
-          checked={toastUserActionEnabled}
-          disabled={!notificationsEnabled}
-          onChange={(e) => setToastUserActionEnabled(e.target.checked)}
-        />
-        <span>{notificationSettingsStrings.toastUserActionLabel}</span>
-      </label>
-      <label style={checkboxLabelStyleFor(notificationsEnabled)}>
-        <input
-          type="checkbox"
-          checked={toastSystemEnabled}
-          disabled={!notificationsEnabled}
-          onChange={(e) => setToastSystemEnabled(e.target.checked)}
-        />
-        <span>{notificationSettingsStrings.toastSystemLabel}</span>
-      </label>
-      <div style={{ color: "var(--cmux-text-dim)", fontSize: 12, marginTop: 4 }}>
-        {notificationSettingsStrings.toastFailureAlwaysShownHint}
-      </div>
+      <SettingCard>
+        <SettingRow name={text.enabledLabel} note={text.enabledHint}>
+          <SettingSwitch label={text.enabledLabel} checked={notificationsEnabled} onChange={setNotificationsEnabled} />
+        </SettingRow>
+        {/* A sound only ever comes with a notice, so it follows the switch above. */}
+        <SettingRow name={text.soundLabel} off={off}>
+          <SettingSwitch label={text.soundLabel} checked={notificationSoundEnabled} disabled={off} onChange={setNotificationSoundEnabled} />
+        </SettingRow>
+      </SettingCard>
 
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{notificationSettingsStrings.delegationNotifyLinkTitle}</div>
-      <div style={{ color: "var(--cmux-text-dim)", fontSize: 12, lineHeight: 1.6, marginBottom: 10 }}>
-        {notificationSettingsStrings.delegationNotifyLinkHint}
-      </div>
-      <button type="button" style={dialogButtonStyle} onClick={openAutomation}>
-        {notificationSettingsStrings.delegationNotifyLinkAction}
-      </button>
+      <SettingCard off={off}>
+        <SettingHeading>{text.toastCategoryTitle}</SettingHeading>
+        <SettingRow name={text.toastAiActivityLabel}>
+          <SettingSwitch label={text.toastAiActivityLabel} checked={toastAiActivityEnabled} disabled={off} onChange={setToastAiActivityEnabled} />
+        </SettingRow>
+        <SettingRow name={text.toastUserActionLabel}>
+          <SettingSwitch label={text.toastUserActionLabel} checked={toastUserActionEnabled} disabled={off} onChange={setToastUserActionEnabled} />
+        </SettingRow>
+        <SettingRow name={text.toastSystemLabel}>
+          <SettingSwitch label={text.toastSystemLabel} checked={toastSystemEnabled} disabled={off} onChange={setToastSystemEnabled} />
+        </SettingRow>
+        <SettingRow name={text.delegationNotifyLinkTitle} note={text.delegationNotifyLinkHint}>
+          <button type="button" className="cmux-set-opener" onClick={openAutomation}>{notificationSettingsStrings.delegationNotifyLinkAction}</button>
+        </SettingRow>
+      </SettingCard>
     </div>
   );
 }

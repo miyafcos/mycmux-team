@@ -220,10 +220,10 @@ describe("Gate 3 grouping preview equivalence", () => {
     );
   });
 
-  it("returns the canonical typed failure for five destination columns", () => {
+  it("returns the canonical typed failure for eleven destination columns", () => {
     const current = [
       workspace("ws-a", "母艦", [["t1", "t2"]]),
-      workspace("ws-b", "三列机", [["t3"], ["t4"], ["t5"]]),
+      workspace("ws-b", "三列机", Array.from({ length: 9 }, (_, index) => [`t${index + 3}`])),
     ];
     seedStores(modules, current);
     const plan = planFor(
@@ -238,7 +238,7 @@ describe("Gate 3 grouping preview equivalence", () => {
         ],
       },
     );
-    const context = contextFor(current, "preview-five-columns");
+    const context = contextFor(current, "preview-eleven-columns");
     const expected = {
       ok: false as const,
       errors: ["ワークスペース「三列机」で横に並ぶ表示場所が上限を超えます"],

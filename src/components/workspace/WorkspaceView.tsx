@@ -71,6 +71,19 @@ function totalSize(sizes: readonly number[]): number {
 }
 
 /**
+ * Size the panes of an axis. allotment holds no panes until its first measurement, which a hidden
+ * or minimized window puts off, and sizing panes it does not hold yet throws and takes the whole
+ * page down. Nothing is lost by skipping it: each pane is added at its `preferredSize`.
+ */
+function resizeAxis(handle: AllotmentHandle | null | undefined, sizes: number[]): void {
+  try {
+    handle?.resize(sizes);
+  } catch (error) {
+    console.debug("[layout] the panes are not measured yet:", error);
+  }
+}
+
+/**
  * Show a settled axis. allotment keeps whatever pixels the drag (or the double
  * click) left behind, so rebalancing the free dividers only becomes visible
  * once it is pushed back through the imperative handle — and only a whole
@@ -88,7 +101,7 @@ function pushSettledAxis(
   const fitted = fitLayoutSizes(settled.sizes, totalSize(currentSizes), settled.sizes.length);
   if (!fitted || fitted.length !== currentSizes.length) return;
   if (!fitted.some((size, index) => Math.abs(size - currentSizes[index]) >= 1)) return;
-  handle?.resize(fitted);
+  resizeAxis(handle, fitted);
 }
 
 /** Double clicking a divider forgets every pin on its axis and evens it out. */
@@ -99,7 +112,7 @@ function resetAxis(
 ): AxisMetrics {
   const settled = balancedAxis(itemCount);
   const fitted = fitLayoutSizes(settled.sizes, availableSize, itemCount);
-  if (fitted) handle?.resize(fitted);
+  if (fitted) resizeAxis(handle, fitted);
   return settled;
 }
 
@@ -228,7 +241,7 @@ export const TerminalGrid = memo(function TerminalGrid({
       layoutColumns.length,
     );
     if (columnWidths?.length === layoutColumns.length) {
-      outerAllotmentRef.current?.resize(columnWidths);
+      resizeAxis(outerAllotmentRef.current, columnWidths);
     }
 
     layoutColumns.forEach((col, colIdx) => {
@@ -240,7 +253,7 @@ export const TerminalGrid = memo(function TerminalGrid({
         col.length,
       );
       if (rowHeights?.length === col.length) {
-        innerAllotmentRefs.current.get(columnId)?.resize(rowHeights);
+        resizeAxis(innerAllotmentRefs.current.get(columnId), rowHeights);
       }
     });
 

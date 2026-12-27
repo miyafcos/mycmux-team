@@ -155,45 +155,104 @@ __mycmux_clear_conversation_env() {
 
 __mycmux_issue_hook_cap() (
   __mycmux_clear_conversation_env
-  local provider="$1"
-  local python
+  local provider="$1" python code reason tab
   [ -n "${MYCMUX_PANE_SESSION_ID:-}" ] || return 1
-  python="$(__mycmux_python)" || return 1
-  MYCMUX_HOOK_PROVIDER="$provider" "$python" - <<'PY' 2>/dev/null
+  code=1
+  if python="$(__mycmux_python)"; then
+    MYCMUX_HOOK_PROVIDER="$provider" MYCMUX_GROK_PICKER="${2:-}" "$python" - <<'PY' 2>/dev/null && return 0
 import json
 import os
 import socket
+import time
 from pathlib import Path
 
 runtime = Path(os.environ.get("MYCMUX_RUNTIME_DIR") or (Path.home() / ".mycmux"))
-try:
-    port = int((runtime / "mycmux.port").read_text(encoding="utf-8").strip())
-    token = (runtime / "mycmux.token").read_text(encoding="utf-8").strip()
-    request = {
-        "token": token,
-        "cmd": "launch.issue_hook_cap",
-        "args": {
-            "terminal_session_id": os.environ["MYCMUX_PANE_SESSION_ID"],
-            "provider": os.environ["MYCMUX_HOOK_PROVIDER"],
-        },
-    }
-    with socket.create_connection(("127.0.0.1", port), timeout=0.4) as client:
-        client.sendall(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
-        client.settimeout(0.4)
-        raw = b""
-        while b"\n" not in raw and len(raw) <= 1048576:
-            chunk = client.recv(4096)
-            if not chunk:
-                break
-            raw += chunk
+started = time.monotonic()
+end = started + 1.9
+
+def remaining(deadline):
+    delay = deadline - time.monotonic()
+    if delay <= 0:
+        raise TimeoutError
+    return delay
+
+def read_result(client, deadline):
+    raw = bytearray()
+    while b"\n" not in raw:
+        client.settimeout(remaining(deadline))
+        chunk = client.recv(4096)
+        if not chunk or len(raw) + len(chunk) > 8192:
+            raise ValueError
+        raw.extend(chunk)
     response = json.loads(raw.split(b"\n", 1)[0])
-    capability = response.get("result", {}).get("hook_cap")
-    if not isinstance(capability, str) or not capability:
-        raise ValueError("capability was not issued")
-    print(capability, end="")
-except (OSError, ValueError, KeyError, json.JSONDecodeError):
-    raise SystemExit(1)
+    if not isinstance(response, dict) or response.get("error"):
+        raise RuntimeError
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise ValueError
+    return result
+
+for attempt in range(2):
+    # The port file or terminal may not yet be ready at startup.
+    wait = started + 0.3 - time.monotonic()
+    if attempt and wait > 0:
+        time.sleep(wait)
+    deadline = min(end, time.monotonic() + 0.9)
+    try:
+        port = int((runtime / "mycmux.port").read_text(encoding="utf-8").strip())
+        request = {
+            "token": (runtime / "mycmux.token").read_text(encoding="utf-8").strip(),
+            "cmd": "launch.issue_hook_cap",
+            "confirm_delivery": True,
+            "args": {
+                "terminal_session_id": os.environ["MYCMUX_PANE_SESSION_ID"],
+                "provider": os.environ["MYCMUX_HOOK_PROVIDER"],
+            },
+        }
+        if os.environ.get("MYCMUX_GROK_PICKER") == "1":
+            request["args"]["grok_picker"] = True
+        with socket.create_connection(("127.0.0.1", port), timeout=remaining(deadline)) as client:
+            client.settimeout(remaining(deadline))
+            client.sendall(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
+            result = read_result(client, deadline)
+            capability = result.get("hook_cap")
+            if not isinstance(capability, str) or not capability.strip() or len(capability) > 512:
+                raise ValueError
+            if result.get("confirm_delivery") is True:
+                client.settimeout(remaining(deadline))
+                client.sendall(b"received\n")
+                if read_result(client, deadline).get("ready") is not True:
+                    raise ValueError
+            remaining(deadline)
+            print(capability, end="")
+            raise SystemExit(0)
+    except (TimeoutError, socket.timeout):
+        code = 2
+    except OSError:
+        code = 3
+    except RuntimeError:
+        code = 4
+    except (ValueError, KeyError, OverflowError):
+        code = 5
+raise SystemExit(code)
 PY
+    code=$?
+  fi
+  case "$code" in
+    2) reason=timeout ;;
+    3) reason=unavailable ;;
+    4) reason=rejected ;;
+    5) reason=invalid ;;
+    *) reason=helper ;;
+  esac
+  # The socket itself may be down. Only the app writes the diagnostic.
+  if [ -n "${MYCMUX_RUNTIME_DIR:-}" ]; then
+    tab="${MYCMUX_TAB_ID:-${MYCMUX_PANE_SESSION_ID: -36}}"
+    [[ "$tab" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || tab=unknown
+    local dir="$MYCMUX_RUNTIME_DIR/hook-failures"
+    ( set -C; mkdir -p "$dir" && : > "$dir/$tab.$reason.$$-$RANDOM-$RANDOM" ) 2>/dev/null
+  fi
+  return 1
 )
 
 __mycmux_ensure_dispatch_guard() (
@@ -216,14 +275,21 @@ __mycmux_with_hook_cap() {
   shift
   local launch_kind="${__MYCMUX_PENDING_LAUNCH_KIND:-}"
   unset __MYCMUX_PENDING_LAUNCH_KIND
-  __mycmux_ensure_dispatch_guard
-  local capability=""
-  capability="$(__mycmux_issue_hook_cap "$provider")" || capability=""
+  local capability="" picker=""
+  if [ "$provider" = grok ] && [ "$launch_kind" = grok-picker ]; then
+    launch_kind=resume
+    picker=1
+  fi
+  # Issuing another grant for this pane would invalidate the parent CLI's hooks.
+  if [ -z "${MYCMUX_HOOK_CAP:-}" ]; then
+    capability="$(__mycmux_issue_hook_cap "$provider" "$picker")" || capability=""
+  fi
   # MSYS env can orphan a Windows shim when its exec/fork parent exits.
   # A Bash subshell scopes the capability without breaking PTY ancestry or
   # changing the calling shell's environment.
   (
     unset MYCMUX_HOOK_CAP MYCMUX_LAUNCH_KIND
+    __mycmux_ensure_dispatch_guard
     [ -z "$capability" ] || export MYCMUX_HOOK_CAP="$capability"
     [ -z "$launch_kind" ] || export MYCMUX_LAUNCH_KIND="$launch_kind"
     if [ "$provider" = claude ]; then
@@ -559,13 +625,11 @@ PY
 # use", so an id has to be checked against every bucket before it is handed over.
 # An account tab keeps its conversations under GROK_HOME instead.
 __grok_session_id_taken() {
-  local id="$1" root bucket
+  local id="$1" root="${GROK_HOME:-$HOME/.grok}" bucket
   [ -n "$id" ] || return 0
-  for root in "$HOME/.grok" "${GROK_HOME:-}"; do
-    [ -n "$root" ] && [ -d "$root/sessions" ] || continue
-    for bucket in "$root/sessions"/*; do
-      [ -d "$bucket/$id" ] && return 0
-    done
+  [ -d "$root/sessions" ] || return 1
+  for bucket in "$root/sessions"/*; do
+    [ -d "$bucket/$id" ] && return 0
   done
   return 1
 }
@@ -574,6 +638,12 @@ __grok_session_id_taken() {
 # same tab would collide with the first launch. Fall back to fresh UUIDs then.
 __grok_new_session_id() {
   local candidate
+  if [ "${MYCMUX_LAUNCH_TARGET:-}" = grok ] &&
+     [[ "${MYCMUX_SESSION_ID:-}" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] &&
+     ! __grok_session_id_taken "$MYCMUX_SESSION_ID"; then
+    echo "$MYCMUX_SESSION_ID"
+    return
+  fi
   if [ -n "${MYCMUX_TAB_ID:-}" ] && ! __grok_session_id_taken "$MYCMUX_TAB_ID"; then
     echo "$MYCMUX_TAB_ID"
     return
@@ -591,6 +661,7 @@ __grok_new_session_id() {
 # conversations get one, so the tab can be resumed.
 __mycmux_grok_launch_args() {
   __MYCMUX_GROK_ARGS=("$@")
+  [ "${__MYCMUX_PENDING_LAUNCH_KIND:-}" != grok-picker ] || return 0
   [ -n "${MYCMUX_PANE_SESSION_ID:-}" ] || return 0
   [[ "${MYCMUX_TAB_ID:-}" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || return 0
   local argument
@@ -675,6 +746,7 @@ __mycmux_codex_restore_invoke() {
 }
 
 __mycmux_restore_codex() {
+  local launch_kind="${MYCMUX_LAUNCH_KIND:-}"
   local requested="${MYCMUX_SESSION_ID:-}" reason="${MYCMUX_CODEX_RESTORE_REASON:-}" code
   __MYCMUX_CODEX_REPORT_GENERATION="${MYCMUX_CODEX_RESTORE_GENERATION:-}"
   unset MYCMUX_RESUME MYCMUX_SESSION_ID MYCMUX_AGENT_KIND MYCMUX_RESUME_FORK MYCMUX_CODEX_RESTORE_REASON MYCMUX_CODEX_RESTORE_GENERATION MYCMUX_LAUNCH_KIND MYCMUX_LAUNCH_TARGET
@@ -696,10 +768,10 @@ __mycmux_restore_codex() {
       if [ "$code" = "0" ]; then __mycmux_codex_restore_report completed cli-exit
       else
         __mycmux_codex_restore_report exited cli-exit
-        printf '  Codex exited with status %s; returning to the shell.\n' "$code"
+        printf '  Codex が終了しました（終了コード %s）。シェルに戻ります。\n' "$code"
       fi
       if [ "$__MYCMUX_CODEX_REPORT_WRITTEN" != "1" ]; then
-        printf '%s\n' '  Codex restore outcome could not be recorded; returning to the shell.'
+        printf '%s\n' '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
       fi
       unset __MYCMUX_PENDING_LAUNCH_KIND
       return 0
@@ -707,18 +779,27 @@ __mycmux_restore_codex() {
     reason=spawn-failed
   fi
   if [ "${MYCMUX_ACCOUNT_HOME_KIND:-}" = "codex" ]; then
-    printf '%s\n' '  Codex could not start for the account chosen for this tab (the codex command was not found or could not run). Nothing was started with another account. Fix the codex command, then reopen this tab.'
+    printf '%s\n' '  このタブのアカウントで Codex を起動できませんでした（codex コマンドが見つからないか、実行できません）。ほかのアカウントでは起動していません。codex コマンドを直してから、このタブを開き直してください。'
     unset __MYCMUX_PENDING_LAUNCH_KIND
     return 1
+  fi
+  if [ "$launch_kind" = list-resume ]; then
+    if [ "$reason" = spawn-failed ]; then
+      printf '%s\n' '  Codex を起動できませんでした。設定を確認して、一覧からもう一度開いてください。'
+    else
+      printf '%s\n' '  この会話の記録が見つかりません。一覧を更新してください。'
+    fi
+    unset __MYCMUX_PENDING_LAUNCH_KIND
+    return 0
   fi
   __mycmux_drop_codex_restore_mapping
   __mycmux_codex_restore_report downgrade "$reason"
   if [ "$__MYCMUX_CODEX_REPORT_WRITTEN" != "1" ]; then
-    printf '%s\n' '  Codex restore outcome could not be recorded; returning to the shell.'
+    printf '%s\n' '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
     unset __MYCMUX_PENDING_LAUNCH_KIND
     return 0
   fi
-  printf '%s\n' '  Previous conversation could not be restored; starting a new session.'
+  printf '%s\n' '  前の会話を開けませんでした。新しい会話を始めます。'
   __MYCMUX_PENDING_LAUNCH_KIND=new
   # Keep the base tracking and trusted-identity contract. This restore
   # helper does not add a new capture or persistence authority.
@@ -731,12 +812,12 @@ __mycmux_restore_codex() {
   code=$?
   if [ "$__MYCMUX_CODEX_INVOKED" != "1" ] || [ "$code" != "0" ]; then
     __mycmux_codex_restore_report fresh-failed "$reason"
-    printf '  Fresh Codex could not continue (status %s); returning to the shell.\n' "$code"
+    printf '  新しい会話も続けられませんでした（終了コード %s）。シェルに戻ります。\n' "$code"
   else
     __mycmux_codex_restore_report fresh-completed "$reason"
   fi
   if [ "$__MYCMUX_CODEX_REPORT_WRITTEN" != "1" ]; then
-    printf '%s\n' '  Codex restore outcome could not be recorded; returning to the shell.'
+    printf '%s\n' '  Codex の会話を開き直した結果を記録できませんでした。シェルに戻ります。'
   fi
   unset __MYCMUX_PENDING_LAUNCH_KIND
   return 0
@@ -1227,6 +1308,8 @@ __grok_needs_new_session_id() {
 
 __trust_claude_cwd() {
   [ "$MYCMUX_DISABLE_CLAUDE_AUTO_TRUST" = "1" ] && return
+  # A test profile leaves the settings of the installed app alone.
+  [ "$MYCMUX_TEST_PROFILE" = "1" ] && return
   local cwd python
   cwd="$(pwd -W 2>/dev/null || pwd)"
   cwd="${cwd//\\//}"
@@ -1498,6 +1581,14 @@ __handoff_with_launch_spec() {
   __MYCMUX_HANDOFF_CMD+=("$@")
 }
 
+# Grok shows recent sessions at startup. --continue would open the newest one.
+__launch_grok_picker() {
+  __MYCMUX_PENDING_LAUNCH_KIND=grok-picker
+  __handoff_with_launch_spec grok --no-alt-screen --permission-mode auto
+  "${__MYCMUX_HANDOFF_CMD[@]}"
+  unset __MYCMUX_PENDING_LAUNCH_KIND
+}
+
 __read_launch_spec_from_env
 
 cmd=""
@@ -1608,19 +1699,33 @@ if [[ "${MYCMUX_SESSION_ID:-}" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F
 fi
 
 if [ -n "$MYCMUX_RESUME" ]; then
+  __list_resume=0
+  if [ "${MYCMUX_LAUNCH_KIND:-}" = list-resume ] && [ "$MYCMUX_RESUME" != codex ]; then
+    unset MYCMUX_LAUNCH_KIND
+    if [ -z "$MYCMUX_SESSION_ID" ]; then
+      printf '%s\n' '  この会話の記録が見つかりません。一覧を更新してください。'
+      unset __list_resume
+      return 0 2>/dev/null || exit 0
+    fi
+    __list_resume=1
+  fi
   __MYCMUX_PENDING_LAUNCH_KIND=resume
   case "$MYCMUX_RESUME" in
     claude-codex*)
       if [ -n "$MYCMUX_SESSION_ID" ]; then
         __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude-codex" "$MYCMUX_SESSION_ID"
         # Like claude, resume from the folder the conversation started in.
-        __prepare_claude_resume "$MYCMUX_SESSION_ID" claude-codex
+        if ! __prepare_claude_resume "$MYCMUX_SESSION_ID" claude-codex && [ "$__list_resume" = 1 ]; then
+          printf '%s\n' '  この会話の記録が見つかりません。一覧を更新してください。'
+          unset __MYCMUX_PENDING_LAUNCH_KIND __list_resume
+          return 0 2>/dev/null || exit 0
+        fi
         __backend="$(__mycmux_claude_codex_saved_backend "$MYCMUX_SESSION_ID")"
         eval "$(__add_launch_spec_to_cmd "claude-codex${__backend:+ --backend $__backend} --resume $MYCMUX_SESSION_ID")"
       else
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __track_claude_codex_session "$MYCMUX_PANE_SESSION_ID" &
-        echo "  Previous conversation could not be restored; starting a new session."
+        echo "  前の会話を開けませんでした。新しい会話を始めます。"
         eval "$(__add_launch_spec_to_cmd "claude-codex")"
       fi
       ;;
@@ -1629,10 +1734,13 @@ if [ -n "$MYCMUX_RESUME" ]; then
         __trust_claude_cwd
         __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$MYCMUX_SESSION_ID"
         eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --resume $MYCMUX_SESSION_ID")"
+      elif [ "$__list_resume" = 1 ]; then
+        printf '%s\n' '  この会話の記録が見つかりません。一覧を更新してください。'
+        unset __MYCMUX_PENDING_LAUNCH_KIND
       else
         __MYCMUX_PENDING_LAUNCH_KIND=new
         __trust_claude_cwd
-        echo "  Previous conversation could not be restored; starting a new session."
+        echo "  前の会話を開けませんでした。新しい会話を始めます。"
         if __sid="$(__stable_new_session_id "$(__get_claude_project_dir)" 1)" && __mycmux_record_claude_launch "$__sid" resume-fallback; then
           __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "claude" "$__sid"
           eval "$(__add_launch_spec_to_cmd "claude --allow-dangerously-skip-permissions --permission-mode auto --session-id $__sid")"
@@ -1645,14 +1753,14 @@ if [ -n "$MYCMUX_RESUME" ]; then
     grok*)
       if [ -n "$MYCMUX_SESSION_ID" ]; then
         __write_session_mapping "$MYCMUX_PANE_SESSION_ID" "grok" "$MYCMUX_SESSION_ID"
-        __handoff_with_launch_spec grok --no-alt-screen --resume "$MYCMUX_SESSION_ID"
+        __handoff_with_launch_spec grok --no-alt-screen --permission-mode auto --resume "$MYCMUX_SESSION_ID"
         "${__MYCMUX_HANDOFF_CMD[@]}"
       else
-        __handoff_with_launch_spec grok --no-alt-screen --continue
-        "${__MYCMUX_HANDOFF_CMD[@]}"
+        __launch_grok_picker
       fi
       ;;
   esac
+  unset __list_resume
   return 0 2>/dev/null || exit 0
 fi
 
@@ -2005,7 +2113,7 @@ if [ -n "$MYCMUX_LAUNCH_TARGET" ]; then
       cmd="grok --no-alt-screen --permission-mode auto"
       ;;
     grok-resume)
-      cmd="grok --no-alt-screen --resume"
+      cmd="__grok_picker__"
       ;;
     claude-codex)
       cmd="claude-codex --backend gpt"
@@ -2404,7 +2512,7 @@ __select_launch_root() {
   case "$r_mode" in
     anken)
       __load_roots_section anken
-      r_title="案件  (設定 → ランチャーで編集)"
+      r_title="案件  (設定 → 起動メニューと再開で編集)"
       ;;
     mru)
       __PICK_LABELS=(); __PICK_PATHS=()
@@ -2421,7 +2529,7 @@ __select_launch_root() {
       ;;
     *)
       __load_roots_section dev
-      r_title="開発  (設定 → ランチャーで編集)"
+      r_title="開発  (設定 → 起動メニューと再開で編集)"
       ;;
   esac
   if [ ${#__PICK_LABELS[@]} -eq 0 ]; then
@@ -2579,7 +2687,7 @@ if [ -z "$cmd" ]; then
     "claude --allow-dangerously-skip-permissions --permission-mode auto --resume"
     "codex resume --no-alt-screen"
     "claude-codex --resume"
-    "grok --no-alt-screen --resume"
+    "__grok_picker__"
     "__custom__"
     "__dir_dev__"
     "__dir_anken__"
@@ -2751,6 +2859,10 @@ fi
 # MYCMUX_LAUNCH_TARGET=web-* で来た場合。Web ペインはプロセスではないので eval せず、
 # ここで開いてシェルに戻る (メニュー経由の場合は既に処理済みでここには来ない)。
 case "$cmd" in
+  __grok_picker__)
+    __launch_grok_picker
+    cmd=""
+    ;;
   __app_grokbot__)
     __open_grokbot_app
     return 0 2>/dev/null || exit 0
@@ -2789,8 +2901,9 @@ if [ -n "$cmd" ]; then
   fi
   cmd="$(__add_launch_spec_to_cmd "$cmd")"
   __track_command_session "$cmd" "$MYCMUX_PANE_SESSION_ID"
-  case "${cmd%% *}" in
-    claude|claude-codex|codex|grok) __MYCMUX_PENDING_LAUNCH_KIND=new ;;
+  case "$cmd " in
+    grok\ *" --continue "*) __MYCMUX_PENDING_LAUNCH_KIND=resume ;;
+    claude\ *|claude-codex\ *|codex\ *|grok\ *) __MYCMUX_PENDING_LAUNCH_KIND=new ;;
   esac
   if [ -n "${__CMUX_MENU_FD:-}" ]; then
     echo "Starting..." >&$__CMUX_MENU_FD

@@ -28,7 +28,7 @@ pub(crate) mod settings_edits;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -108,6 +108,7 @@ fn display_tab_index(tab: &Value, pane: &Value) -> Option<WindowTabIndexTab> {
     for key in [
         "label",
         "label_source",
+        "agent_account_id",
         "display_name",
         "display_name_source",
         "type",
@@ -128,6 +129,9 @@ fn display_tab_index(tab: &Value, pane: &Value) -> Option<WindowTabIndexTab> {
         {
             fields.insert(key.to_string(), value.clone());
         }
+    }
+    if let Some(title) = crate::commands::webpane::browser_display_name(tab) {
+        fields.insert("display_name".into(), Value::String(title));
     }
     if let Some(value) = tab.get("delegated_at").filter(|value| value.is_number()) {
         fields.insert("delegated_at".into(), value.clone());
@@ -248,10 +252,42 @@ struct WorkspaceWindowCreation {
     active: std::sync::Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReloadLoss {
+    Artifact, Image, Inbox, Unsent, Trial, Launcher, Terminal, Sending,
+    #[serde(skip)]
+    TooLong,
+    #[serde(skip)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReloadLossReport {
+    document: u64,
+    kinds: Vec<ReloadLoss>,
+}
+
+pub(crate) struct ReloadStatus {
+    pub document: (String, u64),
+    pub started_ms: u64,
+    pub ready: bool,
+    pub has_layout: bool,
+    pub moving: bool,
+    pub losses: Vec<ReloadLoss>,
+}
+
 #[derive(Default)]
 struct WindowPublisher {
+    started_ms: u64,
+    published: bool,
+    interactive: bool,
+    reload_losses: Option<(u64, Vec<ReloadLoss>)>,
+    reload_notice: Option<(u64, String)>,
     publication_id: String,
     spare_owner: Option<(String, String)>,
+    spare_shown: bool,
     close_intent_document: u64,
     close_intent_sequence: u64,
     account_management_document: u64,
@@ -259,6 +295,12 @@ struct WindowPublisher {
     account_management_subscription: Option<String>,
     wire_document: Option<uuid::Uuid>,
     wire_sequence: u64,
+}
+
+impl WindowPublisher {
+    fn reload_ready(&self) -> bool {
+        self.published && self.interactive
+    }
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -400,6 +442,10 @@ impl WindowRegistry {
     /// the same label creates a fresh publisher with no rollback authority.
     pub(crate) fn claim_tearout_spare(&self, label: &str, source: &str, token: &str) -> Result<(), String> {
         let mut publishers = self.fragment_publishers.lock().unwrap();
+        // Destruction unregisters the source under this same lock before looking for its spares.
+        if !publishers.contains_key(source) || self.is_closing(source) {
+            return Err("tearout_source_unavailable".into());
+        }
         let publisher = publishers.get_mut(label).ok_or("tearout_spare_missing")?;
         if token.is_empty() || publisher.spare_owner.is_some() {
             return Err("tearout_spare_claim_invalid".into());
@@ -407,6 +453,25 @@ impl WindowRegistry {
         publisher.spare_owner = Some((source.to_owned(), token.to_owned()));
         self.set_close_intent(label, false);
         Ok(())
+    }
+
+    pub(crate) fn mark_spare_shown(&self, label: &str) {
+        if let Some(publisher) = self.fragment_publishers.lock().unwrap().get_mut(label) {
+            // Rollback still needs the owner's token after the first reveal.
+            publisher.spare_shown = true;
+        }
+    }
+
+    pub(crate) fn unshown_spares_from(&self, source: &str) -> Vec<(String, String)> {
+        self.fragment_publishers.lock().unwrap().iter().filter_map(|(label, publisher)| {
+            let (owner, token) = publisher.spare_owner.as_ref()?;
+            (owner == source && !publisher.spare_shown).then(|| (label.clone(), token.clone()))
+        }).collect()
+    }
+
+    pub(crate) fn spare_has_work(&self, label: &str) -> bool {
+        self.pending_adoption_len(label) > 0 || self.assignments.iter().any(|entry| entry.value() == label)
+            || self.fragments.get(label).is_some_and(|fragment| !fragment.workspaces.is_empty())
     }
 
     /// Called on the UI thread. Keep the publication generation pinned until
@@ -425,6 +490,75 @@ impl WindowRegistry {
         let mut labels = self.closing.lock().unwrap();
         if closing { labels.0.insert(label.to_owned(), CloseIntent::Native); }
         else { labels.0.remove(label); }
+    }
+
+    pub(crate) fn report_reload_losses(&self, label: &str, seq: u64, report: ReloadLossReport) -> bool {
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let Some(page) = publishers.get_mut(label) else { return false };
+        if page.close_intent_document != report.document || report.kinds.len() > 8
+            || page.reload_losses.as_ref().is_some_and(|(last, _)| seq < *last)
+        {
+            return false;
+        }
+        if let Some((last, kinds)) = &page.reload_losses {
+            if *last == seq { return *kinds == report.kinds; }
+        }
+        page.reload_losses = Some((seq, report.kinds));
+        true
+    }
+
+    pub(crate) fn report_renderer_ready(&self, label: &str, document: &(String, u64)) -> bool {
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let Some(page) = publishers.get_mut(label) else { return false };
+        if page.publication_id != document.0 || page.close_intent_document != document.1 {
+            return false;
+        }
+        page.interactive = true;
+        true
+    }
+
+    pub(crate) fn reload_status(&self, label: &str) -> Option<ReloadStatus> {
+        let publishers = self.fragment_publishers.lock().unwrap();
+        let page = publishers.get(label)?;
+        Some(ReloadStatus {
+            document: (page.publication_id.clone(), page.close_intent_document),
+            started_ms: page.started_ms,
+            ready: page.reload_ready(),
+            has_layout: self.fragments.contains_key(label),
+            moving: self.pending_adoption_len(label) != 0,
+            losses: self.reload_losses(label, page),
+        })
+    }
+
+    fn reload_losses(&self, label: &str, page: &WindowPublisher) -> Vec<ReloadLoss> {
+        let mut losses = page.reload_losses.as_ref()
+            .map_or_else(|| vec![ReloadLoss::Unknown], |(_, kinds)| kinds.clone());
+        if self.reload_drafts.has_unsaved(label) { losses.push(ReloadLoss::TooLong); }
+        losses
+    }
+
+    pub(crate) fn mark_reloading(&self, label: &str, checked: &ReloadStatus, message: Option<String>) -> bool {
+        let document = &checked.document;
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let Some(page) = publishers.get_mut(label) else { return false };
+        if page.publication_id != document.0 || page.close_intent_document != document.1
+            || page.reload_ready() != checked.ready || self.is_closing(label)
+            || self.pending_adoption_len(label) != 0 || !self.fragments.contains_key(label)
+            || self.reload_losses(label, page) != checked.losses
+        {
+            return false;
+        }
+        page.reload_notice = message.map(|text| (document.1, text));
+        true
+    }
+
+    pub(crate) fn reload_handover(&self, label: &str) -> Option<(u64, Option<String>)> {
+        let mut publishers = self.fragment_publishers.lock().unwrap();
+        let page = publishers.get_mut(label)?;
+        let document = page.close_intent_document;
+        // A delayed load from the outgoing page must not take the notification.
+        let notice = page.reload_notice.take_if(|(from, _)| *from < document).map(|(_, text)| text);
+        Some((document, notice))
     }
 
     pub(crate) fn reload_document(&self, label: &str) -> Option<(String, u64)> {
@@ -447,6 +581,10 @@ impl WindowRegistry {
                 closing.0.remove(label);
             }
             publisher.close_intent_document += 1;
+            publisher.started_ms = crate::watchdog::awake_ms();
+            publisher.published = false;
+            publisher.interactive = false;
+            publisher.reload_losses = None;
             if wire.is_some() {
                 publisher.wire_document = None;
                 publisher.wire_sequence = 0;
@@ -677,6 +815,7 @@ impl WindowRegistry {
         let id = uuid::Uuid::new_v4().to_string();
         self.fragment_publishers.lock().unwrap().insert(label.to_owned(), WindowPublisher {
             publication_id: id.clone(),
+            started_ms: crate::watchdog::awake_ms(),
             ..Default::default()
         });
         id
@@ -748,15 +887,16 @@ impl WindowRegistry {
         }
         // Hold the generation check through the mutation. Destruction either
         // clears an earlier publish or invalidates the source before it writes.
-        let publishers = self.fragment_publishers.lock().unwrap();
+        let mut publishers = self.fragment_publishers.lock().unwrap();
         let closing = self.closing.lock().unwrap();
-        if publishers.get(&fragment.window_label).map(|publisher| publisher.publication_id.as_str())
-            != Some(publication_id.unwrap_or_default())
+        let Some(publisher) = publishers.get_mut(&fragment.window_label) else { return false };
+        if publisher.publication_id != publication_id.unwrap_or_default()
             || closing.contains(&fragment.window_label)
         {
             return false;
         }
         self.publish_fragment(fragment);
+        publisher.published = true;
         true
     }
 
@@ -818,6 +958,7 @@ impl WindowRegistry {
         self.publish_fragment(fragment);
         guard.accept(&layout, &publisher.publication_id, publisher.close_intent_document);
         publisher.wire_sequence = sequence;
+        publisher.published = true;
         Ok(())
     }
 
@@ -884,6 +1025,23 @@ impl WindowRegistry {
                 .cmp(&b.window_label)
                 .then(a.pending.cmp(&b.pending))
         });
+        fragments
+    }
+
+    /// Only the socket's display copy may contain current page titles.
+    pub fn pane_list_fragments(&self) -> Vec<WindowFragment> {
+        let mut fragments = self.fragments();
+        for workspace in fragments.iter_mut().flat_map(|fragment| &mut fragment.workspaces) {
+            let Some(panes) = workspace.get_mut("panes").and_then(Value::as_array_mut) else { continue };
+            for pane in panes {
+                let Some(tabs) = pane.get_mut("tabs").and_then(Value::as_array_mut) else { continue };
+                for tab in tabs {
+                    if let Some(title) = crate::commands::webpane::browser_display_name(tab) {
+                        tab["display_name"] = Value::String(title);
+                    }
+                }
+            }
+        }
         fragments
     }
 
@@ -1491,7 +1649,7 @@ mod tests {
             "panes": [{ "pane_id": "pane", "agent_id": "codex",
                 "tabs": [{ "tab_id": "tab", "session_id": "session", "agent_id": "codex", "label": "Label", "label_source": "ai",
                     "display_name": "Name", "display_name_source": "auto", "type": "web", "preset_id": "chatgpt", "cwd": "/work",
-                    "agent_kind": "codex", "agent_session_id": "conversation", "claude_session_id": null,
+                    "agent_kind": "codex", "agent_session_id": "conversation", "agent_account_id": "first", "claude_session_id": null,
                     "source_kind": "pdf", "source_path": "/read.pdf", "commandArgv": ["codex", "secret"],
                     "launch_env": { "MYCMUX_LAUNCH_TARGET": "mac", "SECRET": "secret" },
                     "lifecycle": "declared", "delegated_by_tab_id": "parent", "delegated_by_agent_session_id": "parent-session", "delegated_at": 1,
@@ -1507,6 +1665,7 @@ mod tests {
         assert_eq!(tab["command_argv"], json!(["codex"]));
         assert_eq!(tab["launch_env"], json!({ "MYCMUX_LAUNCH_TARGET": "mac" }));
         assert_eq!(tab["display_name_source"], "auto");
+        assert_eq!(tab["agent_account_id"], "first");
         assert_eq!(value[0]["workspaces"][0]["panes"][0]["id"], "pane");
         let allowed = [
             "tab_id",
@@ -1514,6 +1673,7 @@ mod tests {
             "agent_id",
             "label",
             "label_source",
+            "agent_account_id",
             "display_name",
             "display_name_source",
             "type",
@@ -1554,6 +1714,107 @@ mod tests {
             active_pane_id: None,
             active_tab_id: None,
         }
+    }
+
+    #[test]
+    fn reload_losses_are_scoped_to_one_window_document_and_ordered() {
+        let registry = WindowRegistry::new();
+        registry.register_fragment_publisher("child");
+        let report = |seq, document, kinds| registry.report_reload_losses("main", seq,
+            ReloadLossReport { document, kinds });
+        assert!(report(2, 0, vec![ReloadLoss::Image]));
+        assert!(!report(1, 0, vec![]));
+        assert_eq!(registry.reload_status("main").unwrap().losses, [ReloadLoss::Image]);
+        assert_eq!(registry.reload_status("child").unwrap().losses, [ReloadLoss::Unknown]);
+        assert!(registry.publish_live_fragment(fragment("main", &["ws"]), None));
+        let checked = registry.reload_status("main").unwrap();
+        assert!(report(3, 0, vec![]));
+        assert!(registry.reload_status("main").unwrap().losses.is_empty());
+        assert!(!registry.mark_reloading("main", &checked, None));
+        assert!(registry.mark_reloading("main", &registry.reload_status("main").unwrap(), None));
+        registry.begin_close_intent_document("main");
+        assert!(!report(4, 0, vec![ReloadLoss::Trial]));
+        assert!(report(1, 1, vec![ReloadLoss::Sending]));
+        assert_eq!(registry.reload_status("main").unwrap().losses, [ReloadLoss::Sending]);
+        // A page that would lose one of everything still says so.
+        let every: ReloadLossReport = serde_json::from_value(json!({ "document": 1, "kinds":
+            ["artifact", "image", "inbox", "unsent", "trial", "launcher", "terminal", "sending"] })).unwrap();
+        assert!(registry.report_reload_losses("main", 2, every));
+        assert_eq!(registry.reload_status("main").unwrap().losses.len(), 8);
+        for extra in [r#""kinds":["text"]"#, r#""kinds":[],"text":"sample""#] {
+            let payload = format!("{{\"document\":1,{extra}}}");
+            assert!(serde_json::from_str::<ReloadLossReport>(&payload).is_err());
+        }
+    }
+
+    #[test]
+    fn reload_rechecks_the_draft_limit_and_close_intent_at_dispatch() {
+        let registry = WindowRegistry::new();
+        assert!(registry.publish_live_fragment(fragment("main", &["ws"]), None));
+        assert!(registry.report_reload_losses("main", 1, ReloadLossReport { document: 0, kinds: vec![] }));
+        let checked = registry.reload_status("main").unwrap();
+        assert!(checked.losses.is_empty());
+        let large = "x".repeat(crate::reload_drafts::MAX_ENTRY_BYTES + 1);
+        registry.reload_drafts.put("main", "tab", 1, Some(large), 10);
+        assert!(!registry.mark_reloading("main", &checked, None));
+        let too_large = registry.reload_status("main").unwrap();
+        assert_eq!(too_large.losses, [ReloadLoss::TooLong]);
+        registry.set_close_intent("main", true);
+        assert!(!registry.mark_reloading("main", &too_large, None));
+        registry.set_close_intent("main", false);
+        assert!(registry.mark_reloading("main", &too_large, None));
+    }
+
+    #[test]
+    fn a_ready_heartbeat_cannot_cross_a_child_window_replacement() {
+        let registry = WindowRegistry::new();
+        let label = "mycmux-w1";
+        let first = registry.register_fragment_publisher(label);
+        registry.set_close_intent(label, true);
+        assert!(registry.report_renderer_ready(label, &(first.clone(), 0)));
+        assert!(!registry.reload_status(label).unwrap().ready);
+        registry.claim_tearout_spare(label, "main", "sample").unwrap();
+        assert!(registry.publish_live_fragment(fragment(label, &["ws"]), Some(&first)));
+        assert!(registry.reload_status(label).unwrap().ready);
+        registry.unregister_fragment_publisher(label);
+        let second = registry.register_fragment_publisher(label);
+        assert!(registry.publish_live_fragment(fragment(label, &["ws"]), Some(&second)));
+        assert!(!registry.report_renderer_ready(label, &(first, 0)));
+        assert!(!registry.reload_status(label).unwrap().ready);
+        assert!(registry.report_renderer_ready(label, &(second, 0)));
+        assert!(registry.reload_status(label).unwrap().ready);
+    }
+
+    #[test]
+    fn reload_needs_a_new_publication_and_delivers_the_notice_only_to_the_new_page() {
+        let registry = WindowRegistry::new();
+        assert!(!registry.reload_status("main").unwrap().has_layout);
+        assert!(registry.report_renderer_ready("main", &(String::new(), 0)));
+        assert!(!registry.reload_status("main").unwrap().ready);
+        assert!(registry.publish_live_fragment(fragment("main", &["ws"]), None));
+        let old = registry.reload_status("main").unwrap();
+        assert!(old.ready && old.has_layout);
+        assert!(registry.mark_reloading("main", &old, Some("sample".into())));
+        assert_eq!(registry.reload_handover("main"), Some((0, None)));
+        registry.begin_close_intent_document("main");
+        assert!(!registry.mark_reloading("main", &old, None));
+        assert_eq!(registry.reload_handover("main"), Some((1, Some("sample".into()))));
+        assert_eq!(registry.reload_handover("main"), Some((1, None)));
+        let new = registry.reload_status("main").unwrap();
+        assert!(new.has_layout && !new.ready);
+        assert_ne!(old.document, new.document);
+        assert!(registry.publish_live_fragment(fragment("main", &["ws"]), None));
+        assert!(!registry.report_renderer_ready("main", &old.document));
+        assert!(!registry.reload_status("main").unwrap().ready);
+        let published = registry.reload_status("main").unwrap();
+        assert!(registry.mark_reloading("main", &published, None));
+        assert!(registry.report_renderer_ready("main", &new.document));
+        assert!(registry.reload_status("main").unwrap().ready);
+        // A delayed retry must not discard a page that became usable.
+        assert!(!registry.mark_reloading("main", &published, None));
+        assert!(!registry.mark_reloading("main", &new, None));
+        registry.queue_adoption("main", vec![workspace("other")]);
+        assert!(registry.reload_status("main").unwrap().moving);
     }
 
     #[test]
@@ -1669,6 +1930,31 @@ mod tests {
         registry.queue_adoption(label, vec![workspace("new")]);
         registry.forget_closed_window(label);
         assert_eq!(registry.held_workspace_ids(), std::collections::HashSet::from(["old".into()]));
+    }
+
+    #[test]
+    fn closing_a_source_releases_only_its_unshown_spares_and_preserves_rescued_work() {
+        let registry = WindowRegistry::new();
+        let (hidden, shown, other) = ("mycmux-w1", "mycmux-w2", "mycmux-w3");
+        for label in [hidden, shown, other] {
+            registry.register_fragment_publisher(label);
+        }
+        registry.claim_tearout_spare(hidden, "main", "first").unwrap();
+        registry.claim_tearout_spare(shown, "main", "second").unwrap();
+        registry.mark_spare_shown(shown);
+        registry.claim_tearout_spare(other, shown, "third").unwrap();
+        registry.unregister_fragment_publisher("main");
+        assert_eq!(registry.unshown_spares_from("main"), vec![(hidden.to_owned(), "first".to_owned())]);
+        assert!(!registry.spare_has_work(hidden));
+        assert!(registry.mark_tearout_rollback(shown, "main", "second"));
+        registry.queue_adoption(hidden, vec![workspace("rescued")]);
+        assert!(registry.spare_has_work(hidden));
+        registry.take_pending_adoption(hidden);
+        assert!(registry.spare_has_work(hidden));
+        registry.unregister_fragment_publisher(hidden);
+        registry.register_fragment_publisher(hidden);
+        assert!(registry.unshown_spares_from("main").is_empty());
+        assert!(registry.claim_tearout_spare(hidden, "main", "late").is_err());
     }
 
     #[test]

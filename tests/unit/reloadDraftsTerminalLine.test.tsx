@@ -29,7 +29,7 @@ vi.mock("../../src/components/terminal/terminalCache", () => ({
   registerTerminalCacheEvictionCleanup: () => () => {},
 }));
 vi.mock("../../src/lib/focusController", () => ({
-  focusController: { focusSessionSoon: vi.fn() },
+  focusController: { focusSessionSoon: vi.fn(), request: vi.fn() },
 }));
 
 const TAB = "tab-id";
@@ -73,6 +73,14 @@ function textarea(): HTMLTextAreaElement {
   const element = container.querySelector("textarea");
   if (!element) throw new Error("composer textarea not rendered");
   return element;
+}
+
+function edit(value: string, caret = value.length): void {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea(), value);
+    textarea().setSelectionRange(caret, caret);
+    textarea().dispatchEvent(new Event("input", { bubbles: true }));
+  });
 }
 
 async function answerNextWrite(outcome: unknown): Promise<void> {
@@ -129,6 +137,28 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it.each([true, false])("protects a send through delayed delivery confirmation without resending (reload=%s)", async reload => {
+  act(() => { useComposerStore.getState().setDraft(SESSION, "check delivery"); });
+  act(() => { textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  let delivered!: (value: null) => void;
+  const receipt = new Promise<null>(resolve => { delivered = resolve; });
+  await answerNextWrite({ confirmed: false, checkDelivery: () => receipt });
+  expect(await flushReloadDrafts()).toBe(false);
+  expect(memory.kept(TAB)).toMatchObject({ text: "", pending: [{ text: "check delivery" }] });
+
+  if (reload) await reloadDocument();
+  await act(async () => delivered(null));
+  expect(await flushReloadDrafts()).toBe(true);
+  if (reload) {
+    expect(container.textContent).toContain("すでに送ったか、タブの入力行に残っているかを確認してください");
+    expect(memory.kept(TAB)?.pending).toHaveLength(1);
+  } else {
+    expect(memory.kept(TAB)).toBeNull();
+  }
+  expect(textarea().value).toBe("");
+  expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+});
+
 describe("a terminal line moved into the composer is never stored", () => {
   it("keeps nothing of the session after the line is moved, even after the clock runs and the page hides", async () => {
     const writes = vi.spyOn(Storage.prototype, "setItem");
@@ -139,6 +169,56 @@ describe("a terminal line moved into the composer is never stored", () => {
     expect(await flushReloadDrafts()).toBe(false);
     expectNoSecretAnywhere(writes);
     expect(memory.kept(TAB)).toBeNull();
+  });
+
+  it("marks only the first typed addition while a moved terminal line is waiting", async () => {
+    await moveTerminalLineIntoComposer();
+    expect(memory.marks).toEqual([]);
+    edit(SECRET + "first");
+    edit(SECRET + "second");
+    expect(memory.marks).toEqual([{ tabId: TAB, seq: expect.any(Number), payload: null }]);
+    expect(memory.sentText()).not.toContain(SECRET);
+    expect(memory.sentText()).not.toContain("second");
+  });
+
+  it("restores only the text typed after a moved line, including edits made during conversion", async () => {
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    await moveTerminalLineIntoComposer();
+    const added = " 書きかけの見直し";
+    edit(SECRET + " かきかけ");
+    edit(SECRET + added);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(memory.kept(TAB)).toEqual({ sessionId: SESSION, text: added, pending: [] });
+    expect(await flushReloadDrafts()).toBe(false);
+    await reloadDocument();
+    expect(textarea().value).toBe(added);
+    expect(await flushReloadDrafts()).toBe(true);
+    expectNoSecretAnywhere(writes);
+  });
+
+  it("stops warning when only the typed text remains and keeps a second terminal line private", async () => {
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    await moveTerminalLineIntoComposer();
+    const added = "typed here";
+    edit(SECRET + added);
+    edit(added);
+    expect(await flushReloadDrafts()).toBe(true);
+    expect(memory.kept(TAB)?.text).toBe(added);
+    act(() => { textarea().blur(); });
+    await moveTerminalLineIntoComposer("second-hidden-line");
+    edit(added + "second-hidden-line" + " and here");
+    expect(await flushReloadDrafts()).toBe(false);
+    expect(memory.kept(TAB)?.text).toBe("typed here and here");
+    expectNoSecretAnywhere(writes);
+    expectNoSecretAnywhere(writes, "second-hidden-line");
+  });
+
+  it("does not take a repeated prefix before a moved line for a safe suffix", async () => {
+    await moveTerminalLineIntoComposer();
+    edit(SECRET + "x" + SECRET, SECRET.length + 1);
+    expect(await flushReloadDrafts()).toBe(false);
+    expect(memory.kept(TAB)).toBeNull();
+    expect(memory.sentText()).not.toContain(SECRET);
   });
 
   it("stores no pending send of that session, neither before nor after the send finishes", async () => {

@@ -20,7 +20,6 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mycmux_e2e import App, E2eError, log  # noqa: E402
 
-DETACHED_LABEL = "mycmux-w1"
 CLOSE_BUTTON_TITLES = ("閉じる", "終了", "OK")
 
 
@@ -93,10 +92,12 @@ def detach_first_tab(app: App, workspace_id: str, x: int = 700, y: int = 300) ->
     )
 
 
-def wait_visible(app: App, label: str, timeout: float) -> float:
-    started = time.monotonic()
-    app.wait_until(lambda: (app.window(label) or {}).get("visible"), timeout, f"{label} visible", 0.02)
-    return time.monotonic() - started
+def detached_label(app: App, timeout: float = 15.0) -> str:
+    """The window a tab moved to. The hidden spare window next to it is not one."""
+    return app.wait_until(
+        lambda: next((w["label"] for w in app.windows() if w["label"] != "main" and w.get("visible")), None),
+        timeout, "a visible detached window", 0.02,
+    )
 
 
 def answer_close_sheet(app: App) -> list[str]:
@@ -130,12 +131,12 @@ def detach_reveal(app: App) -> bool:
     time.sleep(1.5)
     started = time.monotonic()
     detach_first_tab(app, workspace["workspaceId"])
-    app.wait_until(lambda: app.window(DETACHED_LABEL), 5, "detached window created", 0.02)
-    created = time.monotonic() - started
-    visible = created + wait_visible(app, DETACHED_LABEL, 15)
-    focused = bool((app.window(DETACHED_LABEL) or {}).get("focused"))
-    log("detach-timing", created_s=round(created, 3), visible_s=round(visible, 3), focused=focused)
-    child_workspaces = [w["name"] for w in app.workspaces(DETACHED_LABEL)]
+    label = detached_label(app)
+    visible = time.monotonic() - started
+    focused = bool((app.window(label) or {}).get("focused"))
+    log("detach-timing", label=label, visible_s=round(visible, 3), focused=focused)
+    # The window shows first and fills in a moment later.
+    child_workspaces = app.wait_until(lambda: [w["name"] for w in app.workspaces(label)], 5, "the moved tab in its window")
     return verdict(
         "detach_reveal",
         {
@@ -153,7 +154,7 @@ def close_main_keeps_saved_workspaces(app: App) -> bool:
     second = new_workspace(app, "WS-B")
     time.sleep(2)
     detach_first_tab(app, second["workspaceId"])
-    wait_visible(app, DETACHED_LABEL, 15)
+    detached_label(app)
     time.sleep(3)
     before = workspace_names(app.data_json())
     sessions_before = app.call("pane.list_all")
@@ -199,16 +200,19 @@ def cmd_q_restores_everything(app: App) -> bool:
     second = new_workspace(app, "WS-B")
     time.sleep(2)
     detach_first_tab(app, second["workspaceId"])
-    wait_visible(app, DETACHED_LABEL, 15)
+    detached = detached_label(app)
+    # Quitting waits 0.9 s for a tab that is still moving, then asks. A covered
+    # window draws late, so its move takes longer than that.
+    time.sleep(2.5)
     # Change something right before quitting: the last edit must survive too.
     app.call("workspace.rename", {"workspaceId": second["workspaceId"], "name": "WS-B-renamed"})
-    detached_frame = app.window(DETACHED_LABEL) or {}
+    detached_frame = app.window(detached) or {}
     app.menu_key("q", ["cmd"], defer_ms=100)
     exit_seconds = app.wait_exit(20)
     saved = workspace_names(app.data_json())
     log("saved-after-cmd-q", workspaces=saved, exit_s=round(exit_seconds, 2))
     app.launch()
-    app.wait_until(lambda: app.window(DETACHED_LABEL), 20, "detached window reopened")
+    detached = detached_label(app, 20)
     time.sleep(2)
     restored_main = [w["name"] for w in app.workspaces()] if app.window("main") else []
     windows = [w["label"] for w in app.windows()]
@@ -216,7 +220,7 @@ def cmd_q_restores_everything(app: App) -> bool:
     for label in windows:
         if label != "main":
             restored_all += [w["name"] for w in app.workspaces(label)]
-    reopened = app.window(DETACHED_LABEL) or {}
+    reopened = app.window(detached) or {}
     same_frame = all(
         abs((reopened.get(key) or 0) - (detached_frame.get(key) or 0)) <= 2
         for key in ("x", "y", "width", "height")
@@ -237,7 +241,7 @@ def cmd_q_restores_everything(app: App) -> bool:
             "last rename saved": ("WS-B-renamed" in saved, saved),
             "detached tab saved": (len(saved) >= 3, saved),
             "WS-A restored in the main window": ("WS-A" in restored_main, restored_main),
-            "the detached tab is a window again": (DETACHED_LABEL in windows, windows),
+            "the detached tab is a window again": (len(app.workspaces(detached)) == 1, windows),
             "the detached tab is not in the main window": (
                 len(restored_main) == 2, restored_main,
             ),

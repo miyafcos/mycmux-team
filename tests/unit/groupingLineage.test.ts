@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 import {
   groupingLineageNodes,
@@ -162,7 +163,7 @@ describe("groupingTabLocations", () => {
 });
 
 describe("groupingLiveInfoByTabId", () => {
-  it("matches groupingLiveInfo and makes declared tabs timeless idle", () => {
+  it("keeps the seat but omits stale output times for declared tabs", () => {
     const workspaces = [workspace("ws", [pane("pane", [
       tab("metadata-kind", undefined, { agentKind: "claude" }),
       tab("tab-kind", undefined, { agentKind: "codex" }),
@@ -182,11 +183,7 @@ describe("groupingLiveInfoByTabId", () => {
       volatileBySession: {
         "session-metadata-kind": { outputActive: true, backendLastOutputAt: 124 },
       },
-      attentionCategoryByTabId: {
-        "metadata-kind": null,
-        "tab-kind": "error",
-        declared: "error",
-      },
+      seatBySession: { "session-metadata-kind": sampleSeat("working"), "session-tab-kind": sampleSeat("error"), "session-declared": sampleSeat("working") },
     });
 
     const direct = groupingLiveInfo({
@@ -198,34 +195,31 @@ describe("groupingLiveInfoByTabId", () => {
         agentKind: "grok",
       },
       volatile: { outputActive: true, backendLastOutputAt: 124 },
-      attentionCategory: null,
+      seat: sampleSeat("working"),
       tabAgentKind: "claude",
     });
     expect(info.get("metadata-kind")).toEqual(direct);
     expect(direct).toEqual({ status: "working", lastOutputAt: 124, agentKind: "grok" });
     expect(info.get("tab-kind")).toEqual({ status: "error", lastOutputAt: 456, agentKind: "codex" });
-    expect(info.get("declared")).toEqual({ status: "idle", lastOutputAt: null, agentKind: "claude" });
+    expect(info.get("declared")).toEqual({ status: "working", lastOutputAt: null, agentKind: "claude" });
   });
 
-  it("rejects metadata-only working while preserving status precedence", () => {
-    expect(groupingLiveInfo({
-      declared: false,
-      metadata: { agentStatus: "working" },
-      attentionCategory: null,
-      tabAgentKind: null,
-    })).toEqual({ status: "idle", lastOutputAt: null, agentKind: null });
-    expect(groupingLiveInfo({
-      declared: false,
-      metadata: { processIsShell: false, agentStatus: "done" },
-      volatile: { outputActive: true },
-      attentionCategory: "waiting",
-      tabAgentKind: null,
-    }).status).toBe("waiting");
-    expect(groupingLiveInfo({
-      declared: false,
-      metadata: { agentStatus: "waiting" },
-      attentionCategory: "error",
-      tabAgentKind: null,
-    }).status).toBe("error");
+  it("takes the status from the seat, never from the process record", () => {
+    for (const agentStatus of ["working", "waiting", "done"] as const) {
+      expect(groupingLiveInfo({
+        declared: false, metadata: { processIsShell: false, agentStatus }, volatile: { outputActive: true }, tabAgentKind: null,
+      })).toEqual({ status: "idle", lastOutputAt: null, agentKind: null });
+    }
+    const status = (seat: ReturnType<typeof sampleSeat>) => groupingLiveInfo({ declared: false, seat, tabAgentKind: null }).status;
+    expect(status(sampleSeat("needs_answer"))).toBe("waiting");
+    expect(status(sampleSeat("error"))).toBe("error");
+    expect(status(sampleSeat("cut"))).toBe("error");
+    expect(status(sampleSeat("limit"))).toBe("error");
+    expect(status(sampleSeat("limit", { needs_you: false }))).toBe("idle");
+    expect(status(sampleSeat("background"))).toBe("working");
+    expect(status(sampleSeat("ended", { review: true }))).toBe("done");
+    expect(status(sampleSeat("ended"))).toBe("idle");
+    expect(status(sampleSeat("working", { done_marked: true }))).toBe("done");
+    expect(status(sampleSeat("working", { dormant: true }))).toBe("idle");
   });
 });

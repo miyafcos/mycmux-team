@@ -3,6 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArtifactSourceKind, Pane, Workspace } from "../../src/types";
+import { holdDockedScreen } from "../../src/lib/settingsDock";
+import * as previewDocument from "../../src/lib/markdownPreviewDocument";
 import { isEditableTarget } from "../../src/lib/keybindings";
 import { useKeybindingStore } from "../../src/stores/keybindingStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -88,6 +90,33 @@ function installShell(): void {
 }
 
 describe("real BrowserPane iframe activation", () => {
+  it("keeps Markdown links, pane activation and zoom out of the docked frame while permitting scroll", async () => {
+    await mount();
+    const anchor = doc.querySelector("a")!;
+    // Synthetic clicks are untrusted. Check they cannot even reach the link handler.
+    const inspect = vi.spyOn(previewDocument, "findAnchorElement");
+    const release = holdDockedScreen(document.createElement("div"));
+    try {
+      for (const href of ["https://example.test", "other.md"]) {
+        anchor.setAttribute("href", href);
+        if (href === "other.md") anchor.setAttribute("data-mycmux-local-path", "D:/other.md");
+        for (const button of [0, 1]) {
+          const click = new MouseEvent(button ? "auxclick" : "click", { button, bubbles: true, cancelable: true });
+          expect(anchor.dispatchEvent(click)).toBe(false);
+        }
+      }
+      expect(inspect).not.toHaveBeenCalled();
+      await act(async () => { pointer("down"); pointer("up"); closeKey(); });
+      expect(useUiStore.getState().activePaneId).toBe("terminal-session");
+      expect(anchor.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 20 }))).toBe(true);
+      expect(anchor.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true }))).toBe(false);
+    } finally {
+      release();
+    }
+    anchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(inspect).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["toggle", "g"], ["previous column", "ArrowLeft"], ["next column", "ArrowRight"],
     ["close column", "Backspace"], ["pin column", "p"],

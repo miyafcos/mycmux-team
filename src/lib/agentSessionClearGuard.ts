@@ -8,22 +8,28 @@
 // plain-shell state has persisted for a full polling window (the monitor
 // polls every 5s), i.e. at least two consecutive ticks.
 //
-// Time-based (not count-based) so that multiple observers of the same tick
-// (the live pty_metadata listener and the pre-save metadata snapshot flush)
-// cannot double-count one observation into a spurious clear.
+// Measured between the times the monitor observed the pane, not the times we
+// were told. The pre-save snapshot flush can repeat one observation long after
+// the live pty_metadata listener reported it, which must not count as a second.
 const SHELL_CONFIRM_MS = 8_000;
+// A shell before the first sign of a CLI is usually one that is still starting,
+// which has taken over 30 seconds on a busy PC. Dropping the conversation then
+// loses it if the app stops, and refuses a message sent while it starts.
+const UNSEEN_CLI_CONFIRM_MS = 5 * 60_000;
 
 const shellSince = new Map<string, number>();
 
 /**
  * Record one metadata observation for a session. Returns true only when the
  * pane has been observed as a plain shell (no agent detected) continuously
- * for at least SHELL_CONFIRM_MS — the caller may then clear agent markers.
+ * for at least SHELL_CONFIRM_MS, or UNSEEN_CLI_CONFIRM_MS while no CLI has
+ * appeared in this PTY. The caller may then clear agent markers.
  */
 export function confirmShellObservation(
   sessionId: string,
   isPlainShell: boolean,
   now: number = Date.now(),
+  cliSeen = true,
 ): boolean {
   if (!isPlainShell) {
     shellSince.delete(sessionId);
@@ -34,7 +40,7 @@ export function confirmShellObservation(
     shellSince.set(sessionId, now);
     return false;
   }
-  return now - since >= SHELL_CONFIRM_MS;
+  return now - since >= (cliSeen ? SHELL_CONFIRM_MS : UNSEEN_CLI_CONFIRM_MS);
 }
 
 /**
@@ -48,11 +54,13 @@ export function confirmAgentSessionClear(
   agentActive: boolean,
   clearSuppressed: boolean,
   now: number = Date.now(),
+  cliSeen = true,
 ): boolean {
   return confirmShellObservation(
     sessionId,
     Boolean(processIsShell) && !agentActive && !clearSuppressed,
     now,
+    cliSeen,
   );
 }
 

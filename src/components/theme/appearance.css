@@ -1,0 +1,158 @@
+/* Lists and folds of the appearance screen, inside the shared setting parts. */
+.cmux-pick-group {
+  padding: 8px 16px 4px;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+  padding: 4px 16px 8px;
+}
+
+.cmux-pick-grid.is-wide {
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+}
+
+.cmux-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--cmux-border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--cmux-text);
+  font: inherit;
+  font-size: var(--cmux-text-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cmux-pick:hover {
+  background: var(--cmux-hover);
+}
+
+.cmux-pick[aria-pressed="true"] {
+  border-color: var(--cmux-text-secondary);
+  background: color-mix(in srgb, var(--cmux-text) 12%, transparent);
+}
+
+.cmux-pick:focus-visible,
+.cmux-set-fold:focus-visible {
+  outline: 2px solid var(--cmux-accent);
+  outline-offset: -2px;
+}
+
+.cmux-pick.is-face {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.cmux-pick small {
+  margin-left: 6px;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-pick-sample {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.cmux-pick input[type="color"] {
+  flex: none;
+  width: 26px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.cmux-tone {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 32px;
+  height: 18px;
+  border: 1px solid var(--cmux-border);
+  border-radius: 4px;
+}
+
+.cmux-tone i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.cmux-set-fold {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  padding: 10px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--cmux-text-secondary);
+  font: inherit;
+  font-size: var(--cmux-text-12);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cmux-set-fold[aria-expanded="true"] {
+  border-bottom: 1px solid var(--cmux-border-hairline);
+}
+
+.cmux-set-message {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 4px 16px 8px;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+/* A colour row is not a button itself; it holds the colour input. */
+div.cmux-pick {
+  cursor: default;
+}
+
+div.cmux-pick .cmux-set-opener {
+  margin-left: auto;
+  padding-block: 0;
+  font-size: var(--cmux-text-12);
+}
+
+.cmux-swatches {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.cmux-swatches i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--cmux-border);
+}
+
+/* Docked, the panel is narrow: the controls drop under the name instead of squeezing it. */
+.cmux-overlay-backdrop[data-dock] .cmux-set-row {
+  flex-wrap: wrap;
+}
+
+.cmux-overlay-backdrop[data-dock] .cmux-set-row > .cmux-set-text {
+  flex: 1 1 8.4em;
+  min-width: min-content;
+}

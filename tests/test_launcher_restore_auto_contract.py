@@ -9,7 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SH = ROOT / "src-tauri/src/launcher.sh"
 PS = ROOT / "src-tauri/src/launcher.ps1"
-NOTICE = "Previous conversation could not be restored; starting a new session."
+NOTICE = "前の会話を開けませんでした。新しい会話を始めます。"
 
 
 def test_claude_launch_lines_never_bypass_or_continue():
@@ -42,6 +42,17 @@ def test_grok_launch_lines_use_auto_and_neither_launcher_bypasses():
 @pytest.mark.parametrize("case", ["resume", "missing-id", "missing-file", "missing-cwd"])
 @pytest.mark.parametrize("saved", [True, False])
 def test_restore_auto_and_saved_values(shell, case, saved, tmp_path):
+    check_restore(shell, case, saved, tmp_path)
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+@pytest.mark.parametrize("kind", ["claude", "claude-codex"])
+@pytest.mark.parametrize("case", ["missing-file", "missing-cwd", "missing-id"])
+def test_list_resume_never_starts_a_fresh_claude(shell, case, kind, tmp_path):
+    check_restore(shell, case, True, tmp_path, listed=kind)
+
+
+def check_restore(shell, case, saved, tmp_path, listed=None):
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} unavailable")
@@ -58,6 +69,8 @@ def test_restore_auto_and_saved_values(shell, case, saved, tmp_path):
                MYCMUX_PANE_SESSION_ID="test-pane",
                MYCMUX_LAUNCH_MODEL="  opus  " if saved else "", MYCMUX_LAUNCH_EFFORT=" high " if saved else "",
                TEST_LAUNCHER=str(PS))
+    if listed:
+        env.update(MYCMUX_RESUME=listed, MYCMUX_LAUNCH_KIND="list-resume")
     if shell == "bash":
         source = SH.read_text(encoding="utf-8")
         start = source.index("__launch_spec_value() {")
@@ -79,11 +92,14 @@ __write_session_mapping() { :; }
 __mycmux_record_claude_launch() { :; }
 __make_uuid() { printf '9db93926-1ae3-44ba-b6c6-c739ae31c092'; }
 __track_claude_session() { :; }
+__track_claude_codex_session() { :; }
+claude-codex() { printf 'KIND:unexpected\n'; }
 claude() { printf 'KIND:%s\n' "${__MYCMUX_PENDING_LAUNCH_KIND:-}"; unset __MYCMUX_PENDING_LAUNCH_KIND; printf 'ARG:%s\n' "$@"; }
 """ + source[start:end]
         command = [executable, "-s"]
     else:
         script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding utf8
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
@@ -105,6 +121,11 @@ Invoke-MycmuxResumeFromEnv | Write-Output
     assert result.returncode == 0, result.stderr
     args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
     kinds = [line[5:] for line in result.stdout.splitlines() if line.startswith("KIND:")]
+    if listed:
+        assert not args and not kinds and NOTICE not in result.stdout
+        assert result.stdout.count("この会話の記録が見つかりません") == 1
+        assert not (tmp_path / "runtime/claude-launch/claims").exists()
+        return
     assert kinds == ["resume" if case == "resume" else "new"]
     assert args.count("--permission-mode") == 1
     assert args[args.index("--permission-mode") + 1] == "auto"

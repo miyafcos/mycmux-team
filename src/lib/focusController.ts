@@ -33,6 +33,7 @@ export interface FocusIntent {
 }
 
 interface SessionFocusOptions {
+  immediate?: boolean;
   allowInactive?: boolean;
   requireEligibleTerminal?: boolean;
   focusGuard?: () => boolean;
@@ -435,7 +436,40 @@ export function captureTemporaryFocusReturn(
   return Object.assign(restore, { cancel });
 }
 
+/** Remember the field used before opening temporary UI outside the pane. */
+export function captureInputFocusReturn({ allowReselected = false } = {}) {
+  const { activePaneId: sessionId, focusRevision } = useUiStore.getState();
+  const previous = document.activeElement;
+  const field = previous instanceof HTMLElement && isNonTerminalEditor(previous) ? previous : null;
+  return (): void => {
+    const closing = document.activeElement;
+    const revision = allowReselected ? useUiStore.getState().focusRevision : focusRevision;
+    let interrupted = false;
+    const cancelled = () => { interrupted = true; };
+    document.addEventListener("pointerdown", cancelled, true);
+    // React removes the temporary controls and releases inert on the pane first.
+    queueMicrotask(() => {
+      document.removeEventListener("pointerdown", cancelled, true);
+      const current = useUiStore.getState();
+      if (interrupted || current.activePaneId !== sessionId || current.focusRevision !== revision) return;
+      const canReturn = () => {
+        const active = document.activeElement;
+        return active === document.body || active === closing;
+      };
+      if (!canReturn()) return;
+      if (field?.isConnected && !field.closest("[hidden],[inert],[aria-hidden='true'],:disabled")) {
+        field.focus({ preventScroll: true });
+      } else if (sessionId) {
+        focusController.focusSessionSoon(sessionId, {
+          immediate: true, requireRegisteredTarget: true, requireEligibleTerminal: true, focusGuard: canReturn,
+        });
+      }
+    });
+  };
+}
+
 const focusTargets = new Map<string, FocusTarget>();
+let pendingOpenFocus: string | null = null;
 const terminalLiveOutput = new Set<string>();
 
 function getActiveSessionId(): string | null {
@@ -610,7 +644,8 @@ function focusSessionSoon(
     }
     retry.schedule(restoreFocus, attempts < 3 ? 16 : 50);
   };
-  retry.schedule(restoreFocus, 0);
+  if (options.immediate) restoreFocus();
+  else retry.schedule(restoreFocus, 0);
 }
 
 function isTerminalEligible(sessionId: string | null | undefined): boolean {
@@ -652,7 +687,10 @@ const core: FocusControllerCore = createFocusControllerCore({
 // terminal intent even when it did not pass through request(). Rename timing
 // is independent and deliberately survives this cancellation.
 useUiStore.subscribe((state, previous) => {
-  if (state.focusRevision !== previous.focusRevision) core.invalidatePendingIntents();
+  if (state.focusRevision !== previous.focusRevision) {
+    pendingOpenFocus = null;
+    core.invalidatePendingIntents();
+  }
 });
 
 export const focusController = {
@@ -669,6 +707,15 @@ export const focusController = {
       return;
     }
     core.request(source, { ...intent, sessionId, action: "commit" });
+  },
+  // Only the first mount of a newly selected terminal may claim this request.
+  requestFocusOnOpen(sessionId: string): void {
+    if (sessionId === getActiveSessionId()) pendingOpenFocus = sessionId;
+  },
+  takeFocusOnOpen(sessionId: string): boolean {
+    if (sessionId !== pendingOpenFocus) return false;
+    pendingOpenFocus = null;
+    return true;
   },
   registerTerminal(sessionId: string, target: FocusTarget): () => void {
     // Retries are looked up by session on every tick, so a terminal that is
@@ -710,6 +757,7 @@ export const focusController = {
   focusSessionSoon,
   focusPaneSoon,
   clearSession(sessionId: string): void {
+    if (pendingOpenFocus === sessionId) pendingOpenFocus = null;
     cancelFocusRetries(`session:${sessionId}`);
     core.clearSession(sessionId);
     focusTargets.delete(sessionId);

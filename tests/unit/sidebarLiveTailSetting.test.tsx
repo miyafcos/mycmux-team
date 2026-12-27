@@ -52,20 +52,16 @@ describe("settings screen", () => {
   let host: HTMLDivElement, root: Root;
   beforeEach(() => { host = document.createElement("div"); document.body.append(host); root = createRoot(host); });
   afterEach(() => { act(() => root.unmount()); host.remove(); });
-  it("shows an unchecked box under the layout section and toggles the store", async () => {
+  it("shows the switch off in the tab card and toggles the store", async () => {
     const { useSettingsStore } = await import("../../src/stores/settingsStore");
     const { TabsAndInputTab } = await import("../../src/components/settings/tabs/TabsAndInputTab");
     useSettingsStore.setState({ sidebarLiveTailEnabled: false });
     act(() => root.render(<TabsAndInputTab />));
-    const label = Array.from(host.querySelectorAll("label")).find(item => item.textContent?.includes("サイドバーにタブの出力を表示する"));
-    const input = label?.querySelector<HTMLInputElement>("input[type='checkbox']");
-    expect(input).toBeTruthy(); expect(input!.checked).toBe(false);
-    expect(host.textContent).toContain("タブの出力があれば1行にまとめて表示");
-    expect(host.textContent).toContain("直近の数行も読めます");
-    expect(host.textContent).toContain("オフにするとこの一覧が消え");
-    expect(host.textContent!.indexOf("レイアウト")).toBeLessThan(host.textContent!.indexOf("サイドバーにタブの出力を表示する"));
-    expect(host.textContent!.indexOf("サイドバーにタブの出力を表示する")).toBeLessThan(host.textContent!.indexOf("タブのフォーカス"));
-    act(() => input!.click());
+    const toggle = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="左の一覧にタブの出力を出す"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.closest(".cmux-set-row")!.textContent).toContain("最後の 1 行・少し重くなる");
+    expect(toggle.closest(".cmux-set-card")!.querySelector(".cmux-set-heading")!.textContent).toBe("タブ");
+    act(() => toggle.click());
     expect(useSettingsStore.getState().sidebarLiveTailEnabled).toBe(true);
   });
 });

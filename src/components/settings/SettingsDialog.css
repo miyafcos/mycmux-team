@@ -34,3 +34,449 @@
 .cmux-settings-close-button:active:not(:disabled) {
   transform: scale(0.97);
 }
+
+.cmux-set-qr {
+  box-sizing: border-box;
+  flex-shrink: 0;
+  /* The SVG already includes its white quiet zone. */
+  padding: 8px;
+}
+
+.cmux-set-qr svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Settings parts (SettingControls.tsx). Three text sizes: 16, 13 and 12px at
+   100%. The accent marks a switch that is on, and the focus ring. */
+.cmux-set-screen {
+  margin: 0 0 12px;
+  font-size: var(--cmux-text-16);
+  font-weight: 700;
+}
+
+.cmux-set-card {
+  margin-bottom: 14px;
+  border: 1px solid var(--cmux-border);
+  border-radius: 10px;
+  background: var(--cmux-surface);
+  font-size: var(--cmux-text-13);
+  color: var(--cmux-text);
+}
+
+.cmux-set-card.is-off,
+.cmux-set-row.is-off {
+  opacity: 0.4;
+}
+
+.cmux-set-heading {
+  margin: 0;
+  padding: 9px 16px 3px;
+  border-top: 1px solid var(--cmux-border);
+  font-size: var(--cmux-text-12);
+  font-weight: 600;
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--cmux-border-hairline);
+}
+
+.cmux-set-card > :first-child,
+.cmux-set-detail > :first-child {
+  border-top: 0;
+}
+
+.cmux-set-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 12px;
+  min-width: 0;
+}
+
+/* Reserve the longer of the history label and its note before fitting the four choices. */
+[data-settings-tab-body="tabsAndInput"] .cmux-set-row > .cmux-set-text {
+  min-width: min(13em, 100%);
+}
+
+[data-settings-tab-body="keybindings"] .cmux-set-row,
+[data-settings-tab-body="launcher"] .cmux-set-row:has(.cmux-set-check) {
+  flex-wrap: wrap;
+}
+
+/* The services can break between choices without splitting the row name. */
+[data-settings-tab-body="launcher"] .cmux-set-controls:has(.cmux-set-check) {
+  flex: 1 1 min-content;
+}
+
+.cmux-pick.is-face small {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.cmux-set-name {
+  font-size: var(--cmux-text-13);
+  font-weight: 600;
+}
+
+.cmux-set-note {
+  text-wrap: balance;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 12px;
+  margin-left: auto;
+}
+
+/* Keep the storage note together when a long path needs its own line. */
+.cmux-savepoints .cmux-set-row {
+  flex-wrap: wrap;
+}
+
+.cmux-savepoints .cmux-set-controls {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cmux-set-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--cmux-text) 28%, transparent);
+  cursor: pointer;
+}
+
+.cmux-set-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--cmux-text);
+  transition: transform var(--cmux-motion-fast) var(--cmux-ease);
+}
+
+.cmux-set-switch[aria-checked="true"] {
+  background: var(--cmux-accent);
+}
+
+.cmux-set-switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+  background: var(--cmux-on-accent);
+}
+
+.cmux-set-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--cmux-border);
+  border-radius: 7px;
+}
+
+.cmux-set-seg button,
+.cmux-set-opener,
+.cmux-set-step {
+  border: 0;
+  background: transparent;
+  color: var(--cmux-text);
+  font: inherit;
+  font-size: var(--cmux-text-13);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cmux-set-seg button {
+  padding: 4px 11px;
+  border-left: 1px solid var(--cmux-border-hairline);
+}
+
+/* Folder names are unbounded. Keep the next choice reachable on a narrow screen. */
+.cmux-launcher-rule-target .cmux-set-seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.cmux-launcher-rule-target .cmux-set-seg button {
+  max-width: 100%;
+}
+
+.cmux-jev-models .cmux-set-seg button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmux-launcher-rule-target .cmux-set-seg button span {
+  width: 100%;
+}
+
+.cmux-set-seg button:first-child {
+  border-left: 0;
+}
+
+.cmux-set-seg button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--cmux-text) 16%, transparent);
+  font-weight: 700;
+}
+
+.cmux-set-opener {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px 3px 9px;
+  border: 1px solid var(--cmux-border);
+  border-radius: 7px;
+}
+
+.cmux-set-seg button:hover:not(:disabled):not([aria-pressed="true"]),
+.cmux-set-opener:hover:not(:disabled),
+.cmux-set-step:hover:not(:disabled) {
+  background: var(--cmux-hover);
+}
+
+.cmux-set-switch:disabled,
+.cmux-set-seg button:disabled,
+.cmux-set-opener:disabled,
+.cmux-set-step:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* The seg frame clips an outside ring. */
+.cmux-set-seg button:focus-visible {
+  outline: 2px solid var(--cmux-accent);
+  outline-offset: -2px;
+}
+
+.cmux-set-switch:focus-visible,
+.cmux-set-opener:focus-visible,
+.cmux-set-step:focus-visible,
+.cmux-set-check input:focus-visible,
+.cmux-set-slide input:focus-visible {
+  outline: 2px solid var(--cmux-accent);
+  outline-offset: 2px;
+}
+
+.cmux-set-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--cmux-text-13);
+  cursor: pointer;
+}
+
+.cmux-set-check input {
+  margin: 0;
+  accent-color: var(--cmux-text-secondary);
+}
+
+.cmux-set-slide {
+  display: grid;
+  grid-template-columns: 8.4em 26px minmax(60px, 1fr) 26px 4em;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--cmux-border-hairline);
+}
+
+.cmux-overlay-backdrop[data-dock] .cmux-set-card {
+  container-type: inline-size;
+}
+
+@container (max-width: 440px) {
+  .cmux-set-slide {
+    grid-template-columns: 8em 26px minmax(26px, 1fr) 26px 3.2em;
+    gap: 4px;
+  }
+}
+
+.cmux-set-step {
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--cmux-border);
+  border-radius: 7px;
+  line-height: 1;
+}
+
+.cmux-set-value {
+  font-size: var(--cmux-text-13);
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* The background is the tick at the initial value; the thumb is 16px wide. */
+.cmux-set-slide input[type="range"] {
+  appearance: none;
+  -webkit-appearance: none;
+  min-width: 0;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  background: linear-gradient(var(--cmux-text-secondary), var(--cmux-text-secondary))
+    calc(8px + (100% - 16px) * var(--initial)) 100% / 2px 6px no-repeat;
+}
+
+.cmux-set-slide input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(var(--cmux-text-secondary), var(--cmux-text-secondary))
+    0 0 / calc(8px + (100% - 16px) * var(--filled)) 100% no-repeat
+    color-mix(in srgb, var(--cmux-text) 18%, transparent);
+}
+
+.cmux-set-slide input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background: var(--cmux-text);
+  box-shadow: 0 0 0 1px var(--cmux-border);
+}
+
+.cmux-set-detail {
+  border-top: 1px solid var(--cmux-border-hairline);
+  background: color-mix(in srgb, var(--cmux-text) 4%, transparent);
+}
+
+/* A section inside a card (the feedback destination) starts without a second line. */
+.cmux-set-card > section:first-child > .cmux-set-row:first-child {
+  border-top: 0;
+}
+
+/* 作業の補助と自動化: the AI picker, the feature rows and the memory table. */
+.cmux-set-features {
+  container-type: inline-size;
+}
+
+.cmux-set-features .cmux-set-controls,
+.cmux-set-features .cmux-set-controls > span,
+.cmux-set-features .cmux-set-seg button,
+.cmux-set-features .cmux-set-opener {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.cmux-set-body.is-off,
+.cmux-set-idle {
+  opacity: 0.4;
+}
+
+.cmux-set-body {
+  border-top: 1px solid var(--cmux-border-hairline);
+}
+
+.cmux-set-spec {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 10px 16px;
+}
+
+.cmux-set-features .cmux-set-seg button,
+.cmux-set-features .cmux-set-opener {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: normal;
+}
+
+.cmux-set-seg small,
+.cmux-set-opener small {
+  font-size: var(--cmux-text-12);
+  font-weight: 400;
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-info {
+  padding: 0 16px 8px;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-path {
+  white-space: pre-wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--cmux-text-12);
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--cmux-text-13);
+}
+
+.cmux-set-table th,
+.cmux-set-table td {
+  padding: 4px 16px;
+  text-align: left;
+}
+
+.cmux-set-table th {
+  font-size: var(--cmux-text-12);
+  font-weight: 400;
+  color: var(--cmux-text-secondary);
+}
+
+.cmux-set-num {
+  width: 5em;
+  padding: 2px 6px;
+  border: 1px solid var(--cmux-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cmux-text);
+  font: inherit;
+  font-size: var(--cmux-text-13);
+}
+
+/* Size by the space in the card, including the user's menu text scale. */
+@container (max-width: 560px) or (max-width: 38em) {
+  .cmux-set-features .cmux-set-row {
+    flex-wrap: wrap;
+  }
+
+  .cmux-set-features .cmux-set-table thead {
+    display: none;
+  }
+
+  .cmux-set-features .cmux-set-table,
+  .cmux-set-features .cmux-set-table tbody,
+  .cmux-set-features .cmux-set-table tr,
+  .cmux-set-features .cmux-set-table td {
+    display: block;
+  }
+
+  .cmux-set-features .cmux-set-table td::before {
+    display: block;
+    content: attr(data-heading);
+    font-size: var(--cmux-text-12);
+    color: var(--cmux-text-secondary);
+  }
+}

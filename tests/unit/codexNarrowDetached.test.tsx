@@ -56,7 +56,7 @@ it.each(["codex", "shell"])("R7-4 adopts and mounts saved %s Codex with no exist
   // this fixture does not claim to execute create_session's Rust adapter.
   const output = request.restoreReason ? execFileSync("python3", ["-c",
     "import sys;sys.path.insert(0,'tests');from test_codex_restore_runtime import run_bash;print(run_bash('missing'),end='')"], { encoding: "utf8" }) : "";
-  expect.soft(output.split("Previous conversation could not be restored; starting a new session.").length - 1).toBe(1);
+  expect.soft(output.split("前の会話を開けませんでした。新しい会話を始めます。").length - 1).toBe(1);
   expect.soft(request.restoreReason && output).toBeTruthy();
 });
 it.each(["claude", "claude-codex", "grok"] as const)("keeps legacy detached %s launch parameters byte-identical to the pinned base", async kind => {

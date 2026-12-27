@@ -1,0 +1,388 @@
+/* One conversation, drawn the same way in a tab, in a detached window and in a dashboard column.
+   DashboardChatSurface.css keeps what surrounds it in a column (header, menu, attachments), and
+   AgentTabConversation.css what surrounds it in a tab (search, slash commands). */
+.cmux-conversation {
+  --cmux-read-font-size: var(--cmux-chat-text-size, calc(var(--cmux-font-size-md) * 1.1));
+  --cmux-chat-lane: calc(68 * var(--cmux-read-font-size));
+  --cmux-chat-gutter: 10px;
+  --cmux-chat-meta-size: max(var(--cmux-chat-font-floor), calc(var(--cmux-read-font-size) - 1px));
+  --cmux-chat-code-size: max(var(--cmux-chat-font-floor), calc(var(--cmux-read-font-size) - 1px));
+  /* Mixed from the text, because the themes' own borders and accents run from clear to invisible. */
+  --conversation-own: color-mix(in srgb, var(--cmux-text) 13%, var(--cmux-bg-solid));
+  --conversation-line: color-mix(in srgb, var(--cmux-text) 24%, var(--cmux-bg-solid));
+  --conversation-link: color-mix(in srgb, var(--cmux-accent-text) 72%, var(--cmux-text));
+  --conversation-hover: color-mix(in srgb, var(--cmux-text) 9%, transparent);
+  --conversation-tint: color-mix(in srgb, var(--cmux-text) 6%, transparent);
+  /* Readable on the page and on a card, whatever secondary text the theme has. */
+  --conversation-muted: color-mix(in srgb, var(--cmux-text) 78%, var(--cmux-bg-solid));
+}
+
+/* The page: one centred lane that scrolls. Space sits inside each row, because rows are measured
+   and mounted by hand; a margin between them, or a gap that depends on the row above, would drift. */
+.cmux-conversation .cmux-dashboard-chat-transcript,
+.cmux-conversation .cmux-archive-transcript { position: relative; }
+.cmux-conversation .cmux-archive-log,
+.cmux-conversation .cmux-dashboard-chat {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: 8px var(--cmux-chat-gutter) 6px;
+  color: var(--cmux-text);
+  font-family: var(--cmux-font-read);
+  font-size: var(--cmux-read-font-size);
+  line-height: 1.7;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable both-edges;
+}
+.cmux-conversation :is(.cmux-archive-log, .cmux-dashboard-chat) > * { flex: none; }
+.cmux-conversation :is(.cmux-archive-log, .cmux-dashboard-chat):focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: -2px; }
+.cmux-conversation .cmux-archive-row,
+.cmux-conversation .cmux-conversation-tail,
+.cmux-conversation .cmux-dashboard-chat > .cmux-own,
+.cmux-conversation .cmux-dashboard-chat > .cmux-dashboard-msg {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--cmux-chat-lane);
+  margin-inline: auto;
+  padding: 0 0 10px;
+}
+.cmux-conversation .cmux-archive-row[data-kind="user"] { padding-top: 14px; }
+.cmux-conversation .cmux-archive-row[data-step] { padding-bottom: 5px; }
+.cmux-conversation .cmux-archive-row[data-step="last"] { padding-bottom: 12px; }
+/* Earlier exchanges step back a little, so the newest one is where the eye lands. */
+.cmux-conversation .cmux-archive-row[data-past] { --conversation-ink: color-mix(in srgb, var(--cmux-text) 86%, var(--cmux-bg-solid)); }
+
+/* What the person wrote, on the right, with its time beside it. */
+.cmux-conversation .cmux-own {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 9px;
+}
+.cmux-conversation .cmux-dashboard-chat > .cmux-own { display: flex; padding-top: 14px; }
+.cmux-conversation .cmux-own + .cmux-own { padding-top: 6px; }
+.cmux-conversation .cmux-own-time {
+  flex: none;
+  padding-bottom: 7px;
+  color: var(--conversation-muted);
+  font-family: var(--cmux-font-read);
+  font-size: var(--cmux-chat-meta-size);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.cmux-conversation .cmux-dashboard-msg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: none;
+  color: var(--conversation-ink, var(--cmux-text));
+  font-family: var(--cmux-font-read);
+  font-size: var(--cmux-read-font-size);
+  line-height: 1.7;
+  opacity: 1;
+  overflow-wrap: anywhere;
+  animation: none;
+}
+.cmux-conversation .cmux-dashboard-msg.is-user {
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: min(44em, 84%);
+  border-radius: 13px 13px 4px;
+  padding: 7px 14px;
+  background: var(--conversation-own);
+}
+.cmux-conversation .cmux-dashboard-msg.is-user.is-failed { background: color-mix(in srgb, var(--status-error) 14%, var(--cmux-surface-solid)); }
+.cmux-conversation .cmux-dashboard-msg.is-error { color: var(--status-error); }
+.cmux-conversation .cmux-dashboard-optimistic-messages { display: grid; gap: 0; max-height: none; overflow: visible; padding: 14px 0 10px; }
+.cmux-conversation .cmux-dashboard-optimistic-retry { margin-top: 5px; color: color-mix(in srgb, var(--status-error) 55%, var(--cmux-text)); font-family: inherit; font-size: var(--cmux-chat-meta-size); }
+
+/* What the AI wrote: plain text on the page. */
+.cmux-conversation .cmux-dashboard-markdown {
+  gap: .6em;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+.cmux-conversation .cmux-dashboard-markdown :is(h1, h2, h3, h4, h5, h6) { margin: 0; font-size: 1.06em; font-weight: 700; line-height: 1.5; }
+.cmux-conversation .cmux-dashboard-markdown h1 { font-size: 1.24em; }
+.cmux-conversation .cmux-dashboard-markdown h2 { font-size: 1.14em; }
+.cmux-conversation .cmux-dashboard-markdown > :is(h1, h2, h3, h4, h5, h6) { margin-bottom: -.25em; }
+.cmux-conversation .cmux-dashboard-markdown > :is(h1, h2, h3, h4, h5, h6):not(:first-child) { margin-top: .6em; }
+.cmux-conversation .cmux-dashboard-markdown-list { gap: .3em; padding-left: 1.4em; }
+.cmux-conversation .cmux-dashboard-markdown-list .cmux-dashboard-markdown-list { margin-top: .3em; }
+.cmux-conversation .cmux-dashboard-markdown-list.is-checklist { padding-left: 0; }
+.cmux-conversation .cmux-dashboard-markdown-quote { border-left: 0; border-radius: 6px; padding: .35em .8em; background: var(--conversation-hover); color: inherit; }
+.cmux-conversation .cmux-dashboard-markdown-inline-code { border: 0; border-radius: 4px; padding: .1em .35em; background: var(--conversation-hover); font-family: var(--cmux-font-mono); font-size: max(var(--cmux-chat-font-floor), .92em); }
+.cmux-conversation .cmux-dashboard-markdown-code { overflow-x: auto; border: 1px solid var(--conversation-line); border-radius: 8px; padding: 9px 12px; background: var(--cmux-surface-solid); color: var(--cmux-text); font-family: var(--cmux-font-mono); font-size: var(--cmux-chat-code-size); line-height: 1.55; }
+.cmux-conversation .cmux-dashboard-markdown-code :is(code, .cmux-dashboard-markdown-inline-code) { padding: 0; background: none; font-size: inherit; }
+/* The page behind is not always --cmux-bg: a themed window lays its own coat under the conversation. */
+.cmux-conversation .cmux-dashboard-markdown-table-scroll { background: none; width: fit-content; margin-block: .2em; border: 0; border-radius: 0; font-size: .95em; line-height: 1.6; }
+.cmux-conversation .cmux-dashboard-markdown-table { width: auto; min-width: 0; border-collapse: collapse; color: inherit; }
+.cmux-conversation .cmux-dashboard-markdown-table :is(th, td),
+.cmux-conversation .cmux-dashboard-markdown-table tbody tr:last-child td { border: 1px solid var(--conversation-line); padding: .25em .8em; }
+.cmux-conversation .cmux-dashboard-markdown-table th { background: var(--conversation-tint); font-weight: 700; }
+.cmux-conversation .cmux-dashboard-markdown-table [data-numeric="true"] { font-family: inherit; font-variant-numeric: tabular-nums; }
+.cmux-conversation .cmux-dashboard-markdown-rule { margin-block: .4em; }
+.cmux-conversation .cmux-dashboard-content-link {
+  color: var(--conversation-link);
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: .3em;
+}
+.cmux-conversation .cmux-dashboard-content-link:hover { background: none; text-decoration-color: currentColor; }
+/* Inline code already has its own ground, which an underline would run into. */
+.cmux-conversation .cmux-dashboard-markdown-inline-code .cmux-dashboard-content-link:not(:hover) { text-decoration: none; }
+.cmux-conversation .cmux-conversation-more { margin-top: .4em; border: 0; padding: 0; background: none; color: var(--conversation-link); font: inherit; text-decoration: underline; text-underline-offset: .3em; cursor: pointer; }
+.cmux-conversation .cmux-conversation-more:disabled { color: var(--conversation-muted); text-decoration: none; cursor: default; }
+.cmux-conversation .cmux-dashboard-msg > [role="status"] { color: var(--conversation-muted); font-size: .93em; }
+
+/* Above a finished reply: how long it took, the reports written on the way, and the copy button. */
+.cmux-conversation .cmux-turn-line { display: flex; align-items: center; gap: 12px; min-height: 26px; margin-bottom: 3px; color: var(--conversation-muted); font-size: .93em; line-height: 1.5; }
+.cmux-conversation .cmux-turn-toggle { display: inline-flex; align-items: center; gap: 7px; min-width: 0; margin-left: -4px; border: 0; border-radius: 6px; padding: 1px 8px 1px 2px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.cmux-conversation .cmux-turn-toggle:hover { background: var(--conversation-hover); color: var(--cmux-text); }
+.cmux-conversation .cmux-turn-line .cmux-turn-toggle svg.lucide { width: 15px; height: 15px; transition: transform 120ms var(--cmux-ease); }
+.cmux-conversation .cmux-turn-line .cmux-turn-toggle[aria-expanded="true"] svg.lucide { transform: rotate(90deg); }
+.cmux-conversation .cmux-turn-copy { display: grid; flex: none; place-items: center; width: 26px; height: 26px; margin-left: auto; border: 0; border-radius: 6px; padding: 0; background: none; color: var(--conversation-muted); cursor: pointer; }
+.cmux-conversation .cmux-turn-copy:hover { background: var(--conversation-hover); color: var(--cmux-text); }
+.cmux-conversation .cmux-turn-line .cmux-turn-copy svg.lucide { width: 15px; height: 15px; }
+.cmux-conversation .cmux-archive-row[data-step] > .cmux-dashboard-msg.is-agent { padding-left: 24px; color: var(--conversation-muted); font-size: calc(var(--cmux-read-font-size) * .95); }
+
+/* A question that is already answered, and the line between two conversations. */
+.cmux-conversation .cmux-asked ol { margin: .3em 0 0; padding-left: 1.7em; color: var(--conversation-muted); font-size: .95em; }
+.cmux-conversation .cmux-asked > div + div { margin-top: .7em; }
+.cmux-conversation .cmux-asked + .cmux-own { margin-top: 10px; }
+.cmux-conversation .cmux-conversation-mark { padding: 8px 0; color: var(--conversation-muted); font-size: var(--cmux-chat-meta-size); text-align: center; }
+
+/* The line under the last message. The moving edge of the composer already shows that work goes on. */
+.cmux-conversation .cmux-dashboard-thinking { display: block; width: auto; padding: 2px 0 10px; color: var(--conversation-muted); font-family: var(--cmux-font-read); font-size: var(--cmux-read-font-size); font-variant-numeric: tabular-nums; line-height: 1.7; }
+.cmux-conversation .cmux-dashboard-thinking > span { display: none; }
+.cmux-conversation .cmux-dashboard-thinking[data-tone="running"] { color: var(--status-working); }
+.cmux-conversation .cmux-dashboard-thinking[data-tone="asking"] { color: var(--status-waiting); }
+.cmux-conversation .cmux-dashboard-thinking[data-tone="failed"] { color: var(--status-error); }
+.cmux-conversation:has([data-dashboard-chat-empty="loading"]) .cmux-dashboard-thinking,
+.cmux-conversation:has(:is(.cmux-dashboard-qcard, .cmux-terminal-answer)) .cmux-dashboard-thinking[data-tone="asking"] { display: none; }
+
+.cmux-conversation .cmux-dashboard-chat-empty { display: grid; flex: 1 0 auto; place-content: center; gap: 4px; padding: 16px; color: var(--conversation-muted); font-family: var(--cmux-font-read); font-size: var(--cmux-read-font-size); text-align: center; }
+.cmux-conversation .cmux-dashboard-chat-empty:empty { padding: 0; }
+.cmux-conversation .cmux-chat-older-notice { padding: 8px 0; font-size: var(--cmux-chat-meta-size); }
+
+/* Outside the page there is nothing to scroll it with, so a long unsent message scrolls by itself. */
+.cmux-conversation .cmux-archive-transcript > .cmux-conversation-tail,
+.cmux-conversation .agent-tab-new-conversation + .cmux-conversation-tail { flex: none; max-height: 45%; overflow-y: auto; }
+
+/* Found by search, or jumped to. */
+.cmux-conversation .cmux-archive-row[data-transcript-search-match="true"] { border-radius: 8px; background: color-mix(in srgb, var(--cmux-accent) 8%, transparent); }
+.cmux-conversation .cmux-archive-row.cmux-archive-search-active,
+.cmux-conversation .cmux-archive-row[data-transcript-jump-active="true"],
+.cmux-conversation .cmux-dashboard-msg.is-source-highlighted {
+  border-radius: 8px;
+  outline: none;
+  background: color-mix(in srgb, var(--cmux-accent) 17%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--cmux-accent) 17%, transparent);
+}
+
+.cmux-conversation ::highlight(conversation-search) { background-color: color-mix(in srgb, var(--status-waiting) 45%, var(--cmux-bg-solid)); color: var(--cmux-text); }
+/* Keep file actions in the scrollport above the jump buttons (28px, 10px inset, 6px gap). */
+.cmux-conversation .cmux-archive-transcript:has(> .cmux-dashboard-chat-latest[data-following="false"]) {
+  padding-bottom: 44px;
+}
+
+/* Back to the newest message, only while reading further up. */
+.cmux-conversation .cmux-dashboard-chat-latest {
+  position: absolute;
+  z-index: 2;
+  right: max(calc(var(--cmux-chat-gutter) + 12px), calc(50% - var(--cmux-chat-lane) / 2));
+  bottom: 10px;
+  left: var(--cmux-chat-gutter);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  pointer-events: none;
+}
+.cmux-conversation .cmux-dashboard-chat-latest > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 28px;
+  height: 28px;
+  border: 1px solid var(--conversation-line);
+  border-radius: 999px;
+  padding: 0 6px;
+  background: var(--cmux-surface-solid);
+  box-shadow: var(--cmux-shadow-popover);
+  color: var(--cmux-text);
+  font: var(--cmux-chat-meta-size) / 1 var(--cmux-font-read);
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.cmux-conversation .cmux-dashboard-chat-latest > button:last-child { padding: 0 13px; }
+.cmux-conversation .cmux-dashboard-chat-latest > button:hover:not(:disabled) { background: var(--conversation-own); }
+.cmux-conversation .cmux-dashboard-chat-latest > button:disabled { color: var(--conversation-muted); cursor: default; }
+.cmux-conversation .cmux-dashboard-chat-latest > button svg.lucide { width: 15px; height: 15px; }
+
+/* One line of news about the record itself. Looking further back floats, and only once it takes a while. */
+.cmux-conversation .cmux-conversation-notice { display: flex; flex: none; align-items: center; justify-content: center; gap: 10px; padding: 5px 12px; color: var(--conversation-muted); font: var(--cmux-chat-meta-size) / 1.5 var(--cmux-font-read); }
+.cmux-conversation .cmux-conversation-notice[data-error] { color: var(--status-error); }
+.cmux-conversation .cmux-conversation-notice > span { min-width: 0; }
+.cmux-conversation .cmux-conversation-notice button { flex: none; border: 1px solid var(--conversation-line); border-radius: 6px; padding: 1px 10px; background: none; color: var(--cmux-text); font: inherit; cursor: pointer; }
+.cmux-conversation .cmux-conversation-notice button:hover:not(:disabled) { background: var(--conversation-hover); }
+.cmux-conversation .cmux-conversation-notice.is-finding {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  left: 50%;
+  border: 1px solid var(--conversation-line);
+  border-radius: 999px;
+  background: var(--cmux-surface-solid);
+  box-shadow: var(--cmux-shadow-popover);
+  white-space: nowrap;
+  transform: translateX(-50%);
+  animation: cmux-conversation-late 1ms linear 400ms both;
+}
+@keyframes cmux-conversation-late { from { visibility: hidden; } to { visibility: visible; } }
+.cmux-conversation .cmux-archive-pending { position: absolute; }
+
+/* Below the page, on the same lane: a question that waits for an answer, then the composer. */
+.cmux-conversation .cmux-dashboard-chat-column-body > .cmux-conversation-tail,
+.cmux-conversation .cmux-conversation-ask,
+.cmux-conversation > div.cmux-dashboard-composer {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--cmux-chat-gutter);
+  scrollbar-gutter: stable both-edges;
+}
+.cmux-conversation .cmux-conversation-ask { flex: 0 1 auto; max-height: 75%; }
+.cmux-conversation .cmux-conversation-ask:empty { display: none; }
+.cmux-conversation > div.cmux-dashboard-composer { flex: 0 1 auto; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-height: 45%; border: 0; padding-block: 8px 11px; background: none; }
+.cmux-conversation .cmux-dashboard-chat-column-body > .cmux-conversation-tail > *,
+.cmux-conversation > div.cmux-dashboard-composer > *,
+.cmux-conversation .cmux-conversation-ask > * { box-sizing: border-box; width: 100%; min-width: 0; max-width: var(--cmux-chat-lane); margin-inline: auto; }
+.cmux-conversation .cmux-dashboard-qcard {
+  gap: 0;
+  margin-block: 8px 2px;
+  border: 1px solid var(--status-waiting);
+  border-radius: 10px;
+  padding: 13px 15px 0;
+  overflow: hidden;
+  background: var(--cmux-surface-solid);
+  color: var(--cmux-text);
+  font: var(--cmux-read-font-size) / 1.6 var(--cmux-font-read);
+}
+.cmux-conversation .cmux-dashboard-qcard:not(:has(.cmux-dashboard-qcard-options)) { padding-bottom: 13px; }
+.cmux-conversation .cmux-dashboard-qcard:not(:has(.cmux-dashboard-qcard-options)) .cmux-dashboard-qcard-result { margin-bottom: 0; }
+.cmux-conversation .cmux-dashboard-qcard-head { display: none; }
+.cmux-conversation .cmux-dashboard-qcard-header,
+.cmux-conversation .cmux-dashboard-qcard-tabs { margin-bottom: 4px; color: var(--conversation-muted); font-size: var(--cmux-chat-meta-size); }
+.cmux-conversation .cmux-dashboard-qcard-tabs > * { font-size: inherit; }
+.cmux-conversation .cmux-dashboard-qcard-tabs > :not(.is-active) { color: inherit; }
+.cmux-conversation .cmux-dashboard-qcard-prompt { font-weight: 700; white-space: pre-wrap; }
+.cmux-conversation :is(.cmux-dashboard-qcard-header, .cmux-dashboard-qcard-tabs > *, .cmux-dashboard-qcard-prompt, .cmux-terminal-answer > span) { min-width: 0; overflow-wrap: anywhere; }
+.cmux-conversation .cmux-dashboard-qcard-answers dt,
+.cmux-conversation .cmux-dashboard-qcard-answers dd[data-unanswered] { color: var(--conversation-muted); }
+.cmux-conversation .cmux-dashboard-qcard-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; width: calc(100% + 30px); max-width: none; margin: 10px -15px 0; }
+.cmux-conversation .cmux-dashboard-qcard-option,
+.cmux-conversation .cmux-dashboard-qcard-written {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 2px 11px;
+  min-height: 0;
+  border: 0;
+  border-top: 1px solid var(--conversation-line);
+  border-radius: 0;
+  padding: 8px 15px;
+  background: none;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+/* What someone has begun to write in the terminal: nothing to press, so it has no number and does not read as a choice. */
+.cmux-conversation .cmux-dashboard-qcard-written { color: var(--conversation-muted); }
+/* A box to tick stands beside its words, also where they take a second line. */
+.cmux-conversation .cmux-dashboard-qcard span:has(> .cmux-dashboard-qcard-tick) { padding-left: 1.55em; text-indent: -1.55em; }
+.cmux-conversation .cmux-dashboard-qcard span:has(> .cmux-dashboard-qcard-tick) + .cmux-dashboard-qcard-desc { padding-left: calc(1.55 * var(--cmux-read-font-size)); }
+.cmux-conversation .cmux-dashboard-qcard-option:hover:not(:disabled) { background: var(--conversation-hover); }
+/* Where the terminal's own cursor sits is not an answer, so only a ticked option is marked. */
+.cmux-conversation .cmux-dashboard-qcard-option.is-current { outline: none; }
+.cmux-conversation .cmux-dashboard-qcard-option.is-checked { --conversation-muted: color-mix(in srgb, var(--cmux-text) 92%, var(--cmux-bg-solid)); border-color: var(--conversation-line); background: color-mix(in srgb, var(--cmux-accent) 20%, transparent); }
+.cmux-conversation .cmux-dashboard-qcard-tick:not([data-ticked="true"]) { color: var(--conversation-muted); }
+.cmux-conversation .cmux-dashboard-qcard-option:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: -2px; }
+.cmux-conversation .cmux-dashboard-qcard-badge { justify-content: flex-start; min-width: .75em; width: auto; height: auto; border: 0; color: var(--conversation-muted); font: inherit; font-variant-numeric: tabular-nums; }
+.cmux-conversation .cmux-dashboard-qcard-desc { grid-column: 2; color: var(--conversation-muted); font-size: var(--cmux-chat-meta-size); }
+/* The numbers and the composer below already say what the hint and the reply icon say. */
+.cmux-conversation .cmux-dashboard-qcard-footer { display: none; }
+.cmux-conversation .cmux-dashboard-qcard-footer:has(.cmux-dashboard-qcard-option) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 10px 12px; }
+/* Once every question has its answer there is nothing to choose: only to send them, or to change them in the terminal. */
+.cmux-conversation .cmux-dashboard-qcard[data-ask-question-kind="review"] .cmux-dashboard-qcard-options { display: flex; flex-wrap: wrap; gap: 8px; width: auto; margin: 12px 0 13px; }
+.cmux-conversation .cmux-dashboard-qcard[data-ask-question-kind="review"] .cmux-dashboard-qcard-badge { display: none; }
+.cmux-conversation .cmux-dashboard-qcard-footer > .cmux-dashboard-qcard-option,
+.cmux-conversation .cmux-dashboard-qcard[data-ask-question-kind="review"] .cmux-dashboard-qcard-option { display: inline-flex; border: 1px solid var(--conversation-line); border-radius: 7px; padding: 4px 12px; font-size: var(--cmux-chat-meta-size); }
+.cmux-conversation .cmux-dashboard-qcard .cmux-dashboard-qcard-option.is-primary { border-color: var(--cmux-accent); background: var(--cmux-accent); color: var(--cmux-on-accent); font-weight: 700; }
+.cmux-conversation .cmux-dashboard-qcard .cmux-dashboard-qcard-option.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--cmux-accent) 88%, var(--cmux-text)); }
+.cmux-conversation .cmux-dashboard-qcard-result { margin-block: 8px 12px; font-size: var(--cmux-chat-meta-size); }
+.cmux-conversation .cmux-dashboard-qcard-footer > :not(.cmux-dashboard-qcard-option) { display: none; }
+/* What only the terminal can take an answer for. */
+.cmux-conversation .cmux-terminal-answer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-block: 8px 2px;
+  border: 1px solid var(--status-waiting);
+  border-radius: 10px;
+  padding: 7px 9px 7px 15px;
+  background: var(--cmux-surface-solid);
+  color: var(--cmux-text);
+  font: var(--cmux-read-font-size) / 1.6 var(--cmux-font-read);
+}
+.cmux-conversation .cmux-terminal-answer > button { height: 26px; border: 1px solid var(--cmux-accent); border-radius: 7px; padding: 0 12px; background: var(--cmux-accent); color: var(--cmux-on-accent); font: inherit; font-size: var(--cmux-chat-meta-size); font-weight: 700; line-height: 20px; white-space: nowrap; cursor: pointer; }
+.cmux-conversation .cmux-terminal-answer > button:disabled { border-color: var(--conversation-line); background: none; color: var(--conversation-muted); font-weight: 400; cursor: default; }
+.cmux-conversation .cmux-terminal-answer > button:focus-visible { outline: 2px solid var(--cmux-accent); outline-offset: 1px; }
+.cmux-conversation .cmux-composer-box { font-family: var(--cmux-font-read); }
+.cmux-conversation .cmux-composer-box .cmux-composer-field { font-family: inherit; }
+.cmux-conversation .cmux-composer-box :is(.cmux-composer-badge, .cmux-composer-hint) { color: var(--conversation-muted); font-family: inherit; font-size: var(--cmux-chat-meta-size); }
+.cmux-conversation .cmux-composer-box .cmux-composer-field::placeholder { color: var(--conversation-muted); opacity: 1; }
+.cmux-conversation .cmux-composer-box .cmux-composer-send { font-size: var(--cmux-chat-meta-size); }
+/* An outline says that a button can be pressed, so the one that cannot has none. */
+.cmux-conversation .cmux-composer-box .cmux-composer-send:disabled { border-color: transparent; color: var(--conversation-muted); }
+.cmux-conversation .cmux-composer-box .cmux-composer-send.is-stop:enabled { border-color: color-mix(in srgb, var(--cmux-text) 45%, transparent); }
+.cmux-conversation .cmux-dashboard-composer-note { color: var(--conversation-muted); font-family: var(--cmux-font-read); font-size: var(--cmux-chat-meta-size); line-height: 1.5; }
+.cmux-conversation .cmux-dashboard-composer-note.is-error { color: var(--status-error); }
+
+@container conversation (max-width: 440px) {
+  .cmux-conversation .cmux-dashboard-msg.is-user { max-width: 90%; }
+  /* A line that runs out of a narrow block looks cut off rather than scrollable. */
+  .cmux-conversation .cmux-dashboard-markdown-code, .cmux-conversation .cmux-dashboard-markdown-code code { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+@container conversation (max-width: 260px) {
+  .cmux-conversation :is(.cmux-archive-log, .cmux-dashboard-chat, .cmux-conversation-ask),
+  .cmux-conversation .cmux-dashboard-chat-column-body > .cmux-conversation-tail,
+  .cmux-conversation > div.cmux-dashboard-composer { padding-inline: 4px; scrollbar-gutter: stable; }
+  .cmux-conversation .cmux-own { flex-direction: column-reverse; gap: 2px; }
+  .cmux-conversation .cmux-own-time { padding: 0; }
+  .cmux-conversation .cmux-dashboard-msg.is-user { max-width: 100%; }
+  .cmux-conversation .cmux-archive-row[data-step] > .cmux-dashboard-msg.is-agent { padding-left: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cmux-conversation .cmux-turn-line .cmux-turn-toggle svg.lucide { transition: none; }
+}
+@media (forced-colors: active) {
+  .cmux-conversation :is(.cmux-archive-search-active, [data-transcript-jump-active="true"], .is-source-highlighted) { outline: 2px solid CanvasText; }
+  .cmux-conversation .cmux-dashboard-msg.is-user { border: 1px solid CanvasText; }
+}

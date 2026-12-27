@@ -3,9 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as humanSent from "../../src/lib/humanSent";
 import { PaneComposer } from "../../src/components/composer/PaneComposer";
 import { routeReplyImageDrop } from "../../src/components/dashboard/replyImages";
-import { observeSessionInput, resetSessionDraft } from "../../src/lib/inputLineDraft";
+import { observeSessionInput, resetSessionDraft, sessionDraft } from "../../src/lib/inputLineDraft";
 import { logicalSessionId } from "../../src/lib/logicalSessionId";
 import { useComposerStore } from "../../src/stores/composerStore";
 import { useLiveBriefStore } from "../../src/stores/liveBriefStore";
@@ -40,10 +41,11 @@ vi.mock("../../src/components/terminal/terminalCache", () => ({
   registerTerminalCacheEvictionCleanup: () => () => {},
 }));
 vi.mock("../../src/lib/focusController", () => ({
-  focusController: { focusSessionSoon: mocks.focusSessionSoon },
+  focusController: { focusSessionSoon: mocks.focusSessionSoon, request: vi.fn() },
 }));
 vi.mock("../../src/stores/toastStore", () => ({
-  useToastStore: { getState: () => ({ pushToast: mocks.pushToast }) },
+  TOAST_UNDO_DISMISS_MS: 20_000,
+  useToastStore: { getState: () => ({ pushToast: mocks.pushToast }), subscribe: () => () => {} },
 }));
 
 const SESSION = "session-1";
@@ -88,9 +90,10 @@ function pressEnter() {
 }
 
 beforeEach(() => {
+  vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {});
   vi.clearAllMocks();
   mocks.handleSocketCommand.mockResolvedValue({ ok: true, confirmed: true });
-  useComposerStore.setState({ draftBySession: {} });
+  useComposerStore.setState({ draftBySession: {}, unpersistedBySession: {} });
   resetSessionDraft(SESSION);
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -106,6 +109,25 @@ afterEach(() => {
 });
 
 describe("pane composer send", () => {
+  it("marks a single edit without waiting for the send button", () => {
+    const field = textarea();
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "x");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(SESSION, undefined);
+    expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
+  });
+
+  it("marks an explicit send of a restored draft even when the writer fails", async () => {
+    type("restored");
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
+    mocks.handleSocketCommand.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => { pressSendButton(); });
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+    expect(humanSent.noteHumanSent).toHaveBeenCalledBefore(mocks.handleSocketCommand);
+  });
+
   it("keeps the caret in the editor when the send button is pressed", () => {
     render();
     type("hello");
@@ -152,6 +174,34 @@ describe("pane composer send", () => {
       useLiveBriefStore.getState().reset();
     });
 
+    it("pins a forwarded answer through the queue and never merges it into a new draft", async () => {
+      let finish!: () => void;
+      mocks.handleSocketCommand.mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve({ sent: false, reason: "target_changed", textWritten: false, enterWritten: false,
+          message: "対象の状態が変わったため送信を止めました。" });
+      }));
+      type("answer A");
+      const guard = useComposerStore.getState().questionGuardBySession[SESSION];
+      pressEnter();
+      expect(mocks.handleSocketCommand).toHaveBeenCalledExactlyOnceWith("pane.send_text", expect.objectContaining({
+        sessionId: SESSION, expectedAgentKind: "claude", expectedAgentSessionId: "A", enter: true,
+      }));
+      switchConversation();
+      type("new draft");
+      await act(async () => finish());
+      expect(textarea().value).toBe("new draft");
+      const action = mocks.pushToast.mock.calls.at(-1)?.[2];
+      expect(action?.label).toBe("入力欄に戻す");
+      act(() => {
+        useComposerStore.getState().clearDraft(SESSION);
+        action.run();
+      });
+      expect(textarea().value).toBe("answer A");
+      expect(useComposerStore.getState().questionGuardBySession[SESSION]).toEqual(guard);
+      pressEnter();
+      expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+    });
+
     it("sends the first pane draft once after switching conversations without typing an answer", async () => {
       switchConversation();
       type("new task");
@@ -194,6 +244,24 @@ describe("pane composer send", () => {
       expect(mocks.handleSocketCommand).toHaveBeenCalledTimes(1);
       expect(textarea().value).toBe("answer A");
     });
+  });
+
+  it("does not pin an ordinary pane send queued immediately after /clear to the old conversation", async () => {
+    useLiveBriefStore.setState({ briefsBySession: { [SESSION]: {
+      ptySessionId: SESSION, agentKind: "claude", agentSessionId: "old", telemetryHealth: "live",
+    } as LiveSessionBrief } });
+    try {
+      type("/clear");
+      pressEnter();
+      type("next task");
+      await act(async () => pressEnter());
+      expect(mocks.handleSocketCommand.mock.calls.map(([, args]) => args)).toEqual([
+        { sessionId: SESSION, text: expect.stringContaining("/clear"), enter: true },
+        { sessionId: SESSION, text: expect.stringContaining("next task"), enter: true },
+      ]);
+    } finally {
+      useLiveBriefStore.getState().reset();
+    }
   });
 
   it("holds an answer across a conversation switch in the pane", () => {
@@ -321,6 +389,42 @@ describe("pane composer send", () => {
     expect(mocks.pushToast).not.toHaveBeenCalled();
   });
 
+  it("hands off the Codex line again when Enter follows a refused send", async () => {
+    render({ command: "codex", agentKind: "codex" });
+    observeSessionInput(SESSION, "端末の前半と後半");
+    type("別の文");
+    const refused = { sent: false, reason: "terminal_draft", restoreDraft: true };
+    let finish!: () => void;
+    mocks.handleSocketCommand.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(refused); }))
+      .mockResolvedValueOnce(refused);
+    pressEnter();
+    expect(sessionDraft(SESSION).text).toBe("");
+    observeSessionInput(SESSION, "続き");
+    await act(async () => finish());
+    expect(textarea().value).toBe("別の文");
+    await act(async () => pressEnter());
+    expect(mocks.handleSocketCommand.mock.calls).toEqual(["端末の前半と後半", "端末の前半と後半続き"].map(line => [
+      "pane.send_text", { sessionId: SESSION, text: "別の文", enter: true }, undefined, undefined,
+      expect.objectContaining({ clean: true, text: line }),
+    ]));
+  });
+
+  it.each([
+    ["was stopped", () => ({ sent: false, reason: "prompt_unavailable", restoreDraft: true }), "端末の前半続き"],
+    ["failed", () => { throw new Error("PTY_INPUT_BACKPRESSURE"); }, "端末の前半続き"],
+    ["went through", () => ({ confirmed: true }), "続き"],
+  ] as const)("knows the line left in the terminal by a send that %s", async (_name, outcome, left) => {
+    render({ command: "codex", agentKind: "codex" });
+    observeSessionInput(SESSION, "端末の前半");
+    type("別の文");
+    mocks.handleSocketCommand.mockImplementationOnce(async () => {
+      observeSessionInput(SESSION, "続き");
+      return outcome();
+    });
+    await act(async () => pressEnter());
+    expect(sessionDraft(SESSION).text).toBe(left);
+  });
+
   it("moves a shell's pending input line through the same route as the send", async () => {
     // The erase and the message that follows it must not race. pane.send_text
     // serialises per session; the terminal input queue is a separate lane, so
@@ -363,6 +467,7 @@ describe("pane composer send", () => {
     let resolve: ((outcome: unknown) => void) | undefined;
     mocks.handleSocketCommand.mockReturnValue(new Promise((resolveFn) => { resolve = resolveFn; }));
     type("焦って戻さない");
+    act(() => textarea().focus());
     pressEnter();
 
     expect(mocks.focusSessionSoon).not.toHaveBeenCalled();
@@ -373,6 +478,42 @@ describe("pane composer send", () => {
     expect(mocks.focusSessionSoon).toHaveBeenCalledWith(SESSION);
   });
 
+  it.each(["stay", "other field", "background"])("keeps a keyboard send focused until it commits (%s)", async next => {
+    let finish!: (outcome: unknown) => void;
+    mocks.handleSocketCommand.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    type("一通目");
+    const send = container.querySelector<HTMLButtonElement>(".cmux-composer-send")!;
+    // Tab to Send, then activate it without a mousedown (Enter or Space).
+    act(() => { textarea().focus(); send.focus(); });
+    expect(document.activeElement).toBe(send);
+    act(() => send.click());
+    expect(send.disabled).toBe(true);
+    expect(document.activeElement).toBe(textarea());
+    expect(mocks.focusSessionSoon).not.toHaveBeenCalled();
+
+    if (next === "other field") act(() => container.appendChild(document.createElement("input")).focus());
+    if (next === "background") act(() => textarea().blur());
+    await act(async () => finish({ ok: true, confirmed: true }));
+    expect(mocks.focusSessionSoon).toHaveBeenCalledTimes(next === "stay" ? 1 : 0);
+    if (next === "stay") expect(mocks.focusSessionSoon).toHaveBeenCalledWith(SESSION);
+  });
+
+  it.each(["input", "button", "body"] as const)("leaves focus on a new %s when the pane send finishes", async destination => {
+    let finish!: (outcome: unknown) => void;
+    mocks.handleSocketCommand.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    type("一通目");
+    act(() => textarea().focus());
+    pressEnter();
+    const next = destination === "body" ? document.body : container.appendChild(document.createElement(destination));
+    await act(async () => {
+      if (next === document.body) textarea().blur();
+      else next.focus();
+      finish({ ok: true, confirmed: true });
+    });
+    expect(document.activeElement).toBe(next);
+    expect(mocks.focusSessionSoon).not.toHaveBeenCalled();
+  });
+
   it("does not take focus back from someone already typing the next message", async () => {
     // Waiting for the send and then grabbing focus is worse than never grabbing
     // it: the message being typed is cut in half, the first part left in the
@@ -380,6 +521,7 @@ describe("pane composer send", () => {
     let resolve: ((outcome: unknown) => void) | undefined;
     mocks.handleSocketCommand.mockReturnValue(new Promise((resolveFn) => { resolve = resolveFn; }));
     type("一通目");
+    act(() => textarea().focus());
     pressEnter();
     type("二通目を書き始めた");
     await act(async () => {
@@ -469,6 +611,21 @@ describe("pane composer send", () => {
     expect(textarea().value).toBe("");
   });
 
+  it.each([
+    ["terminal_draft", "端末に書きかけの文があります。タブを開いて入力欄を確認してください。"],
+    ["prompt_unavailable", "入力欄が見つかりません。タブを開いて端末を確認してください。"],
+  ])("restores the untouched Claude message after %s", async (reason, message) => {
+    const text = "別の文\n続きの行";
+    type(text);
+    mocks.handleSocketCommand.mockResolvedValueOnce({ sent: false, reason, message, restoreDraft: true,
+      confirmed: false, textWritten: false, enterWritten: false });
+    await act(async () => pressEnter());
+    expect(textarea().value).toBe(text);
+    expect(mocks.pushToast.mock.calls).toEqual([[message, "warning"]]);
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+    expect(mocks.focusSessionSoon).not.toHaveBeenCalled();
+  });
+
   it("restores the unwritten pane draft and warns once on Codex startup timeout", async () => {
     render({ command: "codex", agentKind: "codex" });
     const message = "Codex の起動を確認できなかったため、文は書き込んでいません。";
@@ -481,6 +638,56 @@ describe("pane composer send", () => {
     await act(async () => { await Promise.resolve(); });
     expect(textarea().value).toBe(text);
     expect(mocks.pushToast.mock.calls).toEqual([[message, "warning"]]);
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["codex_image_failed", "画像を付けられませんでした。端末の入力欄を確認してください。", true],
+    ["input_revision", "端末で入力があったため送信を止めました。", true],
+    ["codex_draft_remaining", "端末の入力欄に文が残っています。", false],
+    ["send_in_progress", "ほかの文を送っている途中です。送信が終わってから、もう一度送ってください。", false],
+  ] as const)("restores the pane text and attachment paths without another submit after %s", async (reason, message, textWritten) => {
+    render({ command: "codex", agentKind: "codex" });
+    const text = "見比べてください\nD:/test/a.png\nD:/test/b.png\n";
+    type(text);
+    mocks.handleSocketCommand.mockResolvedValueOnce({ sent: false, confirmed: false, restoreDraft: true,
+      textWritten, enterWritten: false, reason, message });
+    await act(async () => pressEnter());
+    expect(textarea().value).toBe(text);
+    expect(mocks.pushToast.mock.calls).toEqual([[message, "warning"]]);
+    expect(mocks.focusSessionSoon).not.toHaveBeenCalled();
+    expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each(["codex_image_failed", "codex_startup_timeout"])("keeps a later pane edit separate and offers recovery after %s", async reason => {
+    render({ command: "codex", agentKind: "codex" });
+    const first = "先に出した文\nD:/test/image.png";
+    const message = reason === "codex_image_failed" ? "画像を付けられませんでした。" : "起動を確認できませんでした。";
+    let finish!: () => void;
+    mocks.handleSocketCommand.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ sent: false, confirmed: false, reason, message, restoreDraft: true,
+        textWritten: reason === "codex_image_failed", enterWritten: false });
+    }));
+    type(first);
+    pressEnter();
+    type("次の文");
+    await act(async () => finish());
+    expect(textarea().value).toBe("次の文");
+    const action = mocks.pushToast.mock.calls[0][2];
+    expect(action.label).toBe("入力欄に戻す");
+    expect(useComposerStore.getState().paneSendsBySession[SESSION]).toContainEqual(
+      expect.objectContaining({ text: first, savable: true }));
+    act(() => {
+      const transfer = useComposerStore.getState().startPaneSendTransfer([SESSION]);
+      expect(transfer.drafts()).toContainEqual(expect.objectContaining({ text: first, sessionId: SESSION }));
+      transfer.finish(false);
+    });
+    act(() => action.run());
+    expect(textarea().value).toBe("次の文");
+    type("");
+    act(() => action.run());
+    expect(textarea().value).toBe(first);
+    expect(useComposerStore.getState().paneSendsBySession[SESSION]?.some(entry => entry.text === first)).not.toBe(true);
     expect(mocks.handleSocketCommand).toHaveBeenCalledOnce();
   });
 
@@ -677,6 +884,20 @@ describe("pane composer image attachments", () => {
     expect(container.querySelector<HTMLButtonElement>(".cmux-composer-send")!.disabled).toBe(false);
   });
 
+  it("quotes files and images for the shell running at each drop, even on a cmd tab", async () => {
+    render({ command: "cmd.exe" });
+    let cmd = true;
+    mocks.invoke.mockImplementation(async (command: string) => command === "is_session_cmd" && cmd);
+    await drop(["D:/c$x.txt"]);
+    cmd = false;
+    await drop(["D:/$(echo ran).txt"]);
+    await drop(["D:/\x60echo ran\x60.png"]);
+    const line = "\"D:/c$x.txt\" 'D:/$(echo ran).txt' 'D:/\x60echo ran\x60.png'";
+    expect(draft()).toBe(line + " ");
+    await act(async () => pressEnter());
+    expect(sentBody()).toBe(line);
+  });
+
   it("puts quoted image paths on one line for a shell", async () => {
     render(SHELL_TARGET);
     await drop(["D:\\shots\\b c.jpg", "D:\\shots\\a.png"]);
@@ -700,6 +921,7 @@ describe("pane composer image attachments", () => {
     type("見て");
     await drop(["D:\\memo.txt", "D:\\a.png"]);
     mocks.isDirectory.mockResolvedValue(true);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledWith(SESSION, undefined);
     await drop(["D:\\folder.png"]);
     expect(draft()).toBe('見て "D:/memo.txt" "D:/a.png" "D:/folder.png" ');
     expect(mocks.handleSocketCommand).not.toHaveBeenCalled();
@@ -709,6 +931,7 @@ describe("pane composer image attachments", () => {
     type("keep");
     act(() => { useComposerStore.getState().setPendingSend(SESSION, Symbol(), true); });
     await drop(["D:/memo.txt"]);
+    expect(humanSent.noteHumanSent).not.toHaveBeenCalled();
     expect(draft()).toBe("keep");
     expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("送信の確認中"), "warning");
   });

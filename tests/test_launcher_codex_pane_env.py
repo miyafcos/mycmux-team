@@ -68,61 +68,144 @@ codex resume --last
                     "-c", "check_for_update_on_startup=false", "resume", "--last"]
 
 
-@pytest.mark.parametrize("kind,expected_arg", [("codex", None), ("grok", "--continue")])
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_resume_without_id_uses_continue_kind(shell: str, kind: str, expected_arg: str | None) -> None:
-    if shell == "bash" and kind == "codex" and os.name == "nt":
+def test_codex_resume_without_id_starts_fresh(shell: str) -> None:
+    if shell == "bash" and os.name == "nt":
         pytest.skip("Bash fixture is exercised on Mac/Linux")
     executable = shutil.which(shell)
     if not executable:
         pytest.skip(f"{shell} unavailable")
-    if kind == "codex":
-        # Execute the real automatic branch and report helpers, not a partial
-        # extraction with an undefined helper. It must invoke fresh once, emit
-        # one notice, record the missing-ID result and clean the caller env.
-        from test_codex_restore_runtime import run_bash, run_powershell
-        if shell == "bash":
-            run_bash("missing")
-        else:
-            run_powershell("missing", executable)
-        return
-    env = os.environ.copy()
-    env.update(MYCMUX_RESUME=kind, MYCMUX_SESSION_ID="", MYCMUX_PANE_SESSION_ID="test-pane",
-               TEST_LAUNCHER=str(PS))
+    # Execute the real automatic branch and report helpers, not a partial
+    # extraction with an undefined helper. It must invoke fresh once, emit
+    # one notice, record the missing-ID result and clean the caller env.
+    from test_codex_restore_runtime import run_bash, run_powershell
+    if shell == "bash":
+        run_bash("missing")
+    else:
+        run_powershell("missing", executable)
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+@pytest.mark.parametrize("route", ["resume", "menu", "target"])
+def test_grok_resume_without_id_opens_picker_and_keeps_mapping(shell: str, route: str, tmp_path: Path) -> None:
+    check_grok_resume(shell, tmp_path, route, "")
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+def test_grok_resume_registers_the_selected_id_before_launch_without_hooks(shell: str, tmp_path: Path) -> None:
+    check_grok_resume(shell, tmp_path, "resume", "095c0428-930a-403b-b701-f1b8f01a251d")
+
+
+def check_grok_resume(shell: str, tmp_path: Path, route: str, selected: str) -> None:
+    from test_agent_hook_contract import restore_shell
+
+    executable = restore_shell(shell)
+    runtime = tmp_path / "runtime"
+    mapping = runtime / "pane-sessions" / f"{TAB_ID}.txt"
+    mapping.parent.mkdir(parents=True)
+    previous = "grok:bf778167-4a9b-419e-a0eb-eb254ab15358"
+    mapping.write_text(previous, encoding="utf-8")
+    env = {name: os.environ[name] for name in (
+        "PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    ) if name in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), PSModuleAnalysisCachePath=str(tmp_path / "ps-modules"),
+               MYCMUX_SESSION_ID=selected, MYCMUX_PANE_SESSION_ID="test-pane", MYCMUX_RUNTIME_DIR=runtime.as_posix(),
+               MYCMUX_TAB_ID=TAB_ID, TEST_LAUNCHER=str(PS))
+    if route == "resume":
+        env["MYCMUX_RESUME"] = "grok"
+    elif route == "target":
+        env.update(MYCMUX_LAUNCH_TARGET="grok-resume", MYCMUX_ACCOUNT_HOME_KIND="grok",
+                   GROK_HOME=(tmp_path / "account").as_posix())
+
+    # Both the menu and the grok wrapper can allocate an ID. Keep the real
+    # wrapper and only replace the executable and the hook transport.
     if shell == "bash":
         source = SH.read_text(encoding="utf-8")
-        start = source.index('if [ -n "$MYCMUX_RESUME" ]; then')
-        end = source.index('\nfi', start) + 3
-        script = r'''
-__track_codex_session() { :; }
-codex() { printf 'KIND:%s\n' "${__MYCMUX_PENDING_LAUNCH_KIND:-}"; printf 'ARG:%s\n' "$@"; }
-grok() { printf 'KIND:%s\n' "${__MYCMUX_PENDING_LAUNCH_KIND:-}"; printf 'ARG:%s\n' "$@"; }
-''' + source[start:end]
-        helper = source.index("__handoff_with_launch_spec() {")
-        script = source[helper:source.index("\n}\n", helper) + 3] + "__MYCMUX_LAUNCH_MODEL=chosen-model\n__MYCMUX_LAUNCH_EFFORT=\n" + script
-        command = [executable, "-s"]
+
+        def block(first: str, last: str) -> str:
+            start = source.index(first)
+            return source[start:source.index(last, start) + len(last)] + "\n"
+
+        script = "".join(block(f"\n{name}() {{", "\n}") for name in (
+            "__mycmux_with_hook_cap", "__mycmux_grok_with_home", "__grok_session_id_taken", "__grok_new_session_id",
+            "__mycmux_grok_launch_args", "grok", "__write_session_mapping", "__handoff_with_launch_spec",
+            "__launch_grok_picker",
+        )) + r'''
+__MYCMUX_LAUNCH_MODEL=chosen-model
+__MYCMUX_LAUNCH_EFFORT=
+__mycmux_collab_binary() { printf fixture_grok; }
+__mycmux_ensure_dispatch_guard() { :; }
+__mycmux_issue_hook_cap() { printf 'PICKER:%s\n' "${2:-0}" >&2; }
+fixture_grok() {
+    printf 'MAP:%s\n' "$(< "$MYCMUX_RUNTIME_DIR/pane-sessions/$MYCMUX_TAB_ID.txt")"
+    printf 'KIND:%s\n' "$MYCMUX_LAUNCH_KIND"
+    printf 'ARG:%s\n' "$@"
+}
+'''
+        if route == "resume":
+            script += block('if [ -n "$MYCMUX_RESUME" ]; then', "\nfi")
+        else:
+            if route == "target":
+                script += block('if [ -n "$MYCMUX_LAUNCH_TARGET" ]; then', "\nfi")
+            else:
+                script += block("\n  options=(\n", "\n  )") + block("\n  commands=(\n", "\n  )")
+                script += r'''
+for i in "${!options[@]}"; do
+    if [ "${options[$i]}" = "Grok (resume)" ]; then cmd="${commands[$i]}"; break; fi
+done
+'''
+            script += block('\ncase "$cmd" in\n', "\nesac") + '[ -z "$cmd" ]\n'
+        command = [executable, "--noprofile", "--norc", "-s"]
     else:
         script = r'''
+$ErrorActionPreference = 'Stop'
 $src = Get-Content -LiteralPath $env:TEST_LAUNCHER -Raw -Encoding UTF8
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
-foreach ($name in @('Invoke-MycmuxResumeFromEnv', 'Add-MycmuxLaunchSpecToCommandArray', 'Get-MycmuxCommandLeaf')) {
-  $fn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
-  Invoke-Expression $fn.Extent.Text
-}
+$want = @('Invoke-MycmuxResumeFromEnv', 'Invoke-MycmuxGrokPicker', 'Invoke-MycmuxCommandArray',
+          'Add-MycmuxLaunchSpecToCommandArray', 'Get-MycmuxCommandLeaf', 'Write-MycmuxSessionMapping',
+          'New-MycmuxOption', 'Invoke-MycmuxOption', 'Test-MycmuxCommand', 'global:Invoke-MycmuxAgentWithHook',
+          'global:Test-MycmuxGrokSessionIdTaken', 'global:Get-MycmuxGrokSessionId', 'global:Get-MycmuxGrokLaunchArgs',
+          'global:grok')
+$found = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $want}, $true)
+if ($found.Count -ne $want.Count) { throw 'Missing launch helper' }
+foreach ($fn in $found) { Invoke-Expression $fn.Extent.Text }
 $script:MycmuxLaunchModel = 'chosen-model'
-function Start-MycmuxSessionTracking {}
-function Invoke-MycmuxCommandArray { param([string[]]$Command) Write-Output "KIND:$script:MycmuxPendingLaunchKind"; foreach ($arg in $Command) { Write-Output "ARG:$arg" } }
-Invoke-MycmuxResumeFromEnv | Where-Object { $_ -isnot [bool] }
+$global:MycmuxGrokExecutable = 'Test-Grok'
+function Clear-Host {}
+function Get-MycmuxHookCapability {
+  param([string]$Provider, [bool]$Picker)
+  [Console]::Error.WriteLine("PICKER:$([int]$Picker)")
+}
+function Test-Grok {
+  $mapping = Join-Path $env:MYCMUX_RUNTIME_DIR "pane-sessions/$env:MYCMUX_TAB_ID.txt"
+  Write-Output "MAP:$([IO.File]::ReadAllText($mapping).Trim())"
+  Write-Output "KIND:$env:MYCMUX_LAUNCH_KIND"
+  foreach ($arg in $args) { Write-Output "ARG:$arg" }
+}
+if ($env:MYCMUX_RESUME) {
+  Invoke-MycmuxResumeFromEnv | Where-Object { $_ -isnot [bool] }
+} else {
+  foreach ($item in $ast.EndBlock.Statements) {
+    if ($item -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $item.Left.Extent.Text -in @('$Options', '$LaunchTargets')) { Invoke-Expression $item.Extent.Text }
+  }
+  if ($env:MYCMUX_LAUNCH_TARGET) { Invoke-MycmuxOption $LaunchTargets[$env:MYCMUX_LAUNCH_TARGET] }
+  else { Invoke-MycmuxOption ($Options | Where-Object Label -eq 'Grok (resume)') }
+}
 '''
         command = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
-    result = subprocess.run(command, input=script if shell == "bash" else None, env=env,
-                            text=True, capture_output=True, encoding="utf-8", timeout=60)
-    assert result.returncode == 0, result.stderr
-    assert "KIND:resume" in result.stdout
-    assert f"ARG:{expected_arg}" in result.stdout
+    result = subprocess.run(command, input=script if shell == "bash" else None, env=env, cwd=tmp_path,
+                            text=True, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"PICKER:{int(not selected)}" in result.stderr.splitlines()
+    assert "KIND:resume" in result.stdout.splitlines()
+    expected = f"grok:{selected}" if selected else previous
+    assert f"MAP:{expected}" in result.stdout.splitlines()
+    assert mapping.read_text(encoding="utf-8").strip() == expected
     args = [line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")]
-    assert args[-4:] == ["--model", "chosen-model", "--no-alt-screen", expected_arg]
-
+    account = ["--no-leader"] if route == "target" else []
+    selector = ["--resume", selected] if selected else []
+    assert args == [*account, "--model", "chosen-model", "--no-alt-screen", "--permission-mode", "auto", *selector]
 
 
 @pytest.mark.parametrize("engine", ["bash", "powershell"])

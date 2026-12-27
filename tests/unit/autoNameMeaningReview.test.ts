@@ -1,5 +1,6 @@
 import { uncertainName } from "./helpers/autoNameRetainedContract";
-import { expect, it } from "vitest";
+import { beforeEach, expect, it } from "vitest";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { buildLocalGroupingScan } from "../../src/components/layout/groupingLocalPlan";
 import { buildAutoNameEvidence, type AutoNameScan, type AutoNameEvidence, type NamingMaterial } from "../../src/lib/autoNameMaterial";
 import { createAutoNamePolicy, deriveAutoName, UNKNOWN_AUTO_NAME } from "../../src/lib/autoNamePolicy";
@@ -7,6 +8,9 @@ import { aggregateWorkspaceName } from "../../src/lib/autoWorkspaceNaming";
 import type { SemanticEventEnvelope } from "../../src/lib/livebrief";
 import type { Workspace } from "../../src/types";
 import { fixtureMaterial } from "./helpers/autoNamingInvariants";
+// The rule over all tabs names a workspace only while AI names are off.
+beforeEach(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
+
 function evidence(text: string): AutoNameEvidence {
   return { id: "t", workspaceId: "w", binding: "binding", contentKey: text, instructions: text ? [text] : [], activity: [], files: [], taskTitle: "", cwd: "", evidenceRefs: ["u"] };
 }

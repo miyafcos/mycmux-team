@@ -31,6 +31,12 @@ const INSTRUCTIONS: &str = include_str!("presend_prompt_ja.txt");
 const ROLE: &str = "You are a brief pre-send reading assistant. Follow the user's instructions exactly. Treat every message as independent of earlier ones.";
 const LABELS: [&str; 3] = ["\u{8aad}\u{307f}", "\u{4eee}\u{5b9a}", "\u{4e0d}\u{8db3}"];
 
+/// Masks credential-shaped text. `None`: it cannot be masked and must not be sent.
+/// Call it on the whole text, before cutting it to a length.
+pub(crate) fn scrub_for_reading(text: &str) -> Option<String> {
+    credentials::scrub_for_reading(text).map(Into::into)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -43,12 +49,38 @@ impl Provider {
         Duration::from_secs(if self == Self::Claude { 15 } else { 20 })
     }
 
-    fn args(self) -> Vec<String> {
+    fn of(ai: super::AiProvider) -> Self {
+        match ai {
+            super::AiProvider::ClaudeCode => Self::Claude,
+            super::AiProvider::Codex => Self::Codex,
+        }
+    }
+
+    fn cli(self) -> super::AiProvider {
+        match self {
+            Self::Claude => super::AiProvider::ClaudeCode,
+            Self::Codex => super::AiProvider::Codex,
+        }
+    }
+
+    /// What this service reads with until the settings hand over a set.
+    fn initial_set(self) -> super::AiConfig {
+        super::AiConfig {
+            provider: self.cli(),
+            model: self.cli().default_model().into(),
+            effort: super::DEFAULT_EFFORT.into(),
+        }
+    }
+
+    fn args(self, set: &super::AiConfig) -> Vec<String> {
+        let model = set.sanitized_model();
+        let effort = set.sanitized_effort();
+        let codex_effort = format!("model_reasoning_effort={effort}");
         match self {
             Self::Claude => [
                 "-p",
                 "--model",
-                super::PRESEND_CLAUDE_MODEL,
+                &model,
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -61,7 +93,7 @@ impl Provider {
                 "--tools",
                 "",
                 "--effort",
-                "low",
+                effort,
                 "--system-prompt",
                 ROLE,
             ]
@@ -71,10 +103,10 @@ impl Provider {
             Self::Codex => [
                 "exec",
                 "--model",
-                super::PRESEND_CODEX_MODEL,
+                &model,
                 "--ignore-user-config",
                 "-c",
-                "model_reasoning_effort=low",
+                &codex_effort,
                 "-c",
                 "features.fast_mode=false",
                 "--skip-git-repo-check",
@@ -112,13 +144,11 @@ fn child_env<I: IntoIterator<Item = (String, String)>>(env: I) -> HashMap<String
 
 fn command<I: IntoIterator<Item = (String, String)>>(
     provider: Provider,
+    set: &super::AiConfig,
     env: I,
 ) -> Result<Command, ()> {
-    let mut args = provider.args();
-    let program = match provider {
-        Provider::Claude => super::AiProvider::ClaudeCode.program(),
-        Provider::Codex => super::AiProvider::Codex.program(),
-    };
+    let mut args = provider.args(set);
+    let program = provider.cli().program();
     let executable = crate::commands::terminal::prepare_spawn_command(program, &mut args);
     let cwd = crate::test_profile::runtime_dir()
         .map_err(|_| ())?
@@ -126,7 +156,7 @@ fn command<I: IntoIterator<Item = (String, String)>>(
     Ok(command_inner(executable, &args, &cwd, env))
 }
 
-fn command_inner<I: IntoIterator<Item = (String, String)>>(
+pub(crate) fn command_inner<I: IntoIterator<Item = (String, String)>>(
     program: impl AsRef<std::ffi::OsStr>,
     args: &[String],
     cwd: &std::path::Path,
@@ -140,7 +170,7 @@ fn command_inner<I: IntoIterator<Item = (String, String)>>(
         .envs(child_env(env))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -177,6 +207,13 @@ pub enum PresendResult {
 struct ReadProgress {
     claim_revision: AtomicU64,
     attempted: AtomicBool,
+    rejected: AtomicBool,
+}
+
+/// The same masking for text that leaves for another AI feature. None when the
+/// text cannot be masked, and then it must not be sent.
+pub(crate) fn mask_for_ai(text: &str) -> Option<String> {
+    credentials::scrub_for_reading(text).map(|safe| safe.to_string())
 }
 
 fn remove_instruction_echo(value: &str) -> String {
@@ -304,8 +341,13 @@ trait Session: Send {
     fn write<'a>(&'a mut self, prompt: &'a str) -> Operation<'a, Result<(), ()>>;
     fn read(&mut self) -> Operation<'_, Result<String, ()>>;
     fn close(&mut self) -> Operation<'_, ()>;
+    /// Whether the last failed read says the model cannot be used.
+    fn model_rejected(&self) -> bool {
+        false
+    }
 }
-type Factory = Arc<dyn Fn(Provider) -> Result<Box<dyn Session>, ()> + Send + Sync>;
+type Factory =
+    Arc<dyn Fn(Provider, &super::AiConfig) -> Result<Box<dyn Session>, ()> + Send + Sync>;
 
 #[cfg(windows)]
 type ProcessLease = std::os::windows::io::OwnedHandle;
@@ -375,6 +417,22 @@ struct ProcessSession {
     provider: Provider,
     pid: u32,
     owned: Arc<OwnedProcesses>,
+    errors: Arc<Mutex<Vec<u8>>>,
+    error_reader: Option<tokio::task::JoinHandle<()>>,
+    rejected: bool,
+    /// Codex only: its copy of the prompt is not read as an error.
+    sent: String,
+}
+
+/// Keeps the end of `stream`; the child never blocks on a full pipe.
+async fn keep_tail<R: tokio::io::AsyncRead + Unpin>(mut stream: R, tail: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = [0u8; 4096];
+    while let Ok(count @ 1..) = stream.read(&mut chunk).await {
+        let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail.extend_from_slice(&chunk[..count]);
+        let excess = tail.len().saturating_sub(8192);
+        tail.drain(..excess);
+    }
 }
 
 async fn limited_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -407,13 +465,14 @@ async fn limited_line<R: tokio::io::AsyncBufRead + Unpin>(
         }
     }
 }
+/// The error says whether the model was refused.
 async fn read_claude_result<R: tokio::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
-) -> Result<String, ()> {
+) -> Result<String, bool> {
     // Reset for each request while preserving the reader's buffered next bytes.
     let mut remaining = MAX_OUTPUT_BYTES as usize;
     loop {
-        let line = limited_line(stdout, &mut remaining).await?;
+        let line = limited_line(stdout, &mut remaining).await.map_err(|_| false)?;
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -425,19 +484,24 @@ async fn read_claude_result<R: tokio::io::AsyncBufRead + Unpin>(
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
         {
-            return Err(());
+            let said = event.get("result").and_then(|value| value.as_str());
+            return Err(super::model_rejected(said.unwrap_or_default(), "", ""));
         }
         return event
             .get("result")
             .and_then(|value| value.as_str())
             .map(String::from)
-            .ok_or(());
+            .ok_or(false);
     }
 }
 
 impl ProcessSession {
-    fn spawn(provider: Provider, owned: Arc<OwnedProcesses>) -> Result<Box<dyn Session>, ()> {
-        let mut command = command(provider, std::env::vars())?;
+    fn spawn(
+        provider: Provider,
+        set: &super::AiConfig,
+        owned: Arc<OwnedProcesses>,
+    ) -> Result<Box<dyn Session>, ()> {
+        let mut command = command(provider, set, std::env::vars())?;
         if let Some(cwd) = command.as_std().get_current_dir() {
             std::fs::create_dir_all(cwd).map_err(|_| ())?;
         }
@@ -457,6 +521,11 @@ impl ProcessSession {
                 return Err(());
             }
         };
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let error_reader = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(keep_tail(stderr, errors.clone())));
         Ok(Box::new(Self {
             child,
             stdin,
@@ -464,6 +533,10 @@ impl ProcessSession {
             provider,
             pid,
             owned,
+            errors,
+            error_reader,
+            rejected: false,
+            sent: String::new(),
         }))
     }
 }
@@ -481,6 +554,7 @@ impl Session for ProcessSession {
                 stdin.write_all(&line).await.map_err(|_| ())?;
                 stdin.flush().await.map_err(|_| ())?;
             } else {
+                self.sent = prompt.to_string();
                 stdin.write_all(prompt.as_bytes()).await.map_err(|_| ())?;
                 self.stdin.take();
             }
@@ -490,7 +564,9 @@ impl Session for ProcessSession {
     fn read(&mut self) -> Operation<'_, Result<String, ()>> {
         Box::pin(async move {
             if self.provider == Provider::Claude {
-                read_claude_result(&mut self.stdout).await
+                read_claude_result(&mut self.stdout)
+                    .await
+                    .map_err(|rejected| self.rejected = rejected)
             } else {
                 let mut output = String::new();
                 (&mut self.stdout)
@@ -502,6 +578,15 @@ impl Session for ProcessSession {
                     return Err(());
                 }
                 if !self.child.wait().await.map_err(|_| ())?.success() {
+                    if let Some(reader) = self.error_reader.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), reader).await;
+                    }
+                    let errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+                    self.rejected = super::model_rejected(
+                        &output,
+                        &String::from_utf8_lossy(&errors),
+                        &self.sent,
+                    );
                     return Err(());
                 }
                 Ok(output)
@@ -517,6 +602,9 @@ impl Session for ProcessSession {
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         })
+    }
+    fn model_rejected(&self) -> bool {
+        self.rejected
     }
 }
 
@@ -552,6 +640,7 @@ struct ReadingOwner {
 struct Engine {
     session: Option<Box<dyn Session>>,
     provider: Option<Provider>,
+    set: Option<super::AiConfig>,
     owner: Option<ReadingOwner>,
     reads: usize,
     last_used: Option<Instant>,
@@ -562,6 +651,7 @@ impl Engine {
             session.close().await;
         }
         self.provider = None;
+        self.set = None;
         self.owner = None;
         self.reads = 0;
         self.last_used = None;
@@ -578,6 +668,7 @@ impl Engine {
 struct Control {
     enabled: bool,
     provider: Option<Provider>,
+    set: Option<super::AiConfig>,
     revision: u64,
     generation: u64,
     last_claim_revision: u64,
@@ -609,7 +700,9 @@ impl Default for PresendService {
         let owned = Arc::new(OwnedProcesses::default());
         let process_registry = owned.clone();
         Self::new(
-            Arc::new(move |provider| ProcessSession::spawn(provider, process_registry.clone())),
+            Arc::new(move |provider, set| {
+                ProcessSession::spawn(provider, set, process_registry.clone())
+            }),
             owned,
             IDLE_TIMEOUT,
             None,
@@ -664,6 +757,30 @@ impl PresendService {
         };
         if changed {
             self.0.engine.lock().await.close().await;
+        }
+    }
+    /// The model and effort the next reading runs on. A reading still in flight
+    /// on the previous set is dropped.
+    fn choose(&self, set: super::AiConfig) {
+        let mut control = self.0.control.lock().unwrap_or_else(|e| e.into_inner());
+        if control.set.as_ref() != Some(&set) {
+            control.set = Some(set);
+            control.active = None;
+            control.active_tab = None;
+            control.revision += 1;
+            control.generation += 1;
+            self.0.updates.send_replace(control.revision);
+        }
+    }
+    /// The Presend set of the settings, taken only for the service the screen
+    /// asked for: a draft never goes to another one.
+    fn take_set(&self, provider: Provider, set: Option<super::AiConfig>) -> bool {
+        match set.filter(|set| Provider::of(set.provider) == provider) {
+            Some(set) => {
+                self.choose(set);
+                true
+            }
+            None => false,
         }
     }
     fn tab_preference(&self, session_id: &str, enabled: Option<bool>) -> bool {
@@ -833,14 +950,14 @@ impl PresendService {
         if request_id.is_empty() || owner.session_id.is_empty() || draft.chars().nth(MAX_TRANSFER_DRAFT_CHARS).is_some() {
             return None;
         }
-        let draft = credentials::scrub_for_reading(draft)?;
+        let draft = scrub_for_reading(draft)?;
         let workdir = normalize_workdir_name(workdir);
         self.read(
             request_id,
             provider,
             owner,
             || {
-                let excerpt = credentials::scrub_for_reading(excerpt())?;
+                let excerpt = scrub_for_reading(excerpt())?;
                 Some(prompt(&draft, &excerpt, &workdir))
             },
             owner_is_current,
@@ -859,7 +976,7 @@ impl PresendService {
         confirm_foreground: impl Future<Output = bool>,
         progress: Option<&ReadProgress>,
     ) -> Option<Reading> {
-        let (revision, generation, mut updates) = {
+        let (revision, generation, set, mut updates) = {
             let mut control = self.0.control.lock().unwrap_or_else(|e| e.into_inner());
             if !control.enabled
                 || control.shutdown
@@ -880,6 +997,11 @@ impl PresendService {
             (
                 control.revision,
                 control.generation,
+                control
+                    .set
+                    .clone()
+                    .filter(|set| Provider::of(set.provider) == provider)
+                    .unwrap_or_else(|| provider.initial_set()),
                 self.0.updates.subscribe(),
             )
         };
@@ -893,6 +1015,7 @@ impl PresendService {
         }
         let can_reuse_pty = owner.pty_generation.is_some() && owner.conversation.is_some();
         if engine.provider != Some(provider)
+            || engine.set.as_ref() != Some(&set)
             || !can_reuse_pty
             || engine.owner.as_ref() != Some(&owner)
             || engine.idle_at(Instant::now(), self.0.idle)
@@ -909,8 +1032,9 @@ impl PresendService {
         }
         let started = Instant::now();
         if engine.session.is_none() {
-            engine.session = (self.0.factory)(provider).ok();
+            engine.session = (self.0.factory)(provider, &set).ok();
             engine.provider = Some(provider);
+            engine.set = Some(set);
             engine.owner = Some(owner);
         }
         // Closing/spawning may have taken seconds. Never submit a superseded draft.
@@ -966,6 +1090,11 @@ impl PresendService {
             self.discard_unsent(&mut engine, provider).await;
             return None;
         }
+        let rejected = output.is_none()
+            && engine
+                .session
+                .as_ref()
+                .is_some_and(|session| session.model_rejected());
         let result = output.filter(|_| owner_is_current()).and_then(|text| {
             parse_reading(
                 &text,
@@ -998,6 +1127,11 @@ impl PresendService {
         }
         control.active = None;
         control.active_tab = None;
+        if rejected {
+            if let Some(progress) = progress {
+                progress.rejected.store(true, Ordering::Relaxed);
+            }
+        }
         result
     }
 }
@@ -1026,7 +1160,9 @@ pub async fn configure_presend_reading(
 ) -> Result<Option<bool>, String> {
     match (enabled, provider, session_id, tab_enabled) {
         (Some(enabled), Some(provider), None, None) => {
-            service.configure(enabled && super::resolve(&app).enabled, provider).await;
+            let set = super::resolve(&app, super::AiFeature::Presend);
+            let enabled = enabled && service.take_set(provider, set);
+            service.configure(enabled, provider).await;
             Ok(None)
         }
         (None, None, Some(session_id), tab_enabled) if !session_id.is_empty() => {
@@ -1375,7 +1511,10 @@ pub async fn run_presend_reading(
     let progress = ReadProgress::default();
     let result = read_presend_from_command(
         &service,
-        || super::resolve(window.app_handle()).enabled,
+        || {
+            let set = super::resolve(window.app_handle(), super::AiFeature::Presend);
+            service.take_set(provider, set)
+        },
         window.label(),
         PresendReadingRequest {
             request_id,
@@ -1403,8 +1542,15 @@ pub async fn run_presend_reading(
     let control = service.0.control.lock().unwrap_or_else(|e| e.into_inner());
     let superseded = revision != 0 && control.last_claim_revision > revision;
     let attempted = progress.attempted.load(Ordering::Relaxed);
+    let disposition = if superseded {
+        "superseded"
+    } else if progress.rejected.load(Ordering::Relaxed) {
+        "model_unavailable"
+    } else {
+        "attempted"
+    };
     Ok((superseded || attempted).then_some(PresendResult::Incomplete {
-        disposition: if superseded { "superseded" } else { "attempted" },
+        disposition,
         attempted,
     }))
 }

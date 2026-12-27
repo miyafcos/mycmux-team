@@ -80,8 +80,10 @@ describe("UI font source", () => {
   });
 
   it("keeps inline and fenced code monospace inside the tab conversation", () => {
-    const css = readFileSync(new URL("../../src/components/terminal/AgentTabConversation.css", import.meta.url), "utf8");
-    expect(css).toMatch(/\.terminal-transcript-panel--tab \.cmux-dashboard-markdown-inline-code\s*\{[^}]*font-family:\s*var\(--cmux-font-mono\)/);
-    expect(css).toMatch(/\.terminal-transcript-panel--tab pre\s*\{[^}]*font-family:\s*var\(--cmux-font-mono\)/);
+    const css = readFileSync(new URL("../../src/components/dashboard/Conversation.css", import.meta.url), "utf8");
+    const panel = readFileSync(new URL("../../src/components/terminal/TerminalTranscriptPanel.tsx", import.meta.url), "utf8");
+    expect(panel).toContain("terminal-transcript-panel--tab cmux-conversation");
+    expect(css).toMatch(/\.cmux-conversation \.cmux-dashboard-markdown-inline-code\s*\{[^}]*font-family:\s*var\(--cmux-font-mono\)/);
+    expect(css).toMatch(/\.cmux-conversation \.cmux-dashboard-markdown-code\s*\{[^}]*font-family:\s*var\(--cmux-font-mono\)/);
   });
 });

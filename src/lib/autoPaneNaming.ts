@@ -10,23 +10,27 @@ import { readAutoNameScan, isRecordlessTab, liveNamingBinding, liveNamingMateria
 import { createAutoNamePolicy, isAutomaticNameTarget, UNKNOWN_AUTO_NAME } from "./autoNamePolicy";
 import { isRecordlessAgentKind } from "./agentDisplayKind";
 import { useLiveBriefStore } from "../stores/liveBriefStore";
-import { aggregateWorkspaceName, createAutoWorkspaceNamePolicy, type WorkspaceNameSummary } from "./autoWorkspaceNaming";
+import { aggregateWorkspaceName, createAutoWorkspaceNamePolicy, peerWorkspaceNames, workspaceNameAllocator, type WorkspaceNameSummary } from "./autoWorkspaceNaming";
 import { useAutoNameRuntimeStore, isPaneNameHeld, isWorkspaceNameHeld, pruneNamingRuntime } from "../stores/autoNameRuntimeStore";
 import { namingBinding, type AutoNameScan } from "./autoNameMaterial";
 import type { PaneIdentityResult } from "./paneIdentity";
 import { reportAutoNameFailures } from "./autoNameDiagnostics";
 import { getTabDisplayLabel } from "./tabDisplayLabel";
+import { onNamingSwitch, shownTabName } from "./tabNames";
 
 export const AUTO_PANE_NAMING_DEBOUNCE_MS = 350;
 export const AUTO_PANE_NAMING_INTERVAL_MS = 30_000;
 export interface AutoPaneNamingDependencies {
   enabled: () => boolean;
   workspaceEnabled?: () => boolean;
-  afterIdentify?: (scan: GroupingScan) => void;
+  peerNames?: typeof peerWorkspaceNames;
+  afterIdentify?: (scan: GroupingScan, peers?: ReadonlySet<string> | null) => void;
   scan: () => Promise<GroupingScan>;
   identify: (scan: GroupingScan) => PaneIdentityResult;
   nextCheckMs?: () => number | undefined;
   bindingMatches?: (evidence: GroupingScan["tabs"][number], tab: PaneTab, pane: Pane) => boolean;
+  /** An AI or agent-given name is on this tab; no rule name goes over it. */
+  namedElsewhere?: (tab: PaneTab) => boolean;
   workspaces: () => Workspace[];
   subscribe: (listener: () => void) => () => void;
   setDisplayName: (workspaceId: string, paneId: string, tabId: string, name: string | undefined) => void;
@@ -41,8 +45,8 @@ export function buildAutoPaneNamingSignature(tab: {
     tab.agentSessionId, tab.sessionTitle, tab.taskTitle]);
 }
 function materialSignature(workspaces: Workspace[]): string {
-  return JSON.stringify(workspaces.map(w => [w.id, w.name, w.nameSource, w.status, w.panes.map(p => [p.id, p.tabs.map(t =>
-    [buildAutoPaneNamingSignature(t), t.sessionId, t.origin, t.lifecycle])])]));
+  return JSON.stringify(workspaces.map(w => [w.id, w.name, w.nameSource, w.status, w.panes.map(p => [p.id, p.activeTabId, p.tabs.map(t =>
+    [buildAutoPaneNamingSignature(t), t.sessionId, t.agentAccountId, t.origin, t.lifecycle])])]));
 }
 function metadataMaterialSignature(metadata: ReturnType<typeof usePaneMetadataStore.getState>["metadata"]): string {
   return JSON.stringify(Object.entries(metadata).map(([id, m]) => [id, m.cwd, m.agentKind, m.agentSessionId, m.claudeSessionId]));
@@ -58,7 +62,9 @@ function defaultDependencies(): AutoPaneNamingDependencies {
     enabled: () => useSettingsStore.getState().autoPaneNamingEnabled,
     workspaceEnabled: () => useSettingsStore.getState().autoWorkspaceNamingEnabled,
     scan: readAutoNameScan,
+    peerNames: peerWorkspaceNames,
     bindingMatches: (evidence, tab, pane) => namingBinding(evidence) === liveNamingBinding(tab, pane),
+    namedElsewhere: tab => shownTabName(tab) !== undefined,
     identify: scan => {
       const nextRevision = useAutoNameRuntimeStore.getState().revision;
       if (nextRevision !== revision) {
@@ -70,7 +76,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
       return policy.identify(scan);
     },
     nextCheckMs: () => policy.nextCheckMs(),
-    afterIdentify: scan => {
+    afterIdentify: (scan, peers) => {
       const current = useWorkspaceListStore.getState();
       const scanned = new Map(scan.tabs.map(tab => [tab.id, tab]));
       const currentMeanings = (workspaces: Workspace[]) => new Map([...policy.meanings()].filter(([id, meaning]) => {
@@ -85,6 +91,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
       const descriptions = new Map<string, string>();
       const summaries = new Map<string, WorkspaceNameSummary>();
       const patches = [];
+      const allocateName = workspaceNameAllocator(current.workspaces, peers);
       const workspaceIds = new Set(current.workspaces.map(w => w.id));
       workspacePolicy.prune(workspaceIds);
       pruneNamingRuntime(workspaceIds, new Set(current.workspaces.flatMap(w => w.panes.flatMap(p => p.tabs.map(t => t.id)))));
@@ -92,6 +99,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
         const summary = aggregateWorkspaceName(workspace, meanings, liveNamingBinding, isRecordlessTab);
         descriptions.set(workspace.id, summary.description); summaries.set(workspace.id, summary);
         if (!useSettingsStore.getState().autoWorkspaceNamingEnabled || isWorkspaceNameHeld(workspace.id, summary.key)) continue;
+        if (workspace.nameSource === "auto" && summary.name) summary.name = allocateName(workspace, summary.name);
         const name = workspacePolicy.candidate(workspace, summary);
         if (name) patches.push({ id: workspace.id, expectedName: workspace.name, expectedSource: "auto" as const, name, nameSource: "auto" as const });
       }
@@ -114,6 +122,7 @@ function defaultDependencies(): AutoPaneNamingDependencies {
       let metadataSignature = metadataMaterialSignature(usePaneMetadataStore.getState().metadata);
       let liveSignature = liveNamingMaterialSignature(useLiveBriefStore.getState());
       const unsubscribers = [
+        onNamingSwitch(listener),
         useAutoNameRuntimeStore.subscribe((state, previous) => { if (state.revision !== previous.revision) listener(); }),
         useLiveBriefStore.subscribe((state, previous) => {
           if (state.briefsBySession === previous.briefsBySession && state.eventsBySession === previous.eventsBySession && state.listEventsBySession === previous.listEventsBySession) return;
@@ -180,16 +189,18 @@ export function createAutoPaneNamingScheduler(deps: AutoPaneNamingDependencies =
     running = true; dirty = false;
     const token = epoch;
     try {
+      const peers = deps.workspaceEnabled?.() ? deps.peerNames?.() : undefined;
       const scan = await deps.scan();
+      const reserved = peers && await peers;
       if (!started || !active() || token !== epoch) return;
       const identities = deps.identify(scan);
-      deps.afterIdentify?.(scan);
+      deps.afterIdentify?.(scan, reserved);
       const scanned = new Map(scan.tabs.map(t => [t.id, t]));
       for (const workspace of deps.workspaces().filter(w => w.status !== "stopped")) for (const pane of workspace.panes) for (const tab of pane.tabs) {
         const evidence = scanned.get(tab.id); const identity = identities.tabs.get(tab.id);
         if (!deps.enabled() || !evidence || !identity || evidence.sessionId !== tab.sessionId || evidence.label !== (tab.label ?? "")
           || evidence.labelSource !== tab.labelSource || !isAutomaticNameTarget(tab)
-          || evidence.workspaceId !== workspace.id || evidence.paneId !== pane.id) continue;
+          || evidence.workspaceId !== workspace.id || evidence.paneId !== pane.id || deps.namedElsewhere?.(tab)) continue;
         // A placeholder given to the shell before such a CLI started would stay for good:
         // the live overlay has no kind for it, so the binding below never matches again.
         const recordless = isRecordlessAgentKind(evidence.agentKind);
@@ -231,6 +242,13 @@ export function createAutoPaneNamingScheduler(deps: AutoPaneNamingDependencies =
     timer = undefined; interval = undefined;
   }, runNow: async () => { start(); await execute(); }, get running() { return running; } };
 }
-const scheduler = createAutoPaneNamingScheduler();
-export const startAutoPaneNaming = () => scheduler.start();
-export const stopAutoPaneNaming = () => scheduler.stop();
+// Each window owns its layout. Only the AI runner needs the shared role.
+let scheduler: AutoPaneNamingScheduler | undefined;
+export function startAutoPaneNaming() {
+  scheduler ??= createAutoPaneNamingScheduler();
+  scheduler.start();
+}
+export function stopAutoPaneNaming() {
+  scheduler?.stop();
+  scheduler = undefined;
+}

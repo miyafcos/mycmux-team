@@ -9,8 +9,7 @@ import { NotificationsTab } from "./tabs/NotificationsTab";
 import { KeybindingsTab } from "./tabs/KeybindingsTab";
 import { LauncherTab } from "./tabs/LauncherTab";
 import { launcherTabStrings } from "./tabs/launcherTabStrings";
-import { AiTab } from "./tabs/AiTab";
-import { AutomationTab } from "./tabs/AutomationTab";
+import { FeaturesTab } from "./tabs/FeaturesTab";
 import { UsageTab } from "./tabs/UsageTab";
 import type { AccountManagementSection } from "../../lib/tabAccounts";
 import { IntegrationsTab } from "./tabs/IntegrationsTab";
@@ -19,7 +18,13 @@ import { PocketTab } from "./tabs/PocketTab";
 import { AppInfoTab } from "./tabs/AppInfoTab";
 import { tabBodyStyle } from "./tabStyles";
 import { onlineStrings } from "../online/onlineStrings";
-import { aiSettingsStrings, petSettingsStrings, settingsStrings } from "./settingsStrings";
+import { petSettingsStrings, settingsStrings } from "./settingsStrings";
+import { dockLayout, settingsNavAbove } from "../../lib/settingsDock";
+import { focusController } from "../../lib/focusController";
+import { useThemeStore } from "../../stores/themeStore";
+import { useUiStore } from "../../stores/uiStore";
+import { useDashboardViewStore } from "../../stores/dashboardViewStore";
+import { uiTextVars } from "../layout/themeVars";
 
 export type ActiveSettingsTabId =
   | "appearance"
@@ -28,9 +33,8 @@ export type ActiveSettingsTabId =
   | "notifications"
   | "keybindings"
   | "launcher"
-  | "ai"
-  | "automation"
   | "usage"
+  | "features"
   | "integrations"
   | "savepoints"
   | "pocket"
@@ -38,7 +42,9 @@ export type ActiveSettingsTabId =
 
 export type LegacySettingsTabId =
   | "resume"
-  | "agentServices";
+  | "agentServices"
+  | "ai"
+  | "automation";
 
 export type SettingsTabId =
   | ActiveSettingsTabId
@@ -52,9 +58,10 @@ export const SETTINGS_TAB_ID_MAP: Record<SettingsTabId, ActiveSettingsTabId> = {
   keybindings: "keybindings",
   launcher: "launcher",
   resume: "launcher",
-  agentServices: "launcher",
-  ai: "ai",
-  automation: "automation",
+  agentServices: "usage",
+  ai: "features",
+  automation: "features",
+  features: "features",
   usage: "usage",
   integrations: "integrations",
   savepoints: "savepoints",
@@ -101,9 +108,8 @@ export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
     label: settingsStrings.sections.agentsAndAi,
     tabs: [
       { id: "launcher", label: launcherTabStrings.tabLabel },
-      { id: "ai", label: aiSettingsStrings.tabLabel },
-      { id: "automation", label: aiSettingsStrings.automationTabLabel },
       { id: "usage", label: settingsStrings.tabs.usage },
+      { id: "features", label: settingsStrings.tabs.features },
     ],
   },
   {
@@ -134,15 +140,16 @@ function NavItem({ label, isActive, badge, onSelect }: NavItemProps) {
       onClick={onSelect}
       style={{
         width: "100%",
-        padding: "8px 14px",
+        padding: "8px 12px",
         border: "none",
         cursor: "pointer",
-        fontSize: 12,
+        fontSize: "var(--cmux-text-13)",
         textAlign: "left",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        gap: 8,
+        flexWrap: "wrap",
+        gap: "0 8px",
       }}
     >
       <span style={{ lineHeight: 1.4 }}>
@@ -152,7 +159,7 @@ function NavItem({ label, isActive, badge, onSelect }: NavItemProps) {
         <span
           style={{
             color: "var(--cmux-usage-warn)",
-            fontSize: 11,
+            fontSize: "var(--cmux-text-12)",
             fontWeight: 700,
             flexShrink: 0,
           }}
@@ -177,7 +184,7 @@ function CloseButton({ onClose }: { onClose: () => void }) {
         borderRadius: 6,
         background: "transparent",
         cursor: "pointer",
-        fontSize: 13,
+        fontSize: "var(--cmux-text-13)",
         lineHeight: 1,
       }}
     >
@@ -227,17 +234,39 @@ export default function SettingsDialog({
     }
   }, [activeTab]);
 
-  const navigateFromBody = (tab: ActiveSettingsTabId) => {
-    pendingFocusIdRef.current =
-      tab === "automation"
-        ? "cmux-delegation-watch-notify-heading"
-        : tab === "tabsAndInput"
-          ? "cmux-presend-reading-heading"
-          : tab === "ai"
-            ? "cmux-ai-enabled-checkbox"
-            : null;
-    setActiveTab(tab);
+  // The older IDs still name the part of a screen to land on.
+  const navigateFromBody = (tab: SettingsTabId) => {
+    pendingFocusIdRef.current = tab === "automation" ? "cmux-delegation-watch-notify-heading" : null;
+    setActiveTab(resolveSettingsTabId(tab));
   };
+
+  // The committed values: the preview of a text size being dragged stays off this dialog,
+  // so the slider does not move under the pointer.
+  const uiFontScale = useThemeStore((s) => s.uiFontScale);
+  const uiDensity = useThemeStore((s) => s.uiDensity);
+  const dashboardOpen = useDashboardViewStore((s) => s.open);
+  const sidebarWidth = useUiStore((s) => (s.sidebarCollapsed || (s.zoomedPaneId && !dashboardOpen) ? 0 : s.sidebarWidth));
+  const [viewportWidth, setViewportWidth] = useState(() => (typeof window === "undefined" ? 0 : window.innerWidth));
+  useEffect(() => {
+    const resize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  // The appearance screen changes how the app looks, so the app stands beside it.
+  // Rendered without a window (markup only), there is nothing to stand beside.
+  const dock = activeTab === "appearance" && typeof window !== "undefined"
+    ? dockLayout({ viewportWidth, uiFontScale, sidebarWidth, pixelRatio: window.devicePixelRatio })
+    : undefined;
+  const navWidth = Math.round(196 * Math.max(1, uiFontScale));
+  const navAbove = settingsNavAbove(dock, viewportWidth, navWidth);
+
+  // Closing returns the keyboard to where it was; after a switch beside the
+  // dialog that place is hidden, so hand it to the tab now shown.
+  const [openedOnSession] = useState(() => useUiStore.getState().activePaneId);
+  useEffect(() => {
+    const active = useUiStore.getState().activePaneId;
+    if (closing && active && active !== openedOnSession) focusController.focusSessionSoon(active);
+  }, [closing, openedOnSession]);
 
   const usageAccounts = useUsageStore((s) => s.accounts);
   const usageReauthCount = usageAccounts.filter((a) => a.state === "needs_relogin").length;
@@ -249,12 +278,9 @@ export default function SettingsDialog({
       onClose={onClose}
       size="full"
       ariaLabel={settingsStrings.dialogTitle}
-      // The appearance tab changes the terminal behind this dialog — font size,
-      // line height, theme colors — and the dialog is full-bleed, so it hid the
-      // only thing that shows whether a value is right. See-through mode lets
-      // the change land in view; every other tab keeps the solid panel.
-      seeThrough={activeTab === "appearance"}
+      dock={dock}
     >
+      <div style={{ display: "contents", ...uiTextVars(uiDensity, uiFontScale) }}>
         <div
           style={{
             padding: "16px 18px",
@@ -266,17 +292,19 @@ export default function SettingsDialog({
             flexShrink: 0,
           }}
         >
-          <div style={{ fontSize: 14, fontWeight: 700 }}>{settingsStrings.dialogTitle}</div>
+          <div style={{ fontSize: "var(--cmux-text-16)", fontWeight: 700 }}>{settingsStrings.dialogTitle}</div>
           <CloseButton onClose={onClose} />
         </div>
 
-        <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex" }}>
+        <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: navAbove ? "column" : undefined }}>
           <nav
             aria-label={settingsStrings.navAriaLabel}
             style={{
-              width: "clamp(168px, 16vw, 280px)",
+              width: navAbove ? "100%" : dock ? navWidth : `clamp(${navWidth}px, 16vw, 280px)`,
+              maxHeight: navAbove ? "30%" : undefined,
               flexShrink: 0,
-              borderRight: "1px solid var(--cmux-border)",
+              borderRight: navAbove ? undefined : "1px solid var(--cmux-border)",
+              borderBottom: navAbove ? "1px solid var(--cmux-border)" : undefined,
               overflowY: "auto",
               padding: "2px 0 10px",
             }}
@@ -286,7 +314,7 @@ export default function SettingsDialog({
                 <div
                   style={{
                     padding: sectionIndex === 0 ? "10px 16px 4px" : "18px 16px 4px",
-                    fontSize: 11,
+                    fontSize: "var(--cmux-text-12)",
                     fontWeight: 700,
                     letterSpacing: "0.08em",
                     color: "var(--cmux-text-dim, rgba(255,255,255,0.5))",
@@ -313,12 +341,11 @@ export default function SettingsDialog({
           >
             {activeTab === "appearance" && <AppearanceTab />}
             {activeTab === "pet" && <PetTab />}
-            {activeTab === "tabsAndInput" && <TabsAndInputTab onNavigate={navigateFromBody} />}
+            {activeTab === "tabsAndInput" && <TabsAndInputTab />}
             {activeTab === "notifications" && <NotificationsTab onNavigate={navigateFromBody} />}
             {activeTab === "keybindings" && <KeybindingsTab />}
             {activeTab === "launcher" && <LauncherTab onOpenCrsmPalette={onOpenCrsmPalette} onClose={onClose} />}
-            {activeTab === "ai" && <AiTab onNavigate={navigateFromBody} />}
-            {activeTab === "automation" && <AutomationTab />}
+            {activeTab === "features" && <FeaturesTab />}
             {activeTab === "usage" && <UsageTab accountSection={accountSection} onLoginOpened={onClose} />}
             {activeTab === "integrations" && <IntegrationsTab />}
             {activeTab === "savepoints" && (
@@ -333,6 +360,7 @@ export default function SettingsDialog({
             {activeTab === "appInfo" && <AppInfoTab />}
           </div>
         </div>
+      </div>
     </OverlayShell>
   );
 }

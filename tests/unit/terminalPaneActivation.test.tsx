@@ -33,6 +33,7 @@ vi.mock("../../src/components/terminal/XTermWrapper", () => ({
   hasTerminalBuffer: () => false,
 }));
 import TerminalPane from "../../src/components/workspace/TerminalPane";
+import TabBar from "../../src/components/layout/TabBar";
 
 const nonTerminalTypes = ["browser", "web", "online"] as const;
 const previousSessionId = "previous-session";
@@ -104,10 +105,164 @@ afterEach(async () => {
   handler = undefined;
   await act(async () => root.unmount());
   container.remove(); focusedInput.remove();
+  useUiStore.setState({ sidebarCollapsed: false });
   focusController.clearSession("target-session");
   focusController.clearSession(previousSessionId); resetPaneCloseOperationsForTests();
   window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
+});
+
+describe("returning to input from workspace and pane names", () => {
+  async function sidebar(type: PaneTab["type"] = "terminal") {
+    const pane = (id: string, kind: PaneTab["type"]): Pane => ({
+      id, agentId: "shell-starter", sessionId: id, activeTabId: id,
+      tabs: [{ ...tab(kind), id, sessionId: id }],
+    });
+    const first: Workspace = { id: "first", name: "First", gridTemplateId: "1x1", createdAt: 1, status: "running",
+      panes: [pane(previousSessionId, "terminal")] };
+    const second = { ...first, id: "second", name: "Second", panes: [pane("other", "terminal"), pane("target-session", type)] };
+    useUiStore.setState({ sidebarCollapsed: true });
+    useWorkspaceListStore.setState({ workspaces: [first, second], activeWorkspaceId: first.id,
+      lastActivePaneByWorkspace: { second: "target-session" } });
+    await act(async () => root.render(<TabBar onNewWorkspace={() => {}} onCloseWorkspace={() => {}} />));
+    return (id: string) => container.querySelector<HTMLElement>(`[data-dnd-workspace-target-id="${id}"] .tab-workspace-item`)!;
+  }
+
+  function terminal(sessionId: string) {
+    const field = document.createElement("textarea");
+    field.className = "xterm-helper-textarea";
+    container.append(field);
+    focusController.registerTerminal(sessionId, { focus: () => field.focus(), isEligible: () => true,
+      containsActiveElement: () => document.activeElement === field });
+    return field;
+  }
+
+  it.each(["terminal", "web", "browser"] as const)("switches from the sidebar to the remembered %s tab", async type => {
+    const row = await sidebar(type);
+    const target = terminal("target-session");
+    await act(async () => row("second").click());
+    await settleFocus();
+    expect(useWorkspaceListStore.getState().activeWorkspaceId).toBe("second");
+    expect(useUiStore.getState().activePaneId).toBe("target-session");
+    expect(document.activeElement).toBe(type === "terminal" ? target : focusedInput);
+  });
+
+  it.each(["click", "typing", "another field"])("handles a different pane's displayed heading on %s", async action => {
+    await renderPane("terminal", { neighbor: true });
+    const heading = container.querySelector<HTMLElement>(".pane-active-heading")!;
+    await act(async () => {
+      if (action === "typing") focusedInput.blur();
+      else heading.focus();
+      heading.querySelector(".pane-active-heading-name")!.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+    });
+    if (action === "typing") {
+      const first = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true });
+      await act(async () => document.activeElement!.dispatchEvent(first));
+      expect(first.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(content().querySelector("textarea"));
+    } else if (action === "another field") {
+      await pointer(focusedInput, "down");
+      focusedInput.focus();
+    }
+    await settleFocus();
+    expect(useUiStore.getState().activePaneId).toBe(action === "another field" ? previousSessionId : "target-session");
+    expect(document.activeElement).toBe(action === "another field" ? focusedInput : content().querySelector("textarea"));
+  });
+
+  it.each(["workspace", "tab"])("restores terminal or editor input after a %s rename", async kind => {
+    let heading: HTMLElement;
+    if (kind === "workspace") heading = (await sidebar())("first");
+    else {
+      await renderPane("terminal", { neighbor: true });
+      heading = container.querySelector<HTMLElement>(".pane-active-heading")!;
+    }
+    const previous = terminal(previousSessionId);
+    for (const source of ["terminal", "editor", "newer click"]) {
+      const original = source === "editor" ? focusedInput : previous;
+      original.focus();
+      await act(async () => {
+        heading.dispatchEvent(new MouseEvent("mousedown", { detail: 1, bubbles: true }));
+        if (kind === "tab") heading.focus();
+        else original.blur();
+        heading.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+        heading.dispatchEvent(new MouseEvent("click", { detail: 2, bubbles: true }));
+        heading.dispatchEvent(new MouseEvent("dblclick", { detail: 2, bubbles: true }));
+      });
+      await settleFocus();
+      const editor = container.querySelector<HTMLInputElement>(kind === "tab" ? "[data-pane-tab-rename-input]" : ".tab-workspace-item input")!;
+      expect(document.activeElement).toBe(editor);
+      expect(useUiStore.getState().activePaneId).toBe(previousSessionId);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(editor, "Updated");
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      await act(async () => {
+        editor.dispatchEvent(enter);
+        if (source === "newer click") {
+          focusedInput.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+          focusedInput.focus();
+        }
+      });
+      await settleFocus();
+      expect(editor.isConnected).toBe(false);
+      // Otherwise its keypress submits whatever waits in the terminal.
+      expect(enter.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(source === "newer click" ? focusedInput : original);
+      expect(useUiStore.getState().activePaneId).toBe(previousSessionId);
+    }
+  });
+});
+
+describe("accepting a conversion while renaming on a Mac", () => {
+  it.each(["workspace", "tab"])("keeps the %s name open and the terminal out of it", async kind => {
+    let heading: HTMLElement;
+    if (kind === "tab") {
+      await renderPane("terminal", { neighbor: true });
+      heading = container.querySelector<HTMLElement>(".pane-active-heading")!;
+    } else {
+      const only: Workspace = { id: "only", name: "Only", gridTemplateId: "1x1", createdAt: 1, status: "running", panes: [{
+        id: previousSessionId, agentId: "shell-starter", sessionId: previousSessionId, activeTabId: previousSessionId,
+        tabs: [{ ...tab("terminal"), id: previousSessionId, sessionId: previousSessionId }] }] };
+      useWorkspaceListStore.setState({ workspaces: [only], activeWorkspaceId: only.id, lastActivePaneByWorkspace: {} });
+      await act(async () => root.render(<TabBar onNewWorkspace={() => {}} onCloseWorkspace={() => {}} />));
+      heading = container.querySelector<HTMLElement>(".tab-workspace-item")!;
+    }
+    const field = document.createElement("textarea");
+    field.className = "xterm-helper-textarea";
+    container.append(field);
+    focusController.registerTerminal(previousSessionId, { focus: () => field.focus(), isEligible: () => true,
+      containsActiveElement: () => document.activeElement === field });
+    field.focus();
+    await act(async () => {
+      heading.dispatchEvent(new MouseEvent("mousedown", { detail: 1, bubbles: true }));
+      if (kind === "tab") heading.focus();
+      else field.blur();
+      heading.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+      heading.dispatchEvent(new MouseEvent("click", { detail: 2, bubbles: true }));
+      heading.dispatchEvent(new MouseEvent("dblclick", { detail: 2, bubbles: true }));
+    });
+    await settleFocus();
+    const editor = container.querySelector<HTMLInputElement>(kind === "tab" ? "[data-pane-tab-rename-input]" : ".tab-workspace-item input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(editor, "ひかりスタ");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // WebKit ends the composition first, then reports the key that ended it.
+    const press = (key: string, keyCode: number) => act(async () => {
+      editor.dispatchEvent(new KeyboardEvent("keydown", { key, keyCode, bubbles: true, cancelable: true }));
+    });
+    await press("Enter", 229);
+    await settleFocus();
+    expect(editor.isConnected).toBe(true);
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe("ひかりスタ");
+    await press("Enter", 13);
+    await settleFocus();
+    expect(editor.isConnected).toBe(false);
+    expect(document.activeElement).toBe(field);
+    if (kind === "workspace") expect(useWorkspaceListStore.getState().workspaces[0].name).toBe("ひかりスタ");
+  });
 });
 
 describe("non-terminal pane pointer activation", () => {

@@ -303,6 +303,24 @@ describe("two windows saving before each other's notice arrives", () => {
     expect(shared.saved().state.savedClaudeLaunches).toEqual([saved("X")]);
   });
 
+  it("keeps the last grouping capacity when a second window saves an unrelated setting", async () => {
+    const display = "2048@1";
+    seed({ groupingCapacityByDisplay: { [display]: { count: 4, rows: 1 } }, notificationsEnabled: true });
+    const a = await openWindow(), b = await openWindow(false);
+    inWindow(a, () => {
+      a.store.getState().setGroupingCapacity(display, { count: 5, rows: 1 });
+      a.store.getState().setGroupingCapacity(display, { count: 6, rows: 2 });
+    });
+    settle();
+    const capacity = { [display]: { count: 6, rows: 2 } };
+    expect(b.store.getState().groupingCapacityByDisplay).toEqual(capacity);
+    inWindow(b, () => b.store.getState().setNotificationsEnabled(false));
+    settle();
+    const expected = { groupingCapacityByDisplay: capacity, notificationsEnabled: false };
+    expect(shared.saved().state).toMatchObject(expected);
+    for (const win of [a, b]) expect(win.store.getState()).toMatchObject(expected);
+  });
+
   it("K1: keeps a toggle confirmed in window A when stale window B saves a different item", async () => {
     seed({ notificationsEnabled: true, toastSystemEnabled: true, launcherHiddenIds: [] });
     const a = await openWindow(), b = await openWindow();

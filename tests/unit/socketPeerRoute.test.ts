@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as humanSent from "../../src/lib/humanSent";
 import type { Workspace } from "../../src/types";
-import type { WindowFragment } from "../../src/lib/ipc";
+import type { ResumeTarget, WindowFragment } from "../../src/lib/ipc";
+import { resumeMessage } from "../../src/components/layout/resumeStrings";
 import type { PeerSocketCommandRequest } from "../../src/lib/socketCommandWindows";
 import {
-  handleSocketCommand, listenForPeerSocketCommands, socketCommandWindowsForRequest,
+  handleSocketCommand, listenForPeerSocketCommands, sendResumeMessage, socketCommandWindowsForRequest,
 } from "../../src/components/layout/socketCommands";
 import { requestPeerSocketCommand, PEER_COMMAND_EVENTS } from "../../src/lib/socketCommandWindows";
 import { webPaneCommandContext } from "../../src/components/workspace/webPaneCommandQueue";
@@ -389,6 +391,7 @@ describe("owner-window execution with real socket handlers", () => {
     expect(mocks.guardedWrite).toHaveBeenCalledTimes(2);
     expect(mocks.buffer).not.toHaveBeenCalled();
   });
+  // These wait for the real confirmation deadline, which is longer than the default limit of one test.
   it.each(["rejected", "stalled"])("reports unavailable background scrollback (%s) without retrying Enter", async failure => {
     await connectBackgroundOwner(); mockMovedTerminalOutput();
     if (failure === "rejected") mocks.scrollback.mockRejectedValue(new Error("no session scrollback"));
@@ -402,7 +405,7 @@ describe("owner-window execution with real socket handlers", () => {
       ["peer-target-pty", "\r", "owner-attention", 4, 6, 9],
     ]);
     expect(mocks.buffer).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled();
-  });
+  }, 20_000);
   it.each([false, true])("does not confirm a reader change as Enter acceptance when activation changes=%s", async activate => {
     await connectBackgroundOwner(); mockMovedTerminalOutput();
     mocks.guardedWrite.mockImplementation(async () => {
@@ -421,7 +424,7 @@ describe("owner-window execution with real socket handlers", () => {
     });
     expect(mocks.guardedWrite).toHaveBeenCalledExactlyOnceWith("peer-target-pty", "\r", "owner-attention", 4, 6, 8);
     expect(mocks.buffer).not.toHaveBeenCalled();
-  });
+  }, 20_000);
   it("does not send background Enter after the target moves out during echo", async () => {
     await connectBackgroundOwner(); mockMovedTerminalOutput();
     const write = mocks.guardedWrite.getMockImplementation()!;
@@ -456,6 +459,14 @@ describe("owner-window execution with real socket handlers", () => {
     expect(mocks.write.mock.calls).toEqual([["local-target-pty", "hello"], ["local-target-pty", "\r"]]);
     expect(mocks.scrollback).toHaveBeenCalled(); expect(mocks.buffer).not.toHaveBeenCalled(); expect(mocks.emitTo).not.toHaveBeenCalled();
     expect(useWorkspaceListStore.getState().workspaces[0].panes[0].activeTabId).toBe("local-keeper-tab");
+  });
+  it.each(["local", "peer"])("does not count a control command sent to a %s child as typing", async owner => {
+    const note = vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {});
+    if (owner === "peer") await connectOwner();
+    const sessionId = owner + "-target-pty";
+    await handleSocketCommand("pane.send_text", { sessionId, text: "hello" }, undefined, Date.now() + 25_000);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith(sessionId, "hello");
+    expect(note).not.toHaveBeenCalled();
   });
   it("uses the renderer's first-tab fallback for a missing activeTabId in the owner", async () => {
     await connectOwner(async () => {
@@ -711,7 +722,158 @@ describe("owner-window execution with real socket handlers", () => {
   });
 });
 
+describe("resuming an unopened conversation in another window", () => {
+  const target: ResumeTarget = {
+    sessionId: "peer-target-pty", tabId: "peer-target-tab", kind: "claude", agentSessionId: "saved", accountId: null,
+  };
+
+  it.each([true, false])("waits beyond the normal peer deadline and reports whether startup succeeded (%s)", async starts => {
+    vi.useFakeTimers();
+    const create = vi.spyOn(await import("../../src/lib/ipc"), "createSession").mockResolvedValue(undefined);
+    await connectOwner(async () => {
+      const ws = workspace("peer");
+      Object.assign(ws.panes[0].tabs[0], { agentId: "claude-code", agentKind: target.kind, agentSessionId: target.agentSessionId });
+      useWorkspaceListStore.setState({ workspaces: [ws] });
+    });
+    const invoke = mocks.invoke.getMockImplementation()!;
+    let running = false;
+    let processReady = false;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "resume_action") return { reason: null };
+      if (cmd === "list_running_session_ids") return [];
+      if (cmd === "get_session_status_snapshot") return { sessions: [] };
+      if (cmd === "prepare_pane_message") {
+        // Both the startup probe and the pre-write check need the foreground process.
+        const metadata = usePaneMetadataStore.getState().volatileMetadata[args.sessionId];
+        if ((args.requireForeground && !running) || metadata?.liveAgentKind !== target.kind) return { guard: null };
+        const live = processReady && args.requireForeground;
+        return { guard: {
+          sessionId: target.sessionId, agentKind: target.kind, agentSessionId: target.agentSessionId,
+          foreground: live ? [target.kind, 7] : null, foregroundStartedAt: live ? 10_000 : null,
+          agentPid: live ? 7 : null, agentStartedAt: live ? 10 : null, inputRevision: 3, sessionEpoch: 2,
+        } };
+      }
+      if (cmd === "verify_pane_message") return { confirmed: true };
+      return invoke(cmd, args);
+    });
+    const rule = "─".repeat(70);
+    mocks.buffer.mockImplementation(() => [rule, "❯ " + (mocks.write.mock.calls.length ? resumeMessage : ""), rule, "? for shortcuts"]);
+    const result = sendResumeMessage(target, Date.now());
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const request = mocks.emitTo.mock.calls[0][2] as PeerSocketCommandRequest;
+    expect(request.expiresAt - request.context.receivedAt).toBe(70_000);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(mocks.listeners.get(RESULT)?.size).toBe(1);
+    if (starts) {
+      running = true;
+      usePaneMetadataStore.getState().setLiveAgent(target.sessionId, target.kind, true);
+      // The monitor alone cannot authorize a write to a restored terminal.
+      await vi.waitFor(() => expect(mocks.buffer.mock.calls.length).toBeGreaterThan(1));
+      expect(mocks.write).not.toHaveBeenCalled();
+      processReady = true;
+      await vi.waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(result).resolves.toMatchObject({ result: "continued" });
+      expect(mocks.write.mock.calls).toEqual([[target.sessionId, resumeMessage], [target.sessionId, "\r"]]);
+    } else {
+      await vi.advanceTimersByTimeAsync(36_000);
+      await expect(result).resolves.toMatchObject({ result: "notDelivered", reason: expect.stringContaining("起動") });
+      expect(mocks.write).not.toHaveBeenCalled();
+    }
+    expect(mocks.listeners.get(RESULT)?.size).toBe(0);
+  });
+
+  it.each([true, false])("extends only a live peer Codex load and honors stop (%s)", async stop => {
+    vi.useFakeTimers();
+    const codex: ResumeTarget = { ...target, kind: "codex" };
+    const controller = new AbortController();
+    const loadedAt = Date.now() + 128_000;
+    await connectOwner(async () => {
+      const ws = workspace("peer");
+      Object.assign(ws.panes[0].tabs[0], { agentId: "codex", agentKind: "codex", agentSessionId: codex.agentSessionId });
+      useWorkspaceListStore.setState({ workspaces: [ws] });
+      usePaneMetadataStore.getState().setLiveAgent(codex.sessionId, "codex", true);
+    });
+    const invoke = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "resume_action") return { reason: null };
+      if (cmd === "list_running_session_ids") return [codex.sessionId];
+      if (cmd === "get_session_status_snapshot") return { sessions: [] };
+      if (cmd === "prepare_pane_message") return { guard: {
+        sessionId: codex.sessionId, agentKind: "codex", agentSessionId: codex.agentSessionId,
+        foreground: ["codex", 7], foregroundStartedAt: 10_000, agentPid: 7, agentStartedAt: 10,
+        inputRevision: 0, sessionEpoch: 2,
+      } };
+      if (cmd === "verify_pane_message") return { confirmed: true };
+      return invoke(cmd, args);
+    });
+    const rule = "─".repeat(70);
+    mocks.buffer.mockImplementation(() => [Date.now() < loadedAt ? "Resuming session…" : "",
+      rule, "› " + (mocks.write.mock.calls.length ? resumeMessage : ""), rule, "? for shortcuts"]);
+    const pending = sendResumeMessage(codex, Date.now(), controller.signal);
+    await vi.waitFor(() => expect(mocks.buffer).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(mocks.listeners.get(RESULT)?.size).toBe(1);
+    expect(mocks.write).not.toHaveBeenCalled();
+    if (stop) {
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mocks.listeners.get(RESULT)?.size).toBe(0);
+      await expect(pending).resolves.toMatchObject({ result: "notDelivered" });
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(mocks.write).not.toHaveBeenCalled();
+    } else {
+      await vi.advanceTimersByTimeAsync(50_000);
+      await expect(pending).resolves.toMatchObject({ result: "continued" });
+      expect(mocks.write.mock.calls).toEqual([[codex.sessionId, resumeMessage], [codex.sessionId, "\r"]]);
+    }
+  });
+
+  it("allows another attempt if the owner reports expiry before dispatch", async () => {
+    vi.useFakeTimers();
+    await connectOwner(async () => { vi.setSystemTime(Date.now() + 70_000); });
+    await expect(sendResumeMessage(target, Date.now())).resolves.toMatchObject({ result: "notDelivered" });
+    expect(mocks.emitTo).toHaveBeenCalledWith("main", RESULT, expect.objectContaining({ expiredBeforeExecution: true }));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("keeps delivery uncertain if the owner never responds after dispatch", async () => {
+    vi.useFakeTimers();
+    const result = sendResumeMessage(target, Date.now());
+    await vi.waitFor(() => expect(mocks.emitTo).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(75_000);
+    await expect(result).resolves.toMatchObject({ result: "uncertain" });
+    expect(mocks.emitTo).toHaveBeenCalledOnce();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
 describe("peer request lifetime and send safety", () => {
+  it("skips an unbuilt Grok peer but still waits for a live window on every resume", async () => {
+    vi.useFakeTimers();
+    const failed = "mycmux-w3";
+    mocks.invoke.mockResolvedValue(["main", OWNER]);
+    mocks.emitTo.mockImplementation(async (target, _event, payload) => {
+      if (target === failed) throw new Error("no native window");
+      await deliver("main", RESULT, { requestId: payload.requestId, ownerWindow: target, result: true });
+    });
+    const context = webPaneCommandContext("seat.tabs");
+    const results = await Promise.all([failed, OWNER].map(label =>
+      requestPeerSocketCommand(label, "seat.tabs", null, context)));
+    expect(results).toEqual([true, true]);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("live_window_labels");
+    expect(mocks.emitTo.mock.calls.map(([label]) => label)).toEqual([OWNER]);
+
+    mocks.invoke.mockResolvedValue(["main", failed]);
+    mocks.emitTo.mockResolvedValue(undefined);
+    const pending = requestPeerSocketCommand(failed, "seat.tabs", null, webPaneCommandContext("seat.tabs"));
+    const timeout = expect(pending).rejects.toThrow("seat.tabs owner window did not respond");
+    await vi.advanceTimersByTimeAsync(20_000);
+    await timeout;
+  });
+
   it("ignores other request ids and owners and cleans up its addressed response listener", async () => {
     mocks.emitTo.mockImplementation(async (_target, _event, payload) => {
       await deliver("main", RESULT, { requestId: "wrong", ownerWindow: OWNER, result: "wrong seat" });
@@ -780,6 +942,25 @@ describe("peer request lifetime and send safety", () => {
     await first; await failed;
     expect(mocks.write.mock.calls).toEqual([["local-target-pty", "first"]]);
   });
+  it("reports an unwritten queued message while the peer can still receive the reply", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const sessionId = "local-target-pty";
+    const first = handleSocketCommand("pane.send_text", { sessionId, text: "first" });
+    await vi.waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+    const execution = { context: webPaneCommandContext("pane.send_text"), expiresAt: Date.now() + 20_000 };
+    const second = handleSocketCommand("pane.send_text", { sessionId, text: "next", enter: true }, execution);
+    await vi.advanceTimersByTimeAsync(0);
+    // Jump to the reply cutoff without running the timeout callback.
+    vi.setSystemTime(execution.expiresAt - 500);
+    finish();
+    await first;
+    await expect(second).resolves.toMatchObject({
+      sent: false, reason: "send_deadline", textWritten: false, enterWritten: false,
+    });
+    expect(mocks.write.mock.calls).toEqual([[sessionId, "first"]]);
+  });
   it("does not write an expired peer send after waiting behind another send", async () => {
     vi.useFakeTimers(); let finish!: () => void;
     mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
@@ -790,7 +971,76 @@ describe("peer request lifetime and send safety", () => {
     const failed = expect(second).rejects.toThrow("owner request expired");
     await vi.advanceTimersByTimeAsync(0); vi.setSystemTime(execution.expiresAt); finish();
     await first; await failed;
+    await expect(second).rejects.toMatchObject({ phase: "before_dispatch" });
     expect(mocks.write.mock.calls).toEqual([["local-target-pty", "first"]]);
+  });
+  it("reports an unsent queued message at the reply cutoff while the peer request is still valid", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const sessionId = "local-target-pty";
+    const execution = request("pane.send_text", { sessionId, text: "second", enter: true });
+    const first = handleSocketCommand("pane.send_text", { sessionId, text: "first" }, execution);
+    await vi.waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+    const second = handleSocketCommand("pane.send_text", execution.args, execution);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+    // Release the queue at the cutoff before the timeout callback runs.
+    vi.setSystemTime(execution.expiresAt - 500);
+    finish();
+    await first;
+    await expect(second).resolves.toMatchObject({
+      sent: false, reason: "send_deadline", textWritten: false, enterWritten: false,
+    });
+    expect(mocks.write.mock.calls).toEqual([[sessionId, "first"]]);
+  });
+  it.each([
+    { remaining: 0, response: { error: "pane.send_text owner request expired", expiredBeforeExecution: true } },
+    { remaining: 500, response: { result: expect.objectContaining({
+      sent: false, reason: "send_deadline", textWritten: false, enterWritten: false,
+    }) } },
+  ])("reports a queued peer send with $remaining ms left before expiry", async ({ remaining, response }) => {
+    vi.useFakeTimers(); mocks.label = OWNER;
+    useWorkspaceListStore.setState({ workspaces: [workspace("peer")], activeWorkspaceId: "peer-ws" });
+    await listenForPeerSocketCommands();
+    const sessionId = "peer-target-pty";
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const first = deliver(OWNER, REQUEST, request("pane.send_text", { sessionId, text: "first" }, "first"));
+    await vi.waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+    const payload = request("pane.send_text", { sessionId, text: "second", enter: true }, "second");
+    const second = deliver(OWNER, REQUEST, payload);
+    await vi.dynamicImportSettled();
+    // Resume the owner at the queue boundary before any pending timers run.
+    vi.setSystemTime(payload.expiresAt - remaining); finish();
+    await Promise.all([first, second]);
+    expect(mocks.emitTo).toHaveBeenCalledWith("main", RESULT, expect.objectContaining({
+      requestId: payload.requestId, ...response,
+    }));
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "prepare_pane_message")).toHaveLength(1);
+    expect(mocks.write.mock.calls).toEqual([[sessionId, "first"]]);
+  });
+  it.each([500, 0])("reports the correct deadline for a queued peer submit with %i ms left", async remaining => {
+    vi.useFakeTimers(); mocks.label = OWNER;
+    useWorkspaceListStore.setState({ workspaces: [workspace("peer")], activeWorkspaceId: "peer-ws" });
+    await listenForPeerSocketCommands();
+    let finish!: () => void;
+    mocks.write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const sessionId = "peer-target-pty";
+    const firstRequest = request("pane.send_text", { sessionId, text: "first" }, "first");
+    const first = handleSocketCommand(firstRequest.cmd, firstRequest.args, firstRequest);
+    await vi.waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+    const payload = request("pane.send_text", { sessionId, text: "second", enter: true });
+    const queued = deliver(OWNER, REQUEST, payload);
+    await vi.advanceTimersByTimeAsync(0);
+    // Advance the clock without firing the early reply timer.
+    vi.setSystemTime(payload.expiresAt - remaining);
+    finish();
+    await first; await queued;
+    expect(mocks.emitTo).toHaveBeenCalledExactlyOnceWith("main", RESULT, expect.objectContaining(remaining === 0
+      ? { error: "pane.send_text owner request expired", expiredBeforeExecution: true }
+      : { result: expect.objectContaining({ reason: "send_deadline", textWritten: false, enterWritten: false }) }));
+    expect(mocks.write.mock.calls).toEqual([[sessionId, "first"]]);
   });
   it("does not send Enter after the target has moved out during text echo", async () => {
     await connectOwner();

@@ -1,6 +1,7 @@
 import { Layers } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
+import { seatWorkLabel } from "../../lib/seatPresentation";
 import { dashboardBackgroundWork } from "./dashboardActivity";
 import type { DashboardCardModel } from "./dashboardModel";
 import "./BackgroundWorkBadge.css";
@@ -30,7 +31,7 @@ function WorkButton({ count, kinds, owner, listPin }:
   const [mode, setMode] = useState<"closed" | "peek" | "pinned">("closed");
   const open = mode !== "closed";
   const pinned = mode === "pinned";
-  const label = count === null ? "実行中の処理（件数不明）" : `実行中の処理 ${count}件`;
+  const label = seatWorkLabel(count);
   const host = open ? button.current?.closest(".cmux-dashboard-view") ?? document.body : null;
 
   // Changing attention sections remounts the row. Restore only its own pin.

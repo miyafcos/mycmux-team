@@ -28,6 +28,8 @@ import {
 } from "../../src/components/layout/SocketListener";
 import { capturePersistRequestSnapshot } from "../../src/lib/workspacePersistenceCoordinator";
 import { persistentLayoutProjection, persistentLayoutSignature } from "../../src/lib/persistentLayoutProjection";
+import { getAgent, getDefaultAgent } from "../../src/lib/agents";
+import { buildTerminalPaneLaunch } from "../../src/lib/terminalPaneLaunch";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import type { Pane, PaneTab, Workspace } from "../../src/types";
@@ -215,6 +217,242 @@ describe("SocketListener layout persistence", () => {
     const saved = toConfig(workspace([source], [["left"]], [1], [[1]]));
     expect(saved.panes[0].launch_env).toEqual({ SAFE: "value" });
     expect(saved.panes[0].tabs![0].launch_env).toEqual({ SAFE: "value" });
+  });
+
+  it("restores the selected Codex record without persisting home overrides or one-shot flags", () => {
+    const source = pane("history");
+    const id = "019bc371-82cf-7d82-ad0b-96d026aaca73";
+    const record = "/chosen/sessions/rollout-" + id + ".jsonl.zst";
+    Object.assign(source.tabs[0], {
+      agentId: "shell-starter", agentKind: "codex", agentSessionId: id, cwd: "/work",
+      launchEnv: { MYCMUX_LAUNCH_KIND: "list-resume", MYCMUX_RESUME: "codex",
+        MYCMUX_AGENT_KIND: "codex", MYCMUX_SESSION_ID: id, MYCMUX_CODEX_LIST_SOURCE: record },
+    });
+    source.tabs.push({ ...tab("other"), agentId: "shell" });
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const saved = toConfig(input).panes[0];
+    expect(saved.launch_env).toEqual({ MYCMUX_CODEX_LIST_SOURCE: record });
+    expect(saved.tabs![0].launch_env).toEqual({ MYCMUX_CODEX_LIST_SOURCE: record });
+    expect(saved.tabs![0].agent_session_id).toBe(id);
+    const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, [saved], [[0]], "1x1").panes[0];
+    const launch = (index: number) => buildTerminalPaneLaunch(restored, restored.tabs[index], { getAgent, getDefaultAgent });
+    expect(launch(0).launchEnv).toMatchObject({
+      MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: id, MYCMUX_CODEX_LIST_SOURCE: record,
+    });
+    expect(launch(0).launchEnv?.CODEX_HOME).toBeUndefined();
+    expect(launch(1).launchEnv?.MYCMUX_CODEX_LIST_SOURCE).toBeUndefined();
+    expect(restored.tabs[1].launchEnv?.MYCMUX_CODEX_LIST_SOURCE).toBeUndefined();
+    const again = toConfig(workspace([restored], [[restored.id]], [1], [[1]]));
+    expect(again.panes[0].tabs![1].launch_env).toBeNull();
+  });
+
+  it("resumes the latest Grok conversation assigned by the PTY even before the first hook", () => {
+    const source = pane("latest");
+    const current = source.tabs[0];
+    Object.assign(current, {
+      agentId: "grok", agentKind: "grok", agentAccountId: "grok-fixture", cwd: "/work",
+      launchEnv: { MYCMUX_LAUNCH_TARGET: "grok-resume", MYCMUX_LAUNCH_ACCOUNT: "other" },
+    });
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const { configs } = serializePersistentWorkspaceSet({
+      sourceWorkspaces: [input], preferredSelection: {},
+      agentMappings: {
+        [current.id]: { agent_kind: "grok", session_id: "previous" },
+        [current.sessionId]: { agent_kind: "grok", session_id: "assigned" },
+      },
+    });
+    const saved = configs[0].panes[0];
+    expect(saved).toMatchObject({ agent_kind: "grok", agent_session_id: "assigned" });
+    expect(saved.tabs![0]).toMatchObject({
+      agent_session_id: "assigned", agent_account_id: "grok-fixture", launch_env: null,
+    });
+    const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, [saved], [[0]], "1x1").panes[0];
+    const launch = buildTerminalPaneLaunch(restored, restored.tabs[0], { getAgent, getDefaultAgent });
+    expect(launch.paneCwd).toBe("/work");
+    expect(launch.launchEnv).toMatchObject({
+      MYCMUX_RESUME: "grok", MYCMUX_SESSION_ID: "assigned", MYCMUX_LAUNCH_ACCOUNT: "grok-fixture",
+    });
+    expect(launch.launchEnv?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
+  });
+
+  it.each([undefined, "grok-fixture"])("keeps the Grok picker local until its PTY reports the choice (account %s)", account => {
+    const source = pane("picker");
+    const current = source.tabs[0];
+    Object.assign(current, {
+      agentId: "grok", agentKind: "grok", agentAccountId: account,
+      launchEnv: { MYCMUX_RESUME: "grok", MYCMUX_LAUNCH_MODEL: "one-time" },
+    });
+    Object.assign(source, { agentKind: "grok", agentSessionId: "previous" });
+    source.tabs.push({ ...tab("sibling"), agentId: "shell" });
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const stale = { [current.id]: { agent_kind: "grok" as const, session_id: "previous" } };
+    const saved = serializePersistentWorkspaceSet({
+      sourceWorkspaces: [input], preferredSelection: {}, agentMappings: stale,
+    }).configs[0];
+    const picker = saved.panes[0].tabs![0];
+    expect(picker).toMatchObject({
+      agent_kind: "grok", agent_session_id: null, launch_env: { MYCMUX_RESUME: "grok" },
+    });
+    expect(picker.launch_env).toEqual({ MYCMUX_RESUME: "grok" });
+    expect(source.agentSessionId).toBe("previous");
+    // The native storage layer mirrors the active tab's launch environment.
+    saved.panes[0].launch_env = picker.launch_env;
+    const config = applyMappingsToConfig(saved, stale);
+    const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, config.panes, [[0]], "1x1").panes[0];
+    const launch = buildTerminalPaneLaunch(restored, restored.tabs[0], { getAgent, getDefaultAgent });
+    expect(launch.agent?.id).toBe("shell-starter");
+    expect(launch.launchEnv?.MYCMUX_RESUME).toBe("grok");
+    expect(launch.launchEnv?.MYCMUX_LAUNCH_ACCOUNT).toBe(account);
+    expect(launch.launchEnv?.MYCMUX_SESSION_ID).toBeUndefined();
+    expect(launch.launchEnv?.MYCMUX_LAUNCH_TARGET).not.toBe("grok-resume");
+    const sibling = buildTerminalPaneLaunch(restored, restored.tabs[1], { getAgent, getDefaultAgent });
+    expect(sibling.launchEnv?.MYCMUX_RESUME).toBeUndefined();
+
+    const selected = applyMappingsToConfig(config, {
+      ...stale, [current.sessionId]: { agent_kind: "grok", session_id: "older-choice" },
+    });
+    expect(selected.panes[0].tabs![0]).toMatchObject({
+      agent_session_id: "older-choice", agent_account_id: account ?? null, launch_env: null,
+    });
+  });
+
+  it.each(["--continue", "-c"])("restores Grok %s as a latest request without mistaking a prompt for one", flag => {
+    const source = pane("command");
+    source.tabs = [
+      { ...source.tabs[0], agentId: "shell", commandArgv: ["grok", flag] },
+      { ...tab("prompt"), agentId: "grok", commandArgv: ["grok", "--", flag] },
+    ];
+    const saved = toConfig(workspace([source], [[source.id]], [1], [[1]])).panes[0].tabs!;
+    expect(saved[0]).toMatchObject({ agent_kind: "grok", agent_session_id: null });
+    expect(saved[0].launch_env).toEqual({ MYCMUX_LAUNCH_TARGET: "grok-resume" });
+    expect(saved[1].launch_env).toBeNull();
+  });
+
+  it("keeps the foreground command's shell target out of a saved Codex sibling", () => {
+    const source = pane("command");
+    source.tabs = [
+      { ...source.tabs[0], agentId: "shell-starter", commandArgv: ["echo", "once"], launchEnv: { SAFE: "shared" } },
+      { ...tab("saved"), agentId: "codex", agentKind: "codex", agentSessionId: "conversation" },
+    ];
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    for (const withPicker of [false, true]) {
+      if (withPicker) {
+        source.tabs[0].launchEnv = undefined;
+        source.tabs.push({ ...tab("picker"), agentId: "grok", launchEnv: { MYCMUX_RESUME: "grok" } });
+      }
+      const config = toConfig(input);
+      const saved = config.panes[0];
+      // Native storage mirrors the active tab before the startup mappings are applied.
+      saved.launch_env = saved.tabs![0].launch_env;
+      const { panes } = applyMappingsToConfig(config, {});
+      const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, panes, [[0]], "1x1").panes[0];
+      const launch = (index: number) => buildTerminalPaneLaunch(restored, restored.tabs[index], { getAgent, getDefaultAgent });
+      expect(launch(0).launchEnv?.MYCMUX_LAUNCH_TARGET).toBe("shell");
+      expect(launch(1).launchEnv).toMatchObject({ MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: "conversation" });
+      if (!withPicker) expect(launch(1).launchEnv?.SAFE).toBe("shared");
+      expect(launch(1).launchEnv?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
+      if (withPicker) expect(launch(2).launchEnv?.MYCMUX_RESUME).toBe("grok");
+    }
+  });
+
+  it("restores a command observed as agy to a shell without replaying it", () => {
+    const source = pane("agy");
+    Object.assign(source.tabs[0], { agentId: "shell-starter", commandArgv: ["agy", "once"], lastProcess: "agy" });
+    usePaneMetadataStore.getState().setLiveAgent(source.sessionId, "antigravity", true);
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const saved = toConfig(input);
+    expect(saved.panes[0].tabs![0]).toMatchObject({ last_process: "agy", agent_kind: null, agent_session_id: null });
+    expect(JSON.stringify(saved)).not.toContain("once");
+    const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, saved.panes, [[0]], "1x1").panes[0];
+    const launch = buildTerminalPaneLaunch(restored, restored.tabs[0], { getAgent, getDefaultAgent });
+    expect(launch.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe("shell");
+    expect(restored.tabs[0].commandArgv).toBeUndefined();
+  });
+
+  it("brings a tab opened for a command back as a shell in its folder, without the command", () => {
+    const source = pane("command");
+    source.tabs = [
+      { ...source.tabs[0], agentId: "shell-starter", cwd: "C:\\work\\build", commandArgv: ["npm", "test"], launchEnv: { SAFE: "kept" } },
+      { ...tab("menu"), agentId: "shell-starter", cwd: "C:\\work" },
+      { ...tab("named"), agentId: "shell-starter", commandArgv: ["codex"], agentKind: "codex", agentSessionId: "conversation" },
+    ];
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const saved = toConfig(input).panes[0].tabs!;
+    expect(saved[0]).toMatchObject({ cwd: "C:\\work\\build", launch_env: { SAFE: "kept", MYCMUX_LAUNCH_TARGET: "shell" } });
+    expect(JSON.stringify(saved)).not.toContain("npm");
+    expect(saved[1].launch_env).toBeNull();
+    expect(saved[2]).toMatchObject({ agent_kind: "codex", agent_session_id: "conversation", launch_env: null });
+
+    const restored = useWorkspaceLayoutStore.getState().restorePanes(input.id, toConfig(input).panes, [[0]], "1x1").panes[0];
+    const launch = buildTerminalPaneLaunch(restored, restored.tabs[0], { getAgent, getDefaultAgent });
+    expect(launch.launchEnv?.MYCMUX_LAUNCH_TARGET).toBe("shell");
+    expect(launch.commandArgv).toBeUndefined();
+    const menu = buildTerminalPaneLaunch(restored, restored.tabs[1], { getAgent, getDefaultAgent });
+    expect(menu.launchEnv?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
+  });
+
+  it.each(["picker", "latest"])("keeps a Grok %s local without saving empty sibling environments", mode => {
+    const source = pane("resume");
+    const intent: Record<string, string> = mode === "picker"
+      ? { MYCMUX_RESUME: "grok" }
+      : { MYCMUX_LAUNCH_TARGET: "grok-resume" };
+    Object.assign(source.tabs[0], { agentId: "grok", agentKind: "grok", launchEnv: intent });
+    source.tabs.push(
+      { ...tab("plain"), agentId: "shell" },
+      { ...tab("custom"), agentId: "shell", launchEnv: { SAFE: "custom" } },
+    );
+    const input = workspace([source], [[source.id]], [1], [[1]]);
+    const saved = serializePersistentWorkspaceSet({
+      sourceWorkspaces: [input], preferredSelection: {},
+    }).configs[0].panes[0];
+    expect(saved.tabs![1].launch_env).toBeNull();
+
+    // A window transfer has no pane default. Native storage mirrors the active tab.
+    for (const launch_env of [null, intent]) {
+      const restored = useWorkspaceLayoutStore.getState().restorePanes(
+        input.id, [{ ...saved, launch_env }], [[0]], "1x1",
+      ).panes[0];
+      const launch = (index: number) => buildTerminalPaneLaunch(
+        restored, restored.tabs[index], { getAgent, getDefaultAgent },
+      ).launchEnv;
+      expect(launch(0)).toMatchObject(intent);
+      expect(launch(1)?.MYCMUX_RESUME).toBeUndefined();
+      expect(launch(1)?.MYCMUX_LAUNCH_TARGET).toBeUndefined();
+      expect(launch(2)?.SAFE).toBe("custom");
+      const again = toConfig(workspace([restored], [[restored.id]], [1], [[1]]));
+      expect(again.panes[0].tabs![1].launch_env).toBeNull();
+    }
+  });
+
+  it("does not replace an unnamed Codex tab with a stale Grok launch request", () => {
+    const source = pane("changed");
+    const current = source.tabs[0];
+    Object.assign(current, {
+      agentKind: "codex", agentId: "shell-starter", launchEnv: { MYCMUX_LAUNCH_TARGET: "grok-resume" },
+    });
+    const saved = serializePersistentWorkspaceSet({
+      sourceWorkspaces: [workspace([source], [[source.id]], [1], [[1]])], preferredSelection: {},
+      agentMappings: { [current.sessionId]: { agent_kind: "grok", session_id: "earlier" } },
+    }).configs[0].panes[0].tabs![0];
+    expect(saved).toMatchObject({ agent_kind: "codex", agent_session_id: null, launch_env: null });
+  });
+
+  it("does not use another tab's conversation or a non-Grok identity to resolve a Grok picker", () => {
+    const source = pane("owner");
+    Object.assign(source.tabs[0], { agentId: "grok", agentKind: "grok", agentSessionId: "in-use" });
+    const picker = { ...tab("picker"), agentId: "grok", launchEnv: { MYCMUX_RESUME: "grok" } };
+    source.tabs.push(picker);
+    for (const mapping of [
+      { agent_kind: "grok" as const, session_id: "in-use" },
+      { agent_kind: "codex" as const, session_id: "unrelated" },
+    ]) {
+      const saved = serializePersistentWorkspaceSet({
+        sourceWorkspaces: [workspace([source], [[source.id]], [1], [[1]])],
+        preferredSelection: {}, agentMappings: { [picker.sessionId]: mapping },
+      }).configs[0].panes[0];
+      expect(saved.tabs![0].agent_session_id).toBe("in-use");
+      expect(saved.tabs![1]).toMatchObject({ agent_session_id: null, launch_env: { MYCMUX_RESUME: "grok" } });
+    }
   });
 
   it("round-trips declared tab intent using the persisted snake_case schema", () => {

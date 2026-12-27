@@ -1,26 +1,43 @@
 .cmux-composer-root {
+  container: pane-composer / inline-size;
   flex: 0 0 auto;
   display: grid;
+  /* The field would otherwise keep the width of 20 characters and push the frame out of a narrow pane. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   padding: 4px 8px 6px;
   border-top: 1px solid var(--cmux-border);
   background: var(--cmux-bg);
 }
 
+/* The one frame of every composer in the app. The line is an inset shadow so that
+   the theme overrides replace it instead of drawing a second one. */
 .cmux-composer-shell {
   display: flex;
   align-items: flex-end;
   gap: 6px;
-  padding: 4px 6px;
-  border-radius: var(--cmux-radius-lg);
+  padding: 4px 4px 4px 10px;
+  border-radius: 10px;
   background: var(--cmux-surface);
-  box-shadow: inset 0 0 0 1px var(--cmux-border-hairline);
+  box-shadow: inset 0 0 0 1px var(--cmux-border);
   transition: background 120ms ease-out, box-shadow 120ms ease-out;
 }
 
 .cmux-composer-shell.is-focused {
   background: var(--cmux-surface-raised);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cmux-accent) 40%, transparent), 0 2px 12px rgba(0, 0, 0, 0.18);
+  box-shadow: inset 0 0 0 1px var(--cmux-accent);
+}
+
+/* The box around the field already turns the accent color, so global.css's ring
+   (which is !important) would draw a second, square frame inside it. */
+:is(.cmux-composer-shell, .cmux-composer-box) .cmux-composer-field:focus-visible {
+  outline: none !important;
+}
+
+/* Forced colors drop the shadow that draws the frame. */
+@media (forced-colors: active) {
+  .cmux-composer-shell { outline: 1px solid CanvasText; outline-offset: -1px; }
+  .cmux-composer-shell:focus-within { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 
 .cmux-composer-badge {
@@ -40,7 +57,7 @@
   outline: none;
   background: transparent;
   color: var(--cmux-text);
-  font-family: var(--cmux-font-mono);
+  font-family: var(--cmux-font-ui);
   font-size: var(--cmux-font-size-sm);
   line-height: 20px;
   padding: 2px 0;
@@ -48,22 +65,58 @@
   max-height: 120px;
 }
 
+/* Filled only when there is something to send: the one filled control on the screen. */
 .cmux-composer-send {
   flex: 0 0 auto;
   align-self: flex-end;
-  border: none;
-  background: transparent;
-  color: var(--cmux-text-secondary);
+  box-sizing: border-box;
+  min-width: 64px;
+  height: 24px;
+  border: 1px solid var(--cmux-accent);
+  border-radius: 7px;
+  background: var(--cmux-accent);
+  color: var(--cmux-on-accent);
   cursor: pointer;
+  font-family: inherit;
   font-size: var(--cmux-font-size-sm);
+  font-weight: 700;
   line-height: 20px;
-  padding: 0 2px;
+  padding: 0 10px;
+  white-space: nowrap;
   animation: cmux-composer-send-in 90ms ease-out;
 }
 
 .cmux-composer-send:disabled {
-  opacity: 0.3;
+  border-color: var(--cmux-border);
+  background: transparent;
+  color: var(--cmux-text-secondary);
+  font-weight: 400;
   cursor: default;
+}
+
+/* Stopping is offered in the same place, and is not the filled control. */
+.cmux-composer-send.is-stop {
+  border-color: var(--cmux-border);
+  background: transparent;
+  color: var(--cmux-text);
+  font-weight: 400;
+}
+
+.cmux-composer-send.is-stop:disabled {
+  color: var(--cmux-text-secondary);
+}
+
+/* One line even where only a few characters fit, or an empty field grows as tall as a full one. */
+.cmux-composer-root .cmux-composer-field::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A narrow pane keeps the room for the text. The tab above already shows which CLI it is. */
+@container pane-composer (max-width: 300px) or (max-width: 23em) {
+  .cmux-composer-root .cmux-composer-badge { display: none; }
+  .cmux-composer-root .cmux-composer-send { min-width: 0; }
 }
 
 .cmux-composer-recovery {
@@ -101,9 +154,154 @@
   visibility: visible;
 }
 
+/* The conversation composer: the text on top and one row of tools under it, in the same frame. */
+.cmux-composer-box {
+  flex-direction: column;
+  align-items: stretch;
+  position: relative;
+  gap: 0;
+  padding: 0;
+  container: composer-box / inline-size;
+}
+
+.cmux-composer-box .cmux-composer-field {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  font-size: var(--cmux-chat-text-size, var(--cmux-font-size-md));
+  line-height: 1.6;
+  padding: 9px 13px 2px;
+  min-height: calc(1.6em + 11px);
+  max-height: calc(1.6em * 9 + 11px);
+}
+
+/* A line runs along the top edge while the AI is replying. */
+.cmux-composer-box[data-working]::before {
+  position: absolute;
+  top: -1px;
+  left: 13px;
+  width: 30%;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, var(--status-working), transparent);
+  content: "";
+  pointer-events: none;
+  animation: cmux-composer-working 1.7s cubic-bezier(.45, .05, .55, .95) infinite alternate;
+}
+
+@keyframes cmux-composer-working {
+  to { transform: translateX(calc(100cqi - 100% - 26px)); }
+}
+
+.cmux-composer-tools {
+  box-sizing: content-box;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 7px 5px;
+}
+
+.cmux-composer-box .cmux-dashboard-reply-attach {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--cmux-text-secondary);
+  cursor: pointer;
+}
+
+.cmux-composer-box .cmux-dashboard-reply-attach:hover:not(:disabled) {
+  background: var(--cmux-hover);
+  color: var(--cmux-text);
+}
+
+.cmux-composer-box .cmux-dashboard-reply-attach:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cmux-composer-box .cmux-composer-tools .cmux-dashboard-reply-attach svg {
+  width: 17px;
+  height: 17px;
+}
+
+.cmux-composer-box .cmux-composer-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--cmux-text-secondary);
+  font-size: var(--cmux-font-size-sm);
+}
+
+.cmux-composer-box .cmux-composer-hint {
+  display: none;
+  min-width: 0;
+  margin-left: auto;
+  padding: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cmux-composer-box .cmux-composer-hint.is-visible {
+  display: block;
+}
+
+.cmux-composer-box .cmux-composer-send {
+  align-self: center;
+  height: 26px;
+  margin-left: auto;
+}
+
+.cmux-composer-box .cmux-composer-hint.is-visible + .cmux-composer-send {
+  margin-left: 0;
+}
+
+/* Above the tab panel's inset ring, which would not show on the filled button. */
+.cmux-composer-box .cmux-composer-tools button:focus-visible {
+  outline: 2px solid var(--cmux-accent);
+  outline-offset: 1px;
+}
+
+@container composer-box (max-width: 420px) {
+  .cmux-composer-box .cmux-composer-hint.is-visible { display: none; }
+  .cmux-composer-box .cmux-composer-hint.is-visible + .cmux-composer-send { margin-left: auto; }
+}
+
+/* A dashboard column that holds nothing and is not being written in is one row. The box stays
+   open while a button in it has the focus, so that Tab can reach every one of them. */
+.cmux-dashboard-composer[data-compact] .cmux-composer-box:not(:focus-within) {
+  flex-direction: row;
+  align-items: center;
+}
+
+.cmux-dashboard-composer[data-compact] .cmux-composer-box:not(:focus-within) .cmux-composer-field {
+  flex: 1;
+  width: auto;
+  padding-block: 6px;
+  min-height: calc(1.6em + 12px);
+}
+
+.cmux-dashboard-composer[data-compact] .cmux-composer-box:not(:focus-within) .cmux-composer-tools {
+  height: auto;
+  padding: 0 4px 0 0;
+}
+
+.cmux-dashboard-composer[data-compact] .cmux-composer-box:not(:focus-within) .cmux-composer-tools > :not(.cmux-composer-send) {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cmux-composer-shell { transition: none; }
   .cmux-composer-send { animation: none; }
+  .cmux-composer-box[data-working]::before { right: 13px; width: auto; background: var(--status-working); animation: none; }
 }
 
 /* The four tracks stay mounted while enabled, including failures and pauses. */

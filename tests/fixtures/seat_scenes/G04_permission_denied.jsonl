@@ -1,0 +1,10 @@
+{"t":-863520,"src":"record","row":{"type":"turn_started","turn_number":0,"ts":"2026-01-04T23:45:36.480Z"}}
+{"t":6106,"src":"record","row":{"type":"tool_completed","outcome":"success","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:06.106Z"}}
+{"t":11807,"src":"record","row":{"type":"tool_started","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:11.807Z"}}
+{"t":15074,"src":"record","row":{"type":"permission_requested","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:15.074Z"}}
+{"t":15078,"src":"record","row":{"type":"permission_resolved","decision":"allow","wait_ms":4,"tool_name":"run_terminal_command","ts":"2026-01-05T00:00:15.078Z"}}
+{"t":15078,"src":"record","row":{"type":"tool_started","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:15.078Z"}}
+{"t":18364,"src":"record","row":{"type":"permission_requested","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:18.364Z"}}
+{"t":29065,"src":"record","row":{"type":"permission_resolved","decision":"deny","wait_ms":10701,"tool_name":"run_terminal_command","ts":"2026-01-05T00:00:29.065Z"}}
+{"t":38205,"src":"record","row":{"type":"tool_completed","outcome":"success","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:38.205Z"}}
+{"t":104126,"src":"record","row":{"type":"turn_ended","outcome":"completed","ts":"2026-01-05T00:01:44.126Z"}}

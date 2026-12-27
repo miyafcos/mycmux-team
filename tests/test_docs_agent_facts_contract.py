@@ -45,7 +45,7 @@ def test_readme_shows_codex_usage_for_accounts_that_are_not_in_use():
 
 def test_integration_guide_names_the_conversation_ports_the_app_declares():
     guide = read("docs/agent-integration.md")
-    section = guide.split("### 会話の表示の申告")[1].split("\n### ")[0]
+    section = guide.split("### 会話を直接つなぐ試し")[1].split("\n### ")[0]
     adapters = read("src-tauri/src/agent_adapters.rs")
     for mode in ("appServer", "acp", "streamJson"):
         assert f'mode: "{mode}".into()' in adapters

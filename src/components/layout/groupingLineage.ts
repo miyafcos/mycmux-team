@@ -1,5 +1,6 @@
 import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
 import { deriveDisplayStatus } from "../../lib/notificationStatus";
+import type { Seat } from "../../lib/seat";
 import type { PaneMetadata, PaneVolatileMetadata } from "../../stores/paneMetadataStore";
 import type { Workspace } from "../../types/workspace";
 
@@ -25,27 +26,25 @@ export function groupingLiveInfo(input: {
   declared: boolean;
   metadata?: PaneMetadata;
   volatile?: PaneVolatileMetadata;
-  attentionCategory?: "waiting" | "error" | "done" | null;
+  seat?: Seat | null;
   tabAgentKind?: string | null;
 }): GroupingLiveInfo {
   const agentKind = input.metadata?.agentKind ?? input.tabAgentKind ?? null;
-  if (input.declared) return { status: "idle", lastOutputAt: null, agentKind };
-
-  const displayStatus = deriveDisplayStatus(input.metadata, input.volatile);
-  const status: GroupingLiveStatus = input.attentionCategory === "error"
-    ? "error"
-    : input.attentionCategory === "waiting" || displayStatus === "waiting"
-      ? "waiting"
-      : displayStatus === "working"
-        ? "working"
-        : input.attentionCategory === "done" || input.metadata?.agentStatus === "done"
-          ? "done"
-          : "idle";
   return {
-    status,
-    lastOutputAt: input.volatile?.backendLastOutputAt ?? input.metadata?.backendLastOutputAt ?? null,
+    status: groupingStatus(input.seat),
+    lastOutputAt: input.declared ? null : input.volatile?.backendLastOutputAt ?? input.metadata?.backendLastOutputAt ?? null,
     agentKind,
   };
+}
+
+/** A finished reply shows as done only while it still waits to be looked at. */
+function groupingStatus(seat: Seat | null | undefined): GroupingLiveStatus {
+  if (!seat || seat.dormant) return "idle";
+  if (seat.done_marked) return "done";
+  const running = deriveDisplayStatus(seat);
+  if (running !== "idle") return running;
+  if (seat.kind === "error" || seat.kind === "cut" || (seat.kind === "limit" && seat.needs_you)) return "error";
+  return seat.kind === "ended" && seat.review ? "done" : "idle";
 }
 
 function orderedTabs(workspaces: readonly Workspace[]) {
@@ -157,7 +156,8 @@ export function groupingTabLocations(
         locations.set(tab.id, {
           workspaceId: workspace.id,
           paneId: pane.id,
-          label: getTabDisplayLabel(tab),
+          // Only a child shown apart from its parent needs the parent's name.
+          get label() { return getTabDisplayLabel(tab); },
         });
       }
     }
@@ -170,7 +170,7 @@ export function groupingLiveInfoByTabId(
   input: {
     metadataBySession: Readonly<Record<string, PaneMetadata | undefined>>;
     volatileBySession: Readonly<Record<string, PaneVolatileMetadata | undefined>>;
-    attentionCategoryByTabId: Readonly<Record<string, "waiting" | "error" | "done" | null | undefined>>;
+    seatBySession?: Readonly<Record<string, Seat | undefined>>;
   },
 ): Map<string, GroupingLiveInfo> {
   return new Map(orderedTabs(workspaces).map((tab) => {
@@ -179,7 +179,7 @@ export function groupingLiveInfoByTabId(
       declared: tab.lifecycle === "declared",
       metadata,
       volatile: input.volatileBySession[tab.sessionId],
-      attentionCategory: input.attentionCategoryByTabId[tab.id],
+      seat: input.seatBySession?.[tab.sessionId],
       tabAgentKind: tab.agentKind,
     })];
   }));

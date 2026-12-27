@@ -22,8 +22,8 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); st
 const symbols: Partial<Record<DashboardStatus, string>> = {
   running: "loader-circle", sending: "loader-circle", needsHuman: "message-square-reply", needsReview: "triangle-alert",
   done: "check", acknowledged: "check-check", sent: "check-check", stopped: "square",
-  error: "x", failed: "x", idle: "pause", delegated: "hourglass",
-  delegationUnknown: "search", notStarted: "minus", dormant: "moon",
+  error: "x", failed: "x", idle: "pause",
+  notStarted: "minus", dormant: "moon",
 };
 it("renders the chosen small symbols for every state with accessible names", async () => {
   await act(async () => root.render(<div className="cmux-dashboard-view">

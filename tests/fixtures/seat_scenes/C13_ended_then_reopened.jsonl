@@ -1,0 +1,5 @@
+{"t":0,"src":"process","made":true,"id":"p1","at":-10000000}
+{"t":1000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:01.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":10000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:10.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"x"}}}
+{"t":30000,"src":"process","made":true,"id":null}
+{"t":60000,"src":"process","made":true,"id":"p2","at":59000}

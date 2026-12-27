@@ -15,6 +15,7 @@ import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import * as layoutMutation from "../../src/lib/layoutMutation";
 import * as socketCommands from "../../src/components/layout/socketCommands";
 import { focusController } from "../../src/lib/focusController";
+import { frontDialog } from "../../src/lib/overlayIsolation";
 import { usePaneDragStore } from "../../src/stores/paneDragStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
@@ -203,7 +204,7 @@ describe("LayoutMinimapPanel", () => {
   it.each([
     [0, undefined],
     [1, "このタブを移動"],
-    [3, "このタブと裏のタブを移動"],
+    [3, "この場所のタブをまとめて移動"],
   ] as const)("offers a move grip only when a cell has tabs (%i)", async (count, title) => {
     const workspace: Workspace = { id: "ws", name: "Grip states", gridTemplateId: "1x1", status: "running", createdAt: 1,
       panes: [pane("p", Array.from({ length: count }, (_, index) => tab(`t${index}`)))], splitColumns: [["p"]] };
@@ -1185,6 +1186,8 @@ describe("LayoutMinimapPanel", () => {
     expect(confirmation.textContent).toContain("a");
     expect(confirmation.textContent).toContain("b");
     expect(closeSpy).not.toHaveBeenCalled();
+    // Nothing behind it is disabled, so it must not hold back the shortcuts either.
+    expect(frontDialog()).toBeNull();
     await act(async () => confirmation.querySelector<HTMLButtonElement>(".cmux-minimap-bundle-confirm-actions button")!.click());
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledWith("pane.close_tabs", { tabIds: ["a", "b"] });

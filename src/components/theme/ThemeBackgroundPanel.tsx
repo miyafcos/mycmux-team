@@ -1,41 +1,34 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Check, Image, MoonStar, RotateCcw, Square } from "lucide-react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import type { ThemeBackgroundSettings } from "../../types";
 import { appearanceStrings } from "../../lib/appearanceStrings";
-import { isDefaultThemeBackground } from "../../lib/themeBackgrounds";
-import { HANABI_SCENES, normalizeHanabiSceneId } from "../../lib/hanabiScenes";
+import { normalizeHanabiSceneId } from "../../lib/hanabiScenes";
 import {
   clearWallpaperCache, downloadWallpaper, refreshWallpaperCache, useWallpaperCache,
 } from "../../lib/wallpaperCache";
 import { useThemeStore } from "../../stores/themeStore";
-import { BackgroundRange } from "./BackgroundRange";
+import {
+  SettingDetail, SettingOpener, SettingRow, SettingSegmented, SettingSlider, SettingSwitch,
+} from "../settings/SettingControls";
 import { ScenePicker } from "./ScenePicker";
-import { WallpaperPicker, pictureNames, wallpaperSize } from "./WallpaperPicker";
+import { backgroundSlider } from "./backgroundSlider";
+import { WallpaperFailure, WallpaperPicker, pictureNames, wallpaperSize } from "./WallpaperPicker";
 import { BackgroundPresetSegment } from "./BackgroundPresetSegment";
+import "./appearance.css";
 
 interface ThemeBackgroundPanelProps {
   background: ThemeBackgroundSettings;
   setThemeBackground: (background: Partial<ThemeBackgroundSettings>) => void;
 }
 
-const CATEGORIES = [
-  { id: "solid", label: "単色", Icon: Square },
-  { id: "preset", label: "壁紙", Icon: Image },
-  { id: "scene", label: "場面", Icon: MoonStar },
+type Source = "solid" | "preset" | "scene";
+
+const SOURCES = [
+  { value: "solid", label: appearanceStrings.sourceSolid },
+  { value: "preset", label: appearanceStrings.sourceWallpaper },
+  { value: "scene", label: appearanceStrings.sourceScene },
 ] as const;
 
-function sourceName(bg: ThemeBackgroundSettings): string {
-  switch (bg.mode) {
-    case "scene": return HANABI_SCENES.find(scene => scene.id === normalizeHanabiSceneId(bg.sceneId))!.label;
-    case "image": return bg.imagePath.split(/[\\/]/).pop() || "自分の画像";
-    case "preset": return pictureNames[bg.presetId] ?? bg.presetId;
-    default: return "テーマの単色";
-  }
-}
-
 function Celebration({ background, setThemeBackground }: ThemeBackgroundPanelProps) {
-  const hint = useId();
   const [reduced, setReduced] = useState(() => window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false);
   useEffect(() => {
     const query = window.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -46,14 +39,30 @@ function Celebration({ background, setThemeBackground }: ThemeBackgroundPanelPro
   }, []);
   const hidden = background.solidSurfaces;
   return (
-    <div className="bg-fireworks">
-      <label>
-        <input type="checkbox" checked={background.completionFireworks ?? true} disabled={reduced || hidden}
-          aria-describedby={hint} onChange={event => setThemeBackground({ completionFireworks: event.target.checked })} />
-        作業完了で花火を出す
-      </label>
-      <small id={hint}>{reduced ? "視覚効果を減らす設定のため、動きと花火を止めています。"
-        : hidden ? "塗りつぶし中は花火も隠れます。" : "変更を統合したときにも花火が上がります。"}</small>
+    <SettingRow name={appearanceStrings.fireworks} note={reduced ? appearanceStrings.fireworksReduced
+      : hidden ? appearanceStrings.fireworksHidden : appearanceStrings.fireworksNote}>
+      <SettingSwitch label={appearanceStrings.fireworks} checked={background.completionFireworks ?? true}
+        disabled={reduced || hidden} onChange={checked => setThemeBackground({ completionFireworks: checked })} />
+    </SettingRow>
+  );
+}
+
+/** Scene opacity and brightness: the screen follows the drag, the value is saved on release. */
+function SceneSliders({ background, setThemeBackground }: ThemeBackgroundPanelProps) {
+  const drag = useThemeStore(state => state.dragPreview?.background);
+  const slider = (label: string, key: "sceneOpacity" | "sceneTone", min: number, max: number, initial: number,
+    format: (value: number) => string) => {
+    const read = (bg: ThemeBackgroundSettings) => Math.round((bg[key] ?? initial / 100) * 100);
+    const committed = read(background);
+    return (
+      <SettingSlider label={label} value={read(drag ?? background)} min={min} max={max} initial={initial} format={format}
+        {...backgroundSlider(key, committed, setThemeBackground)} />
+    );
+  };
+  return (
+    <div className="bg-scene-adjust">
+      {slider(appearanceStrings.sceneOpacity, "sceneOpacity", 0, 100, 100, value => `${value}%`)}
+      {slider(appearanceStrings.brightness, "sceneTone", -85, 85, 0, String)}
     </div>
   );
 }
@@ -63,41 +72,38 @@ export function ThemeBackgroundPanel({ background: saved, setThemeBackground }: 
   const begin = useThemeStore(state => state.previewReadableBackground);
   const cancel = useThemeStore(state => state.cancelBackgroundPreview);
   const adopt = useThemeStore(state => state.adoptBackgroundPreview);
-  const reset = useThemeStore(state => state.resetThemeBackground);
   const restore = useThemeStore(state => state.restoreBackground);
   const original = useRef({
     background: saved,
     hanabiBackgroundRestore: useThemeStore.getState().themeTweaks.hanabiBackgroundRestore,
   });
-  const dashboardHint = useId();
-  const themeName = useThemeStore(state => state.theme.name);
+  const listId = useId();
   const background = preview?.background ?? saved;
-  const sceneTone = Math.round((background.sceneTone ?? 0) * 100);
-  const selected = background.mode === "image" ? "preset" : background.mode;
-  const [browse, show] = useState(selected);
+  const selected: Source = background.mode === "image" ? "preset" : background.mode;
+  const [browse, show] = useState<Source>(selected);
+  const [open, setOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [notice, setNotice] = useState("");
   const cache = useWallpaperCache();
-  const current = sourceName(background);
   const pending = background.mode === "preset" && !cache.paths[background.presetId];
   const failed = pending && Boolean(cache.errors[background.presetId]);
   const progress = cache.progress[background.presetId];
-  const path = background.mode === "image" ? background.imagePath
-    : background.mode === "preset" ? cache.paths[background.presetId] : "";
+  const painted = background.mode === "scene" || (background.mode === "image" ? Boolean(background.imagePath)
+    : background.mode === "preset" && !pending);
   const previewing = Boolean(preview);
-  const panel = useRef<HTMLElement>(null);
+  const undoable = !original.current.background.surfacePolicy && !!saved.surfacePolicy && !previewing;
+  const panel = useRef<HTMLDivElement>(null);
   const trialAction = useRef<HTMLButtonElement>(null);
-  const solidCategory = useRef<HTMLButtonElement>(null);
   const wasPreviewing = useRef(false);
 
   useEffect(() => { void refreshWallpaperCache(); }, []);
   useEffect(() => { show(selected); }, [selected]);
-  // Closing the dialog, switching tabs or collapsing advanced settings all
-  // unmount this panel. A trial must never outlive the controls to cancel it.
+  // Closing the dialog or switching settings screens unmounts this panel.
+  // A trial must never outlive the controls to cancel it.
   useLayoutEffect(() => cancel, [cancel]);
   useLayoutEffect(() => {
     if (wasPreviewing.current !== previewing) {
-      const target = trialAction.current ?? panel.current?.querySelector<HTMLButtonElement>('.bg-categories [aria-pressed="true"]');
+      const target = trialAction.current ?? panel.current?.querySelector<HTMLButtonElement>('.cmux-set-seg [aria-pressed="true"]');
       target?.focus();
       wasPreviewing.current = previewing;
     }
@@ -121,111 +127,92 @@ export function ThemeBackgroundPanel({ background: saved, setThemeBackground }: 
       const freed = await clearWallpaperCache();
       const usingPreset = useThemeStore.getState().themeTweaks.background.mode === "preset";
       if (usingPreset) setThemeBackground({ mode: "solid", imagePath: "" });
-      setNotice(`保存済みの壁紙を削除しました（${wallpaperSize(freed)}）。${usingPreset ? "背景を単色に戻しました。" : ""}`);
+      setNotice(appearanceStrings.wallpaperRemoved(wallpaperSize(freed), usingPreset));
     } catch {
-      setNotice("壁紙を削除できませんでした。時間をおいてもう一度お試しください。");
+      setNotice(appearanceStrings.wallpaperRemoveFailed);
     } finally {
       setClearing(false);
     }
   }
 
+  // Solid and scenes are ready at once; a wallpaper only when it is on disk,
+  // otherwise it is picked (and downloaded) from the list.
+  function pickSource(source: Source) {
+    show(source);
+    setOpen(source !== "solid");
+    if (source === selected) return;
+    if (source !== "preset") setThemeBackground({ mode: source });
+    else if (cache.paths[background.presetId]) setThemeBackground({ mode: "preset" });
+  }
+
+  const name = pictureNames[background.presetId] ?? background.presetId;
   return (
-    <section ref={panel} className="theme-background" aria-label="背景">
-      <div className="bg-row bg-heading">
-        <div className="bg-title">
-          <h2>背景</h2>
-          <span aria-live="polite" title={current}>{current}{failed ? "（取得失敗）" : pending ? "（取得待ち）" : ""}</span>
-        </div>
-        <button type="button" className="bg-link" disabled={isDefaultThemeBackground(background)}
-          title={appearanceStrings.resetBackgroundTitle} onClick={() => {
-            show("solid");
-            reset();
-            solidCategory.current?.focus();
-          }}>
-          <RotateCcw size={14} aria-hidden="true" />背景を初期化
-        </button>
-      </div>
-      {previewing ? (
-        <div className="bg-row bg-trial is-active">
-          <span role="status"><b>読みやすい設定を試しています。</b>採用せずに閉じると元に戻ります。</span>
-          <div className="bg-actions">
-            <button type="button" className="bg-link" onClick={cancel}>キャンセル</button>
-            <button type="button" ref={trialAction} className="bg-adopt" onClick={adopt}>採用</button>
-          </div>
-        </div>
-      ) : !saved.surfacePolicy && (
-        <div className="bg-row bg-trial">
-          <div><b>今の見え方を使用中</b><p>端末と会話の背景を読みやすい濃さにし、入力欄を不透明にできます。</p></div>
-          <button type="button" ref={trialAction} className="bg-link" disabled={clearing} onClick={begin}>
-            読みやすい設定を試す
-          </button>
+    <div ref={panel} className="theme-background" role="group" aria-label={appearanceStrings.background}>
+      <SettingRow name={appearanceStrings.backgroundPicture} note={appearanceStrings.backgroundPictureNote}>
+        <SettingSegmented label={appearanceStrings.backgroundPicture} value={browse} options={SOURCES} onChange={pickSource} />
+        {browse !== "solid" && (
+          <SettingOpener open={open} controls={listId} onToggle={() => {
+            show(selected);
+            setOpen(!open);
+          }}>{appearanceStrings.choose}</SettingOpener>
+        )}
+      </SettingRow>
+      {failed ? (
+        <WallpaperFailure id={background.presetId} reason={cache.errors[background.presetId]}
+          clearing={clearing} retry={() => void downloadWallpaper(background.presetId)} />
+      ) : pending && (
+        <div className="cmux-set-message" aria-live="polite">
+          <span>{appearanceStrings.pending(name)}</span>
+          {typeof progress === "number" ? <span>{appearanceStrings.downloading(progress)}</span>
+            : <button type="button" className="cmux-set-opener" disabled={clearing}
+                onClick={() => void downloadWallpaper(background.presetId)}>{appearanceStrings.downloadNow}</button>}
         </div>
       )}
-      <div className="bg-sources">
-        <div className="bg-categories" role="group" aria-label="背景の候補">
-          {CATEGORIES.map(({ id, label, Icon }) => (
-            <button key={id} type="button" ref={id === "solid" ? solidCategory : undefined}
-              aria-pressed={browse === id} onClick={() => show(id)}>
-              <Icon size={15} aria-hidden="true" />{label}
-            </button>
-          ))}
-        </div>
-        {background.solidSurfaces && selected !== "solid" && browse !== "solid" && !pending ? (
-          <p>塗りつぶし中です。選んだ絵は下の「背景を再び見せる」で表示できます。</p>
-        ) : browse !== selected && <p>候補を選ぶと背景が切り替わります。</p>}
-        {browse === "scene" && (
-          <>
-            <ScenePicker sceneId={background.mode === "scene" ? background.sceneId : null} onChange={setThemeBackground} />
-            {background.mode === "scene" && <>
-              <div className="bg-scene-adjust">
-                <BackgroundRange label="場面の不透明度" min={0} max={100} value={Math.round((background.sceneOpacity ?? 1) * 100)}
-                  change={value => setThemeBackground({ sceneOpacity: value / 100 })} />
-                <BackgroundRange label="明るさ" min={-85} max={85} value={sceneTone}
-                  change={value => setThemeBackground({ sceneTone: value / 100 })}
-                  describe={sceneTone ? `${sceneTone < 0 ? "黒" : "白"}を ${Math.abs(sceneTone)}%` : "そのまま"} />
-              </div>
-              <Celebration background={background} setThemeBackground={setThemeBackground} />
-            </>}
-          </>
-        )}
-        {browse === "solid" && (
-          <div className="bg-solid">
-            <button type="button" aria-pressed={background.mode === "solid"} onClick={() => {
-              if (background.mode !== "solid") setThemeBackground({ mode: "solid" });
-            }}>
-              <span />テーマの単色{background.mode === "solid" && <Check size={15} aria-hidden="true" />}
-            </button>
-            <p>「{themeName}」の背景色を使います。壁紙や場面の調整は残ります。</p>
-          </div>
-        )}
-        {browse === "preset" && (
-          <>
-            {pending && !failed && (
-              <div className="bg-row">
-                {typeof progress === "number" ? <small>取得中 {progress}%</small>
-                  : <button type="button" className="bg-link" disabled={clearing}
-                      onClick={() => void downloadWallpaper(background.presetId)}>今すぐ取得</button>}
-              </div>
-            )}
+      {notice && <p className="cmux-set-message" role="status">{notice}</p>}
+      {open && browse !== "solid" && (
+        <SettingDetail id={listId}>
+          {browse === "scene" ? (
+            <>
+              <ScenePicker sceneId={background.mode === "scene" ? normalizeHanabiSceneId(background.sceneId) : null}
+                onChange={setThemeBackground} />
+              {background.mode === "scene" && <SceneSliders background={background} setThemeBackground={setThemeBackground} />}
+            </>
+          ) : (
             <WallpaperPicker key={previewing ? "trial" : "saved"}
               background={background} cache={cache} onChange={setThemeBackground} clearing={clearing}
               previewing={previewing} onClear={() => void removeDownloads()} />
-          </>
-        )}
-        {notice && <small role="status">{notice}</small>}
-      </div>
-      <BackgroundPresetSegment background={background} onChange={setThemeBackground}
-        undoLegacy={!original.current.background.surfacePolicy && !!saved.surfacePolicy && !previewing
-          ? () => restore(original.current) : undefined}
-        image={path ? convertFileSrc(path) : undefined} />
-      <div className="bg-fireworks">
-        <label>
-          <input type="checkbox" checked={background.showOnDashboard === true} aria-describedby={dashboardHint}
-            onChange={event => setThemeBackground({ showOnDashboard: event.target.checked })} />
-          ダッシュボードにも背景を出す
-        </label>
-        <small id={dashboardHint}>会話や配置図にもメイン画面と同じ背景を表示します。濃さは「会話とパネル」で調整できます。</small>
-      </div>
-    </section>
+          )}
+        </SettingDetail>
+      )}
+      <BackgroundPresetSegment background={background} available={painted} onChange={setThemeBackground} />
+      <SettingRow name={appearanceStrings.dashboard} note={appearanceStrings.dashboardNote} off={background.mode === "solid"}>
+        <SettingSwitch label={appearanceStrings.dashboard} checked={background.showOnDashboard === true}
+          onChange={checked => setThemeBackground({ showOnDashboard: checked })} />
+      </SettingRow>
+      {background.mode === "scene" && <Celebration background={background} setThemeBackground={setThemeBackground} />}
+      {(previewing || !saved.surfacePolicy || undoable) && (
+        <div className="bg-trial">
+          <SettingRow name={appearanceStrings.readable}
+            note={previewing ? <span role="status">{appearanceStrings.readableTrying}</span> : appearanceStrings.readableNote}>
+            {previewing ? (
+              <>
+                <button type="button" className="cmux-set-opener" onClick={cancel}>{appearanceStrings.cancel}</button>
+                <button type="button" ref={trialAction} className="cmux-set-opener" onClick={adopt}>
+                  {appearanceStrings.readableAdopt}
+                </button>
+              </>
+            ) : undoable ? (
+              <button type="button" className="cmux-set-opener" onClick={() => restore(original.current)}>
+                {appearanceStrings.undo}
+              </button>
+            ) : (
+              <button type="button" ref={trialAction} className="cmux-set-opener" disabled={clearing} onClick={begin}>
+                {appearanceStrings.readableTry}
+              </button>
+            )}
+          </SettingRow>
+        </div>
+      )}
+    </div>
   );
 }

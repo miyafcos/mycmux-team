@@ -41,7 +41,7 @@
 .cmux-minimap-strip-tick { display: block; width: 5px; height: 10px; flex: none; border-radius: 1.5px; background: var(--minimap-agent, var(--cmux-text-tertiary)); box-shadow: 0 0 0 1px var(--minimap-marker-ring); }
 .cmux-minimap-strip-tick.is-working { animation: cmux-minimap-working 1200ms ease-in-out infinite; }
 .cmux-minimap-strip-tick.is-waiting { background: transparent; box-shadow: inset 0 0 0 1px var(--status-waiting), 0 0 0 1px var(--minimap-marker-ring); }
-.cmux-minimap-strip-overflow { flex: none; margin-left: 2px; font-family: var(--cmux-font-mono); font-size: 10px; font-style: normal; }
+.cmux-minimap-strip-overflow { flex: none; margin-left: 2px; font-family: var(--cmux-font-mono); font-size: var(--cmux-text-10); font-style: normal; }
 .cmux-minimap-workspace-count { flex: none; margin-left: 2px; font-family: var(--cmux-font-mono); }
 
 /* map = 8px 方眼ドットの地。ここが階層の 2 段目。展開アニメ中に中身が隣の WS へ
@@ -104,12 +104,12 @@
 }
 /* meta の 10px は ASCII のエージェント名だけ。日本語を含む子 (経過・宣言のみ・
    返答待ち) は 11px の xs トークンへ個別に戻す。 */
-.cmux-minimap-meta { --minimap-meta-gap: 5px; display: flex; min-width: 0; flex: none; align-items: center; gap: var(--minimap-meta-gap); color: var(--cmux-text-secondary); font-family: var(--cmux-font-mono); font-size: 10px; line-height: 1; }
+.cmux-minimap-meta { --minimap-meta-gap: 5px; display: flex; min-width: 0; flex: none; align-items: center; gap: var(--minimap-meta-gap); color: var(--cmux-text-secondary); font-family: var(--cmux-font-mono); font-size: var(--cmux-text-10); line-height: 1; }
 .cmux-minimap-agent-dot { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 999px; background: var(--minimap-agent, var(--cmux-text-tertiary)); box-shadow: 0 0 0 1px var(--minimap-marker-ring); }
 .cmux-minimap-agent { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmux-minimap-age { margin-left: auto; flex: 0 0 auto; color: var(--cmux-text-tertiary); font-family: var(--cmux-dash-ui-font); font-size: var(--cmux-font-size-xs); }
 .cmux-minimap-ctx { flex: 0 0 auto; color: var(--cmux-text-tertiary); font-variant-numeric: tabular-nums; }
-.cmux-minimap-chip.is-collapsed .cmux-minimap-ctx { font-family: var(--cmux-font-mono); font-size: 10px; }
+.cmux-minimap-chip.is-collapsed .cmux-minimap-ctx { font-family: var(--cmux-font-mono); font-size: var(--cmux-text-10); }
 /* 日本語の状態語だけは 10px に落とさない (Windows の日本語グリフの下限)。 */
 .cmux-minimap-question { flex: 0 0 auto; color: var(--status-waiting); font-family: var(--cmux-dash-ui-font); font-size: var(--cmux-font-size-xs); font-weight: 700; }
 .cmux-minimap-chip.is-declared .cmux-minimap-meta { color: var(--cmux-text-tertiary); }

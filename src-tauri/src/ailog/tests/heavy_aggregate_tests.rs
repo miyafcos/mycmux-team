@@ -1271,7 +1271,7 @@ fn writer_gate_keeps_summary_atomic_with_idle_worker() {
             assert_eq!(goal, summary, "session and summary must commit together");
             assert!(error.is_none());
         } else {
-            assert_eq!(error.as_deref(), Some("injected parse error"));
+            assert_eq!(error.as_deref(), Some("parse"));
             assert_eq!(conn.query_row("SELECT attempt_count FROM summary", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         }
         assert!(agg::eligible(&conn, &Filters::default()));

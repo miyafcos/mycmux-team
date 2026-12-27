@@ -290,7 +290,6 @@ async function launch(profile, { clone = false } = {}) {
   if (testProcess(profile)) throw new Error(`Isolated profile is already running: ${profile}`);
   const port = await freePort();
   const dataFolder = join(process.env.LOCALAPPDATA, 'com.miyazaki.mycmux', `EBWebView-${profile}`);
-  mkdirSync(dataFolder, { recursive: true });
   const env = { ...process.env,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-allow-origins=*`,
     WEBVIEW2_USER_DATA_FOLDER: dataFolder,

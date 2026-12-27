@@ -1,26 +1,24 @@
 export const agentTabStrings = {
   settingLabel: "エージェントのタブの中身",
-  settingTerminal: "端末 (今まで)",
-  settingConversation: "会話の表示 (試作)",
-  settingHint: "会話の表示では、端末は裏で動かし続け、見出しから切り替えられます。",
+  settingTerminal: "端末",
+  settingConversation: "会話",
+  settingHint: "タブごとのボタンでも変えられる",
   toTerminal: "端末の表示にする",
   toConversation: "会話の表示にする",
   contentSwitchUnavailable: "会話の記録を読めるようになると、会話の表示に戻ります",
+  contentSwitchWaiting: "会話の準備ができると、会話の表示に変わります",
+  contentSwitchHeld: "書いている間は端末のままにしています。押すと会話の表示に変わります",
+  switchGroup: "タブの中身",
   terminalButton: "端末",
   conversation: "会話の表示",
   conversationShort: "会話",
   search: "会話履歴を検索",
   closeSearch: "検索を閉じる",
-  toolGroup: (count: number) => `ツール ${count} 件`,
-  newRecords: "新しい記録へ",
-  liveAnswerWaiting: "回答待ち",
-  liveDone: (at: string | null, seconds: number | null) => {
-    const minutes = seconds === null ? 0 : Math.floor(seconds / 60);
-    const rest = seconds === null ? 0 : seconds % 60;
-    const elapsed = seconds === null ? "" : minutes ? `${minutes} 分${rest ? ` ${rest} 秒` : ""}` : `${rest} 秒`;
-    return `終わり${at ? ` ${at}` : ""}${elapsed ? ` (${elapsed})` : ""}`;
-  },
-  terminalRequired: "端末で操作してください",
+  conversationFirst: "会話の最初へ",
+  conversationImages: "会話の画像",
+  newConversation: "新しい会話",
+  promptUnavailable: "端末が文を受け取れる画面ではないため、まだ送っていません。端末の画面を確かめてください。",
+  screenUnread: "端末の画面を確かめられなかったため、まだ送っていません。もう一度送ってください。",
   slashMenu: "スラッシュコマンドの候補",
   fallback: {
     missing: "会話の記録が見つからないため、端末を表示しています",

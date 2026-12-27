@@ -3,6 +3,9 @@ import { agentWireTrialBoot, publishTrialWindowFragment } from "./agentWireProdu
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { PaneSendDraft } from "../stores/composerStore";
 import { takeTerminalCommandEnv } from "./terminalShellCommand";
+import { isGrokContinueCommand } from "./grokFork";
+import { withoutImageMarks } from "./imageMarks";
+import { buildAgentRecoveryLaunch } from "../components/terminal/terminalLaunchParams";
 import { beginPtyReadTransition, currentPtyRead, finishPtyReadTransition, ptyReadGeneration, retainPtyReads, validatePtySnapshot } from "./ptyReadGeneration";
 export {
   setDshExperimentEnabled, startDshExperiment, getDshExperimentStatus, readDshExperiment,
@@ -26,7 +29,7 @@ import {
 } from "./terminalWire";
 import type { AgentSessionKind, ArtifactSourceKind, ThemeTweaks, TurnMarkPersistSnapshot } from "../types";
 import type { OnlineSavepointEntry } from "../components/online/onlineSavepoints";
-import { markSessionFrontendActivity } from "./agentDormancy";
+import { clearSessionDormancy, markSessionFrontendActivity, markSessionStarted, type DormancyWork } from "./agentDormancy";
 import { windowLabel, hasWindowRole, setWindowRole } from "./windowContext";
 import { macPrewarmAttachGuard, macPrewarmSessionOwned, captureSessionAttachment, sameAttachmentContext, failTearoutSessionAttachment, type AttachmentContext, type SessionAttachmentAttempt, type SessionAttachmentResult } from "./tearout/sessionAttachment";
 import { needsCodexNoticePreparation, invalidateCodexRestoreNotice, codexRestoreNoticeEpoch, codexRestoreNoticeRevision, confirmPtyExit } from "./codexRestoreLifecycle";
@@ -56,6 +59,8 @@ interface CreateSessionArgs {
   attachReason?: string;
   restoreConfirmed?: boolean;
   restoreReason?: "saved-codex-pane";
+  grokTabsReady?: boolean;
+  grokNoTurnsSince?: number;
   attachmentContext?: AttachmentContext;
   cwd: string | null;
   env: Record<string, string> | null;
@@ -63,7 +68,7 @@ interface CreateSessionArgs {
 interface AckFrontendDataArgs extends SessionIdArgs { generation: number; seq: number; bytes: number }
 interface SetFrontendVisibleArgs extends SessionIdArgs { visible: boolean; channelId?: number }
 interface SetAppFrontendVisibleArgs { visible: boolean }
-interface WriteToSessionArgs extends SessionIdArgs { data: string }
+interface WriteToSessionArgs extends SessionIdArgs { data: string; terminalReply?: boolean; promptAnswer?: boolean }
 interface ResizeSessionArgs extends SessionIdArgs { cols: number; rows: number }
 interface ArtifactUriArgs extends SessionIdArgs { uri: string }
 interface SaveEditableArtifactArgs extends SourcePathArgs {
@@ -72,6 +77,7 @@ interface SaveEditableArtifactArgs extends SourcePathArgs {
   markdownInput?: "source" | "htmlFragment";
   expectedMtimeMs?: number;
   expectedSourceRevision?: number;
+  expectedSourceIdentity?: string;
   previewPath?: string;
 }
 interface ExportSavepointTransferArgs extends BundleDirArgs { destinationPath: string }
@@ -86,7 +92,14 @@ interface PublishSavepointArgs {
   windowLabel: string | null;
 }
 interface FinalizeSavepointArgs extends PublishSavepointArgs { closedReason: SavepointCloseReason }
-interface CrsmListSessionsArgs { query: string | null; limit: number; refresh: boolean; autoRefresh: boolean }
+interface CrsmListSessionsArgs {
+  query: string | null;
+  limit: number;
+  refresh: boolean;
+  autoRefresh: boolean;
+  scope?: "launcher" | "deep";
+  launcherKinds?: CrsmSessionEntry["kind"][];
+}
 interface CrsmCreateHandoffArgs {
   sessionId: string;
   fromKind: CrsmSessionEntry["kind"];
@@ -94,9 +107,10 @@ interface CrsmCreateHandoffArgs {
   recentTurns: number;
 }
 interface SessionIdsArgs { sessionIds: string[] }
-interface SavePersistentDataArgs { data: PersistentData; selectionChanged?: true }
+interface SavePersistentDataArgs { data: PersistentData; selectionChanged?: true; finalSave?: true }
 interface SocketResponseArgs { id: number; result: any; error: string | null }
 interface CandidatesArgs { candidates: string[] }
+interface PathsArgs { paths: string[] }
 interface UriArgs { uri: string }
 interface CaptureCliAccountArgs { provider: SwitchableCliProvider; label?: string }
 interface SwitchCliAccountArgs { provider: SwitchableCliProvider; profileId: string; apiRequest?: boolean }
@@ -134,12 +148,24 @@ export function retireSessionAttachment(sessionId: string, result: SessionAttach
   }
 }
 
+export function terminalReconnectSuppression(error: unknown) {
+  const match = typeof error === "string"
+    && /^terminal_reconnect_suppressed:(\d{1,6})(?::(?:(\d+)|reload:(\d+):(\d+)))?$/.exec(error);
+  if (!match) return undefined;
+  return {
+    delayMs: Number(match[1]),
+    pauseUntil: match[2] ? Number(match[2]) : undefined,
+    reload: match[3] ? { documentId: match[3], requestId: match[4] } : undefined,
+  };
+}
+
 export interface SessionAttachOptions {
   reason?: "mount" | "channel-stall" | "write-stall" | "background";
   restoreConfirmed?: boolean;
   restoreReason?: "saved-codex-pane";
   backgroundOnly?: boolean;
   stillOwned?: () => boolean;
+  beforeLayoutLaunch?: () => boolean;
   beforeAttachmentCommit?: () => void;
   attachment?: SessionAttachmentAttempt;
 }
@@ -173,6 +199,7 @@ export interface DispatchEntry {
   dirMtimeMs?: number | null;
   sessionLogName?: string | null;
   sessionLogAgeMinutes: number;
+  sessionLogMtimeMs?: number | null;
   sessionLogUnknown?: boolean;
   liveState: "CLOSED" | "DONE" | "DONE_NEEDS_REVIEW" | "ASK" | "NO_LOG" | "RUNNING" | "RATE_LIMITED" | "STALL" | "UNKNOWN";
 }
@@ -361,6 +388,50 @@ export async function workorderRetrySpawn(workOrderId: string): Promise<WorkOrde
   return invoke<WorkOrderRetrySpawnResponse>("workorder_retry_spawn", { workOrderId });
 }
 
+export interface LayoutLaunchCheck {
+  kind: string;
+  accountId: string | null;
+  conversationId: string;
+  sessionId: string | null;
+  tabId: string | null;
+  createdAt: number;
+  hasTurns: boolean;
+}
+
+interface DeferredLayoutLaunch {
+  check: () => Promise<boolean | "new_grok">;
+  record?: LayoutLaunchCheck;
+}
+
+// Only the first start of a tab recovered from a backup joins this queue.
+// A session that is never opened must not reserve a slot.
+const pendingLayoutLaunches = new Map<string, DeferredLayoutLaunch>();
+const layoutLaunchListeners = new Set<() => void>();
+let layoutLaunchTail = Promise.resolve();
+let nextLayoutLaunchAt = 0;
+
+export function deferLayoutLaunch(sessionId: string, check: DeferredLayoutLaunch["check"], record?: LayoutLaunchCheck): void {
+  pendingLayoutLaunches.set(sessionId, { check, record });
+}
+
+// Include in-flight checks in snapshots until create_session actually succeeds.
+export function pendingLayoutCheck(sessionId: string): LayoutLaunchCheck | undefined {
+  return pendingLayoutLaunches.get(sessionId)?.record;
+}
+
+export function forgetLayoutLaunch(sessionId: string): void {
+  pendingLayoutLaunches.delete(sessionId);
+}
+
+export function onLayoutLaunchCompleted(listener: () => void): () => void {
+  layoutLaunchListeners.add(listener);
+  return () => { layoutLaunchListeners.delete(listener); };
+}
+
+export function isLayoutLaunchPending(sessionId: string): boolean {
+  return pendingLayoutLaunches.has(sessionId) && !sessionCreateTails.has(sessionId);
+}
+
 export async function createSession(
   sessionId: string,
   command: string,
@@ -373,13 +444,51 @@ export async function createSession(
   reattachOnly = false,
   options: SessionAttachOptions = {},
 ): Promise<SessionAttachmentResult | undefined> {
+  if (options.beforeLayoutLaunch && (reattachOnly || !isLayoutLaunchPending(sessionId))) {
+    throw new SessionClosedError(sessionId);
+  }
   const attachmentAttempt = options.attachment ?? captureSessionAttachment(sessionId, reattachOnly);
-  const readTransition = reattachOnly ? undefined : beginPtyReadTransition(sessionId);
+  // A refused reconnect leaves the old channel and its outstanding parse callbacks valid.
+  const reconnect = options.reason === "channel-stall" || options.reason === "write-stall";
+  let readTransition = reattachOnly || reconnect ? undefined : beginPtyReadTransition(sessionId);
   const generation = sessionKillGenerations.get(sessionId) ?? 0;
   const prewarmGuard = typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform)
     ? macPrewarmAttachGuard(sessionId) : null;
   const previous = sessionCreateTails.get(sessionId) ?? Promise.resolve();
+  const deferred = reattachOnly ? undefined : pendingLayoutLaunches.get(sessionId);
+  const earlier = layoutLaunchTail;
   const operation = previous.catch(() => {}).then(async () => {
+    if (deferred) {
+      await earlier;
+      const wait = nextLayoutLaunchAt - performance.now();
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      if (!attachmentAttempt.current() || (options.stillOwned && !options.stillOwned())
+        || (sessionKillGenerations.get(sessionId) ?? 0) !== generation) throw new SessionClosedError(sessionId);
+      const pending = pendingLayoutLaunches.get(sessionId) === deferred;
+      if (options.beforeLayoutLaunch && (!pending || !options.beforeLayoutLaunch())) throw new SessionClosedError(sessionId);
+      if (pending) {
+        const result = await deferred.check();
+        if (!result) throw new SessionClosedError(sessionId);
+        if (result === "new_grok") {
+          const id = crypto.randomUUID();
+          const launch = buildAgentRecoveryLaunch({ command, args, cwd, launchEnv: env }, "grok", id, true);
+          args = launch.args;
+          env = launch.launchEnv;
+          if (env?.MYCMUX_LAUNCH_TARGET === "grok") env.MYCMUX_SESSION_ID = id;
+        }
+      }
+    }
+    const latestGrok = !reattachOnly && !reconnect && env?.MYCMUX_RESUME !== "grok"
+      && (isGrokContinueCommand([command, ...args]) || (env?.MYCMUX_LAUNCH_TARGET === "grok-resume"
+        && env.MYCMUX_HANDOFF === undefined && !env.MYCMUX_SESSION_ID?.trim()));
+    const grokSync: Pick<CreateSessionArgs, "grokTabsReady" | "grokNoTurnsSince"> = {};
+    if (latestGrok) {
+      grokSync.grokTabsReady = await import("./seatTabs").then(m => m.syncSeatTabsForGrok()).catch(() => false);
+    } else if (!reattachOnly && !reconnect && env?.MYCMUX_RESUME === "grok" && env.MYCMUX_SESSION_ID) {
+      const { grokNoTurnsSince } = await import("./grokUnsent");
+      const since = grokNoTurnsSince(sessionId, env);
+      if (since !== undefined) grokSync.grokNoTurnsSince = since;
+    }
     const preparation = import("./codexRestore").then(async restore => { await restore.ensureCodexRestoreNoticeListener(); return restore; });
     if (needsCodexNoticePreparation(command, args, env, options.restoreReason)) {
       await withTerminalDeadline(preparation, "Codex restore preparation").catch(() => {});
@@ -412,7 +521,7 @@ export async function createSession(
         await withTerminalDeadline(invoke<void>("create_session", {
           sessionId, command, args, cols, rows, onData: channel,
           cwd: cwd ?? null, env: takeTerminalCommandEnv(env) ?? null, backgroundOnly: true, attachReason: "background", attachmentContext,
-          ...(options.restoreReason ? { restoreReason: options.restoreReason } : {}),
+          ...grokSync, ...(options.restoreReason ? { restoreReason: options.restoreReason } : {}),
         } satisfies CreateSessionArgs), "background create_session", TERMINAL_ATTACH_TIMEOUT_MS);
         // Rust ends this transient channel after a successful headless create.
         // Let queued frames and that end notification drain before unregistering
@@ -486,12 +595,13 @@ export async function createSession(
         env: takeTerminalCommandEnv(env) ?? null,
         attachReason: options.reason ?? "mount", attachmentContext,
         ...(options.restoreConfirmed ? { restoreConfirmed: true } : {}),
-        ...(options.restoreReason ? { restoreReason: options.restoreReason } : {}),
+        ...grokSync, ...(options.restoreReason ? { restoreReason: options.restoreReason } : {}),
       } satisfies CreateSessionArgs), "create_session", TERMINAL_ATTACH_TIMEOUT_MS);
       }
       if (!sameAttachmentContext(response, attachmentContext) || !attachmentAttempt.current()
         || (options.stillOwned && !options.stillOwned())) throw new SessionClosedError(sessionId);
       options.beforeAttachmentCommit?.();
+      if (reconnect) readTransition = beginPtyReadTransition(sessionId);
       const previousChannel = activePtyChannels.get(sessionId);
       activePtyChannels.set(sessionId, { channel, context: attachmentContext });
       attach.commit();
@@ -504,11 +614,23 @@ export async function createSession(
       throw err;
     }
   });
+  if (deferred) {
+    layoutLaunchTail = operation.then(() => {
+      nextLayoutLaunchAt = performance.now() + 1000;
+      if (pendingLayoutLaunches.get(sessionId) !== deferred) return;
+      pendingLayoutLaunches.delete(sessionId);
+      if (deferred.record) for (const listener of layoutLaunchListeners) {
+        try { listener(); } catch { /* A failed autosave notification cannot block the next launch. */ }
+      }
+    }, () => {});
+  }
   sessionCreateTails.set(sessionId, operation);
   let created = false;
   try {
     const result = await operation;
     created = true;
+    markSessionStarted(sessionId);
+    clearSessionDormancy(sessionId);
     return result;
   } finally {
     if (readTransition) finishPtyReadTransition(sessionId, readTransition, created ? true : undefined);
@@ -567,17 +689,24 @@ export async function hasPersistedScrollback(sessionId: string): Promise<boolean
   return invoke<boolean>("has_persisted_scrollback", { sessionId } satisfies SessionIdArgs);
 }
 
+/** What a terminal writes when it gains or loses the focus. */
+const FOCUS_REPORTS = /^(?:\x1b\[[IO])+$/;
+
 export async function writeToSession(
   sessionId: string,
   data: string,
+  terminalReply = false,
+  promptAnswer = false,
 ): Promise<void> {
-  markSessionFrontendActivity(sessionId);
-  return invoke<void>("write_to_session", { sessionId, data } satisfies WriteToSessionArgs);
+  markSessionFrontendActivity(sessionId, Date.now(), !terminalReply && !FOCUS_REPORTS.test(data));
+  return invoke<void>("write_to_session", {
+    sessionId, data, ...(terminalReply ? { terminalReply } : {}), ...(promptAnswer ? { promptAnswer } : {}),
+  } satisfies WriteToSessionArgs);
 }
 
 export interface GuardedWriteResult {
   sent: boolean;
-  reason: "attention_id" | "session_epoch" | "session_revision" | "input_revision" | "unknown_session" | null;
+  reason: "attention_id" | "session_epoch" | "session_revision" | "input_revision" | "unknown_session" | "send_deadline" | null;
 }
 
 export async function getSessionInputRevision(sessionId: string): Promise<number> {
@@ -591,6 +720,7 @@ export async function writeToSessionGuarded(
   expectedSessionEpoch: number,
   expectedSessionRevision: number,
   expectedInputRevision: number,
+  guardDeadlineMs?: number,
 ): Promise<GuardedWriteResult> {
   markSessionFrontendActivity(sessionId);
   return invoke<GuardedWriteResult>("write_to_session_guarded", {
@@ -600,6 +730,7 @@ export async function writeToSessionGuarded(
     expectedSessionEpoch,
     expectedSessionRevision,
     expectedInputRevision,
+    ...(guardDeadlineMs !== undefined && { guardDeadlineMs }),
   });
 }
 
@@ -620,6 +751,8 @@ export async function getAgentConversationOwner(kind: string, agentSessionId: st
 }
 
 export async function killSession(sessionId: string): Promise<void> {
+  // A failed or cancelled close can leave the tab in the layout. Retire its check with the tab.
+  if (!pendingLayoutCheck(sessionId)) pendingLayoutLaunches.delete(sessionId);
   const readTransition = beginPtyReadTransition(sessionId);
   let closed = false;
   invalidateCodexRestoreNotice(sessionId);
@@ -642,7 +775,12 @@ export async function killSession(sessionId: string): Promise<void> {
   }
 }
 
-export async function removeWorkspaceScrollback(workspaceId: string, sessionIds: string[]): Promise<void> {
+export async function removeWorkspaceScrollback(
+  workspaceId: string, sessionIds: string[], trialTabIds?: string[], layoutSessionIds = sessionIds,
+  snapshot?: WorkspaceConfig,
+): Promise<void> {
+  // Only an explicit workspace close reaches here, not a tab sweep or an empty pane.
+  await noteLayoutClose([workspaceId], { workspace: layoutSessionIds }, trialTabIds, snapshot && [snapshot]);
   return invoke<void>("remove_workspace_scrollback", { workspaceId, sessionIds } satisfies WorkspaceScrollbackArgs);
 }
 
@@ -666,6 +804,8 @@ export interface EditableArtifactSource {
   sourceMtimeMs?: number | null;
   /** Successful saves to this source in this app process, independent of mtime. */
   sourceRevision?: number;
+  /** The file the path led to. A drive letter can move to another share before the save. */
+  sourceIdentity?: string;
 }
 
 export interface SaveEditableArtifactResult {
@@ -707,12 +847,14 @@ export async function saveEditableArtifact(
   previewPath?: string,
   expectedMtimeMs?: number,
   expectedSourceRevision?: number,
+  expectedSourceIdentity?: string,
 ): Promise<SaveEditableArtifactResult> {
   return invoke<SaveEditableArtifactResult>("save_editable_artifact", {
     sourcePath: editableArtifactPath(sourcePath), sourceKind, content, previewPath,
     markdownInput: sourceKind === "markdown" ? "source" : undefined,
     ...(expectedMtimeMs === undefined ? {} : { expectedMtimeMs }),
     ...(expectedSourceRevision === undefined ? {} : { expectedSourceRevision }),
+    ...(expectedSourceIdentity === undefined ? {} : { expectedSourceIdentity }),
   } satisfies SaveEditableArtifactArgs);
 }
 
@@ -784,6 +926,11 @@ export function getAvailableMemoryMiB(): Promise<number | null> {
   return invoke<number | null>("get_available_memory_mib");
 }
 
+/** Milliseconds the PC has been awake: still during a sleep, and not moved by its clock. */
+export async function getAwakeMs(): Promise<number> {
+  return invoke<number>("get_awake_ms");
+}
+
 export interface DormancyRecordReceipt {
   ptySessionId: string;
   agentKind: "claude" | "codex";
@@ -793,8 +940,13 @@ export interface DormancyRecordReceipt {
   bytes: number;
 }
 
-export function saveAgentDormancyRecord(ptySessionId: string, agentKind: "claude" | "codex", agentSessionId: string): Promise<DormancyRecordReceipt> {
-  return invoke<DormancyRecordReceipt>("save_agent_dormancy_record", { ptySessionId, agentKind, agentSessionId });
+export function getAgentDormancyWork(ptySessionId: string, agentKind: "claude" | "codex", agentSessionId: string): Promise<DormancyWork> {
+  return invoke<DormancyWork>("get_agent_dormancy_work", { ptySessionId, agentKind, agentSessionId });
+}
+
+export function saveAgentDormancyRecord(ptySessionId: string, agentKind: "claude" | "codex", agentSessionId: string,
+  allowUnknownWork = false): Promise<DormancyRecordReceipt> {
+  return invoke<DormancyRecordReceipt>("save_agent_dormancy_record", { ptySessionId, agentKind, agentSessionId, allowUnknownWork });
 }
 
 export function getAgentDormancyRecord(receipt: DormancyRecordReceipt): Promise<import("./livebrief").LiveSessionEvents> {
@@ -819,6 +971,8 @@ export interface SessionStatusPayload {
   lifecycle: SessionLifecycle;
   attention: SessionAttentionPayload;
   ui_state: SessionUiState;
+  /** Read it with `readSeat`. Absent until the backend has decided once. */
+  seat?: unknown;
 }
 
 export interface FeedSessionPayload {
@@ -864,6 +1018,124 @@ export async function getSessionOutputSnapshot(): Promise<SessionOutputSnapshot>
 
 export async function getSessionStatusSnapshot(): Promise<SessionStatusSnapshotPayload> {
   return invoke<SessionStatusSnapshotPayload>("get_session_status_snapshot");
+}
+
+export interface ResumeTarget {
+  sessionId: string;
+  tabId: string;
+  agentSessionId: string;
+  kind: AgentSessionKind;
+  accountId: string | null;
+}
+
+type ResumeCandidate = import("./resumeSelection").ResumeCandidate;
+export interface ResumeList {
+  rows: Pick<ResumeCandidate, "agentSessionId" | "state" | "at" | "workCount" | "result" | "reason" | "running" | "dismissed">[];
+  pending: string[];
+}
+
+export type ResumeAction =
+  | { op: "pending"; ids: string[] }
+  | { op: "begin" | "probe"; id: string }
+  | { op: "check" | "verify"; id: string; sentAt: number }
+  | { op: "finish"; id: string; sentAt: number; result: NonNullable<ResumeCandidate["result"]> }
+  | { op: "close" };
+
+export interface ResumeReply {
+  sentAt?: number | null;
+  reason?: string | null;
+  delivered: boolean;
+  duplicate?: boolean;
+}
+
+export function resumeSessions(targets: ResumeTarget[], prepare: boolean): Promise<ResumeList> {
+  return invoke("resume_sessions", { targets, prepare });
+}
+
+export function resumeAction(action: ResumeAction): Promise<ResumeReply> {
+  return invoke("resume_action", { action });
+}
+
+/** One tab as this window knows it. Tabs without a running terminal are listed too. */
+export interface SeatTab {
+  tabId: string;
+  /** The tab's terminal id, the same as `FeedSessionPayload.session_id`. */
+  sessionId: string;
+  agentKind: string | null;
+  agentSessionId: string | null;
+  accountId: string | null;
+  /** The tab whose conversation asked for this one. It can be in another window, or closed. */
+  parentTabId: string | null;
+  /** That conversation, if known. After `/clear` its tab shows another one. */
+  parentAgentSessionId: string | null;
+  dormant: boolean;
+  /** The user wrote to this tab, so it counts as an ordinary conversation. */
+  humanWrote: boolean;
+}
+
+/** Who the user has written to (`human_sent.rs`). Screens use `humanSent.ts`. */
+export function getHumanSentRecord(): Promise<{ since: number; sent: Record<string, number> }> {
+  return invoke("human_sent_snapshot");
+}
+
+export function noteHumanSentIds(ids: string[]): Promise<void> {
+  return invoke("human_sent_note", { ids });
+}
+
+export function forgetHumanSentIds(ids: string[]): Promise<void> {
+  return invoke("human_sent_forget", { ids });
+}
+
+/** Closed tabs, shared by every window (`closed_tabs.rs`). `closedPaneStore.ts` owns the entry fields. */
+export interface ClosedTabList {
+  revision: number;
+  entries: unknown[];
+}
+
+export function getClosedTabs(): Promise<ClosedTabList> {
+  return invoke("closed_tabs_list");
+}
+
+/** Returns the entries the list no longer holds. */
+export function addClosedTabs(entries: object[]): Promise<unknown[]> {
+  return invoke("closed_tabs_add", { entries });
+}
+
+/** Returns only the entries that were still there. */
+export function takeClosedTabs(ids: string[]): Promise<unknown[]> {
+  return invoke("closed_tabs_take", { ids });
+}
+
+/** Sends the whole list of this window. Call it when the list changes. */
+export function setSeatTabs(tabs: SeatTab[]): Promise<void> {
+  return invoke("seat_set_tabs", { tabs, publicationId: layoutPublicationId() });
+}
+
+/** Each reply belongs to the session at the same index, as it was on screen. */
+export function markSeatsOpened(
+  sessionIds: string[],
+  replies: { turn_ended_at: number; attention_id: string | null; agent_session_id?: string }[],
+): Promise<void> {
+  return invoke("seat_opened", { sessionIds, replies });
+}
+
+/**
+ * `at` is when the tab's conversation was marked as done; null takes the mark away. With
+ * `brought` the window hands over an old mark, and what the user did since then counts.
+ */
+export function setSeatDone(sessionId: string, at: number | null, brought = false, tabId?: string): Promise<void> {
+  return invoke("seat_set_done", { sessionId, at, brought, tabId });
+}
+
+/** "Do not show again" for conversations that were cut off. */
+export function dismissSeats(agentSessionIds: string[]): Promise<void> {
+  return invoke("seat_dismiss", { agentSessionIds });
+}
+
+/** Records when a new state reached this window, so the delay can be read from diag.log. */
+export function noteSeatShown(sessionId: string, state: string, previous: string | null, since: number | null,
+  checkedAt: number | null): Promise<void> {
+  return invoke("seat_shown", { sessionId, state, previous, since, checkedAt, hidden: document.visibilityState === "hidden" });
 }
 
 export function onSessionStatusChanged(
@@ -1131,6 +1403,8 @@ export async function finalizeSavepoint(options: {
 export interface CrsmSessionEntry {
   kind: "claude" | "codex" | "claude-codex" | "grok";
   id: string;
+  account_id?: string | null;
+  compressed?: boolean;
   cwd: string;
   label: string;
   preview: string;
@@ -1158,7 +1432,27 @@ export interface CrsmHandoffResult {
   cwd: string;
 }
 
+export type SessionOpenCheck =
+  | { status: "ready"; kind: CrsmSessionEntry["kind"]; id: string; account_id: string | null; cwd: string }
+    & { codex_source?: string }
+  | { status: "already_open"; window_label: string; tab_id: string }
+  | { status: "missing_record" | "ambiguous_record" | "account_mismatch" | "missing_account" | "missing_folder"; message: string };
+
+export function sessionOpenCheck(
+  row: Pick<CrsmSessionEntry, "kind" | "id" | "account_id" | "cwd">,
+): Promise<SessionOpenCheck> {
+  const { source_path }: Partial<CrsmSessionEntry> = row;
+  return invoke<SessionOpenCheck>("session_open_check", {
+    kind: row.kind,
+    id: row.id,
+    accountId: row.account_id ?? null,
+    cwd: row.cwd,
+    ...(row.kind === "codex" && source_path ? { sourcePath: source_path } : {}),
+  });
+}
+
 export interface CrsmCacheMetadata {
+  codexNotice?: string;
   cacheGeneratedAtMs: number;
   cacheAgeMs: number;
   cacheTtlMs: number;
@@ -1172,14 +1466,40 @@ export async function crsmListSessions(
   query?: string,
   limit = 200,
   refresh: boolean | "auto" = false,
+  scope?: CrsmListSessionsArgs["scope"],
+  launcherKinds?: CrsmListSessionsArgs["launcherKinds"],
 ): Promise<CrsmSessionList> {
   const { sessions, ...cache } = await invoke<CrsmCacheMetadata & { sessions: CrsmSessionEntry[] }>("crsm_list_sessions", {
     query: query?.trim() ? query : null,
     limit,
     refresh: refresh === true,
     autoRefresh: refresh === "auto",
+    ...(scope && { scope }),
+    ...(launcherKinds && { launcherKinds }),
   } satisfies CrsmListSessionsArgs);
+  for (const session of sessions) {
+    const { label, preview } = session;
+    if (label?.includes("[Image")) session.label = withoutImageMarks(label);
+    if (preview?.includes("[Image")) session.preview = withoutImageMarks(preview);
+  }
   return Object.assign(sessions, { cache });
+}
+
+export async function checkGrokResume(id: string): Promise<string> {
+  type Check =
+    | { status: "ready"; kind: string; id: string; account_id: string | null; cwd: string }
+    | { status: "missing_folder" | "missing_record" | "ambiguous_record" };
+  const result = await invoke<Check>("crsm_check_grok_resume", { id }).catch(() => null);
+  if (result?.status === "ready" && result.kind === "grok" && result.id === id
+    && result.account_id === null && result.cwd) return result.cwd;
+  if (result?.status === "missing_folder") {
+    throw new Error("元のフォルダがありません。フォルダを戻してから、もう一度選んでください。");
+  }
+  if (result?.status === "ambiguous_record") {
+    throw new Error("同じ番号の会話が複数あります。Grok で会話を選んでください。");
+  }
+  if (!result) throw new Error("会話を確認できませんでした。もう一度選んでください。");
+  throw new Error("この会話の記録が見つかりません。一覧を開き直してください。");
 }
 
 export function readClaudeLaunchProfile(sessionId: string): Promise<ClaudeLaunchProfile | null> {
@@ -1234,7 +1554,7 @@ export interface PocketStages {
 export interface PocketSetup {
   /** The user turned the feature on. */
   enabled: boolean;
-  /** This build carries the phone server (or an existing one is used). */
+  /** This build carries the phone server, independently of any external route. */
   bundle_present: boolean;
   /** mycmux itself runs the server. */
   managed: boolean;
@@ -1255,6 +1575,11 @@ export interface PocketSetup {
 /** Setup progress of the bundled phone server (read only). */
 export async function getPocketSetup(): Promise<PocketSetup> {
   return invoke<PocketSetup>("get_pocket_setup");
+}
+
+/** Retry the saved choice without turning on a server that was off. */
+export async function retryPocketSettings(): Promise<PocketSetup> {
+  return invoke<PocketSetup>("get_pocket_setup", { retrySettings: true });
 }
 
 /** Turn the bundled phone server on (start + publish) or off (stop + unpublish). */
@@ -1334,6 +1659,7 @@ export interface WindowTabIndexTab {
   agent_id: string;
   label?: string | null;
   label_source?: PaneTabConfig["label_source"];
+  agent_account_id?: string | null;
   display_name?: string | null;
   display_name_source?: "auto" | null;
   type?: PaneTabConfig["type"];
@@ -1383,7 +1709,7 @@ export async function getWindowTabIndex(options?: { includeQuitState: true }): P
 let windowCloseIntentSequence = 0;
 let windowCloseIntentDocument: Promise<number> | undefined;
 
-function readWindowCloseIntentDocument(publicationId: string | undefined): Promise<number> {
+export function readWindowCloseIntentDocument(publicationId: string | undefined): Promise<number> {
   // A document keeps its generation even if an individual request is delayed.
   return windowCloseIntentDocument ??= invoke<number>("publish_window_fragment", {
     publicationId, readCloseIntentDocument: true,
@@ -1393,11 +1719,13 @@ function readWindowCloseIntentDocument(publicationId: string | undefined): Promi
   });
 }
 
-export async function setWindowCloseIntent(closing: boolean, destroy = false): Promise<void> {
+export async function setWindowCloseIntent(closing: boolean, destroy = false, closedTabs?: readonly object[]): Promise<void> {
   const publicationId = layoutPublicationId();
   const sequence = ++windowCloseIntentSequence;
   const document = await readWindowCloseIntentDocument(publicationId);
-  return invoke<void>("set_window_close_intent", { closing, sequence, publicationId, document, ...(destroy ? { destroy } : {}) });
+  return invoke<void>("set_window_close_intent", {
+    closing, sequence, publicationId, document, ...(destroy ? { destroy } : {}), ...(closedTabs ? { closedTabs } : {}),
+  });
 }
 
 export async function quitApp(): Promise<void> {
@@ -1587,26 +1915,48 @@ export async function releaseWorkspaces(
   return invoke<number>("release_workspaces", { fromLabel, workspaceIds, toLabel, composerSends });
 }
 
-export async function getWindowFragments(currentWindowOnly = false): Promise<WindowFragment[]> {
-  return currentWindowOnly
-    ? invoke<WindowFragment[]>("get_window_fragments", { currentWindowOnly })
+export async function getWindowFragments(scope: boolean | "pane.list_all" = false): Promise<WindowFragment[]> {
+  if (scope === "pane.list_all") return invoke<WindowFragment[]>("get_window_fragments", { forPaneList: true });
+  return scope
+    ? invoke<WindowFragment[]>("get_window_fragments", { currentWindowOnly: true })
     : invoke<WindowFragment[]>("get_window_fragments");
 }
 
 export interface ReloadDraftsLoaded {
   /** The page continues numbering its writes above this. */
   nextSeq: number;
-  entries: { tabId: string; payload: string }[];
+  document?: number;
+  recoveryMessage?: string | null;
+  reconnectPause?: number | null;
+  entries: { tabId: string; payload: string | null; stale?: boolean }[];
 }
 
 /**
  * Keep (or, with `null`, delete) one tab's unsent input-box draft in the app
  * process's memory for the page that replaces this one after a renderer reload.
+ * With `pending`, a null payload marks an edit and leaves the last copy intact.
  * Never written to disk or WebView storage. Rejects when the text was not kept
  * or the write was superseded by a later sequence.
  */
-export async function putReloadDraft(tabId: string, seq: number, payload: string | null): Promise<void> {
-  return invoke<void>("reload_drafts_put", { tabId, seq, payload });
+export async function putReloadDraft(tabId: string, seq: number, payload: string | null, pending?: boolean): Promise<void> {
+  return invoke<void>("reload_drafts_put", { tabId, seq, payload, ...(pending && { pending }) });
+}
+
+export type ReloadLoss = "artifact" | "image" | "inbox" | "unsent" | "trial" | "launcher" | "terminal" | "sending";
+
+/** Only the page generation and categories cross this boundary. */
+export async function putReloadLosses(document: number, seq: number, kinds: ReloadLoss[]): Promise<void> {
+  return invoke<void>("reload_drafts_put", { tabId: "", seq, payload: null, losses: { document, kinds } });
+}
+
+type WindowReloadResult = "reloaded" | "unsaved" | "layout" | "cooldown" | "failed";
+
+export async function reloadCurrentWindow(allowDraftLoss: boolean): Promise<WindowReloadResult> {
+  return invoke<WindowReloadResult>("reload_current_window", { allowDraftLoss });
+}
+
+export async function resumeTerminalReconnects(until: number): Promise<boolean> {
+  return invoke<boolean>("resume_terminal_reconnects", { until });
 }
 
 export async function loadReloadDrafts(): Promise<ReloadDraftsLoaded> {
@@ -1622,6 +1972,11 @@ export async function setAilogMirrorFullTextRoot(root: string | null): Promise<{
   return invoke<{ root: string | null; revision: number }>("set_ailog_mirror_full_text_root", { root });
 }
 
+/** Hands changed settings to the other windows and to the AI calls; see sharedSettings.ts. */
+export function setSharedSettings(patch: Record<string, unknown>): Promise<void> {
+  return invoke("set_shared_settings", { patch });
+}
+
 export function onAilogMirrorFullTextRootChanged(callback: (revision: number) => void): Promise<UnlistenFn> {
   return listen<number>("ailog-mirror-full-text-root-changed", ({ payload }) => callback(payload));
 }
@@ -1635,12 +1990,14 @@ export interface SuppressedAgentSessionConfig {
 }
 
 export interface PaneTabConfig {
+  pending_layout_check?: LayoutLaunchCheck;
   agent_account_id?: string | null;
   tab_id?: string | null;
   session_id?: string | null;
   agent_id: string;
   label?: string | null;
   label_source?: "user" | "ai" | "launch" | null;
+  launch_label?: string | null;
   display_name?: string | null;
   display_name_source?: "auto" | null;
   /**
@@ -1734,6 +2091,14 @@ export interface WorkspaceConfig {
   layout_tree?: unknown | null;
 }
 
+/** A provider, model and effort one AI feature uses instead of the shared set. */
+export interface AiFeatureSet {
+  provider: string;
+  model: string;
+  family?: string | null;
+  effort: string;
+}
+
 export interface AppSettings {
   font_size: number;
   line_height: number;
@@ -1753,6 +2118,14 @@ export interface AppSettings {
   ai_provider?: string;
   ai_model?: string;
   ai_enabled?: boolean;
+  ai_link_enabled?: boolean | null;
+  ai_model_family?: string | null;
+  ai_effort?: string | null;
+  ai_feature_sets?: Record<string, AiFeatureSet>;
+  chat_font_size?: number | null;
+  ailog_auto_summary_enabled?: boolean | null;
+  tab_naming_ai_enabled?: boolean | null;
+  tab_name_version?: number;
   auto_pane_naming_enabled?: boolean | null;
   auto_workspace_naming_enabled?: boolean | null;
   reply_draft_suggestions_enabled?: boolean | null;
@@ -1839,13 +2212,59 @@ export function persistentStorageErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export interface LayoutTrialTab {
+  tabId: string;
+  order: string;
+  workspaceId: string;
+  paneId: string;
+}
+
+export interface LayoutBackupSummary {
+  hasGemini?: boolean;
+  trialTabs?: LayoutTrialTab[];
+  id: string;
+  timestampMs: number;
+  tabCount: number;
+  workspaceNames: string[];
+}
+
+export interface LayoutRecoveryList {
+  startup: LayoutBackupSummary | null;
+  startupUnavailable?: string;
+  backups: LayoutBackupSummary[];
+}
+
+export async function noteLayoutClose(
+  workspaceIds: string[], tabs: { window: string[] } | { workspace: string[] }, trialTabIds?: string[],
+  snapshot?: WorkspaceConfig[],
+): Promise<void> {
+  if (workspaceIds.length === 0) return;
+  try {
+    await invoke<void>("note_layout_close", {
+      workspaceIds, tabs, ...(trialTabIds?.length ? { trialTabIds } : {}), ...(snapshot?.length ? { snapshot } : {}),
+    });
+  } catch {
+    console.warn("[persist] Could not record the layout close");
+  }
+}
+
+export async function listLayoutBackups(): Promise<LayoutRecoveryList> {
+  return invoke<LayoutRecoveryList>("list_layout_backups");
+}
+
+export async function readLayoutBackup(id: string, startup = false): Promise<WorkspaceConfig[]> {
+  return invoke<WorkspaceConfig[]>("read_layout_backup", { id, startup });
+}
+
 export async function loadPersistentData(): Promise<PersistentDataEnvelope> {
   return invoke<PersistentDataEnvelope>("load_persistent_data");
 }
 
-export async function savePersistentData(data: PersistentData, selectionChanged?: true): Promise<void> {
-  return invoke<void>("save_persistent_data", {
-    data, ...(selectionChanged ? { selectionChanged } : {}),
+export async function savePersistentData(
+  data: PersistentData, selectionChanged?: true, finalSave?: true,
+): Promise<{ savedSeparately: boolean } | void> {
+  return invoke<{ savedSeparately: boolean }>("save_persistent_data", {
+    data, ...(selectionChanged ? { selectionChanged } : {}), ...(finalSave ? { finalSave } : {}),
   } satisfies SavePersistentDataArgs);
 }
 
@@ -1917,10 +2336,31 @@ export interface ResolvedLocalPathLink {
   isDir: boolean;
 }
 
+export async function isLocalDocumentPath(path: string): Promise<boolean> {
+  return invoke<boolean>("is_local_document_path", { path } satisfies PathArgs);
+}
+
+export async function localLinkDrives(): Promise<string> {
+  return invoke<string>("local_link_drives");
+}
+
+export async function clickedFileExists(path: string): Promise<boolean> {
+  return invoke<boolean>("clicked_file_exists", { path } satisfies PathArgs);
+}
+
 export async function resolveLocalPathLinks(
   candidates: string[],
 ): Promise<Array<ResolvedLocalPathLink | null>> {
   return invoke<Array<ResolvedLocalPathLink | null>>("resolve_local_path_links", { candidates } satisfies CandidatesArgs);
+}
+
+export interface LocalFileTime {
+  path: string;
+  changedAt: number;
+}
+
+export async function localFileTimes(paths: string[]): Promise<LocalFileTime[]> {
+  return invoke<LocalFileTime[]>("local_file_times", { paths } satisfies PathsArgs);
 }
 
 export async function revealInExplorer(path: string): Promise<void> {
@@ -2441,3 +2881,37 @@ export interface FeedbackRequest {
 export {
   getFeedbackDestinationStatus, saveFeedbackDestination, removeFeedbackDestination, captureFeedbackMain, sendFeedback,
 } from "../components/feedback/feedbackApi";
+
+export interface TabNameRequest {
+  id: string; tabId: string; sessionId: string; agentKind: string; agentSessionId?: string; accountId?: string; cwd: string;
+  now: string; label: string; commandLabel?: string; title: string; passed: string[]; count: number; countedTo: number;
+  project?: string; redo?: string; textAt?: number; passedRun?: string;
+}
+export interface TabNameRow {
+  id: string; first: string; recent: string[]; spec: string; title: string; label: string; folder: string; now: string;
+  commandLabel?: string; specTimedOut?: boolean;
+  count: number; countedTo: number; withheld: boolean;
+  project?: string; redo?: string; textAt?: number; passedRun?: string;
+  /** When the record was last written, in milliseconds. */
+  usedAt?: number;
+}
+export interface TabNameMaterials { rows: TabNameRow[]; projects: string[]; others: string[] }
+export async function tabNameMaterials(requests: TabNameRequest[], projects: string[], others: string[], countOnly: boolean): Promise<TabNameMaterials> {
+  return invoke<TabNameMaterials>("tab_name_materials", { requests, projects, others, countOnly });
+}
+/** A text sent to a terminal whose CLI keeps no record mycmux can read. */
+export async function noteNamingText(sessionId: string, text: string, agentSessionId?: string, accountId?: string, launch?: boolean): Promise<void> {
+  return invoke<void>("tab_name_note_passed", { sessionId, text, agentSessionId, accountId, launch });
+}
+export interface StoredTabName {
+  name: string; number: number; project: string; attribute: string; previous: string;
+  namedAt: number; askedAt: number; textAt: number; count: number; countedTo: number;
+  reviewAt?: number; passedRun?: string; revision?: number;
+}
+export async function loadTabNames(): Promise<Record<string, StoredTabName>> {
+  return invoke<Record<string, StoredTabName>>("tab_names_load");
+}
+export type TabNameChange = Partial<StoredTabName> & { expectedNamedAt?: number };
+export async function saveTabNames(entries: Record<string, TabNameChange>): Promise<Record<string, StoredTabName>> {
+  return invoke<Record<string, StoredTabName>>("tab_names_save", { entries });
+}

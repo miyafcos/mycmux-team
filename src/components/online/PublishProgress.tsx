@@ -30,11 +30,11 @@ export function PublishProgress({
 
   return (
     <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--cmux-border)" }}>
-      <div style={{ fontSize: 12, fontWeight: 600 }}>
+      <div style={{ fontSize: "var(--cmux-text-12)", fontWeight: 600 }}>
         {result ? onlineStrings.publishStepDone : onlineStrings.publishProgressTitle}
       </div>
       {!result && (
-        <div style={{ marginTop: 2, fontSize: 11, color: "var(--cmux-text-tertiary)" }}>
+        <div style={{ marginTop: 2, fontSize: "var(--cmux-text-11)", color: "var(--cmux-text-tertiary)" }}>
           {onlineStrings.publishProgressHint}
         </div>
       )}
@@ -48,7 +48,7 @@ export function PublishProgress({
                 display: "flex",
                 alignItems: "center",
                 gap: 7,
-                fontSize: 11,
+                fontSize: "var(--cmux-text-11)",
                 color: complete ? "var(--cmux-text)" : "var(--cmux-text-tertiary)",
               }}
             >
@@ -61,7 +61,7 @@ export function PublishProgress({
         })}
       </div>
       {result && (
-        <div style={{ display: "grid", gap: 5, marginTop: 9, fontSize: 11 }}>
+        <div style={{ display: "grid", gap: 5, marginTop: 9, fontSize: "var(--cmux-text-11)" }}>
           <strong>
             {result.record_kind === "final"
               ? onlineStrings.publishResultModeFinal

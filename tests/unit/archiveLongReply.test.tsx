@@ -42,7 +42,9 @@ function pageAt(data: Uint8Array, cursor: string | null, length = 32 * KiB): Tra
   return { text: decoder.decode(data.subarray(start, end)), cursor: end < data.length ? String(end) : null, sourceText: false };
 }
 function item(id: string, text = "冒頭", kind: ArchiveItem["kind"] = "assistant"): ArchiveItem {
+  // Each long reply is complete in its own right, even when two appear in a row.
   return { occurrenceId: id, sourceStart: id, sourceEnd: String(Number(id) + 1), slot: 0, kind,
+    turnEnd: kind === "assistant" ? true : undefined,
     timestamp: null, text, bodyRef: "body-" + id, callId: null, tool: null, target: null, aliases: [] };
 }
 function page(items: ArchiveItem[], generation = "g"): TranscriptPage {
@@ -60,6 +62,8 @@ let host: HTMLDivElement, root: Root, reader: TranscriptHistoryReader;
 const row = (id = "1") => host.querySelector<HTMLElement>('[data-archive-row="' + id + '"]')!;
 const log = () => host.querySelector<HTMLElement>("[role=log]")!;
 const markdown = (id = "1") => row(id).querySelector<HTMLElement>(".cmux-dashboard-markdown")!;
+const wholeMessage = () => row().querySelector<HTMLButtonElement>(".is-agent > button.cmux-conversation-more");
+const retry = (id = "1") => row(id).querySelector<HTMLButtonElement>('[role="status"] > button.cmux-conversation-more');
 const observed = new Set<Observer>();
 class Observer {
   targets = new Set<Element>();
@@ -119,7 +123,7 @@ it("renders all 134 sections once, including the cut in section 17, without redr
   expect(read).not.toHaveBeenCalled();
   await intersect();
   expect(read.mock.calls.map(([, cursor]) => cursor)).toEqual([null, pageAt(data, null).cursor, pageAt(data, pageAt(data, null).cursor).cursor]);
-  expect(row().textContent).toContain("読み込み");
+  expect(row().querySelector('[role="status"]')?.textContent).toBe("続きを読み込んでいます");
   expect(markdown().querySelectorAll("h2")).toHaveLength(17);
   await act(async () => finish.resolve(pageAt(data, read.mock.calls.at(-1)![1])));
   expect(markdown().firstChild).toBe(paragraph);
@@ -131,7 +135,8 @@ it("renders all 134 sections once, including the cut in section 17, without redr
   expect([...markdown().querySelectorAll("p")].map(p => p.textContent)).toEqual([
     "既存の段落", ...parts.map(p => p.split("\n\n")[1]), "おしまい",
   ]);
-  expect(row().querySelector('[aria-label="本文の続きを表示"]')).toBeNull();
+  expect(row().querySelector('[role="status"]')).toBeNull();
+  expect(wholeMessage()).toBeNull();
 });
 
 const cases = ["日本語", "🍀", "## 見出し", "| 列 | 値 |\n| --- | --- |\n| 中 | 18 |",
@@ -154,7 +159,7 @@ it.each([8, 32].flatMap(size => [-1, 0, 1].flatMap(delta => cases.map(fragment =
   } finally { await act(async () => other.unmount()); }
 });
 
-it("queues only visible dashboard replies, one per column, skips departed requests and reuses completed bodies", async () => {
+it("queues only visible replies one at a time, skips departed requests and reuses completed bodies in the tab", async () => {
   const read = await open([item("1"), item("2"), item("3"), item("4", "入力", "user"), item("5", "結果", "toolResult")]);
   const first = pending();
   read.mockReturnValueOnce(first.promise);
@@ -169,10 +174,11 @@ it("queues only visible dashboard replies, one per column, skips departed reques
   await intersect(["1", "2"]);
   expect(read.mock.calls.map(([i]) => i.occurrenceId)).toEqual(["1", "2"]);
   expect(markdown("3").textContent).toBe("冒頭");
-  await render({ tabPresentation: true });
+  await render({ tabId: descriptor.tabId });
+  expect(row("5")).toBeNull();
   await intersect(["1", "2", "3", "4", "5"]);
-  expect(read).toHaveBeenCalledTimes(2);
-  expect(markdown().textContent).toBe("冒頭");
+  expect(read.mock.calls.map(([i]) => i.occurrenceId)).toEqual(["1", "2", "3"]);
+  for (const id of ["1", "2", "3"]) expect(markdown(id).textContent).toBe("冒頭から末尾");
 });
 
 it("preserves the selected range and defers the replacement until selection clears", async () => {
@@ -197,10 +203,12 @@ it("keeps the preview after an interrupted page and retries from the beginning",
   read.mockResolvedValueOnce({ ...complete("冒頭と途中"), cursor: "more" }).mockRejectedValueOnce(new Error("readerBusy"));
   await intersect();
   expect(markdown().textContent).toBe("冒頭");
-  expect(row().querySelector('[aria-label="本文の続きを表示"]')).toBeTruthy();
-  const retry = row().querySelector<HTMLButtonElement>('button[aria-label="もう一度読み込む"]');
-  expect(retry).toBeTruthy();
-  await act(async () => retry!.click());
+  expect(wholeMessage()?.textContent).toBe("全文を表示");
+  expect(wholeMessage()?.disabled).toBe(false);
+  expect(row().querySelector('[role="status"]')?.textContent).toContain("続きを読み込めませんでした");
+  expect(retry()?.textContent).toBe("もう一度読み込む");
+  expect(retry()?.disabled).toBe(false);
+  await act(async () => retry()!.click());
   expect(read.mock.calls.map(([, cursor]) => cursor)).toEqual([null, "more", null]);
   expect(markdown().textContent).toBe("冒頭から末尾");
 });
@@ -256,7 +264,8 @@ it("stops a 1 MiB reply at the automatic limit and keeps manual paging available
   await intersect();
   expect(read).toHaveBeenCalledTimes(3);
   expect(markdown().textContent).toHaveLength(8 * KiB);
-  await act(async () => row().querySelector<HTMLButtonElement>('[aria-label="本文の続きを表示"]')!.click());
+  expect(wholeMessage()?.textContent).toBe("全文を表示");
+  await act(async () => wholeMessage()!.click());
   expect(host.querySelector(".cmux-archive-body pre")!.textContent).toHaveLength(32 * KiB);
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="続きへ"]')!.click());
   expect(read.mock.calls.at(-1)![1]).toBe("32768");
@@ -318,7 +327,8 @@ it("never substitutes raw source, another preview or a repeated cursor for the r
   expect(read).toHaveBeenCalledTimes(4);
   for (const id of ["1", "2", "3"]) {
     expect(markdown(id).textContent).toBe("冒頭");
-    expect(row(id).querySelector('[aria-label="もう一度読み込む"]')).toBeTruthy();
+    expect(retry(id)?.textContent).toBe("もう一度読み込む");
+    expect(retry(id)?.disabled).toBe(false);
   }
 });
 

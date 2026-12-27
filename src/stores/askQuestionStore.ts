@@ -4,7 +4,7 @@ import {
   clearAskQuestionEvidence,
   publishAskQuestionEvidence,
 } from "../lib/askQuestionEvidence";
-import { scanAskQuestion, type AskScreen } from "../lib/askQuestionScan";
+import { scanAskQuestion, screenContentKey, type AskScreen } from "../lib/askQuestionScan";
 import { useSessionAttentionStore } from "./sessionAttentionStore";
 
 export const ASK_QUESTION_TAIL_LINES = 60;
@@ -24,6 +24,8 @@ export type AskStopReason =
   | "read_failure"
   | "transport"
   | "ambiguous"
+  | "typed_in_terminal"
+  | "unconfirmed_text"
   | "undiscovered_tab"
   | "needs_confirmation";
 
@@ -50,6 +52,8 @@ export interface AskQuestionSessionState {
   draftChecked: Record<string, number[]>;
   /** questionKeys the operator has explicitly confirmed. */
   confirmedKeys: string[];
+  /** The request whose question was closed by an answer given here, and when. */
+  answered: { attentionId: string | null; at: number } | null;
 }
 
 const EMPTY_SESSION: AskQuestionSessionState = {
@@ -64,6 +68,7 @@ const EMPTY_SESSION: AskQuestionSessionState = {
   drafts: {},
   draftChecked: {},
   confirmedKeys: [],
+  answered: null,
 };
 
 interface AskQuestionStoreState {
@@ -85,6 +90,7 @@ interface AskQuestionStoreState {
   setDraft: (sessionId: string, key: string, optionIndex: number) => void;
   setDraftChecked: (sessionId: string, key: string, optionIndexes: readonly number[]) => void;
   confirmQuestion: (sessionId: string, key: string) => void;
+  noteAnswered: (sessionId: string, attentionId: string | null) => void;
   markRead: (sessionId: string) => void;
   resetForTests: () => void;
 }
@@ -95,35 +101,18 @@ export function questionKey(screen: AskScreen): string {
   return `${screen.kind}:${tab}:${screen.question}`;
 }
 
-/** Identity the operator is answering: prompt, tabs, and option labels. */
-export function screenContentKey(screen: AskScreen): string {
-  return JSON.stringify({
-    kind: screen.kind,
-    question: screen.question,
-    header: screen.header ?? null,
-    multiSelect: screen.multiSelect,
-    tabs: screen.tabs.map((tab) => ({ label: tab.label, answered: tab.answered, active: tab.active })),
-    options: screen.options.map((option) => ({
-      index: option.index,
-      label: option.label,
-      description: option.description ?? null,
-      role: option.role,
-    })),
-  });
-}
-
-/** Full on-screen state, including cursor and checked boxes. */
+/** Full on-screen state, including cursor, checked boxes and what has been typed. */
 export function screenStateKey(screen: AskScreen): string {
   return JSON.stringify({
     content: screenContentKey(screen),
-    current: screen.options.map((option) => option.current),
-    checked: screen.options.map((option) => option.checked ?? null),
+    options: screen.options.map((option) => [option.label, option.current, option.checked ?? null]),
   });
 }
 
+/** The ticked choices. An answer typed in the terminal is not one of them, so sending the choices keeps it. */
 export function checkedOptionIndexes(screen: AskScreen): number[] {
   return screen.options.flatMap((option) => (
-    option.checked === true && option.index !== null ? [option.index] : []
+    option.checked === true && option.index !== null && option.role === "option" ? [option.index] : []
   ));
 }
 
@@ -229,6 +218,7 @@ export const useAskQuestionStore = create<AskQuestionStoreState>((set) => ({
       drafts: resetAnswers ? {} : previous.drafts,
       draftChecked: resetAnswers ? {} : previous.draftChecked,
       confirmedKeys: resetAnswers ? [] : previous.confirmedKeys,
+      answered: null,
     };
     return { bySession: writeSession(state.bySession, sessionId, next) };
   }),
@@ -396,6 +386,13 @@ export const useAskQuestionStore = create<AskQuestionStoreState>((set) => ({
     };
   }),
 
+  noteAnswered: (sessionId, attentionId) => set((state) => ({
+    bySession: writeSession(state.bySession, sessionId, {
+      ...sessionOrEmpty(state.bySession, sessionId),
+      answered: { attentionId, at: Date.now() },
+    }),
+  })),
+
   markRead: (sessionId) => set((state) => {
     const previous = state.bySession[sessionId];
     if (!previous || previous.read) return state;
@@ -418,6 +415,15 @@ export function ingestAskQuestionLines(
   if (screen) store.applyScan(sessionId, screen, scannedAt, observedInputRevision);
   else store.clearScreen(sessionId, store.bySession[sessionId]?.stopReason ?? null, scannedAt);
   return screen;
+}
+
+/**
+ * A look at the terminal that failed says nothing about a question already read, so that one stays: an answer
+ * reads the terminal again before it types anything.
+ */
+export function failAskQuestionRead(sessionId: string, observedAt = Date.now()): void {
+  const store = useAskQuestionStore.getState();
+  if (!store.bySession[sessionId]?.screen) store.clearScreen(sessionId, "read_failure", observedAt);
 }
 
 export function getAskQuestionSession(sessionId: string): AskQuestionSessionState {
@@ -459,7 +465,7 @@ async function performRefreshAskQuestionFromTail(
       await clearAskQuestionEvidence(sessionId, observedAt);
     }
   } catch {
-    useAskQuestionStore.getState().clearScreen(sessionId, "read_failure", Date.now());
+    failAskQuestionRead(sessionId);
   }
 }
 

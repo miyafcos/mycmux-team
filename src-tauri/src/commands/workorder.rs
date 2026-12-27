@@ -356,11 +356,16 @@ pub async fn workorder_refresh_sources(
 #[tauri::command(async)]
 pub async fn workorder_preview(
     state: State<'_, AppState>,
-    id: String,
+    id: Option<String>,
     cwd: Option<String>,
 ) -> Result<Value, String> {
-    let id = WorkOrderId::try_new(&id).map_err(|error| error.to_string())?;
     let conn = crate::workorder::reader(&database_path()?).map_err(|error| error.to_string())?;
+    // The old UI kept the originating tab and draft only in memory.
+    let Some(id) = id else {
+        let plans = crate::workorder::paused_plans(&conn).map_err(|error| error.to_string())?;
+        return serde_json::to_value(plans).map_err(|error| error.to_string());
+    };
+    let id = WorkOrderId::try_new(&id).map_err(|error| error.to_string())?;
     let plan = load_current_plan(&conn, &id)?;
     let digests = source_digests_for_plan(&state, &plan);
     let coverage =
@@ -402,9 +407,29 @@ pub async fn workorder_go(
     state: State<'_, AppState>,
     id: String,
     options: Option<GoOptions>,
+    resume_version: Option<u32>,
 ) -> Result<GoResponse, String> {
     let id = WorkOrderId::try_new(&id).map_err(|error| error.to_string())?;
     let mut conn = writer(&database_path()?).map_err(|error| error.to_string())?;
+    if let Some(version) = resume_version {
+        // Reuse the sealed launch target, never the currently focused directory.
+        let outcome = crate::workorder::resume_plan(
+            &mut conn,
+            &id,
+            version,
+            &handoff_dir()?,
+            now_ms()?,
+        )
+        .map_err(|error| error.to_string())?;
+        let spawn_request_id = outcome.spawn_requests.first().map(|r| r.request_id.clone());
+        emit_spawn_requests(&app, &mut conn, outcome.spawn_requests)?;
+        let coverage = source_coverage(&conn, &id, version).map_err(|error| error.to_string())?;
+        return Ok(GoResponse {
+            sealed: "alreadySealed".into(),
+            spawn_request_id,
+            coverage: coverage.into(),
+        });
+    }
     let options = options.unwrap_or_default();
     let cwd = options
         .cwd

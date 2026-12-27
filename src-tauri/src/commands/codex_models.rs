@@ -136,17 +136,24 @@ fn read_cache(path: &Path) -> Vec<CodexModelChoice> {
     choices_from_cache(&text)
 }
 
+fn default_home_choices() -> Vec<CodexModelChoice> {
+    // Account homes have their own caches. This read uses the default
+    // home until the account-specific path can be verified end to end.
+    dirs::home_dir()
+        .map(|home| read_cache(&home.join(".codex").join(CACHE_FILE)))
+        .unwrap_or_default()
+}
+
+/// The model IDs Codex lists on this computer.
+pub(crate) fn listed_ids() -> Vec<String> {
+    default_home_choices().into_iter().map(|choice| choice.value).collect()
+}
+
 #[tauri::command]
 pub async fn codex_model_choices() -> Vec<CodexModelChoice> {
-    tauri::async_runtime::spawn_blocking(|| {
-        // Account homes have their own caches. This read uses the default
-        // home until the account-specific path can be verified end to end.
-        dirs::home_dir()
-            .map(|home| read_cache(&home.join(".codex").join(CACHE_FILE)))
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(default_home_choices)
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

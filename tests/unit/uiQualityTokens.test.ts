@@ -62,10 +62,10 @@ describe("UI quality Phase A contracts", () => {
     expect(css).toContain("--ad-layer-1:");
     expect(css).not.toContain(":root");
   });
-  it("reachability #7 keeps PetTab Japanese text on the 11px token", () => {
+  it("keeps PetTab Japanese text on the shared parts' tokens", () => {
     const petTab = read("src/components/settings/tabs/PetTab.tsx");
-    expect(petTab).not.toMatch(/fontSize:\s*(?:10\b|["']10px["'])/);
-    expect(petTab.match(/fontSize: "var\(--cmux-font-size-xs\)"/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(petTab).not.toContain("fontSize");
+    expect(read("src/components/settings/tabs/lookScreens.css")).not.toMatch(/font-size:\s*\d/);
   });
 
   it("reachability #8 reveals sidebar actions on focus as well as hover", () => {

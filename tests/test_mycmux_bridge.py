@@ -138,13 +138,19 @@ class ScriptedTransport:
         raise AssertionError(f"unexpected command: {cmd}")
 
 
+class ManualClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 def make_bridge(transport: ScriptedTransport, *, observations: int = 2) -> Bridge:
-    return Bridge(
-        transport,
-        sleep=lambda _seconds: None,
-        observations=observations,
-        poll_seconds=0,
-    )
+    clock = ManualClock()
+    return Bridge(transport, sleep=clock.sleep, clock=lambda: clock.now, observations=observations, poll_seconds=0)
 
 
 def send_calls(transport: ScriptedTransport) -> list[dict[str, Any]]:
@@ -278,6 +284,94 @@ def test_target_resolution_rejects_zero_and_duplicate_labels() -> None:
         duplicate.resolve_target(session_id=None, target="worker")
 
 
+@pytest.mark.parametrize("prompt, extra", [("❯", []), ("›", []), ("❯", ["--expect-attention", "done"])])
+def test_follow_up_keeps_the_finished_turn_id_through_enter(monkeypatch, capsys, prompt, extra):
+    draft = [prompt + " hello"]
+    transport = ScriptedTransport(screens=[[prompt], [prompt], draft, draft, draft, [prompt]])
+    entry = transport.states[0]["sessions"][0]
+    entry["view"]["attention"] = {"kind": "done", "attention_id": "turn-1"}
+    entry.update(ui_state="done", seat={"kind": "ended", "needs_you": False})
+    cli = type("FakeCli", (), {"send_request": transport})
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: cli)
+    monkeypatch.setattr(bridge_module, "Bridge", make_bridge)
+
+    code = bridge_module.main(["send", "--session", SESSION_ID, "--text", "hello",
+                               "--expect-conversation", "agent-a", *extra])
+
+    assert code == 0 and json.loads(capsys.readouterr().out)["result"] == "observed_delivered"
+    writes = send_calls(transport)
+    assert [(w.get("key"), w["expectedInputRevision"]) for w in writes] == [(None, 5), ("enter", 6)]
+    assert all(w["expectedAttentionId"] == "turn-1" and w["expectedAgentSessionId"] == "agent-a" for w in writes)
+
+
+@pytest.mark.parametrize("attention", ["none", "done"])
+def test_an_explicit_none_refuses_a_finished_turn(monkeypatch, capsys, attention):
+    draft = ["❯ hello"]
+    transport = ScriptedTransport(screens=[["❯"], ["❯"], draft, draft, draft, ["❯"]])
+    if attention == "done":
+        entry = transport.states[0]["sessions"][0]
+        entry["view"]["attention"] = {"kind": "done", "attention_id": "turn-1"}
+        entry.update(ui_state="done", seat={"kind": "ended", "needs_you": False})
+    cli = type("FakeCli", (), {"send_request": transport})
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: cli)
+    monkeypatch.setattr(bridge_module, "Bridge", make_bridge)
+
+    code = bridge_module.main(["send", "--session", SESSION_ID, "--text", "hello", "--expect-attention", "none"])
+
+    output = capsys.readouterr()
+    if attention == "none":
+        assert code == 0 and json.loads(output.out)["result"] == "observed_delivered"
+        assert [w.get("key") for w in send_calls(transport)] == [None, "enter"]
+    else:
+        assert code == 1 and json.loads(output.err)["result"] == "stale_target"
+        assert send_calls(transport) == []
+
+
+@pytest.mark.parametrize("seat", [
+    {"kind": "cut", "needs_you": True},
+    {"kind": "limit", "limit_reset": True, "needs_you": True},
+], ids=["cut-off", "limit-over"])
+@pytest.mark.parametrize("extra", [{}, {"expected_attention": "done"}], ids=["plain", "expects-done"])
+def test_follow_up_reaches_a_conversation_that_only_waits_for_more(seat, extra):
+    draft = ["❯ hello"]
+    transport = ScriptedTransport(screens=[["❯"], ["❯"], draft, draft, draft, ["❯"]])
+    entry = transport.states[0]["sessions"][0]
+    entry["view"]["attention"] = {"kind": "done", "attention_id": "turn-1"}
+    entry.update(ui_state="done", seat=seat)
+    result = make_bridge(transport).send("hello", session_id=SESSION_ID, **extra)
+    assert result["result"] == "observed_delivered"
+    assert [w.get("key") for w in send_calls(transport)] == [None, "enter"]
+
+
+@pytest.mark.parametrize("attention, seat, reason", [
+    ("input", "needs_answer", "質問"), ("approval", "needs_answer", "許可"),
+    ("error", None, "エラー"), ("rate_limited", None, "利用上限"),
+    ("done", "error", "エラー"), ("done", "limit", "利用上限"),
+    ("done", "needs_answer", "質問"),
+])
+def test_follow_up_refuses_blocked_tabs_before_writing(attention, seat, reason):
+    entry = state_entry(attention=attention, attention_id="turn-1")
+    if seat:
+        entry["seat"] = {"kind": seat}
+    transport = ScriptedTransport(states=[{"sessions": [entry]}])
+    with pytest.raises(BridgeError, match=reason + ".*ください") as error:
+        make_bridge(transport).send("hello", session_id=SESSION_ID)
+    assert error.value.kind == "stale_target" and not send_calls(transport)
+
+
+@pytest.mark.parametrize("seat, identity", [("limit", "turn-1"), ("error", "turn-1"), ("ended", "turn-2")])
+def test_follow_up_stops_if_finished_turn_changes_before_enter(seat, identity):
+    initial = state_response(attention="done", attention_id="turn-1")
+    changed = state_response(attention="done", attention_id=identity, input_revision=6)
+    changed["sessions"][0]["seat"] = {"kind": seat}
+    transport = ScriptedTransport(states=[initial, initial, changed], screens=[["❯"], ["❯"], ["❯ hello"]])
+    result = make_bridge(transport).send("hello", session_id=SESSION_ID)
+    assert result["result"] == "stale_target" and not result["enter_sent"]
+    assert [w.get("key") for w in send_calls(transport)] == [None]
+
+
 def test_send_rejects_stale_unknown_and_degraded_without_writes() -> None:
     for entry in (
         state_response(lifecycle="exited"),
@@ -288,6 +382,212 @@ def test_send_rejects_stale_unknown_and_degraded_without_writes() -> None:
         with pytest.raises(BridgeError):
             make_bridge(transport).send("hello", session_id=SESSION_ID)
         assert send_calls(transport) == []
+
+
+@pytest.mark.parametrize("size, limit", [(100, 10), (667, 10.001), (5_000, 23), (20_000, 60)])
+@pytest.mark.parametrize("visible", [True, False])
+def test_send_waits_for_the_draft_until_its_deadline(size, limit, visible):
+    clock = ManualClock()
+    transport = ScriptedTransport()
+    text = "界" * size
+
+    def request(cmd, args):
+        result = transport(cmd, args)
+        if cmd == "pane.read":
+            shown = visible and clock.now >= limit - 1 and len(send_calls(transport)) == 1
+            result["lines"] = ["PS> " + (text if shown else "")]
+        if cmd == "pane.send_text" and args.get("key"):
+            assert limit - 1 <= clock.now < limit
+        return result
+
+    result = Bridge(request, sleep=clock.sleep, clock=lambda: clock.now).send(text, session_id=SESSION_ID)
+    assert result["enter_sent"] is visible
+    assert result["result"] == ("observed_delivered" if visible else "draft_not_observed")
+    assert [w.get("key") for w in send_calls(transport)] == ([None, "enter"] if visible else [None])
+    assert clock.sleeps[0] == 0.2 and max(clock.sleeps) == 1
+    assert sum(cmd == "pane.list_all" for cmd, _ in transport.calls) <= 4
+    if not visible:
+        assert clock.now == pytest.approx(limit)
+
+
+@pytest.mark.parametrize("failed", ["pane.read", "session.state_view"])
+@pytest.mark.parametrize("first_failure", [1, 3, "late"])
+def test_send_retries_two_unavailable_reads_even_at_final_check(failed, first_failure):
+    transport = ScriptedTransport()
+    clock = ManualClock()
+    reads = 0
+
+    def request(cmd, args):
+        nonlocal reads
+        reply = transport(cmd, args)
+        if len(send_calls(transport)) == 1 and (first_failure != "late" or clock.now >= 9):
+            if cmd == failed:
+                reads += 1
+                start = 1 if first_failure == "late" else first_failure
+                if reads == start:
+                    raise OSError("unavailable")
+                if reads == start + 1:
+                    return {}
+            if cmd == "pane.read":
+                reply["lines"] = ["PS> hello"]
+        return reply
+
+    result = Bridge(request, sleep=clock.sleep, clock=lambda: clock.now).send("hello", session_id=SESSION_ID)
+    assert result["result"] == "observed_delivered"
+    assert [w.get("key") for w in send_calls(transport)] == [None, "enter"]
+
+
+@pytest.mark.parametrize("failed", ["pane.read", "session.state_view"])
+def test_two_slow_draft_reads_leave_time_to_submit_once(failed):
+    from types import SimpleNamespace
+
+    clock = ManualClock()
+    transport = ScriptedTransport(screens=[["PS>"], ["PS>"], *[["PS> hello"]] * 3, ["PS>"]])
+    timeouts = []
+
+    def timed_request(cmd, args, deadline):
+        assert len(send_calls(transport)) == 1
+        assert clock.now < deadline <= min(10, clock.now + 3)
+        if cmd == failed and len(timeouts) < 2:
+            timeouts.append(deadline - clock.now)
+            clock.now = deadline
+            raise TimeoutError("read timed out")
+        return transport(cmd, args)
+
+    cli = SimpleNamespace(send_request=transport, send_request_until=timed_request)
+    bridge = Bridge(lambda cmd, args: bridge.cli_request(cli, cmd, args),
+                    sleep=clock.sleep, clock=lambda: clock.now)
+    result = bridge.send("hello", session_id=SESSION_ID)
+    assert len(timeouts) == 2 and clock.now < 10
+    assert result["result"] == "observed_delivered"
+    assert [w.get("key") for w in send_calls(transport)] == [None, "enter"]
+
+
+@pytest.mark.parametrize("health", ["degraded", "stale"])
+@pytest.mark.parametrize("recover", [True, False])
+def test_unhealthy_draft_state_is_retried_until_fresh_or_expired(health, recover):
+    clock = ManualClock()
+    transport = ScriptedTransport()
+
+    def request(cmd, args):
+        reply = transport(cmd, args)
+        if len(send_calls(transport)) == 1:
+            if cmd == "session.state_view" and (not recover or clock.now < 0.5):
+                reply["sessions"][0]["view"]["health"] = health
+            if cmd == "pane.read":
+                reply["lines"] = ["PS> hello"]
+        return reply
+
+    result = Bridge(request, sleep=clock.sleep, clock=lambda: clock.now).send("hello", session_id=SESSION_ID)
+    assert result["result"] == ("observed_delivered" if recover else "draft_not_observed")
+    assert result["text_written"] is True and result["enter_sent"] is recover
+    assert [w.get("key") for w in send_calls(transport)] == ([None, "enter"] if recover else [None])
+    if recover:
+        assert 0.5 <= clock.now < 10
+    else:
+        assert clock.now == pytest.approx(10)
+
+
+@pytest.mark.parametrize("change", [
+    {"input_revision": 7}, {"epoch": 8}, {"attention": "input"},
+    {"attention": "approval", "attention_id": "new"}, {"attention_id": "new"},
+    {"lifecycle": "exited", "health": "degraded"}, {"epoch": 8, "health": "stale"},
+    {"attention": "input", "health": "degraded"}, {"attention": "approval", "health": "stale"},
+])
+def test_send_stops_on_the_first_change_while_waiting(change):
+    clock = ManualClock()
+    transport = ScriptedTransport()
+
+    def request(cmd, args):
+        reply = transport(cmd, args)
+        if cmd == "session.state_view" and clock.now >= 4:
+            return state_response(**{"input_revision": 6, **change})
+        return reply
+
+    result = Bridge(request, sleep=clock.sleep, clock=lambda: clock.now).send("hello", session_id=SESSION_ID)
+    assert result["result"] in {"prompt_changed", "stale_target"}
+    assert not result["enter_sent"] and 4 <= clock.now < 5
+    assert len(send_calls(transport)) == 1
+
+
+def test_send_does_not_retry_a_screen_from_another_terminal():
+    transport = ScriptedTransport(screens=[["PS>"], ["PS>"], ["PS> hello"]])
+
+    def request(cmd, args):
+        reply = transport(cmd, args)
+        if cmd == "pane.read" and transport.screen_index == 3:
+            reply["sessionId"] = OTHER_SESSION_ID
+        return reply
+
+    result = make_bridge(request).send("hello", session_id=SESSION_ID)
+    assert result["result"] == "stale_target" and result["text_written"] is True
+    assert not result["enter_sent"] and len(send_calls(transport)) == 1
+
+
+@pytest.mark.parametrize("receipt, expected", [
+    ({"textWritten": True, "writeMayHaveOccurred": True, "enterWritten": None}, True),
+    ({"sent": False, "textWritten": True, "reason": "send_deadline"}, True),
+    ({"textWritten": False, "writeMayHaveOccurred": True}, "unknown"),
+    ({"textWritten": False, "enterWritten": None}, "unknown"),
+    ({"textWritten": False, "reason": "send_deadline"}, "unknown"),
+    ({"sent": False, "reason": "codex_startup_timeout"}, "unknown"),
+    ({"textWritten": False}, False),
+    ({"sent": False, "reason": "input_revision"}, False),
+    ({"sent": False, "reason": "text_too_long"}, False),
+    ({"sent": False, "reason": "unexpected"}, "unknown"),
+    ({"ok": False, "outcome": "unknown"}, "unknown"),
+    (None, "unknown"),
+    (TimeoutError("no response"), "unknown"),
+    ({"sent": False, "reason": "codex_startup_timeout", "textWritten": False, "enterWritten": False}, False),
+    ({"sent": False, "reason": "codex_startup_timeout", "textWritten": False, "writeMayHaveOccurred": True}, "unknown"),
+])
+def test_send_reports_the_text_write_receipt_without_resubmitting(receipt, expected):
+    transport = ScriptedTransport()
+
+    def request(cmd, args):
+        reply = transport(cmd, args)
+        if cmd == "pane.send_text":
+            if isinstance(receipt, BaseException):
+                raise receipt
+            return receipt
+        return reply
+
+    result = make_bridge(request).send("hello", session_id=SESSION_ID)
+    assert result["text_written"] == expected
+    assert result["enter_sent"] is False
+    assert len(send_calls(transport)) == 1
+
+
+@pytest.mark.parametrize("reply", [{"unverified": True}, {"sent": True}, {"queuedBytes": 5}])
+def test_send_recognizes_legacy_text_receipts_when_enter_reply_is_lost(reply):
+    transport = ScriptedTransport(screens=[["PS>"], ["PS>"], ["PS> hello"]])
+
+    def request(cmd, args):
+        result = transport(cmd, args)
+        if cmd == "pane.send_text":
+            if args.get("key"):
+                raise TimeoutError("lost Enter receipt")
+            return reply
+        return result
+
+    result = make_bridge(request).send("hello", session_id=SESSION_ID)
+    assert result["text_written"] is True and result["enter_sent"] is True
+    assert [w.get("key") for w in send_calls(transport)] == [None, "enter"]
+
+
+def test_send_rechecks_the_deadline_after_the_final_screen_read():
+    clock = ManualClock()
+    transport = ScriptedTransport(screens=[["PS>"], ["PS>"], ["PS> hello"]])
+
+    def request(cmd, args):
+        reply = transport(cmd, args)
+        if cmd == "pane.read" and transport.screen_index == 5:
+            clock.now = 10.0
+        return reply
+
+    result = Bridge(request, sleep=clock.sleep, clock=lambda: clock.now).send("hello", session_id=SESSION_ID)
+    assert not result["enter_sent"]
+    assert len(send_calls(transport)) == 1
 
 
 def test_send_text_draft_enter_once_residue_clears_and_state_transitions() -> None:
@@ -1340,6 +1640,229 @@ def test_send_distinguishes_rejected_enter_from_missing_confirmation(reply, expe
     assert [write.get("key") for write in send_calls(transport)] == [None, "enter"]
 
 
+def test_bridge_reports_a_queued_enter_before_an_empty_prompt_can_imply_delivery(monkeypatch, capsys):
+    draft = ["PS> hello"]
+    pty = ScriptedTransport(screens=[["PS>"], ["PS>"], draft, draft, draft, ["PS>"]])
+
+    def request(cmd, args):
+        result = pty(cmd, args)
+        if cmd == "pane.send_text" and args.get("key") == "enter":
+            return {"ok": False, "confirmed": False, "enterWritten": True, "queued": True,
+                    "reason": "submit_unconfirmed"}
+        return result
+
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: type("FakeCli", (), {"send_request": request}))
+    monkeypatch.setattr(bridge_module, "Bridge", make_bridge)
+    assert bridge_module.main(["send", "--target", "worker", "--text", "hello"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["result"] == "queued" and result["queued"] is True
+    assert result["detail"] == "順番待ちに入りました。今の返事が終わると送られます。"
+    assert result["text_written"] is True and result["enter_sent"] is True
+    assert [write.get("key") for write in send_calls(pty)] == [None, "enter"]
+    assert pty.calls[-1][0] == "pane.send_text"
+
+
+@pytest.mark.parametrize("conversation", [None, "requested-id"])
+def test_bridge_send_binds_only_an_explicit_conversation_to_both_writes(monkeypatch, capsys, conversation):
+    draft = ["PS> hello"]
+    transport = ScriptedTransport(screens=[["PS>"], ["PS>"], draft, draft, draft, ["processing"]])
+    cli = type("FakeCli", (), {"send_request": transport})
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: cli)
+    monkeypatch.setattr(bridge_module, "Bridge", make_bridge)
+    extra = [] if conversation is None else ["--expect-conversation", conversation]
+    assert bridge_module.main(["send", "--target", "worker", "--text", "hello", *extra]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == "observed_delivered"
+    writes = send_calls(transport)
+    assert [write.get("key") for write in writes] == [None, "enter"]
+    assert [write["expectedInputRevision"] for write in writes] == [5, 6]
+    for write in writes:
+        if conversation is None:
+            assert "expectedAgentSessionId" not in write
+        else:
+            assert write["expectedAgentSessionId"] == conversation
+
+
+@pytest.mark.parametrize("step, reason, message, detail", [
+    ("text", "target_changed", "private", "会話"),
+    ("text", "target_changed", "この AI では会話を確かめられません。private", "この AI では会話を確かめられません"),
+    ("text", "send_in_progress", "private", "ほかの文を送っている途中です"),
+    ("enter", "target_changed", "private", "会話"),
+    ("enter", "still_pasting", "private", "期限"),
+    ("only", "target_changed", "private", "会話"),
+    ("only", "still_pasting", "private", "期限"),
+])
+def test_bridge_reports_refused_write_without_repeating_it(step, reason, message, detail):
+    screens = [["PS> hello"]] if step == "only" else [["PS>"], ["PS>"], ["PS> hello"]]
+    transport = ScriptedTransport(screens=screens)
+
+    def request(cmd, args):
+        response = transport(cmd, args)
+        if cmd == "pane.send_text":
+            assert args["expectedAgentSessionId"] == "child"
+            if step == "text" or args.get("key") == "enter":
+                return {"sent": False, "reason": reason, "message": message, "enterWritten": False}
+        return response
+
+    result = make_bridge(request).send("hello" if step != "only" else "", session_id=SESSION_ID,
+                                       expected_conversation="child", enter_only=step == "only")
+    assert result["write_reason"] == reason
+    assert result["result"] == ("stale_target" if reason == "target_changed" else "write_failed")
+    assert detail in result["detail"] and "private" not in result["detail"]
+    assert result["enter_sent"] is False and result["text_written"] is (step == "enter")
+    expected = {"text": [None], "enter": [None, "enter"], "only": ["enter"]}
+    assert [write.get("key") for write in send_calls(transport)] == expected[step]
+
+
+@pytest.mark.parametrize("step", ["text", "enter", "only"])
+def test_unpinned_target_changed_keeps_the_write_failure(step):
+    screens = [["PS> hello"]] if step == "only" else [["PS>"], ["PS>"], ["PS> hello"]]
+    transport = ScriptedTransport(screens=screens)
+
+    def request(cmd, args):
+        response = transport(cmd, args)
+        if cmd == "pane.send_text":
+            assert "expectedAgentSessionId" not in args
+            if step == "text" or args.get("key") == "enter":
+                return {"sent": False, "reason": "target_changed", "message": "private"}
+        return response
+
+    result = make_bridge(request).send("hello" if step != "only" else "", session_id=SESSION_ID,
+                                       enter_only=step == "only")
+    assert result["result"] == "write_failed" and result["write_reason"] == "target_changed"
+    assert "private" not in result["detail"]
+    assert result["text_written"] is (step == "enter") and not result["enter_sent"]
+    assert len(send_calls(transport)) == (2 if step == "enter" else 1)
+
+
+def run_bridge_send(body_args, draft, monkeypatch, capsys):
+    transport = ScriptedTransport(screens=[["❯"], ["❯"], draft, draft, draft, ["processing"]])
+    cli = bridge_module.load_agent_cli(Path(__file__).parents[1] / "scripts/mycmux_agent_cli.py")
+    monkeypatch.setattr(cli, "send_request", transport)
+    monkeypatch.setattr(cli, "send_request_until", lambda cmd, args, deadline: transport(cmd, args))
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: cli)
+    monkeypatch.setattr(bridge_module, "Bridge", make_bridge)
+    code = bridge_module.main(["send", "--target", "worker", *body_args])
+    return code, json.loads(capsys.readouterr().out), send_calls(transport)
+
+
+@pytest.mark.parametrize("size, markers", [
+    (667, None),
+    (5_000, "[Pasted text #3 +92 lines][Pasted text #4 +21 lines]"),
+    (20_000, "[Pasted text #5 +92 lines][Pasted text #6 +362 lines]"),
+])
+def test_claude_file_with_hidden_prompt_or_split_paste(tmp_path, monkeypatch, capsys, size, markers):
+    suffix = "\n読み終えたら、ツールを使わずに「はい」とだけ返事して。"
+    rows = [f"{i:04} 北斗学院の数学の三次原稿を確かめる。①②③ x^2+y^2=1「ひかりスタ」" for i in range(1, 456)]
+    text = ("例" * 46 + "\n" + "\n".join(rows))[:size - len(suffix)] + suffix
+    rule = "─" * 110
+    if markers:
+        draft = [rule, "❯\xa0" + markers, rule]
+    else:
+        assert len(text.splitlines()) == 16
+        draft = ["─── ↑ 3 more " + "─" * 97, *rows[2:13], "0014 北斗学院の数学の三次原稿を確か", suffix[1:], rule]
+    draft += ["Haiku 5.5 (medium)", "sess 0m", "-- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)"]
+    path = tmp_path / "message.txt"
+    path.write_bytes(text.encode("utf-8"))
+
+    code, result, writes = run_bridge_send(["--text-file", str(path)], draft, monkeypatch, capsys)
+
+    assert code == 0 and result["result"] == "observed_delivered"
+    assert [(w["text"], w.get("key")) for w in writes] == [(text, None), ("", "enter")]
+
+
+@pytest.mark.parametrize("draft", [
+    ["─── ↑ 3 more ───", "追記" + "文" * 48, "────"],
+    ["─── ↑ 3 more ───", "文" * 48, "追記", "────"],
+    ["────", "文" * 48, "────"],
+    ["─── ↑ 3 more ───", "文" * 48, "────", "❯ "],
+    ["❯ [Pasted text #5 +92 lines][Pasted text #6 +362 lines]追記", "────"],
+    ["❯ [Pasted text #5 +92 lines]", "追記", "────"],
+    ["❯ [Pasted text #5 +92 lines]", "────"],
+    ["❯", "[Pasted text #5 +92 lines][Pasted text #6 +362 lines]", "────"],
+    ["❯ [Pasted text #5 +92 lines][Pasted text #6 +361 lines]", "────"],
+    ["❯ [Pasted text #5 +227 lines][Pasted text #5 +227 lines]", "────"],
+])
+def test_claude_partial_or_mixed_draft_never_gets_enter(draft):
+    text = "行\n" * 454 + "文" * 48
+    transport = ScriptedTransport(screens=[["❯"], ["❯"], draft])
+    result = make_bridge(transport).send(text, session_id=SESSION_ID)
+    assert not result["enter_sent"] and result["text_written"] is True
+    assert [w.get("key") for w in send_calls(transport)] == [None]
+
+
+def test_claude_fold_does_not_hide_a_preexisting_draft():
+    before = ["────", "❯ 送信前の書きかけ", "────"]
+    draft = ["─── ↑ 3 more ───", "見える末尾", "────"]
+    transport = ScriptedTransport(screens=[before, before, draft])
+    result = make_bridge(transport).send("一行目\n二行目\n三行目\n見える末尾", session_id=SESSION_ID)
+    assert not result["enter_sent"] and [w.get("key") for w in send_calls(transport)] == [None]
+
+
+def test_bridge_file_uses_the_guarded_send_path(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "指示 書.txt"
+    path.write_bytes('/続けて\t"引用"\r\n二行目\r三行目\n'.encode("utf-8-sig"))
+    draft = ['❯ /続けて\t"引用"', "二行目", "三行目"]
+    code, result, writes = run_bridge_send(["--text-file", str(path)], draft, monkeypatch, capsys)
+    assert code == 0
+    assert result["text_written"] is True and result["enter_sent"] is True
+    assert [w.get("key") for w in writes] == [None, "enter"]
+    assert [w["expectedInputRevision"] for w in writes] == [5, 6]
+    assert writes[0]["text"] == '/続けて\t"引用"\n二行目\n三行目'
+
+
+@pytest.mark.parametrize("source, size", [
+    ("--text-file", 20_000), ("--text-file", 20_001), ("--text-file", 100_000),
+    ("--text", 20_000), ("--text", 20_001),
+])
+def test_bridge_checks_the_skill_limit_before_writing(tmp_path, monkeypatch, capsys, source, size):
+    body = "🌙\t\r\n" + "文" * (size - 3)
+    if source == "--text-file":
+        path = tmp_path / "input.txt"
+        path.write_bytes((body + "\r\n\r\n").encode("utf-8-sig"))
+        value = str(path)
+        body = body.replace("\r\n", "\n")
+    else:
+        value = body
+    code, result, writes = run_bridge_send([source, value], ["❯ " + body[-60:]], monkeypatch, capsys)
+    if size == 20_000:
+        assert code == 0 and result["text_written"] is True and result["enter_sent"] is True
+        assert [w.get("key") for w in writes] == [None, "enter"]
+        assert writes[0]["text"] == body and writes[0]["enter"] is False
+    else:
+        assert code == 1 and writes == []
+        assert result["text_written"] is False and result["enter_sent"] is False
+        assert result["write_reason"] == "text_too_long" and result["maxChars"] == 20_000
+        assert "20,000" in result["detail"] and "ファイルの場所を伝えてください" in result["detail"]
+
+
+@pytest.mark.parametrize("contents, reason", [
+    (None, "見つかりません"), (b"private\xff", "UTF-8"), (b"\r\n", "空"), (b"x" * 100_001, "100,000"),
+], ids=["missing", "bad-utf8", "only-newlines", "over-limit"])
+def test_bridge_refuses_bad_files_before_contacting_the_app(tmp_path, monkeypatch, capsys, contents, reason):
+    path = tmp_path / "input.txt"
+    if contents is not None:
+        path.write_bytes(contents)
+    cli = bridge_module.load_agent_cli(Path(__file__).parents[1] / "scripts/mycmux_agent_cli.py")
+    monkeypatch.setattr(cli, "send_request", lambda *_: pytest.fail("unexpected request"))
+    monkeypatch.setattr(bridge_module, "resolve_agent_cli", lambda: None)
+    monkeypatch.setattr(bridge_module, "load_agent_cli", lambda _: cli)
+    assert bridge_module.main(["send", "--session", SESSION_ID, "--text-file", str(path)]) == 1
+    result = json.loads(capsys.readouterr().err)
+    assert result["enter_sent"] is False and result["text_written"] is False
+    assert reason in result["error"] and "private" not in result["error"]
+
+
+def test_bridge_file_and_inline_text_are_exclusive(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        bridge_module.build_parser().parse_args([
+            "send", "--session", SESSION_ID, "--text-file", str(tmp_path / "absent"), "--text", "",
+        ])
+    assert exc.value.code == 2 and "not allowed" in capsys.readouterr().err
+
+
 def test_send_cli_refusal_json_reports_enter_not_sent(monkeypatch, capsys):
     transport = ScriptedTransport(states=[state_response(lifecycle="closed")])
     fake_cli = type("FakeCli", (), {"send_request": transport})
@@ -1350,6 +1873,7 @@ def test_send_cli_refusal_json_reports_enter_not_sent(monkeypatch, capsys):
 
     result = json.loads(capsys.readouterr().err)
     assert result["enter_sent"] is False
+    assert result["text_written"] is False
     assert send_calls(transport) == []
 
 

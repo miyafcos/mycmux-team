@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { sampleSeat } from "../helpers/sampleSeat";
 import type { Pane } from "../../src/types";
 
 const confirmDialog = vi.fn(async () => true);
@@ -11,6 +12,7 @@ vi.mock("../../src/stores/paneMetadataStore", () => ({
 }));
 
 const { confirmPaneClose } = await import("../../src/lib/paneCloseConfirmation");
+const { useSessionAttentionStore } = await import("../../src/stores/sessionAttentionStore");
 const { useComposerStore } = await import("../../src/stores/composerStore");
 const { DASHBOARD_INBOX_COLUMN_ID } = await import("../../src/stores/dashboardViewStore");
 
@@ -44,17 +46,58 @@ describe("confirmPaneClose", () => {
     expect(confirmDialog).not.toHaveBeenCalled();
   });
 
+  it.each(["pane", "tab"] as const)("does not start asking about an idle %s to show the list", async scope => {
+    mockedStore.metadata = { "session-t2": { processIsShell: true } };
+    await expect(confirmPaneClose([activeAgentPane()], scope)).resolves.toBe(true);
+    expect(confirmDialog).not.toHaveBeenCalled();
+  });
+
   it("asks before closing a pane whose active tab is an agent", async () => {
     await expect(confirmPaneClose([activeAgentPane()], "pane")).resolves.toBe(true);
     expect(confirmDialog).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["ended", "返答終了"], ["idle", "待機"], ["working", "作業中"],
+  ] as const)("asks once with the heading state for a one-tab %s pane", async (kind, label) => {
+    const { seatBySession } = useSessionAttentionStore.getState();
+    useSessionAttentionStore.setState({ seatBySession: { "session-t2": sampleSeat(kind) } });
+    try {
+      await expect(confirmPaneClose([activeAgentPane()], "pane")).resolves.toBe(true);
+      expect(confirmDialog).toHaveBeenCalledOnce();
+      const message = confirmDialog.mock.calls[0][0];
+      expect(message).toContain(label);
+      expect(message).not.toMatch(/まとめて|実行中|稼働中/);
+    } finally {
+      useSessionAttentionStore.setState({ seatBySession });
+    }
+  });
+
+  it("shows the individual states when closing finished and working conversations together", async () => {
+    const pane = cohabitingAgentPane();
+    pane.tabs[0] = { ...pane.tabs[0], agentKind: "claude", label: "原稿の点検" };
+    const { seatBySession } = useSessionAttentionStore.getState();
+    useSessionAttentionStore.setState({ seatBySession: {
+      "session-t1": sampleSeat("ended"), "session-t2": sampleSeat("working"),
+    } });
+    try {
+      await confirmPaneClose([pane], "pane");
+      const [message, options] = confirmDialog.mock.calls[0];
+      expect(message).not.toContain("実行中");
+      expect(options.closingTabs).toEqual([
+        "原稿の点検（Claude Code） · 返答終了", "codex（Codex） · 作業中",
+      ]);
+    } finally {
+      useSessionAttentionStore.setState({ seatBySession });
+    }
+  });
+
   it("uses the agent wording for a cohabiting live agent tab", async () => {
     await expect(confirmPaneClose([cohabitingAgentPane()], "pane")).resolves.toBe(true);
     expect(confirmDialog).toHaveBeenCalledOnce();
-    expect(confirmDialog.mock.calls[0][0]).toBe("実行中のエージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
+    expect(confirmDialog.mock.calls[0][0]).toBe("エージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
     expect(confirmDialog.mock.calls[0][1]).toMatchObject({ okLabel: "終了", cancelLabel: "キャンセル" });
-    expect(confirmDialog.mock.calls[0][1].title).toBe("このタブと裏のタブ 1 個を閉じます");
+    expect(confirmDialog.mock.calls[0][1].title).toBe("この場所のタブ 2 個を閉じます");
   });
 
   it("counts all background tabs, including idle tabs, rather than only live agents", async () => {
@@ -64,8 +107,9 @@ describe("confirmPaneClose", () => {
       { id: "t4", sessionId: "session-t4", agentId: "shell", label: "idle-2" },
     );
     await expect(confirmPaneClose([pane], "pane", { targetKind: "pane" })).resolves.toBe(true);
-    expect(confirmDialog.mock.calls[0][1].title).toBe("このタブと裏のタブ 3 個を閉じます");
-    expect(confirmDialog.mock.calls[0][0]).toBe("実行中のエージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
+    expect(confirmDialog.mock.calls[0][1].title).toBe("この場所のタブ 4 個を閉じます");
+    expect(confirmDialog.mock.calls[0][1].closingTabs).toEqual(["shell", "codex（Codex）", "idle-1", "idle-2"]);
+    expect(confirmDialog.mock.calls[0][0]).toBe("エージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
   });
 
   it("uses the zero-background title for a whole container holding one live tab", async () => {
@@ -78,7 +122,7 @@ describe("confirmPaneClose", () => {
     const second = idlePane();
     await expect(confirmPaneClose([first, second], "pane", { targetKind: "tabs" })).resolves.toBe(true);
     expect(confirmDialog.mock.calls[0][1].title).toBe("選択したタブ 2 個を閉じます");
-    expect(confirmDialog.mock.calls[0][0]).toBe("実行中のエージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
+    expect(confirmDialog.mock.calls[0][0]).toBe("エージェントのタブが 1 個あります。対象のタブをまとめて閉じますか？");
   });
 
   it("distinguishes a one-tab selection from the single-session operation", async () => {
@@ -96,6 +140,29 @@ describe("confirmPaneClose", () => {
     await expect(confirmPaneClose([idlePane()], "pane")).resolves.toBe(true);
     expect(confirmDialog).toHaveBeenCalledOnce();
     expect(confirmDialog.mock.calls[0][0]).toContain("稼働中のタブが 1 個あります");
+    expect(confirmDialog.mock.calls[0][0]).not.toContain("まとめて");
+  });
+
+  it("counts a silent command as running even when its shell seat is idle", async () => {
+    const { seatBySession } = useSessionAttentionStore.getState();
+    mockedStore.metadata = { "session-t1": { processIsShell: false } };
+    useSessionAttentionStore.setState({ seatBySession: {
+      "session-t1": sampleSeat("idle"), "session-t2": sampleSeat("idle"),
+    } });
+    try {
+      await confirmPaneClose([idlePane()], "tab");
+      expect(confirmDialog.mock.calls[0][0]).toContain("稼働中です");
+      for (const scope of ["pane", "workspace", "window"] as const) {
+        await confirmPaneClose([idlePane()], scope);
+        expect(confirmDialog.mock.lastCall![0]).toContain("稼働中のタブが 1 個");
+        await confirmPaneClose([cohabitingAgentPane()], scope);
+        const [body, options] = confirmDialog.mock.lastCall!;
+        expect(body).toContain("閉じるタブ 2 個のうち、稼働中のタブが 1 個");
+        expect(options.closingTabs).toEqual(["shell · 稼働中", "codex（Codex） · 待機"]);
+      }
+    } finally {
+      useSessionAttentionStore.setState({ seatBySession });
+    }
   });
 
   // A workspace close has always been confirmed. Reusing the pane rule here
@@ -106,11 +173,22 @@ describe("confirmPaneClose", () => {
     const [body, options] = confirmDialog.mock.calls[0];
     expect(body).toContain("開発");
     expect(options.title).toBe("このワークスペースを閉じます");
+    expect(options.closingTabs).toEqual(["shell"]);
   });
 
-  // Closing the last window is quitting, and everything comes back next
-  // launch; closing one of several ends the work in it. The question has to
-  // say which one it is asking.
+  it("lists even a completely idle workspace, keeping same-name conversations distinct", async () => {
+    const first = idlePane();
+    first.tabs[0] = { ...first.tabs[0], label: "作業", agentKind: "claude" };
+    const second = activeAgentPane();
+    second.tabs[0].label = "作業";
+    mockedStore.metadata = { "session-t1": { processIsShell: true }, "session-t2": { processIsShell: true } };
+    await confirmPaneClose([first, second], "workspace", { workspaceName: "一覧" });
+    const [message, options] = confirmDialog.mock.calls[0];
+    expect(message).not.toContain("稼働中");
+    expect(options.closingTabs).toEqual(["作業（Claude Code）", "作業（Codex）"]);
+  });
+
+  // Only the last window reopens automatically.
   it("says the work comes back when the window being closed is the last one", async () => {
     await expect(confirmPaneClose([idlePane()], "window", { peerWindowCount: 0 })).resolves.toBe(true);
     const [body, options] = confirmDialog.mock.calls[0];
@@ -118,16 +196,59 @@ describe("confirmPaneClose", () => {
     expect(body).toContain("閉じるときにワークスペースとタブの自動保存を試みます。次回は最後に保存された状態で開き直します。");
   });
 
-  it("names the tabs of a small close and counts those of a large one by workspace", async () => {
-    const labels = (count: number, name: string) => Array.from({ length: count }, (_, index) => `${name} / 表示場所 ${index % 3 + 1} / タブ${index}`);
-    await confirmPaneClose([idlePane()], "window", { peerWindowCount: 0, targetLabels: labels(8, "開発") });
-    expect(confirmDialog.mock.calls[0][0]).toContain("開発 / 表示場所 2 / タブ7");
-    await confirmPaneClose([idlePane()], "window", { peerWindowCount: 0, targetLabels: [...labels(30, "開発"), ...labels(13, "教材")] });
-    const body = confirmDialog.mock.calls[1][0];
-    expect(body).toContain("閉じるタブは 43 個です。\n・開発: 30 個\n・教材: 13 個");
-    expect(body).not.toContain("表示場所");
-    await confirmPaneClose([idlePane()], "window", { targetLabels: Array.from({ length: 12 }, (_, index) => `W${index} / 表示場所 1 / a`) });
-    expect(confirmDialog.mock.calls[2][0].split("\n").at(-1)).toBe("ほか 4 個のワークスペース");
+  it.each([8, 9, 45])("keeps all %i trial labels without listing regular tabs twice", async count => {
+    const pane = activeAgentPane();
+    pane.tabs[0].label = "作業";
+    const targetLabels = ["開発 / 表示場所 1 / 作業（Codex）", ...Array.from({ length: count - 1 },
+      (_, index) => `W${index} / 表示場所 1 / Grok の会話 1`)];
+    await confirmPaneClose([pane], "window", { peerWindowCount: 1, targetLabels });
+    const [message, options] = confirmDialog.mock.calls[0];
+    expect(message).toContain("稼働中のタブが 1 個あります");
+    expect(message).not.toContain("作業");
+    expect(options.closingTabs).toEqual(targetLabels);
+  });
+
+  it("counts the trial conversations in the same pane as the ordinary tab", async () => {
+    const targetLabels = ["作業（Codex）", "Grok の会話 1", "Grok の会話 2"];
+    const pane = activeAgentPane();
+    pane.tabs[0].label = "作業";
+    await confirmPaneClose([pane], "pane", { targetLabels });
+    const [, options] = confirmDialog.mock.calls[0];
+    expect(options.title).toContain("3 個を閉じます");
+    expect(options.closingTabs).toEqual(targetLabels);
+  });
+
+  it.each(["window", "workspace"] as const)("distinguishes all ten tabs from the eight running in the %s", async scope => {
+    const pane = activeAgentPane();
+    pane.tabs = Array.from({ length: 9 }, (_, i) => ({
+      ...pane.tabs[0], id: `t-${i}`, sessionId: `agent-${i}`, label: `会話${i}`,
+    }));
+    pane.activeTabId = pane.tabs[0].id;
+    pane.sessionId = pane.tabs[0].sessionId;
+    mockedStore.metadata = { "agent-8": { processIsShell: true } };
+    await confirmPaneClose([pane, idlePane()], scope);
+    const [message, options] = confirmDialog.mock.calls[0];
+    expect(message).toContain("閉じるタブ 10 個のうち、稼働中のタブが 8 個あります");
+    expect(options.closingTabs).toEqual([
+      ...Array.from({ length: 8 }, (_, i) => `会話${i}（Codex） · 稼働中`),
+      "会話8（Codex）", "shell",
+    ]);
+  });
+
+  it("shows all 45 tabs in a normal window without counting the other window's tabs", async () => {
+    const panes = [idlePane(), activeAgentPane()];
+    for (const [index, pane] of panes.entries()) {
+      pane.tabs = Array.from({ length: index === 0 ? 30 : 15 }, (_, tab) => ({
+        id: `${index}-${tab}`, sessionId: `s-${index}-${tab}`, agentId: "shell",
+        label: `仕事${index}-${tab}`, agentKind: "grok" as const,
+      }));
+      pane.activeTabId = pane.tabs[0].id;
+      pane.sessionId = pane.tabs[0].sessionId;
+    }
+    await confirmPaneClose(panes, "window", { peerWindowCount: 1 });
+    const [message, options] = confirmDialog.mock.calls[0];
+    expect(message).toContain("他の 1 個のウィンドウ");
+    expect(options.closingTabs).toEqual(panes.flatMap(pane => pane.tabs.map(tab => tab.label + "（Grok）")));
   });
 
   it("asks for a minimized window back only when the window itself closes", async () => {
@@ -137,12 +258,27 @@ describe("confirmPaneClose", () => {
     expect(confirmDialog.mock.calls.map(call => call[1].restoreWindow)).toEqual([true, true, undefined]);
   });
 
-  it("says the work does not come back while another window stays open", async () => {
+  it("distinguishes an optional restore from automatic reopening while another window stays open", async () => {
     await expect(confirmPaneClose([idlePane()], "window", { peerWindowCount: 2 })).resolves.toBe(true);
     const [body, options] = confirmDialog.mock.calls[0];
     expect(options.title).toBe("このウィンドウを閉じます");
-    expect(body).toContain("次回の起動時に復元されません");
+    expect(body).not.toContain("復元されません");
+    expect(body).toContain("次回、自動では開きません");
+    expect(body).toContain("「戻す」が出る場合があります");
     expect(body).toContain("他の 2 個のウィンドウ");
+  });
+
+  it("mentions the restore choice when closing six conversations in a second window", async () => {
+    const pane = activeAgentPane();
+    const [first] = pane.tabs;
+    for (let index = 1; index < 6; index++) {
+      pane.tabs.push({ ...first, id: `extra-${index}`, sessionId: `extra-session-${index}` });
+    }
+    await confirmPaneClose([pane], "window", { peerWindowCount: 1 });
+    const [body, options] = confirmDialog.mock.calls[0];
+    expect(options.closingTabs).toHaveLength(6);
+    expect(body).toContain("「戻す」が出る場合があります");
+    expect(body).not.toContain("復元されません");
   });
 
   it("returns false when the user cancels", async () => {

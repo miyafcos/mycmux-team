@@ -1,61 +1,108 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PetSprite from "../../workspace/PetSprite";
 import { useDismissOnOutside } from "../../../hooks/useDismissOnOutside";
 import { listPets, listQuarantinedPets, quarantinePet, restorePet, type ListedPet, type QuarantinedPet } from "../../../lib/ipc";
-import { candidatesFromListedPets, resolvePet } from "../../../lib/pets";
-import { usePetSettingsStore } from "../../../stores/petSettingsStore";
+import { bundledPet, candidatesFromListedPets, type PetCandidate } from "../../../lib/pets";
+import { choosePetAssignment } from "../../../lib/petAssignment";
+import { petCatalogChanged, registerPetSettingsScan } from "../../../lib/petCatalog";
+import { petAssignmentSettings, usePetSettingsStore } from "../../../stores/petSettingsStore";
 import { useWorkspaceListStore } from "../../../stores/workspaceListStore";
-import { dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
+import { SettingCard, SettingDetail, SettingHeading, SettingOpener, SettingRow, SettingScreenName, SettingSegmented, SettingSwitch } from "../SettingControls";
 import { petSettingsStrings } from "../settingsStrings";
 import { PetGallerySection } from "./PetGallerySection";
+import { shownName } from "../../../lib/autoNameOwnership";
+import { moveButtonChoice } from "../../theme/backgroundChoices";
+import "../../theme/appearance.css";
+import "./lookScreens.css";
 
-const hintStyle = {
-  margin: "-4px 0 10px",
-  color: "var(--cmux-text-dim)",
-  fontSize: 11,
-  lineHeight: 1.5,
-};
-
-const radioStyle = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
-  padding: "5px 0",
-  cursor: "pointer",
-  fontSize: 12,
-};
-
-function formatPetAtlasWarning(
-  warning: string | null | undefined,
-  atlasWidth?: number | null,
-  atlasHeight?: number | null,
-): string {
-  if (!warning) {
-    return atlasWidth && atlasHeight
-      ? petSettingsStrings.unknownAtlasWithSize(atlasWidth, atlasHeight)
-      : petSettingsStrings.unknownAtlasFormat;
-  }
+function atlasWarning(pet: ListedPet | QuarantinedPet) {
+  const { warning, atlas_width: width, atlas_height: height } = pet;
+  const text = petSettingsStrings;
+  const fallback = width && height ? text.unknownAtlasWithSize(width, height) : text.unknownAtlasFormat;
+  if (!warning) return { note: text.imageNote, detail: fallback };
   const widthMatch = warning.match(/^Atlas width must be 1536px, got (\d+)px$/);
-  if (widthMatch) return petSettingsStrings.atlasWidthInvalid(widthMatch[1], atlasHeight);
+  if (widthMatch) return { note: text.widthNote, detail: text.atlasWidthInvalid(widthMatch[1], height) };
   const heightMatch = warning.match(/^Atlas height must be divisible by 208px, got (\d+)px$/);
-  if (heightMatch) return petSettingsStrings.atlasHeightInvalid(heightMatch[1], atlasWidth);
+  if (heightMatch) return { note: text.heightNote, detail: text.atlasHeightInvalid(heightMatch[1], width) };
   const rowsMatch = warning.match(/^Atlas must contain 9 to 11 rows, got (\d+)$/);
-  if (rowsMatch) return petSettingsStrings.atlasRowsInvalid(rowsMatch[1], atlasHeight);
+  if (rowsMatch) return { note: text.rowsNote, detail: text.atlasRowsInvalid(rowsMatch[1], height) };
   if (warning === "Missing spritesheet.webp or spritesheet.png") {
-    return petSettingsStrings.atlasMissingFile;
+    return { note: text.fileNote, detail: text.atlasMissingFile };
   }
   const limitMatch = warning.match(/^Atlas exceeds the (\d+) MiB IPC limit$/);
-  if (limitMatch) return petSettingsStrings.atlasTooLarge(limitMatch[1]);
-  if (warning.startsWith("Could not read atlas dimensions:")) {
-    return petSettingsStrings.atlasDimensionsUnreadable;
-  }
-  if (warning.startsWith("Could not read atlas metadata:")) {
-    return petSettingsStrings.atlasMetadataUnreadable;
-  }
-  if (warning.startsWith("Could not read atlas:")) {
-    return petSettingsStrings.atlasFileUnreadable;
-  }
-  return warning;
+  if (limitMatch) return { note: text.sizeNote, detail: text.atlasTooLarge(limitMatch[1]) };
+  const detail = warning.startsWith("Could not read atlas dimensions:") ? text.atlasDimensionsUnreadable
+    : warning.startsWith("Could not read atlas metadata:") ? text.atlasMetadataUnreadable
+    : warning.startsWith("Could not read atlas:") ? text.atlasFileUnreadable : fallback;
+  return { note: text.imageNote, detail };
+}
+
+function usePetMove(folder: string, restore: boolean) {
+  const [moving, setMoving] = useState(false);
+  const [error, setError] = useState<string>();
+  const move = async () => {
+    if (moving) return;
+    setMoving(true);
+    setError(undefined);
+    try {
+      if (restore) await restorePet(folder);
+      else await quarantinePet(folder);
+      await petCatalogChanged();
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      const text = petSettingsStrings;
+      setError(reason === "Invalid pet folder" ? text.invalidFolder
+        : reason.includes("folder was not found") ? text.folderMissing
+        : reason.includes("test profile") ? text.changesBlocked
+        : reason.includes("home directory") ? text.homeMissing
+        : text.moveFailed(restore ? text.restoreButton : text.removeButton));
+    } finally {
+      setMoving(false);
+    }
+  };
+  return { move, moving, error };
+}
+
+function RemovePetPrompt({ pet, cancel }: { pet: { name: string; folder: string }; cancel: () => void }) {
+  const { move, moving, error } = usePetMove(pet.folder, false);
+  return (
+    <div className="cmux-set-message" role="group" aria-label={petSettingsStrings.removeNamed(pet.name)}>
+      <span className="cmux-pet-error">{pet.name}: {petSettingsStrings.removeHint}</span>
+      <button type="button" className="cmux-set-opener" disabled={moving} onClick={() => void move()}>{petSettingsStrings.removeButton}</button>
+      <button type="button" className="cmux-set-opener" autoFocus disabled={moving} onClick={cancel}>{petSettingsStrings.cancelButton}</button>
+      {error && <span className="cmux-pet-error" role="alert">{error}</span>}
+    </div>
+  );
+}
+
+function RemovedPet({ pet }: { pet: QuarantinedPet }) {
+  const { move, moving, error } = usePetMove(pet.folder, true);
+  return <>
+    <SettingRow name={pet.name} note={petSettingsStrings.removedNote}>
+      <button type="button" className="cmux-set-opener" disabled={moving} onClick={() => void move()}>{petSettingsStrings.restoreButton}</button>
+    </SettingRow>
+    {error && <div className="cmux-set-message" role="alert">{error}</div>}
+    {pet.warning && <div className="cmux-set-message">{atlasWarning(pet).detail}</div>}
+  </>;
+}
+
+/** The pets to pick one from, each a small picture and its name. */
+function PetChoices({ label, pets, chosen, onChoose }: {
+  label: string;
+  pets: readonly PetCandidate[];
+  chosen: string | undefined;
+  onChoose: (id: string) => void;
+}) {
+  return (
+    <div className="cmux-pick-grid" role="group" aria-label={label} onKeyDown={moveButtonChoice}>
+      {pets.map((pet) => (
+        <button key={pet.id} type="button" className="cmux-pick" title={pet.name} aria-pressed={pet.id === chosen} onClick={() => onChoose(pet.id)}>
+          <span className="cmux-pet-sprite-slot"><PetSprite atlasUrl={pet.atlasUrl} state="resting" height={30} rows={pet.rows} /></span>
+          <span className="cmux-pet-name">{pet.name}</span>
+        </button>
+      ))}
+    </div>
+  );
 }
 
 export function PetTab() {
@@ -73,9 +120,11 @@ export function PetTab() {
   const setWorkspacePet = useWorkspaceListStore((state) => state.setWorkspacePet);
   const rerollWorkspacePet = useWorkspaceListStore((state) => state.rerollWorkspacePet);
   const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string>();
   const [invalidPets, setInvalidPets] = useState<ListedPet[]>([]);
   const [quarantinedPets, setQuarantinedPets] = useState<QuarantinedPet[]>([]);
-  const [candidateQuarantineId, setCandidateQuarantineId] = useState<string | null>(null);
+  const [removalId, setRemovalId] = useState<string | null>(null);
+  const [galleryOpen, setGalleryOpen] = useState(false);
   const [pickerWorkspaceId, setPickerWorkspaceId] = useState<string | null>(null);
   const requestId = useRef(0);
   const pickerRef = useRef<HTMLDivElement | null>(null);
@@ -90,25 +139,40 @@ export function PetTab() {
     const currentRequest = ++requestId.current;
     const catalogRequest = usePetSettingsStore.getState().beginPetCatalogLoad();
     setScanning(true);
+    setScanError(undefined);
     try {
       const [listed, quarantined] = await Promise.all([listPets(), listQuarantinedPets()]);
-      if (currentRequest === requestId.current && catalogRequest === usePetSettingsStore.getState().petCatalogRequest && usePetSettingsStore.getState().petDisplayMode !== "none") {
-        const candidates = candidatesFromListedPets(listed);
-        setPets(candidates.candidates, catalogRequest);
+      const state = usePetSettingsStore.getState();
+      if (state.petDisplayMode === "none" || catalogRequest !== state.petCatalogRequest) return;
+      // The workspace list still needs the latest scan after this screen closes.
+      const candidates = candidatesFromListedPets(listed);
+      setPets(candidates.candidates, catalogRequest);
+      if (currentRequest === requestId.current) {
         setInvalidPets(candidates.invalid);
         setQuarantinedPets(quarantined);
+        setRemovalId((id) => id && listed.some((pet) => pet.id === id) ? id : null);
       }
     } catch (error) {
-      console.warn("[pets] Failed to rescan pets:", error);
+      if (currentRequest === requestId.current && catalogRequest === usePetSettingsStore.getState().petCatalogRequest) {
+        setScanError(String(error).includes("home directory") ? petSettingsStrings.homeMissing : petSettingsStrings.scanFailed);
+      }
     } finally {
       if (currentRequest === requestId.current) setScanning(false);
     }
   }, [setPets]);
 
   useEffect(() => {
-    if (displayMode !== "none") void rescan();
-    else setScanning(false);
-    return () => { requestId.current += 1; };
+    if (displayMode === "none") {
+      setScanning(false);
+      setScanError(undefined);
+      setGalleryOpen(false);
+      setPickerWorkspaceId(null);
+      setRemovalId(null);
+      return;
+    }
+    const stop = registerPetSettingsScan(rescan);
+    void rescan();
+    return () => { stop(); requestId.current += 1; };
   }, [displayMode, rescan]);
 
   useDismissOnOutside(Boolean(pickerWorkspaceId), pickerRef, () => setPickerWorkspaceId(null), { preventDefaultOnEscape: true });
@@ -120,203 +184,123 @@ export function PetTab() {
     if (!isDisabled && fixedId === id) setFixedId(enabledPets.find((pet) => pet.id !== id)?.id);
   };
 
-  const quarantine = async (folder: string) => {
-    try {
-      await quarantinePet(folder);
-      await rescan();
-    } catch (error) {
-      console.warn("[pets] Failed to quarantine pet:", error);
-    }
-  };
-
-  const restore = async (folder: string) => {
-    try {
-      await restorePet(folder);
-      await rescan();
-    } catch (error) {
-      console.warn("[pets] Failed to restore pet:", error);
-    }
-  };
+  const on = displayMode !== "none";
+  const confirming = pets.find((pet) => pet.id === removalId);
+  const cancelRemoval = () => setRemovalId(null);
 
   return (
-    <div>
-      <section>
-        <div style={sectionHeadingStyle}>{petSettingsStrings.displayTitle}</div>
-        <div style={hintStyle}>{petSettingsStrings.displayHint}</div>
-        {/* "both" (small pets on tab pills) is not implemented yet — do not offer it */}
-        {(["none", "ws"] as const).map((mode) => (
-          <label key={mode} style={radioStyle}>
-            <input type="radio" name="pet-display" checked={displayMode === mode} onChange={() => setDisplayMode(mode)} />
-            <span>{mode === "ws" ? petSettingsStrings.displayModeWs : petSettingsStrings.displayModeNone}</span>
-          </label>
-        ))}
-      </section>
+    <div className="cmux-set-narrow">
+      <SettingScreenName>{petSettingsStrings.tabLabel}</SettingScreenName>
 
-      {displayMode !== "none" && <>
-      <div style={dividerStyle} />
-      <section>
-        <div style={sectionHeadingStyle}>{petSettingsStrings.candidatesTitle}</div>
-        <div style={hintStyle}>{petSettingsStrings.candidatesHint}</div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(132px, 100%), 1fr))", gap: 8 }}>
+      <SettingCard>
+        <SettingRow name={petSettingsStrings.showTitle} note={petSettingsStrings.showNote}>
+          {/* "both" (small pets on tab pills) is not implemented yet: on means one per workspace. */}
+          <SettingSwitch label={petSettingsStrings.showTitle} checked={on} onChange={(next) => setDisplayMode(next ? "ws" : "none")} />
+        </SettingRow>
+        <SettingRow name={petSettingsStrings.newWsTitle} note={petSettingsStrings.newWsNote} off={!on}>
+          {/* "choose" has no picker UI yet (falls back silently): do not offer it. */}
+          <SettingSegmented label={petSettingsStrings.newWsTitle} value={newWorkspaceMode} onChange={setNewWorkspaceMode}
+            options={(["random", "random-repeat", "fixed"] as const).map((mode) => ({
+              value: mode,
+              label: mode === "random" ? petSettingsStrings.newWsRandom : mode === "random-repeat" ? petSettingsStrings.newWsRandomRepeat : petSettingsStrings.newWsFixed,
+            }))} />
+        </SettingRow>
+        {on && newWorkspaceMode === "fixed" && (
+          <SettingDetail>
+            <PetChoices label={petSettingsStrings.newWsFixed} pets={enabledPets}
+              chosen={choosePetAssignment(petAssignmentSettings(), []).petId} onChoose={setFixedId} />
+          </SettingDetail>
+        )}
+      </SettingCard>
+
+      <SettingCard off={!on}>
+        <SettingHeading>{petSettingsStrings.candidatesTitle}</SettingHeading>
+        <div className="cmux-pick-grid">
           {pets.map((pet) => {
             const enabled = !disabled.includes(pet.id);
-            const confirmingQuarantine = candidateQuarantineId === pet.id;
+            const removable = pet.source === "external";
             return (
-              <div
-                key={pet.id}
-                style={{
-                  border: `1px solid ${enabled ? "var(--cmux-accent)" : "var(--cmux-border)"}`,
-                  borderRadius: 7,
-                  background: enabled ? "color-mix(in srgb, var(--cmux-accent) 12%, transparent)" : "transparent",
-                  color: "var(--cmux-text)",
-                  minHeight: 94,
-                  position: "relative",
-                }}
-              >
-                <button
-                  type="button"
-                  aria-pressed={enabled}
-                  onClick={() => toggleCandidate(pet.id)}
-                  style={{
-                    border: 0,
-                    borderRadius: 7,
-                    background: "transparent",
-                    color: "inherit",
-                    cursor: enabled && enabledPets.length <= 1 ? "not-allowed" : "pointer",
-                    minHeight: 92,
-                    padding: 8,
-                    width: "100%",
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    gap: 4,
-                  }}
-                >
-                  <span style={{ display: "flex", marginRight: -8 }}><PetSprite atlasUrl={pet.atlasUrl} state="working" height={46} rows={pet.rows} /></span>
-                  <span style={{ fontSize: 12, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{pet.name}</span>
-                  <span style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-dim)" }}>{pet.source === "bundled" ? petSettingsStrings.bundledSourceLabel : petSettingsStrings.externalSourceLabel}</span>
-                  <span style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-dim)" }}>8×{pet.rows}</span>
+              <div key={pet.id} className={removable ? "cmux-pet-cell is-removable" : "cmux-pet-cell"}>
+                <button type="button" className="cmux-pick" title={pet.name} aria-pressed={enabled}
+                  data-last={enabled && enabledPets.length <= 1 ? "" : undefined} onClick={() => toggleCandidate(pet.id)}>
+                  <span className="cmux-pet-sprite-slot"><PetSprite atlasUrl={pet.atlasUrl} state="working" height={30} rows={pet.rows} animate={on} /></span>
+                  <span className="cmux-pet-name">{pet.name}</span>
                 </button>
-                {pet.source === "external" && !confirmingQuarantine && (
-                  <button
-                    type="button"
-                    title={petSettingsStrings.petQuarantineAction}
-                    aria-label={petSettingsStrings.petQuarantineAction}
-                    onClick={() => setCandidateQuarantineId(pet.id)}
-                    style={{ position: "absolute", top: 4, right: 4, border: 0, borderRadius: 4, padding: "2px 5px", background: "var(--cmux-surface-raised)", color: "var(--cmux-text-dim)", cursor: "pointer", fontSize: 13, lineHeight: 1 }}
-                  >
-                    <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-                      <path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                    </svg>
+                {removable && (
+                  <button type="button" className="cmux-set-step cmux-pet-remove" title={petSettingsStrings.removeNamed(pet.name)}
+                    aria-label={petSettingsStrings.removeNamed(pet.name)} onClick={() => setRemovalId(pet.id)}>
+                    ×
                   </button>
                 )}
-                {confirmingQuarantine && (
-                  <div style={{ position: "absolute", inset: 0, zIndex: 1, display: "grid", alignContent: "center", gap: 6, padding: 8, borderRadius: 7, background: "var(--cmux-popover)", fontSize: "var(--cmux-font-size-xs)" }}>
-                    <span>{petSettingsStrings.petQuarantineHint}</span>
-                    <span style={{ display: "flex", gap: 4 }}>
-                      <button type="button" style={dialogButtonStyle} onClick={() => { setCandidateQuarantineId(null); void quarantine(pet.folder); }}>{petSettingsStrings.petQuarantineAction}</button>
-                      <button type="button" style={dialogButtonStyle} onClick={() => setCandidateQuarantineId(null)}>{petSettingsStrings.petPickerCancel}</button>
-                    </span>
-                  </div>
-                )}
               </div>
             );
           })}
         </div>
-      </section>
-
-      <div style={dividerStyle} />
-      <section>
-        <div style={sectionHeadingStyle}>{petSettingsStrings.newWsTitle}</div>
-        {newWorkspaceMode === "random" && <div style={hintStyle}>{petSettingsStrings.newWsRandomHint}</div>}
-        {/* "choose" has no picker UI yet (falls back silently) — do not offer it */}
-        {(["random", "random-repeat", "fixed"] as const).map((mode) => (
-          <label key={mode} style={radioStyle}>
-            <input type="radio" name="pet-new-workspace" checked={newWorkspaceMode === mode} onChange={() => setNewWorkspaceMode(mode)} />
-            <span>{mode === "random" ? petSettingsStrings.newWsRandom : mode === "random-repeat" ? petSettingsStrings.newWsRandomRepeat : petSettingsStrings.newWsFixed}</span>
-          </label>
-        ))}
-        {newWorkspaceMode === "fixed" && (
-          <select value={fixedId ?? ""} onChange={(event) => setFixedId(event.target.value || undefined)} style={{ marginTop: 6, maxWidth: "100%" }}>
-            {enabledPets.map((pet) => <option key={pet.id} value={pet.id}>{pet.name}</option>)}
-          </select>
+        {confirming && <RemovePetPrompt key={confirming.id} pet={confirming} cancel={cancelRemoval} />}
+        <SettingRow name={petSettingsStrings.importTitle} note={petSettingsStrings.importNote}>
+          <button type="button" className="cmux-set-opener" onClick={() => void petCatalogChanged()} disabled={scanning}>{petSettingsStrings.rescanButton}</button>
+        </SettingRow>
+        {scanError && <div className="cmux-set-message" role="alert">{scanError}</div>}
+        <SettingRow name={petSettingsStrings.galleryTitle} note={petSettingsStrings.galleryNote}>
+          <SettingOpener open={on && galleryOpen} onToggle={() => setGalleryOpen(!galleryOpen)}>{petSettingsStrings.galleryOpen}</SettingOpener>
+        </SettingRow>
+        {/* Nothing is fetched until it is asked for. */}
+        {on && galleryOpen && (
+          <SettingDetail>
+            <PetGallerySection installedIds={pets.filter((pet) => pet.source === "external").map((pet) => pet.id)}
+              onRemove={setRemovalId} scanning={scanning || Boolean(scanError)} />
+          </SettingDetail>
         )}
-      </section>
+      </SettingCard>
 
-      <div style={dividerStyle} />
-      <section>
-        <div style={sectionHeadingStyle}>{petSettingsStrings.importTitle}</div>
-        <div style={hintStyle}>{petSettingsStrings.importHint}</div>
-        <button type="button" style={dialogButtonStyle} onClick={() => void rescan()} disabled={scanning}>
-          {petSettingsStrings.rescanButton}
-        </button>
-      </section>
+      <SettingCard off={!on}>
+        <SettingHeading>{petSettingsStrings.assignTitle}</SettingHeading>
+        {workspaces.map((workspace) => {
+          const pet = pets.find((candidate) => candidate.id === workspace.pet);
+          const sprite = workspace.pet ? pet : bundledPet;
+          const petName = pet?.name ?? workspace.pet?.replace(/^external:/, "") ?? "-";
+          const open = on && pickerWorkspaceId === workspace.id;
+          const name = shownName(workspace.name);
+          return (
+            <div key={workspace.id} ref={open ? pickerRef : undefined} data-pet-workspace={workspace.id}>
+              <SettingRow name={(
+                <span className="cmux-set-icon-name">
+                  {sprite && <span className="cmux-pet-sprite-slot"><PetSprite atlasUrl={sprite.atlasUrl} state="resting" height={26} rows={sprite.rows} animate={on} /></span>}
+                  {name}
+                </span>
+              )}>
+                <SettingOpener open={open} onToggle={() => setPickerWorkspaceId(open ? null : workspace.id)}>
+                  <span className="cmux-pet-name" title={petName}>{petName}</span>
+                </SettingOpener>
+                <button type="button" className="cmux-set-opener" onClick={() => rerollWorkspacePet(workspace.id)}>{petSettingsStrings.rerollButton}</button>
+              </SettingRow>
+              {open && (
+                <SettingDetail>
+                  <PetChoices label={name} pets={enabledPets} chosen={workspace.pet ?? undefined}
+                    onChoose={(id) => { setWorkspacePet(workspace.id, id); setPickerWorkspaceId(null); }} />
+                </SettingDetail>
+              )}
+            </div>
+          );
+        })}
+      </SettingCard>
 
-      <div style={dividerStyle} />
-      <PetGallerySection installedIds={pets.map((pet) => pet.id)} onInstalled={rescan} />
-
-      {invalidPets.length > 0 && <>
-        <div style={dividerStyle} />
-        <section>
-          <div style={sectionHeadingStyle}>{petSettingsStrings.invalidTitle}</div>
-          <div style={hintStyle}>{petSettingsStrings.invalidHint}</div>
-          <div style={{ display: "grid", gap: 6 }}>
-            {invalidPets.map((pet) => <div key={pet.id} style={{ border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "6px 8px", display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{formatPetAtlasWarning(pet.warning, pet.atlas_width, pet.atlas_height)}</div></div>
-              <button type="button" style={dialogButtonStyle} onClick={() => void quarantine(pet.folder)}>{petSettingsStrings.quarantineButton}</button>
-            </div>)}
-          </div>
-        </section>
-      </>}
-
-      {quarantinedPets.length > 0 && <>
-        <div style={dividerStyle} />
-        <section>
-          <div style={sectionHeadingStyle}>{petSettingsStrings.quarantinedTitle}</div>
-          <div style={hintStyle}>{petSettingsStrings.quarantinedHint}</div>
-          <div style={{ display: "grid", gap: 6 }}>
-            {quarantinedPets.map((pet) => <div key={pet.folder} style={{ border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "6px 8px", display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ minWidth: 0, flex: 1 }}><div style={{ fontSize: 12 }}>{pet.name}</div><div style={{ color: "var(--cmux-text-dim)", fontSize: "var(--cmux-font-size-xs)" }}>{pet.warning ? formatPetAtlasWarning(pet.warning) : pet.rows ? `8×${pet.rows}` : petSettingsStrings.unknownAtlasFormat}</div></div>
-              <button type="button" style={dialogButtonStyle} onClick={() => void restore(pet.folder)}>{petSettingsStrings.restoreButton}</button>
-            </div>)}
-          </div>
-        </section>
-      </>}
-
-      <div style={dividerStyle} />
-      <section>
-        <div style={sectionHeadingStyle}>{petSettingsStrings.assignTitle}</div>
-        <div style={hintStyle}>{petSettingsStrings.assignHint}</div>
-        <div style={{ display: "grid", gap: 7 }}>
-          {workspaces.map((workspace) => {
-            const pet = workspace.pet ? resolvePet(pets, workspace.pet) : undefined;
-            return (
-              <div key={workspace.id} ref={pickerWorkspaceId === workspace.id ? pickerRef : undefined} style={{ border: "1px solid var(--cmux-border)", borderRadius: 6, padding: "6px 8px", display: "flex", alignItems: "center", gap: 8, minWidth: 0, position: "relative" }}>
-                <span style={{ display: "flex", marginRight: -8 }}><PetSprite atlasUrl={(pet ?? resolvePet(pets, undefined)).atlasUrl} state="resting" height={26} /></span>
-                <span style={{ flex: 1, minWidth: 0, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{workspace.name}</span>
-                <span style={{ maxWidth: 108, fontSize: 11, color: "var(--cmux-text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{pet?.name ?? "-"}</span>
-                <button type="button" style={dialogButtonStyle} onClick={() => rerollWorkspacePet(workspace.id)}>{petSettingsStrings.rerollButton}</button>
-                <button type="button" style={dialogButtonStyle} aria-haspopup="dialog" aria-expanded={pickerWorkspaceId === workspace.id} onClick={() => setPickerWorkspaceId((current) => current === workspace.id ? null : workspace.id)}>{petSettingsStrings.changeButton}</button>
-                {pickerWorkspaceId === workspace.id && (
-                  <div className="cmux-popover-panel" role="dialog" aria-label={petSettingsStrings.petPickerTitle} style={{ position: "absolute", top: "calc(100% + 4px)", right: 0, zIndex: 10, width: 250, maxWidth: "calc(100vw - 32px)", padding: 8, display: "grid", gap: 8, background: "var(--cmux-popover)", border: "1px solid var(--cmux-border)", borderRadius: 7, boxShadow: "var(--cmux-shadow-popover)" }}>
-                    <div style={{ fontSize: 12, fontWeight: 700 }}>{petSettingsStrings.petPickerTitle}</div>
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
-                      {enabledPets.map((candidate) => (
-                        <button key={candidate.id} type="button" title={candidate.name} onClick={() => { setWorkspacePet(workspace.id, candidate.id); setPickerWorkspaceId(null); }} style={{ border: `1px solid ${candidate.id === workspace.pet ? "var(--cmux-accent)" : "var(--cmux-border)"}`, borderRadius: 5, padding: 4, background: "transparent", color: "var(--cmux-text)", cursor: "pointer", display: "grid", justifyItems: "center", gap: 2, minWidth: 0 }}>
-                          <PetSprite atlasUrl={candidate.atlasUrl} state="resting" height={30} rows={candidate.rows} />
-                          <span style={{ width: "100%", fontSize: "var(--cmux-font-size-xs)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{candidate.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                    <button type="button" style={{ ...dialogButtonStyle, justifySelf: "end" }} onClick={() => setPickerWorkspaceId(null)}>{petSettingsStrings.petPickerCancel}</button>
-                  </div>
-                )}
-              </div>
-            );
+      {(invalidPets.length > 0 || quarantinedPets.length > 0) && (
+        <SettingCard off={!on}>
+          <SettingHeading>{petSettingsStrings.unusableTitle}</SettingHeading>
+          {invalidPets.map((pet) => {
+            const { note, detail } = atlasWarning(pet);
+            return <Fragment key={pet.id}>
+              <SettingRow name={pet.name} note={note}>
+                <button type="button" className="cmux-set-opener" onClick={() => setRemovalId(pet.id)}>{petSettingsStrings.removeButton}</button>
+              </SettingRow>
+              <div className="cmux-set-message">{detail}</div>
+              {removalId === pet.id && <RemovePetPrompt pet={pet} cancel={cancelRemoval} />}
+            </Fragment>;
           })}
-        </div>
-      </section>
-      </>}
+          {quarantinedPets.map((pet) => <RemovedPet key={pet.folder} pet={pet} />)}
+        </SettingCard>
+      )}
     </div>
   );
 }

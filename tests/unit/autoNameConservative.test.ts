@@ -1,9 +1,13 @@
 import { uncertainName } from "./helpers/autoNameRetainedContract";
-import { afterAll, expect, it } from "vitest";
+import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
+import { beforeAll, afterAll, expect, it } from "vitest";
 import { buildAutoNameEvidence, namingBinding } from "../../src/lib/autoNameMaterial";
 import { deriveAutoName, shortAutomaticName, UNKNOWN_AUTO_NAME } from "../../src/lib/autoNamePolicy";
 import { aggregateWorkspaceName, createAutoWorkspaceNamePolicy } from "../../src/lib/autoWorkspaceNaming";
 import { actions, envelope, fixtureMaterial, makeTab, makeWorkspace, materialFor, matrix, nextFamilies, policyHarness, tasks, user, writeMatrixReport } from "./helpers/autoNamingInvariants";
+
+// These cases score the rule-derived names across all tabs.
+beforeAll(() => { useAiSettingsStore.setState({ aiEnabled: false }); });
 
 afterAll(() => writeMatrixReport(".dispatch/b11-conservative-after.json"));
 const controls = nextFamilies.filter(family => family.keep).flatMap(family => family.texts);

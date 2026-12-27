@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("../../src/lib/windowContext", () => ({ windowLabel: () => "main", isMainWindow: () => mocks.isMainWindow }));
 vi.mock("../../src/lib/tearout/sessionAttachment", () => ({ expectTearoutAttachments: (ids: string[]) => { mocks.attachments(ids); return { prepared: mocks.attachmentPrepared ?? Promise.resolve(), ready: mocks.attachmentReady ?? Promise.resolve(), dispose: () => {} }; }, rememberTearoutDormantSessions: vi.fn() }));
-vi.mock("@tauri-apps/api/window", async original => ({ ...await original<typeof import("@tauri-apps/api/window")>(), getAllWindows: mocks.windows }));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: mocks.windows }));
 vi.mock("../../src/components/terminal/terminalCache", async (original) => ({
   ...await original<typeof import("../../src/components/terminal/terminalCache")>(), evictTerminalCache: vi.fn(),
 }));
@@ -35,6 +35,7 @@ import { bundledPet } from "../../src/lib/pets";
 import { usePetSettingsStore } from "../../src/stores/petSettingsStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { useUiStore } from "../../src/stores/uiStore";
+import { focusController } from "../../src/lib/focusController";
 import { restoreTearoutSource, removeTearoutTab } from "../../src/lib/tearout/model";
 import { evictTerminalCache } from "../../src/components/terminal/terminalCache";
 import { tearoutOperationBusy, beginTearoutOperation, endTearoutOperation, tearoutDisplayReasons,
@@ -71,7 +72,7 @@ beforeEach(() => {
   mocks.listeners.clear(); vi.clearAllMocks(); mocks.failShow = false; mocks.failReceipt = false; mocks.failNativeListen = false; mocks.escape = true;
   mocks.broadcastTargetedDelivery = false; mocks.attachmentReady = null; mocks.attachmentPrepared = null;
   mocks.isMainWindow = true;
-  mocks.windows.mockResolvedValue(["main", "peer", "other"].map(label => ({ label })));
+  mocks.windows.mockResolvedValue(["main", "peer", "other"]);
   endTearoutOperation(); usePaneMetadataStore.setState({ metadata: {} });
   Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
   useSettingsStore.setState({ nativePaneTearoutEnabled: true });
@@ -283,6 +284,51 @@ describe("review settled reservation recovery", () => {
     const cfg = config(workspace(id)); cfg.panes[0].tabs![0].tab_id = `${id}-tab`; cfg.panes[0].tabs![0].session_id = `pty-${id}`;
     return cfg;
   };
+  it.each(["detach", "dock", "sender closed", "late focus", "other app", "switch away", "new editor"])(
+    "focuses the selected received terminal only on foreground finalize: %s", async mode => {
+      // Cleanup revokes the token, so later deliveries with the same token are ignored for 30 seconds.
+      const token = crypto.randomUUID();
+      const cfg = receivedConfig(token);
+      const sessionId = "pty-selected";
+      cfg.panes[0].tabs!.push({ ...cfg.panes[0].tabs![0], tab_id: "selected", session_id: sessionId });
+      const terminal = document.body.appendChild(document.createElement("textarea"));
+      terminal.className = "xterm-helper-textarea";
+      const editor = document.body.appendChild(document.createElement("input"));
+      const front = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "other app" && mode !== "late focus");
+      const unregister = focusController.registerTerminal(sessionId, {
+        focus: () => terminal.focus(), containsActiveElement: () => document.activeElement === terminal, isEligible: () => true,
+      });
+      vi.useFakeTimers();
+      try {
+        const placement = mode === "dock" || mode === "sender closed" ? { kind: "workspace" } : undefined;
+        dispatch("mycmux://tearout-delivery", { token, source: "peer", configs: [cfg], activeSessionId: sessionId,
+          placement, dock: placement && { requester: "peer" } }, "main");
+        await flush();
+        expect(useUiStore.getState().activePaneId).toBe(sessionId);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(document.activeElement).not.toBe(terminal);
+        if (mode === "new editor") editor.focus();
+        if (mode === "sender closed") {
+          mocks.windows.mockResolvedValue(["main"]);
+          dispatch("mycmux://window-registry-changed", 2);
+          await flush();
+        }
+        dispatch("mycmux://tearout-finalize", { token, source: "peer" }, "main");
+        if (mode === "switch away") front.mockReturnValue(false);
+        if (mode === "late focus" || mode === "other app") {
+          await vi.advanceTimersByTimeAsync(mode === "late focus" ? 20 : 200);
+          front.mockReturnValue(true);
+          window.dispatchEvent(new Event("focus"));
+        }
+        await vi.advanceTimersByTimeAsync(500);
+        expect(document.activeElement === terminal).toBe(["detach", "dock", "sender closed", "late focus"].includes(mode));
+        if (mode === "new editor") expect(document.activeElement).toBe(editor);
+      } finally {
+        vi.useRealTimers(); front.mockRestore(); unregister(); terminal.remove(); editor.remove();
+      }
+    },
+  );
+
   it("L3 95 releases the receiver reservation if reading the delivery throws", async () => {
     const token = "l3-bad-delivery";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -374,7 +420,7 @@ describe("review settled reservation recovery", () => {
       dispatch("mycmux://tearout-revoke", { token: "review-unsettled", source: "peer", ack: "review-unsettled-ack" }, "main");
       await vi.advanceTimersByTimeAsync(5500);
       expect(mocks.emitTo).toHaveBeenCalledWith("peer", "mycmux://tearout-receipt", { token: "review-unsettled-ack", ok: false, error: "tearout_revoke_failed" });
-      mocks.windows.mockResolvedValue([{ label: "main" }]); dispatch("mycmux://window-registry-changed", 2); await flush();
+      mocks.windows.mockResolvedValue(["main"]); dispatch("mycmux://window-registry-changed", 2); await flush();
       await vi.advanceTimersByTimeAsync(5000); expect(tearoutOperationBusy()).toBe(true);
       expect(warning).toHaveBeenCalledWith("[tearout] incoming reservation retained", expect.objectContaining({ reason: "receive_not_settled", receiving: true }));
       reply(); await flush(); expect(tearoutOperationBusy()).toBe(false);
@@ -393,7 +439,7 @@ describe("review settled reservation recovery", () => {
     try {
       dispatch("mycmux://tearout-delivery", { token, source: "peer", configs: [receivedConfig(token)] }, "main"); await flush();
       expect(tearoutOperationBusy()).toBe(true);
-      if (condition === "source-gone-no-event") mocks.windows.mockResolvedValue([{ label: "main" }]);
+      if (condition === "source-gone-no-event") mocks.windows.mockResolvedValue(["main"]);
       await vi.advanceTimersByTimeAsync(10_000);
       if (active || unknown) {
         expect(tearoutOperationBusy()).toBe(true);
@@ -412,7 +458,7 @@ describe("review settled reservation recovery", () => {
     mocks.attachmentPrepared = new Promise<void>(resolve => { prepare = resolve; });
     try {
       dispatch("mycmux://tearout-delivery", { token: "review-pending-preparation", source: "peer", configs: [receivedConfig("review-pending-preparation")] }, "main"); await flush();
-      mocks.windows.mockResolvedValue([{ label: "main" }]);
+      mocks.windows.mockResolvedValue(["main"]);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(tearoutOperationBusy()).toBe(true); expect(useWorkspaceListStore.getState().workspaces).toHaveLength(1);
       prepare(); await flush(); expect(useWorkspaceListStore.getState().workspaces).toHaveLength(2);
@@ -722,12 +768,12 @@ describe("2a dock failure diagnostics and cleanup", () => {
     } finally { vi.useRealTimers(); }
   });
   it.each(["before-failure", "after-failure"])("drops failed incoming reservations when the source disappears %s", async when => {
-    if (when === "before-failure") mocks.windows.mockResolvedValue([{ label: "main" }]);
+    if (when === "before-failure") mocks.windows.mockResolvedValue(["main"]);
     dispatch("mycmux://tearout-delivery", { token: `abandoned-${when}`, source: "peer", configs: [config(workspace())] }, "main");
     await vi.waitFor(() => expect(mocks.emitTo.mock.calls.some(([, event, payload]) => event.endsWith("tearout-receipt") && payload.token === `abandoned-${when}`)).toBe(true));
     if (when === "after-failure") {
       expect(tearoutOperationBusy()).toBe(true);
-      mocks.windows.mockResolvedValue([{ label: "main" }]); dispatch("mycmux://window-registry-changed", 1);
+      mocks.windows.mockResolvedValue(["main"]); dispatch("mycmux://window-registry-changed", 1);
     }
     await vi.waitFor(() => expect(tearoutOperationBusy()).toBe(false));
     expect(beginTearoutOperation()).toBe(true); endTearoutOperation();
@@ -887,6 +933,38 @@ describe("tear-out failure and Esc at the actual transfer entry", () => {
     expect(mocks.invoke.mock.calls.filter(([cmd, args]) => cmd === "tearout_phase" && args.phase === "rolled_back")).toHaveLength(1);
     const sent = mocks.emitTo.mock.calls.find(([, event]) => event.endsWith("tearout-delivery"))![2];
     expect(sent.configs[0].panes[0].tabs[0].session_id).toBe("pty-original");
+  });
+  it("returns input to the reattached source terminal after Escape", async () => {
+    const front = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const terminal = document.body.appendChild(document.createElement("textarea"));
+    const original = mocks.invoke.getMockImplementation()!;
+    let unregister = () => {};
+    mocks.invoke.mockImplementation((command: string, args: any) => {
+      if (command === "tearout_phase" && args.phase === "rolled_back") {
+        unregister = focusController.registerTerminal("pty-original", {
+          focus: () => terminal.focus(), containsActiveElement: () => terminal === document.activeElement, isEligible: () => true,
+        });
+      }
+      return original(command, args);
+    });
+    try {
+      await tearoutTab(item, gap, { x: 10, y: 10 });
+      await vi.waitFor(() => expect(document.activeElement).toBe(terminal));
+    } finally { unregister(); front.mockRestore(); terminal.remove(); }
+  });
+
+  it("keeps the tab in the source close snapshot until the taken spare is shown", async () => {
+    const original = mocks.invoke.getMockImplementation()!;
+    const snapshots: string[][] = [];
+    mocks.invoke.mockImplementation((command: string, args: unknown) => {
+      if (command === "tearout_prepare" || command === "tearout_show") {
+        snapshots.push(buildWindowFragment().workspaces.flatMap(ws =>
+          ws.panes.flatMap(pane => (pane.tabs ?? []).map(tab => tab.tab_id ?? ""))));
+      }
+      return original(command, args);
+    });
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    expect(snapshots).toEqual([["tab"], ["tab"]]);
   });
   it("a show failure keeps the original untouched and retires the reserved child", async () => {
     mocks.failShow = true;
@@ -1137,6 +1215,19 @@ describe("Mac uses the same live transfer state", () => {
   });
 });
 
+it("leaves ordinary tear-out visibility and focus to one native foreground check", async () => {
+  mocks.isMainWindow = false;
+  window.__MYCMUX_WORKSPACE_CREATION_ID__ = "minimap-transfer";
+  try {
+    expect(isTearoutChild()).toBe(false);
+    mocks.invoke.mockClear();
+    await markTearoutChildReady();
+    expect(mocks.invoke.mock.calls).toEqual([["tearout_child_ready", { ordinary: true }]]);
+  } finally {
+    delete window.__MYCMUX_WORKSPACE_CREATION_ID__;
+  }
+});
+
 it("reveals restored children after listeners without taking focus, then keeps their original kind", async () => {
   const restored = window as Window & { __MYCMUX_RESTORED_WINDOW__?: boolean; __MYCMUX_TEAROUT_WINDOW__?: boolean };
   for (const native of [false, true]) {
@@ -1174,8 +1265,14 @@ it("reserves saved window labels before warming a new native spare", async () =>
   useSettingsStore.setState({ nativePaneTearoutEnabled: false });
   useSettingsStore.setState({ nativePaneTearoutEnabled: true });
   expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_warm")).toBe(false);
-  hydrated(); await ready; await Promise.resolve();
-  expect(mocks.invoke.mock.calls.filter(([command]) => command === "tearout_warm")).toHaveLength(1);
+  vi.useFakeTimers();
+  try {
+    hydrated(); await ready; await Promise.resolve();
+    expect(mocks.invoke.mock.calls.some(([command]) => command === "tearout_warm")).toBe(false);
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS);
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === "tearout_warm"))
+      .toEqual([["tearout_warm", { idleOnly: true }]]);
+  } finally { vi.useRealTimers(); }
 });
 
 it("does not create a spare for a runtime closed while restoration is pending", async () => {
@@ -1198,17 +1295,69 @@ describe("idle spare refill", () => {
   });
   afterEach(() => { stop(); vi.useRealTimers(); });
 
-  it("keeps Rust's spare idle gate equal to the JavaScript refill delay", () => {
+  it("uses the Windows five-second background interval for the first refill check", () => {
     const source = readFileSync(fileURLToPath(new NodeURL("../../src-tauri/src/tearout/mod.rs", import.meta.url).href), "utf8");
-    const value = source.match(/const SPARE_IDLE_MS:\s*u64\s*=\s*([\d_]+);/)?.[1];
+    expect(TEAROUT_SPARE_IDLE_MS).toBe(5000);
+    const value = source.match(/const SPARE_BACKGROUND_MS:\s*u64\s*=\s*([\d_]+);/)?.[1];
     expect(value).toBeDefined();
     expect(Number(value!.replaceAll("_", ""))).toBe(TEAROUT_SPARE_IDLE_MS);
   });
 
-  it("refills once with idleOnly after three seconds, without delaying startup or demand warm", async () => {
+  it.each(["terminal", "pane composer", "dashboard reply"])(
+    "keeps the %s input owner through Windows startup, settings and refill", async field => {
+      const input = document.body.appendChild(document.createElement("textarea"));
+      if (field === "terminal") input.className = "xterm-helper-textarea";
+      else input.dataset.composerSession = "pty-original";
+      if (field === "dashboard reply") input.className = "cmux-dashboard-composer";
+      try {
+        for (const reason of ["startup", "settings", "refill"]) {
+          mocks.invoke.mockClear();
+          if (reason === "startup") {
+            stop();
+            stop = installTearoutRuntime({ serialize: config, publish: async () => {} });
+          } else if (reason === "settings") {
+            useSettingsStore.setState({ nativePaneTearoutEnabled: false });
+            useSettingsStore.setState({ nativePaneTearoutEnabled: true });
+          } else {
+            await tearoutTab(item, gap, { x: 10, y: 10 });
+          }
+          input.focus();
+          await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+          input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "a" }));
+          await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+          input.dispatchEvent(new Event("beforeinput", { bubbles: true }));
+          await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+          input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+          await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS + 1);
+          expect(document.activeElement).toBe(input);
+          expect(warms()).toHaveLength(0);
+          input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+          await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 1);
+          expect(warms()).toHaveLength(0);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+          expect(document.activeElement).toBe(input);
+        }
+      } finally { input.remove(); }
+    },
+  );
+
+  it("does not start a Windows build in the three-second pause before conversion", async () => {
+    useSettingsStore.setState({ nativePaneTearoutEnabled: false });
+    useSettingsStore.setState({ nativePaneTearoutEnabled: true });
+    await vi.advanceTimersByTimeAsync(3100);
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(warms()).toHaveLength(0);
+    document.body.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("delays Windows startup and refill until idle but keeps demand warm immediate", async () => {
     stop(); mocks.invoke.mockClear();
     stop = installTearoutRuntime({ serialize: config, publish: async () => {} });
-    expect(mocks.invoke).toHaveBeenCalledWith("tearout_warm");
+    expect(warms()).toHaveLength(0);
     mocks.invoke.mockClear();
     const base = mocks.invoke.getMockImplementation()!;
     let take = 0;
@@ -1223,6 +1372,31 @@ describe("idle spare refill", () => {
     expect(mocks.invoke).toHaveBeenCalledWith("tearout_warm", { idleOnly: true });
     await vi.advanceTimersByTimeAsync(30000);
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("keeps a cold drag in its source through a deferred automatic build and an early release", async () => {
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.escape = false;
+    let attempts = 0;
+    const source = useWorkspaceListStore.getState().workspaces;
+    mocks.invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "tearout_take_spare") return attempts === 2 ? "mycmux-w42" : null;
+      if (command === "tearout_warm") {
+        expect(args).toBeUndefined();
+        expect(useWorkspaceListStore.getState().workspaces).toEqual(source);
+        if (++attempts === 1) return null;
+        return "mycmux-w42";
+      }
+      if (command === "tearout_show") expect(useWorkspaceListStore.getState().workspaces).toEqual(source);
+      return base(command, args);
+    });
+    const move = tearoutTab(item, gap, { x: 10, y: 10 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(attempts).toBe(2);
+    await move;
+    expect(useWorkspaceListStore.getState().workspaces).toEqual([]);
+    expect(mocks.invoke).toHaveBeenCalledWith("tearout_settle", { label: "mycmux-w42" });
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "tearout_finalize")).toHaveLength(1);
   });
 
   it("refills from a child after idle without warming on startup, hydration or settings changes", async () => {
@@ -1268,7 +1442,7 @@ describe("idle spare refill", () => {
         scale: 1, monitor: null, focus_stolen: false });
       for (let i = 0; i < 40; i++) await Promise.resolve();
     }
-    await vi.advanceTimersByTimeAsync(2999);
+    await vi.advanceTimersByTimeAsync(4999);
     expect(warms()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
@@ -1284,6 +1458,34 @@ describe("idle spare refill", () => {
     expect(warms()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("clears a crashed renderer's Windows composition before the first idle refill", async () => {
+    stop();
+    let composing = true;
+    const base = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "window_input_composition") composing = args.active;
+      if (command === "tearout_warm" && composing) throw new Error("tearout_warm_deferred");
+      return base(command, args);
+    });
+    stop = installTearoutRuntime({ serialize: config, publish: async () => {} });
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS + 30000);
+    expect(composing).toBe(false);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
+  });
+
+  it("reports a child window's composition even when it has no refill of its own", () => {
+    stop();
+    mocks.isMainWindow = false;
+    stop = installTearoutRuntime({ serialize: config, publish: async () => {} });
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    window.dispatchEvent(new Event("blur"));
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    stop();
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === "window_input_composition"))
+      .toEqual([false, true, false, true, false].map(active => ["window_input_composition", { active }]));
+    expect(warms()).toHaveLength(0);
   });
 
   it("does not refill during a Windows IME composition or immediately after commit", async () => {
@@ -1310,17 +1512,14 @@ describe("idle spare refill", () => {
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
   });
 
-  it("does not revive an expired refill when Windows composition ends", async () => {
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await tearoutTab(item, gap, { x: 10, y: 10 });
-      document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
-      await vi.advanceTimersByTimeAsync(30000);
-      expect(warning).toHaveBeenCalledWith("[tearout] refill abandoned", expect.stringContaining("deadline"));
-      document.body.dispatchEvent(new Event("compositionend", { bubbles: true }));
-      await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS);
-      expect(warms()).toHaveLength(0);
-    } finally { warning.mockRestore(); }
+  it("refills after a Windows composition however long it took", async () => {
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(warms()).toHaveLength(0);
+    document.body.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
   });
 
   it("keeps the original refill timing during Mac composition", async ({ onTestFinished }) => {
@@ -1336,41 +1535,58 @@ describe("idle spare refill", () => {
     await vi.advanceTimersByTimeAsync(2000);
     document.body.dispatchEvent(new Event("compositionstart", { bubbles: true }));
     document.body.dispatchEvent(new Event("keydown", { bubbles: true }));
-    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS - 2000 - 1);
+    await vi.advanceTimersByTimeAsync(3000 - 2000 - 1);
     expect(warms()).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
   });
 
-  it("retries only a deferred warm once per second and stops at the original thirty-second deadline", async () => {
+  it("asks at most once every five seconds while another window is in use", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       await tearoutTab(item, gap, { x: 10, y: 10 });
+      const answer = mocks.invoke.getMockImplementation();
       mocks.invoke.mockRejectedValue("tearout_warm_deferred");
-      await vi.advanceTimersByTimeAsync(2999); expect(warms()).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(1); expect(warms()).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(999); expect(warms()).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(1); expect(warms()).toHaveLength(2);
-      await vi.advanceTimersByTimeAsync(56000);
-      // Initial delay consumes three seconds of the total 30-second budget.
-      expect(warms()).toHaveLength(27);
-      expect(warms().length).toBeLessThanOrEqual(30);
-      expect(warning).toHaveBeenCalledWith("[tearout] refill abandoned", expect.stringContaining("tearout_warm_deferred"));
+      for (let n = 0; n < 12; n++) {
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(warms()).toHaveLength(n);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(warms()).toHaveLength(n + 1);
+      }
+      expect(warms().every(([, args]) => args.idleOnly === true)).toBe(true);
+      mocks.invoke.mockImplementation(answer!);
+      await vi.advanceTimersByTimeAsync(5000);
+      const done = warms().length;
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(warms()).toHaveLength(done);
+      expect(warning).not.toHaveBeenCalled();
     } finally { warning.mockRestore(); }
   });
 
-  it("bounds continuous postponement by the original deadline", async () => {
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await tearoutTab(item, gap, { x: 10, y: 10 });
-      for (let n = 0; n < 14; n++) {
-        await vi.advanceTimersByTimeAsync(2000);
-        await tearoutTab(item, gap, { x: 10, y: 10 });
-      }
+  it("leaves the refill to the child that took the spare, unless this is the window that stays", async () => {
+    mocks.invoke.mockRejectedValue("tearout_warm_deferred");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(warms()).toHaveLength(1);
+    mocks.isMainWindow = false;
+    dispatch("mycmux://tearout-spare-taken", "peer");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(warms()).toHaveLength(1);
+    mocks.isMainWindow = true;
+    dispatch("mycmux://tearout-spare-taken", "peer");
+    mocks.invoke.mockResolvedValue("spare");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(warms()).toHaveLength(2);
+  });
+
+  it("refills once a long run of tear-outs pauses", async () => {
+    await tearoutTab(item, gap, { x: 10, y: 10 });
+    for (let n = 0; n < 20; n++) {
       await vi.advanceTimersByTimeAsync(2000);
-      expect(warms()).toHaveLength(0);
-      expect(warning).toHaveBeenCalledWith("[tearout] refill abandoned", expect.stringContaining("deadline"));
-    } finally { warning.mockRestore(); }
+      await tearoutTab(item, gap, { x: 10, y: 10 });
+    }
+    expect(warms()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(TEAROUT_SPARE_IDLE_MS);
+    expect(warms()).toEqual([["tearout_warm", { idleOnly: true }]]);
   });
 
   it("does not retry other errors", async () => {

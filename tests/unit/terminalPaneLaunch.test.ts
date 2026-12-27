@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentDefinition, Pane, PaneTab } from "../../src/types";
+import { getAgent } from "../../src/lib/agents";
 import { buildTerminalPaneLaunch } from "../../src/lib/terminalPaneLaunch";
 
 function agent(id: string, command: string, args: string[] = []): AgentDefinition {
@@ -10,7 +11,7 @@ const catalog = [
   launcher, agent("shell", "cmd.exe", ["/k"]),
   agent("claude-code", "claude", ["--model", "opus", "--effort=high", "old-prompt"]),
   agent("codex", "codex", ["--no-alt-screen"]),
-  agent("grok", "grok", ["--no-alt-screen"]),
+  getAgent("grok")!,
   agent("claude-codex", "claude-codex"),
 ];
 const agents = {
@@ -23,6 +24,27 @@ const tab = (overrides: Partial<PaneTab> = {}): PaneTab => ({
 });
 
 describe("shared terminal pane launch builder", () => {
+  it("keeps a configured Codex store tied to its own saved conversation", () => {
+    const id = "019bc371-82cf-7d82-ad0b-96d026aaca73";
+    const source = "/custom/sessions/rollout-" + id + ".jsonl.zst";
+    const launchEnv = { MYCMUX_CODEX_LIST_SOURCE: source };
+    const saved = tab({ agentId: "shell-starter", agentKind: "codex", agentSessionId: id, launchEnv });
+    const launch = (current: PaneTab) => buildTerminalPaneLaunch({ ...pane, launchEnv }, current, agents).launchEnv;
+    expect(launch(saved)).toMatchObject({
+      MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: id, MYCMUX_CODEX_LIST_SOURCE: source,
+    });
+    expect(launch(saved)?.CODEX_HOME).toBeUndefined();
+    for (const other of [
+      tab(), { ...saved, launchEnv: undefined }, { ...saved, agentAccountId: "other" },
+      { ...saved, agentSessionId: "019bc371-82cf-7d82-ad0b-96d026aaca74" },
+      { ...saved, agentSessionId: undefined }, { ...saved, agentKind: "claude" as const },
+      { ...saved, launchEnv: { ...launchEnv, MYCMUX_HANDOFF: "codex" } },
+    ]) {
+      expect(launch(other)?.MYCMUX_CODEX_LIST_SOURCE).toBeUndefined();
+    }
+    expect(launchEnv.MYCMUX_CODEX_LIST_SOURCE).toBe(source);
+  });
+
   it("U2 requests the integrated shell agent only for terminal mode", () => {
     const integrated = agent("shell-starter", "powershell.exe", ["-NoProfile", "-NoExit", "integrated-launcher"]);
     const defaults = vi.fn((shellOnly?: boolean) => shellOnly ? integrated : launcher);
@@ -67,11 +89,44 @@ describe("shared terminal pane launch builder", () => {
     });
   });
 
+  it("keeps a verified list resume separate from saved-tab recovery", () => {
+    const saved = { agentId: "shell-starter", agentKind: "codex" as const, agentSessionId: "selected", cwd: "/original" };
+    const launchEnv = { MYCMUX_LAUNCH_KIND: "list-resume", MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: "selected" };
+    const fromList = buildTerminalPaneLaunch(pane, tab({ ...saved, launchEnv }), agents);
+    expect(fromList.paneCwd).toBe(saved.cwd);
+    expect(fromList.launchArgs).toEqual(launcher.args);
+    expect(fromList.launchEnv).toMatchObject({ ...launchEnv, MYCMUX_AGENT_KIND: "codex" });
+    for (const key of ["MYCMUX_HANDOFF", "MYCMUX_LAUNCH_TARGET", "MYCMUX_LAUNCH_ACCOUNT"]) {
+      expect(fromList.launchEnv).not.toHaveProperty(key);
+    }
+    const restored = buildTerminalPaneLaunch(pane, tab(saved), agents);
+    expect(restored.launchEnv).not.toHaveProperty("MYCMUX_LAUNCH_KIND");
+    expect(restored.launchEnv?.MYCMUX_SESSION_ID).toBe(saved.agentSessionId);
+  });
+
   it("keeps the absent-tab UI result", () => {
     expect(buildTerminalPaneLaunch(pane, undefined, agents)).toEqual({
       paneCwd: "C:/pane", resolvedAgentId: undefined, agent: null,
       savedAgentSession: null, launchCommand: "", launchArgs: [], launchEnv: undefined,
     });
+  });
+
+  it("keeps the tab account when asking the launcher for the latest Grok conversation", () => {
+    const launch = buildTerminalPaneLaunch(pane, tab({
+      agentId: "grok", agentKind: "grok", agentAccountId: "grok-fixture",
+      launchEnv: { MYCMUX_LAUNCH_TARGET: "grok-resume", MYCMUX_LAUNCH_ACCOUNT: "stale" },
+    }), agents);
+    expect(launch.launchEnv).toMatchObject({
+      MYCMUX_LAUNCH_TARGET: "grok-resume", MYCMUX_LAUNCH_ACCOUNT: "grok-fixture",
+    });
+    expect(launch.launchEnv?.MYCMUX_SESSION_ID).toBeUndefined();
+  });
+
+  it("starts a fresh Grok tab in auto mode and keeps its initial prompt", () => {
+    const launch = buildTerminalPaneLaunch(pane, tab({ agentId: "grok", initialPrompt: "task" }), agents);
+    expect(launch.launchCommand).toBe("grok");
+    expect(launch.launchArgs).toEqual(["--no-alt-screen", "--permission-mode", "auto", "task"]);
+    expect(launch.launchEnv?.MYCMUX_TAB_ID).toBe("tab-id");
   });
 
   it("keeps a fresh Claude launch's tab identity and initial prompt", () => {
@@ -92,7 +147,7 @@ describe("shared terminal pane launch builder", () => {
     ["claude", "claude-code", ["--model", "opus", "--effort=high",
       "--allow-dangerously-skip-permissions", "--permission-mode", "auto", "--resume", "conversation"]],
     ["codex", "codex", ["resume", "--no-alt-screen", "-C", "C:/tab", "conversation"]],
-    ["grok", "grok", ["--no-alt-screen", "--resume", "conversation"]],
+    ["grok", "grok", ["--no-alt-screen", "--permission-mode", "auto", "--resume", "conversation"]],
     ["claude-codex", "claude-codex", ["--resume", "conversation"]],
   ] as const)("resumes saved %s with the UI command, args, env and cwd", (kind, agentId, args) => {
     const launch = buildTerminalPaneLaunch(pane, tab({

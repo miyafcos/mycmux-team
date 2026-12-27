@@ -51,9 +51,12 @@ import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { usePaneHoverFocus } from "../../hooks/usePaneHoverFocus";
 import { warnIfCodexOwnerUnknown } from "../../lib/codexHookNotice";
 import { isRestorableTab } from "../../lib/tabLifecycle";
+import { isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import { isStartupSessionPending } from "../../lib/startupSessionGate";
 import { isTearoutSessionDormant } from "../../lib/tearout/sessionAttachment";
+import { clearLauncherDraft, useLauncherDraft } from "../../lib/launcherDrafts";
 import {
+  checkedHistoryFolder,
   continueItems,
   cycleChoice,
   dirSections,
@@ -78,6 +81,7 @@ import {
 import { launcherStrings as S } from "./launcherStrings";
 import { useToastStore } from "../../stores/toastStore";
 import { LauncherCoveredContext, useLaunchAccountCheck } from "../../lib/tabAccounts";
+import { DashboardColumnContext } from "../dashboard/dashboardColumnContext";
 import { ACCOUNT_MANAGEMENT_CHIP, LaunchAccountRow, useLaunchAccounts } from "./LaunchAccountRow";
 
 interface LauncherPaneProps {
@@ -111,6 +115,16 @@ const EMPTY_SAVED_COMBINATIONS: readonly SavedClaudeLaunch[] = [];
  */
 const RESUME_FETCH_LIMIT = 40;
 
+// The last conversation picked in any launch menu; it outlives the menu that took the pick.
+let lastResumePick: symbol | undefined;
+
+// Only the history rows and the shortcuts below them move when history arrives.
+function historyCursorKey(item: LauncherItem | undefined): string | undefined {
+  if (item?.kind === "resume") return resumeIdentityKey(item.agentKind, item.id);
+  if (item?.kind === "continue") return item.target;
+  return item?.kind === "command" ? "command" : undefined;
+}
+
 interface LauncherGateSnapshot {
   agentServiceVisibility: Record<string, boolean>;
   launcherHiddenIds: string[];
@@ -129,6 +143,7 @@ function isLauncherResumeAllowed(
     crsmShowClaude: boolean;
     crsmShowCodex: boolean;
     crsmShowClaudeCodex: boolean;
+    crsmShowGrok: boolean;
     hideSessionsWithoutUserMessages: boolean;
   },
 ): boolean {
@@ -137,8 +152,7 @@ function isLauncherResumeAllowed(
   if (kind === "claude") return gate.crsmShowClaude;
   if (kind === "codex") return gate.crsmShowCodex;
   if (kind === "claude-codex") return gate.crsmShowClaudeCodex;
-  // grok has no CRSM transcript support, the same exclusion CrsmPalette makes.
-  return false;
+  return kind === "grok" && gate.crsmShowGrok;
 }
 
 /**
@@ -366,24 +380,34 @@ function LauncherTab({
   cwd,
 }: LauncherPaneProps) {
   const covered = useContext(LauncherCoveredContext);
-  const [query, setQuery] = useState("");
+  const preview = useContext(DashboardColumnContext) === "launcherPreview";
+  const [query, setQuery] = useLauncherDraft(tabId, "query");
   const view = useLauncherDirsStore((state) => state.view);
   const loadDirs = useLauncherDirsStore((state) => state.load);
-  const [targetCwd, setTargetCwd] = useState<string | undefined>(cwd);
+  const [movedCwd, setMovedCwd] = useLauncherDraft(tabId, "targetCwd");
+  const targetCwd = movedCwd ?? cwd;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [specTarget, setSpecTarget] = useState<string | null>(null);
-  const [specRow, setSpecRow] = useState<SpecRow>("model");
+  const [draftTarget, setSpecTarget] = useLauncherDraft(tabId, "specTarget");
+  const resumeGrok = draftTarget === "grok-resume";
+  const specTarget = resumeGrok ? "grok" : draftTarget;
+  const [specRow, setSpecRow] = useState<SpecRow>(resumeGrok ? "account" : "model");
   // DOM focus stays in the search box while the user navigates the chips.
   const [showChipCursor, setShowChipCursor] = useState(false);
-  const [model, setModel] = useState("");
+  const [model, setModel] = useLauncherDraft(tabId, "model");
   const [specOpening, setSpecOpening] = useState(0);
-  const [manualModel, setManualModel] = useState(false);
-  const [effort, setEffort] = useState("");
-  const [profile, setProfile] = useState<ClaudeLaunchProfile>({});
+  const [manualModel, setManualModel] = useLauncherDraft(tabId, "manualModel");
+  const [effort, setEffort] = useLauncherDraft(tabId, "effort");
+  const [profile, setProfile] = useLauncherDraft(tabId, "profile");
   const [profileCursors, setProfileCursors] = useState<Record<string, string>>({});
-  const [invalidFields, setInvalidFields] = useState<string[] | null>(null);
+  const [invalidFields, setInvalidFields] = useLauncherDraft(tabId, "invalidFields");
   const moveProfileCursor = (row: SpecRow, value: string) => setProfileCursors((current) => ({ ...current, [row]: value }));
-  const [name, setName] = useState<string | null>(null);
+  const [name, setName] = useLauncherDraft(tabId, "name");
+  // The input outlives this component while its tab does; a closed or launched tab takes it along.
+  useEffect(() => () => {
+    const listed = useWorkspaceListStore.getState?.()?.workspaces.some((workspace) => (
+      workspace.panes.some((pane) => pane.tabs.some((tab) => tab.id === tabId))));
+    if (!listed) clearLauncherDraft(tabId);
+  }, [tabId]);
   const [saveError, setSaveError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   // A reopened field or an edit back to the same text is still a new draft.
@@ -395,13 +419,16 @@ function LauncherTab({
   }, []);
   const saveButtonRef = useRef<HTMLButtonElement>(null);
   const detection = useAgentServiceDetectionStore((state) => state.detection);
-  const toolMissing = (id: string) => detection.status !== "success" || (detection.collab ?? detection.installed)?.[id] !== true;
-  const [selectedAccount, setSelectedAccount] = useState({ id: "" });
-  const account = selectedAccount.id;
-  const setAccount = (id: string) => setSelectedAccount(previous => previous.id === id ? previous : { id });
-  const [accountCursor, setAccountCursor] = useState("");
+  const pathSearch = useAgentServiceDetectionStore((state) => state.pathSearch);
+  const searching = pathSearch !== "idle" || detection.status === "detecting" || detection.status === "idle";
+  const detectionMessage = searching ? S.collabSearching : detection.status === "success" ? undefined : S.collabCheckFailed;
+  const toolMissing = (id: string) => detectionMessage !== undefined || (detection.collab ?? detection.installed)?.[id] !== true;
+  const showRetry = searching ? pathSearch === "slow" : CLAUDE_COLLAB_TOOLS.some(({ id }) => toolMissing(id));
+  const [account, setAccount] = useLauncherDraft(tabId, "account");
+  const [accountCursor, setAccountCursor] = useState(account);
   const [cursor, setCursor] = useState(0);
   const [sessions, setSessions] = useState<CrsmSessionEntry[]>([]);
+  const [resumeLoading, setResumeLoading] = useState(true);
   const [resumeError, setResumeError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const terminalLaunchStartedRef = useRef(false);
@@ -415,7 +442,8 @@ function LauncherTab({
   const unavailableChoicesRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const pendingSaved = useRef<symbol | null>(null);
-  useLayoutEffect(() => () => { pendingSaved.current = null; },
+  const pendingResume = useRef<symbol | null>(null);
+  useLayoutEffect(() => () => { pendingSaved.current = null; pendingResume.current = null; },
     [workspaceId, paneId, tabId, sessionId, isActive, covered, specTarget, targetCwd]);
   const hoverListRef = useRef<HTMLDivElement | null>(null);
   const hoverFocusGuardRef = useRef<(() => boolean) | null>(null);
@@ -427,7 +455,7 @@ function LauncherTab({
       && tab.type === "launcher" && isRestorableTab(tab);
   });
   const specEntry = specTarget ? getCatalogEntry(specTarget) : undefined;
-  const specModels = useLaunchModels(specEntry, specOpening);
+  const specModels = useLaunchModels(resumeGrok ? undefined : specEntry, specOpening);
   const { choices: localCodexModels, pending: codexModelsPending } = useLaunchModelCatalog(specTarget === "claude" ? getCatalogEntry("codex") : undefined, specOpening);
   const specTypesModel = manualModel || specModels.length === 0;
   const modelUnavailable = (specEntry?.cli === "codex" || specTarget === "claude") && model !== "" && !specTypesModel
@@ -435,12 +463,13 @@ function LauncherTab({
   const specEfforts = getLaunchEfforts(specEntry, model, specModels);
   const effortUnavailable = (specEntry?.cli === "codex" || specTarget === "claude") && effort !== "" && !specEfforts.includes(effort);
   const modelRejected = model.trim().length > 0 && !isValidLaunchSpecValue(model.trim());
+  const blockedTool = specTarget === "claude" && selectedClaudeCollabTools(profile).some(({ id }) => toolMissing(id));
   const profileUnavailable = specTarget === "claude" && (invalidFields !== null || Boolean(claudeProfileIssue(profile, localCodexModels))
-    || selectedClaudeCollabTools(profile).some(({ id }) => toolMissing(id)));
+    || (blockedTool && !detectionMessage));
   const hasUnavailableChoices = modelUnavailable || effortUnavailable || profileUnavailable;
-  const specLaunchBlocked = (codexModelsPending && Boolean(profile.collab?.codex)) || hasUnavailableChoices || (manualModel && modelRejected);
-  const selected = useMemo(() => selectedAccount.id
-    ? [{ slot: 0, target: specTarget ?? undefined, account: selectedAccount.id }] : [], [selectedAccount, specTarget]);
+  const specLaunchBlocked = blockedTool || (codexModelsPending && Boolean(profile.collab?.codex)) || hasUnavailableChoices || (manualModel && modelRejected);
+  const selected = useMemo(() => account
+    ? [{ slot: 0, target: specTarget ?? undefined, account }] : [], [account, specTarget]);
   const draft = useMemo(() => specTarget && !specLaunchBlocked && !covered
     ? { workspaceId, paneId, specOpening, specTarget, model, effort, profile, targetCwd, isActive } : null,
     [workspaceId, paneId, specOpening, specTarget, model, effort, profile, targetCwd, isActive, specLaunchBlocked, covered]);
@@ -467,7 +496,7 @@ function LauncherTab({
     return collabEfforts(tool.cli, profile.collab?.[tool.id]?.models, localCodexModels).length
       ? [modelRow, effortRow] : [modelRow];
   });
-  const specRows = specRowsFor({ target: specTarget, models: specModels, efforts: rowEfforts }, isLaunchAccountTarget(specTarget), toolRows);
+  const specRows: SpecRow[] = resumeGrok ? ["account", "launch"] : specRowsFor({ target: specTarget, models: specModels, efforts: rowEfforts }, isLaunchAccountTarget(specTarget), toolRows);
   const selectProfileOption = (row: SpecRow, value: string) => {
     setSpecRow(row);
     moveProfileCursor(row, value);
@@ -536,6 +565,7 @@ function LauncherTab({
   const serviceVisible = useAgentServiceVisibility();
   useEffect(() => { if (specTarget && !serviceVisible(specTarget)) setSpecTarget(null); }, [specTarget, serviceVisible]);
   const hiddenIds = useSettingsStore((s) => s.launcherHiddenIds);
+  const hasGrokAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "grok"));
   const hasCodexAccount = useCliAccountStore((s) => s.profiles.some((profile) => profile.provider === "codex"));
   const savedCombinations = useSettingsStore((s) => s.savedClaudeLaunches) ?? EMPTY_SAVED_COMBINATIONS;
   const addSaved = useSettingsStore((s) => s.addSavedClaudeLaunch);
@@ -546,6 +576,7 @@ function LauncherTab({
   const crsmShowClaude = useSettingsStore((s) => s.crsmShowClaude);
   const crsmShowCodex = useSettingsStore((s) => s.crsmShowCodex);
   const crsmShowClaudeCodex = useSettingsStore((s) => s.crsmShowClaudeCodex);
+  const crsmShowGrok = !hidden.has("grok-resume");
   const hideSessionsWithoutUserMessages = useSettingsStore((s) => s.hideSessionsWithoutUserMessages);
 
   const addTabToPaneWithOptions = useWorkspaceLayoutStore((s) => s.addTabToPaneWithOptions);
@@ -578,6 +609,7 @@ function LauncherTab({
   // one, or opening a background pane would steal the caret.
   useEffect(() => {
     if (!isActive) { hoverFocusGuardRef.current = null; return; }
+    if (preview && !paneRef.current?.contains(document.activeElement)) return;
     const guard = hoverFocusGuardRef.current;
     if (guard && !guard()) return;
     // Only the first active effect belongs to hover. Later spec edits are explicit.
@@ -589,7 +621,7 @@ function LauncherTab({
     } else {
       inputRef.current?.focus();
     }
-  }, [isActive, specEntry, specTypesModel, specRow]);
+  }, [isActive, preview, specEntry, specTypesModel, specRow]);
 
   useEffect(() => {
     void loadDirs();
@@ -604,65 +636,80 @@ function LauncherTab({
   const sections = useMemo(() => dirSections(view, hiddenIds), [view, hiddenIds]);
 
   const showResume = !hidden.has("resume");
+  const resumeGate = useMemo(() => ({
+    showResume, isServiceVisible: serviceVisible,
+    crsmShowClaude, crsmShowCodex, crsmShowClaudeCodex, crsmShowGrok, hideSessionsWithoutUserMessages,
+  }), [
+    showResume, serviceVisible, crsmShowClaude, crsmShowCodex, crsmShowClaudeCodex, crsmShowGrok,
+    hideSessionsWithoutUserMessages,
+  ]);
 
-  useEffect(() => {
-    if (!showResume) {
+  // A detection update should only reload the page if the visible services changed.
+  const resumeKind = (kind: CrsmSessionEntry["kind"]) =>
+    isLauncherResumeAllowed(kind, true, resumeGate) ? kind : null;
+  const claudeHistory = resumeKind("claude");
+  const codexHistory = resumeKind("codex");
+  const hybridHistory = resumeKind("claude-codex");
+  const grokHistory = resumeKind("grok");
+
+  useLayoutEffect(() => {
+    const kinds = [claudeHistory, codexHistory, hybridHistory, grokHistory].filter(kind => kind !== null);
+    setResumeError(null);
+    setResumeLoading(kinds.length > 0);
+    if (kinds.length === 0) {
       setSessions([]);
-      setResumeError(null);
       return undefined;
     }
     let cancelled = false;
-    // Not awaited before the first paint: the catalog is already on screen and
-    // this list drops in when it arrives.
-    crsmListSessions(undefined, RESUME_FETCH_LIMIT, false)
-      .then((list) => { if (!cancelled) { setSessions(list); setResumeError(null); } })
+    crsmListSessions(undefined, RESUME_FETCH_LIMIT, false, "launcher", kinds)
+      .then(async (list) => {
+        if (cancelled) return;
+        setSessions(list);
+        const cache = list.cache;
+        if (cache && (cache.refreshing || cache.cacheAgeMs >= cache.cacheTtlMs)) {
+          const updated = await crsmListSessions(undefined, RESUME_FETCH_LIMIT, "auto", "launcher", kinds);
+          if (cancelled) return;
+          setSessions(updated);
+        }
+        setResumeLoading(false);
+      })
       .catch((error: unknown) => {
         // The reason used to be swallowed here, so a failed read and an empty
         // history both rendered as "再開できるセッションがありません" — which is
         // how the macOS builds spent weeks looking like they had no history.
         if (cancelled) return;
-        setSessions([]);
+        setResumeLoading(false);
         setResumeError(error instanceof Error ? error.message : String(error));
       });
     return () => { cancelled = true; };
-  }, [showResume]);
+  }, [claudeHistory, codexHistory, hybridHistory, grokHistory]);
 
   const resumes: LauncherResumeItem[] = useMemo(() => {
     return sessions
       .filter((s) =>
-        isLauncherResumeAllowed(s.kind, s.has_user_messages !== false, {
-          showResume,
-          isServiceVisible: serviceVisible,
-          crsmShowClaude,
-          crsmShowCodex,
-          crsmShowClaudeCodex,
-          hideSessionsWithoutUserMessages,
-        }),
+        s.account_id == null && isLauncherResumeAllowed(s.kind, s.has_user_messages !== false, resumeGate),
       )
       .map((s) => ({
         kind: "resume" as const,
         id: s.id,
         agentKind: s.kind,
-        // The folder names the row; CRSM's label is the opening prompt again,
-        // which the second line already carries.
-        label: tailPath(s.cwd) || s.label,
-        preview: previewLine(s.preview || s.label || ""),
+        // Grok supplies a title separate from the opening prompt.
+        label: s.kind === "grok" ? s.label : tailPath(s.cwd) || s.label,
+        preview: s.kind === "grok" && s.label === s.preview ? tailPath(s.cwd) : previewLine(s.preview || s.label || ""),
         path: s.cwd,
         when: S.relativeWhen(s.last_activity),
         iconKind: s.kind,
         profile: s.launch_profile,
       }));
-  }, [
-    showResume, sessions, serviceVisible, crsmShowClaude, crsmShowCodex, crsmShowClaudeCodex,
-    hideSessionsWithoutUserMessages,
-  ]);
+  }, [sessions, resumeGate]);
 
   const saved: LauncherSavedItem[] = useMemo(() => hidden.has("claude") || !serviceVisible("claude")
     ? [] : savedCombinations.map((entry) => ({ kind: "saved", entry, label: entry.name })),
   [hidden, savedCombinations, serviceVisible]);
   const continues = useMemo(
-    () => (showResume ? continueItems().filter((item) => serviceVisible(item.service)) : []),
-    [showResume, serviceVisible],
+    () => (showResume ? continueItems().filter((item) =>
+      serviceVisible(item.service) && (item.service !== "grok" || crsmShowGrok)) : []),
+    [showResume, serviceVisible, crsmShowGrok],
   );
   const trimmed = query.trim();
   const matchedContinues = useMemo(() => searchItems(continues, trimmed), [continues, trimmed]);
@@ -700,15 +747,32 @@ function LauncherTab({
     agents, saved, matchedSaved, webs, sections, resumes, continues, expanded,
   ]);
 
-  useEffect(() => {
-    setCursor(0);
-  }, [trimmed]);
+  const selectedKey = historyCursorKey(navigable[cursor]);
+  const lastSelection = useRef({ sessions, trimmed, key: selectedKey });
+  useLayoutEffect(() => {
+    const previous = lastSelection.current;
+    if (previous.trimmed !== trimmed) {
+      setCursor(0);
+    } else if (previous.sessions !== sessions && previous.key && previous.key !== selectedKey) {
+      const index = navigable.findIndex((item) => historyCursorKey(item) === previous.key);
+      if (index < 0 && !trimmed && !expanded.resume
+        && resumes.some((item) => historyCursorKey(item) === previous.key)) {
+        // Keep the old key until the row is visible in the expanded section.
+        setExpanded((current) => ({ ...current, resume: true }));
+        return;
+      }
+      // If the search now starts with another conversation or a shell command,
+      // leave the cursor just above it until the user chooses a row.
+      setCursor(index < 0 && !historyCursorKey(navigable[0]) ? 0 : index);
+    }
+    lastSelection.current = { sessions, trimmed, key: selectedKey };
+  }, [sessions, trimmed, selectedKey, navigable, resumes, expanded.resume]);
 
   // Twenty-odd entries do not fit 240px, so walking past the fold has to bring
   // the selection with it. `nearest` keeps the list still while the cursor is
   // already on screen.
   useEffect(() => {
-    const node = paneRef.current?.querySelector(`[data-nav="${cursor}"]`);
+    const node = paneRef.current?.querySelector(`[data-nav="${Math.max(cursor, 0)}"]`);
     node?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
@@ -839,48 +903,66 @@ function LauncherTab({
   );
 
   const launchResume = useCallback(
-    (item: LauncherResumeItem) => {
-      const { gate, isServiceVisible, syncBlockedView } = readLatestLauncherGate();
-      // Service + id together: two services can hand out the same id (K5).
-      const sourceSession = sessions.find((s) => resumeIdentityKey(s.kind, s.id) === resumeIdentityKey(item.agentKind, item.id));
-      const hasUserMessages = sourceSession ? sourceSession.has_user_messages !== false : true;
-      if (
-        !isLauncherResumeAllowed(item.agentKind, hasUserMessages, {
-          showResume: !gate.launcherHiddenIds.includes("resume"),
-          isServiceVisible,
-          crsmShowClaude: gate.crsmShowClaude,
-          crsmShowCodex: gate.crsmShowCodex,
-          crsmShowClaudeCodex: gate.crsmShowClaudeCodex,
-          hideSessionsWithoutUserMessages: gate.hideSessionsWithoutUserMessages,
-        })
-      ) {
-        syncBlockedView();
+    async (item: LauncherResumeItem) => {
+      const source = sessions.find(s => s.account_id == null && s.kind === item.agentKind && s.id === item.id);
+      if (!source) return;
+      const allowed = () => {
+        const { gate, isServiceVisible, syncBlockedView } = readLatestLauncherGate();
+        const ok = isLauncherResumeAllowed(source.kind, source.has_user_messages !== false, {
+          ...gate, showResume: !gate.launcherHiddenIds.includes("resume"),
+          crsmShowGrok: !gate.launcherHiddenIds.includes("grok-resume"), isServiceVisible,
+        });
+        if (!ok) syncBlockedView();
+        return ok;
+      };
+      if (!allowed()) return;
+      const request = Symbol();
+      pendingResume.current = lastResumePick = request;
+      const current = () => pendingResume.current === request && !isPreparingLayoutQuit()
+        && !!paneRef.current?.isConnected && !paneRef.current.closest("[inert]") && serviceVisible(source.kind);
+      let checked: Awaited<ReturnType<typeof checkedHistoryFolder>>;
+      try {
+        checked = await checkedHistoryFolder(source, current);
+        if (!checked || !current() || !allowed()) return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : S.resumeCheckFailed;
+        const wayOut = message === S.resumeTabWithoutAgent;
+        // The way out follows bringing that tab to the front, which can take this
+        // menu off screen. Only picking another conversation makes it stale.
+        if (wayOut ? lastResumePick === request && !isPreparingLayoutQuit() : current()) {
+          // The tab in front now can be in another window, with this one behind it.
+          useToastStore.getState().pushToast(message, "warning", undefined, undefined,
+            wayOut ? Infinity : undefined);
+        }
         return;
+      } finally {
+        if (pendingResume.current === request) pendingResume.current = null;
       }
-      // Same env pair CrsmPalette sends (CrsmPalette.tsx:912): launcher.sh
-      // resolves the session file, restores its cwd and picks the resume flags
-      // per CLI, so none of that is rebuilt here.
+      const { cwd, launchEnv } = checked;
       if (item.agentKind === "codex") void warnIfCodexOwnerUnknown();
       startFromLauncher(() => addTabToPaneWithOptions(workspaceId, paneId, {
         agentId: "shell-starter",
         label: item.label,
         labelSource: "ai",
-        cwd: item.path,
+        cwd,
         agentKind: item.agentKind,
         agentSessionId: item.id,
         launchEnv: {
+          ...launchEnv,
+          MYCMUX_LAUNCH_KIND: "list-resume",
           MYCMUX_RESUME: item.agentKind,
           MYCMUX_SESSION_ID: item.id,
         },
       }));
     },
-    [addTabToPaneWithOptions, workspaceId, paneId, startFromLauncher, readLatestLauncherGate, sessions],
+    [addTabToPaneWithOptions, workspaceId, paneId, startFromLauncher, readLatestLauncherGate, serviceVisible, sessions],
   );
 
   const launchContinue = useCallback(
-    (item: LauncherContinueItem) => {
+    (item: LauncherContinueItem, selectedAccount?: string) => {
       const { gate, isServiceVisible, syncBlockedView } = readLatestLauncherGate();
-      if (gate.launcherHiddenIds.includes("resume") || !isServiceVisible(item.service)) {
+      if (gate.launcherHiddenIds.includes("resume") || !isServiceVisible(item.service)
+        || (item.service === "grok" && gate.launcherHiddenIds.includes(item.target))) {
         syncBlockedView();
         return;
       }
@@ -888,18 +970,22 @@ function LauncherTab({
         agentId: agentIdForSessionKind(item.agentKind) ?? "shell-starter",
         agentKind: item.agentKind,
         cwd: targetCwd,
-        launchEnv: { MYCMUX_LAUNCH_TARGET: item.target },
+        launchEnv: {
+          ...(selectedAccount ? buildLaunchSpecEnv({ target: item.service, account: selectedAccount }) : undefined),
+          MYCMUX_LAUNCH_TARGET: item.target,
+        },
       }));
     },
     [addTabToPaneWithOptions, workspaceId, paneId, targetCwd, startFromLauncher, readLatestLauncherGate],
   );
 
-  const openSpec = useCallback((target: string, saved?: SavedClaudeLaunch) => {
+  const openSpec = useCallback((requested: string, saved?: SavedClaudeLaunch) => {
+    const target = requested === "grok-resume" ? "grok" : requested;
     const entry = getCatalogEntry(target);
     if (!entry || entry.kind !== "agent" || !confirmServiceVisibleForAction(target)) return;
     pendingSaved.current = null;
-    setSpecTarget(target);
-    if (target === "claude") void useAgentServiceDetectionStore.getState().refresh();
+    setSpecTarget(requested);
+    if (target === "claude") void useAgentServiceDetectionStore.getState().refresh({ path: "check" });
     updateName(null);
     setSpecOpening((opening) => opening + 1);
     setSpecRow(specRowsFor(entry, isLaunchAccountTarget(target))[0]);
@@ -909,13 +995,14 @@ function LauncherTab({
     setProfile(saved?.profile ?? {});
     setProfileCursors({});
     setInvalidFields(saved?.unavailable ? saved.invalidFields ?? [] : null);
-    setSelectedAccount(previous => previous.id ? { id: "" } : previous);
+    setAccount("");
     setAccountCursor("");
     clearAccountError();
   }, [serviceVisible, clearAccountError, updateName]);
 
   const activate = useCallback(
     async (item: LauncherItem) => {
+      pendingResume.current = null;
       if (item.kind === "saved") {
         if (!isActive || covered || pendingSaved.current || !paneRef.current?.isConnected) return;
         const request = Symbol();
@@ -927,11 +1014,11 @@ function LauncherTab({
         if (pendingSaved.current !== request) return;
         pendingSaved.current = null;
         if (!paneRef.current?.isConnected || paneRef.current.closest("[inert]")) return;
-        const detection = useAgentServiceDetectionStore.getState().detection;
+        const { detection, pathSearch } = useAgentServiceDetectionStore.getState();
         const unavailable = entry.unavailable || (entry.model && !catalog?.models.some(({ value }) => value === entry.model))
           || (entry.effort && !getLaunchEfforts(catalog, entry.model).includes(entry.effort))
           || claudeProfileIssue(entry.profile, localModels)
-          || tools.some(({ id }) => detection.status !== "success" || (detection.collab ?? detection.installed)?.[id] !== true);
+          || tools.some(({ id }) => pathSearch !== "idle" || detection.status !== "success" || (detection.collab ?? detection.installed)?.[id] !== true);
         if (unavailable) openSpec("claude", entry);
         else launchAgent("claude", { model: entry.model, effort: entry.effort }, entry.profile);
         return;
@@ -942,16 +1029,17 @@ function LauncherTab({
         return;
       }
       if (item.kind === "resume") {
-        launchResume(item);
+        await launchResume(item);
         return;
       }
       if (item.kind === "continue") {
-        launchContinue(item);
+        if (item.service === "grok" && hasGrokAccount) openSpec(item.target);
+        else launchContinue(item);
         return;
       }
       if (item.kind === "dir") {
         // Changing where a launch lands, not launching (§2.1 ordering).
-        setTargetCwd(item.path);
+        setMovedCwd(item.path === cwd ? undefined : item.path);
         void launcherRecordDirMru(item.path).catch(() => {});
         inputRef.current?.focus();
         return;
@@ -962,7 +1050,7 @@ function LauncherTab({
       }
       launchAgent(item.target);
     },
-    [isActive, covered, launchAgent, launchWeb, launchResume, launchContinue, launchTerminal, openSpec],
+    [isActive, covered, cwd, launchAgent, launchWeb, launchResume, launchContinue, launchTerminal, openSpec, hasGrokAccount],
   );
 
   const closeSpec = () => {
@@ -975,13 +1063,27 @@ function LauncherTab({
     if (!specTarget || specLaunchBlocked) return;
     void accountCheck.run(
       () => paneRef.current !== null && !paneRef.current.closest("[inert]"),
-      () => launchAgent(specTarget, { model, effort, account }, specTarget === "claude" ? profile : undefined),
+      () => {
+        if (resumeGrok) {
+          const item = continues.find(row => row.target === draftTarget);
+          if (item) launchContinue(item, account);
+        } else {
+          launchAgent(specTarget, { model, effort, account }, specTarget === "claude" ? profile : undefined);
+        }
+      },
     );
   };
 
+  // Only the view that opened the name field takes the caret, not one that shows it again.
+  const focusName = useRef(false);
+  const openNameField = () => {
+    focusName.current = true;
+    updateName("");
+  };
   const editingName = name !== null;
   useEffect(() => {
-    if (editingName) nameRef.current?.focus();
+    if (editingName && focusName.current) nameRef.current?.focus();
+    focusName.current = false;
   }, [editingName]);
 
   const saving = useRef(false);
@@ -1051,7 +1153,7 @@ function LauncherTab({
         if (native.target instanceof Element && native.target.closest("[data-save-combination]")) return;
         if (specRow === "save") {
           event.preventDefault();
-          if (!specLaunchBlocked) updateName("");
+          if (!specLaunchBlocked) openNameField();
           return;
         }
       }
@@ -1117,6 +1219,7 @@ function LauncherTab({
       event.preventDefault();
       const item = navigable[cursor];
       if (item?.kind === "agent" && getCatalogEntry(item.target)) openSpec(item.target);
+      if (item?.kind === "continue" && item.service === "grok") openSpec(item.target);
       return;
     }
     // Left/right walk the list too, because the launch rows are pills laid out
@@ -1301,8 +1404,9 @@ function LauncherTab({
   // The session list has no records for these, so say where they are instead of
   // letting an absent conversation read as a lost one.
   const listScopeLines = [
-    continues.length > 0 ? S.listScopeContinueRows(continues.map((item) => item.service)) : null,
-    hasCodexAccount && serviceVisible("codex") && crsmShowCodex ? S.listScopeCodexAccount : null,
+    continues.some((item) => item.service === "agy") ? S.listScopeContinueRows(["agy"]) : null,
+    (hasCodexAccount && serviceVisible("codex") && crsmShowCodex) || (hasGrokAccount && crsmShowGrok && serviceVisible("grok"))
+      ? S.listScopeAccount : null,
   ].filter((line): line is string => line !== null);
 
   const savedRows = (items: LauncherSavedItem[], start: number) => [
@@ -1346,13 +1450,17 @@ function LauncherTab({
 
   // Carries the reason, not just the fact: "no history" and "the history could
   // not be read" send you looking in completely different places.
-  const resumeFailedNote = resumeError ? (
+  const resumeNote = resumeError ? (
     <div
       key="resume-failed"
       style={{ padding: "6px 12px", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}
     >
       <span style={{ display: "block" }}>{S.resumeFailed}</span>
       <span style={{ ...secondaryText, whiteSpace: "normal" }}>{resumeError}</span>
+    </div>
+  ) : showResume && resumes.length === 0 && (resumeLoading || !trimmed) ? (
+    <div key="resume-status" role="status" style={{ padding: "6px 12px", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>
+      {resumeLoading ? S.resumeLoading : S.resumeEmpty}
     </div>
   ) : null;
 
@@ -1406,7 +1514,7 @@ function LauncherTab({
     );
     // The crossing run is missing its 続きから half here, so say so rather than
     // let "一致なし" stand for a list that was never read.
-    if (resumeFailedNote) body.push(resumeFailedNote);
+    if (resumeNote) body.push(resumeNote);
   } else {
     body.push(
       <div key="h-agents" style={sectionHeading}><span>{S.launch}</span></div>,
@@ -1461,15 +1569,7 @@ function LauncherTab({
         ...resumeShown.map((item, i) => resumeRow(item, offset + i)),
       );
       offset += resumeShown.length;
-      if (resumeFailedNote) {
-        body.push(resumeFailedNote);
-      } else if (resumes.length === 0) {
-        body.push(
-          <div key="resume-empty" style={{ padding: "6px 12px", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-tertiary)" }}>
-            {S.resumeEmpty}
-          </div>,
-        );
-      }
+      if (resumeNote) body.push(resumeNote);
       body.push(...continues.map((item, i) => continueRow(item, offset + i)));
       offset += continues.length;
       if (listScopeLines.length > 0) {
@@ -1566,7 +1666,7 @@ function LauncherTab({
           }}
         >
           <div style={{ flex: "0 0 auto", fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-secondary)" }}>
-            {specEntry.label}
+            {specEntry.label}{resumeGrok && ` · ${S.continuePreview}`}
           </div>
           <div
             data-launcher-spec-options="true"
@@ -1585,8 +1685,8 @@ function LauncherTab({
               onOpenManagement={accountCheck.cancel}
               highlighted={isActive && specRow === "account"} showCursor={showChipCursor}
               cursorChipRef={accountCursorChipRef} labelRef={accountLabelRef} onMouseDown={keepFocus} />
-            <div ref={modelLabelRef} style={{ ...specLabel, ...(isActive && specRow === "model" ? { color: "var(--cmux-accent-text)" } : null) }}>{S.modelLabel}</div>
-            {specModels.length > 0 && (
+            {!resumeGrok && <div ref={modelLabelRef} style={{ ...specLabel, ...(isActive && specRow === "model" ? { color: "var(--cmux-accent-text)" } : null) }}>{S.modelLabel}</div>}
+            {!resumeGrok && specModels.length > 0 && (
               <div onKeyDown={onManualModelKeyDown} style={{ display: "flex", flexWrap: "wrap", gap: 4, maxHeight: 104, overflowY: "auto" }}>
                 <button
                   ref={!manualModel && model === "" ? selectedModelChipRef : undefined}
@@ -1629,7 +1729,7 @@ function LauncherTab({
                 </button>
               </div>
             )}
-            {specTypesModel && (
+            {!resumeGrok && specTypesModel && (
               <input
                 ref={modelInputRef}
                 value={model}
@@ -1643,7 +1743,7 @@ function LauncherTab({
                 style={{ ...specControl, borderColor: modelRejected ? "var(--cmux-red)" : "var(--cmux-border)" }}
               />
             )}
-            {rowEfforts.length > 0 && (
+            {!resumeGrok && rowEfforts.length > 0 && (
               <>
                 <div ref={effortLabelRef} style={{ ...specLabel, ...(isActive && specRow === "effort" ? { color: "var(--cmux-accent-text)" } : null) }}>{S.effortLabel}</div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
@@ -1674,11 +1774,15 @@ function LauncherTab({
             {specTarget === "claude" && (
               <>
                 <ClaudeLaunchRows profile={profile} activeRow={isActive ? specRow : null} showCursor={showChipCursor}
-                  cursors={profileCursors} localCodexModels={localCodexModels} missing={toolMissing}
+                  cursors={profileCursors} localCodexModels={localCodexModels} missing={toolMissing} detectionMessage={detectionMessage}
                   onSelect={selectProfileOption} keepFocus={keepFocus}
                   labelStyle={specLabel} chipStyle={specChip} pressedStyle={specChipOn} />
-                {(detection.status === "failed" || detection.status === "waiting-for-path") &&
-                  <button type="button" onClick={() => void useAgentServiceDetectionStore.getState().refresh()}>{S.detectToolsAgain}</button>}
+                {detectionMessage && <div role="status" style={specLabel}>{detectionMessage}</div>}
+                {showRetry && (
+                  <button type="button" onMouseDown={keepFocus} onClick={() => void useAgentServiceDetectionStore.getState().refresh({ path: "retry" })}>
+                    {S.detectToolsAgain}
+                  </button>
+                )}
                 <div style={specLabel}>{S.saveCombinationHint}</div>
               </>
             )}
@@ -1713,7 +1817,7 @@ function LauncherTab({
             </button>
             {specTarget === "claude" && name === null && (
               <button type="button" data-save-combination ref={saveButtonRef} disabled={specLaunchBlocked} onMouseDown={keepFocus}
-                onFocus={() => setSpecRow("save")} onClick={() => updateName("")}
+                onFocus={() => setSpecRow("save")} onClick={openNameField}
                 style={{ ...specControl, width: "auto", ...(isActive && specRow === "save" ? { backgroundColor: "var(--cmux-selected)" } : null) }}>
                 {S.saveCombination}
               </button>

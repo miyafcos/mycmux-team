@@ -1,3 +1,6 @@
+import { scanAskDialog } from "./askDialogScan";
+import { joinWrappedRows } from "./wrappedRows";
+
 export type AskOptionRole = "option" | "typeSomething" | "chatAbout" | "submit";
 
 export type AskOption = {
@@ -21,14 +24,25 @@ export type AskTab = {
   active: boolean;
 };
 
+/** One line of the review: the short name of a question, and null when it was passed over. */
+export type AskAnswer = { label: string; answer: string | null };
+
 export type AskScreen = {
   kind: "single" | "tabbed" | "review";
+  /**
+   * The dialog of Claude Code 2.1.356 and later. Its last choice takes an answer in the user's own words, and one
+   * question with several answers is sent without a review.
+   */
+  dialog?: true;
   multiSelect: boolean;
   /** Empty for `kind: "single"`. */
   tabs: AskTab[];
   header?: string;
+  /** Empty for the review of a dialog. */
   question: string;
   options: AskOption[];
+  /** Only for the review of a dialog. */
+  answers?: AskAnswer[];
 };
 
 const SEPARATOR_LINE = /^\u2500{4,}\s*$/; // Prompt box rules (U+2500).
@@ -48,6 +62,8 @@ const READY_TO_SUBMIT = /^Ready to submit your answers\?\s*$/;
 const REVIEW_TITLE = /^Review your answers\s*$/;
 const TYPE_SOMETHING = /^Type something\.?$/i;
 const CHAT_ABOUT = /^Chat about this$/i;
+/** Cells the description of an option is indented by. A question starts at the edge. */
+const DESCRIPTION_INDENT = 5;
 const SUBMIT_LABEL = /^Submit(?: answers)?$/i;
 
 type ParsedRow = {
@@ -62,9 +78,50 @@ type RowHit = {
   row: ParsedRow;
 };
 
+/**
+ * A list to choose from is up in place of the input box: a question, a permission, a menu. Text and Enter would take
+ * its first row, and it is on the screen up to a second before the session says that it waits.
+ */
+export function claudeAsks(rows: readonly string[]): boolean {
+  const shown = rows.map(row => row.trim()).filter(Boolean);
+  const hints = shown.slice(-4).join(" ");
+  // With the vim editor mode on, the hints under an answer being written name no Esc.
+  if (!/\besc to cancel$|-- INSERT -- · (?:.* · )?ctrl\+g to edit in [a-z ]+$/i.test(hints)) return false;
+  // What was said before, and the input box itself, end above a rule. Below the last one stands the list, or only hints.
+  const list = shown.slice(shown.map(row => /^─{4,}$/.test(row)).lastIndexOf(true) + 1);
+  // A long answer being written there pushes the numbers off the screen.
+  return list.some(row => /^(?:❯\s+)?\d+[.)]\s|^(?:❯\s+)?(?:Submit|Next)$/.test(row)) || /\benter to (?:submit|confirm) · ctrl\+g to edit\b/i.test(hints);
+}
+
 /** Parse an AskUserQuestion prompt out of terminal screen lines. Null when the
  *  lines do not contain one, or when the shape cannot be determined. */
 export function scanAskQuestion(lines: readonly string[]): AskScreen | null {
+  return scanAskDialog(lines) ?? scanEarlierDialog(lines);
+}
+
+/**
+ * The question on the screen, whatever has been done to answer it: a tick marks the tab of its question as
+ * answered, and what is typed takes the place of the last choice.
+ */
+export function screenContentKey(screen: AskScreen): string {
+  return JSON.stringify({
+    kind: screen.kind,
+    question: screen.question,
+    header: screen.header ?? null,
+    multiSelect: screen.multiSelect,
+    tabs: screen.tabs.map((tab) => ({ label: tab.label, answered: !tab.active && tab.answered, active: tab.active })),
+    options: screen.options.map((option) => ({
+      index: option.index,
+      label: option.role === "typeSomething" ? null : option.label,
+      description: option.description ?? null,
+      role: option.role,
+    })),
+    answers: screen.answers ?? null,
+  });
+}
+
+/** Claude Code before 2.1.356. */
+function scanEarlierDialog(lines: readonly string[]): AskScreen | null {
   const normalized = lines.map((line) => line.replace(/\r$/, "").trimEnd());
   const footer = findFooter(normalized);
   if (footer && normalized.slice(footer.end).some((line) => line.trim() !== "")) return null;
@@ -77,6 +134,8 @@ export function scanAskQuestion(lines: readonly string[]): AskScreen | null {
   const firstIdx = cluster[0].lineIdx;
   const openSep = lastSeparatorBefore(normalized, firstIdx);
   const promptRegion = normalized.slice(openSep + 1, firstIdx);
+  // The rule above a prompt is as wide as the rows below it may get.
+  const columns = openSep < 0 ? 0 : normalized[openSep].trim().length;
   const readyOffset = findLastIndex(promptRegion, (line) => READY_TO_SUBMIT.test(line));
 
   let tabs: AskTab[] = [];
@@ -111,11 +170,11 @@ export function scanAskQuestion(lines: readonly string[]): AskScreen | null {
       .slice(contentStart)
       .filter((line) => line.trim() !== "" && !REVIEW_TITLE.test(line));
     if (questionLines.length === 0) return null;
-    question = questionLines.join(" ");
+    question = joinWrappedRows(questionLines, columns);
     if (tabs.length > 0) tabs = withActiveTab(tabs, question);
   }
 
-  const options = assembleOptions(normalized, cluster, bound);
+  const options = assembleOptions(normalized, cluster, bound, columns - DESCRIPTION_INDENT);
   if (options.length === 0) return null;
 
   const header = resolveHeader(kind, tabs, promptRegion);
@@ -225,6 +284,7 @@ function assembleOptions(
   lines: readonly string[],
   cluster: readonly RowHit[],
   bound: number,
+  columns: number,
 ): AskOption[] {
   return cluster.map((hit, i) => {
     const end = i + 1 < cluster.length ? cluster[i + 1].lineIdx : bound;
@@ -239,7 +299,7 @@ function assembleOptions(
       current: hit.row.current,
       role: roleOf(hit.row.label),
     };
-    if (parts.length > 0) option.description = parts.join("");
+    if (parts.length > 0) option.description = joinWrappedRows(parts, columns);
     if (hit.row.checked !== undefined) option.checked = hit.row.checked;
     return option;
   });

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { invalidatePtyReads, observePtyEpoch } from "../lib/ptyReadGeneration";
 import {
   getSessionStatusSnapshot,
+  noteSeatShown,
   onSessionStatusChanged,
   type FeedSessionPayload,
   type SessionAttentionKind,
@@ -11,6 +12,7 @@ import {
   type DormancyRecordReceipt,
 } from "../lib/ipc";
 import { readSessionStatusSignals, type SessionStatusSignals } from "../lib/sessionStatusSignals";
+import { readSeat, type Seat } from "../lib/seat";
 import type { PaneTab, Workspace } from "../types";
 
 export const SEEN_ATTENTION_STORAGE_KEY = "mycmux:seen-attention-by-tab";
@@ -32,6 +34,8 @@ export interface SessionAttention {
   uiState: SessionUiState;
   stateSince: number;
   occurrenceOrder: number;
+  /** What the backend says about the conversation. It decides what is unread and what waits. */
+  seat?: Seat | null;
 }
 
 export interface DormantCompletionRecord {
@@ -63,6 +67,8 @@ export interface AttentionTabTarget {
 interface SessionAttentionState {
   attentionBySession: Record<string, SessionAttention>;
   statusSignalsBySession: Record<string, SessionStatusSignals>;
+  /** What the app says about each conversation. Decided by the backend. */
+  seatBySession: Record<string, Seat>;
   seenAttentionByTab: Map<string, string>;
   doneMarkByTab: Map<string, number>;
   dormantCompletionsBySession: Record<string, DormantCompletionRecord>;
@@ -114,7 +120,8 @@ function persistDormantCompletions(records: Record<string, DormantCompletionReco
   } catch { return false; }
 }
 
-type AttentionFeedState = Pick<SessionAttentionState, "attentionBySession" | "statusSignalsBySession" | "nextOccurrenceOrder">;
+type AttentionFeedState = Pick<SessionAttentionState,
+  "attentionBySession" | "statusSignalsBySession" | "seatBySession" | "nextOccurrenceOrder">;
 function retainDormantCompletions(
   next: AttentionFeedState,
   previousRecords: Record<string, DormantCompletionRecord>,
@@ -126,7 +133,7 @@ function retainDormantCompletions(
     const record = records[payload.session_id];
     if (!record || (next.attentionBySession[payload.session_id]?.sessionRevision ?? 0) > payload.session_revision) continue;
     if (payload.status.lifecycle === "alive" && (
-      payload.status.session_epoch !== record.attention.sessionEpoch || payload.status.ui_state === "working"
+      payload.status.session_epoch !== record.attention.sessionEpoch || next.seatBySession[payload.session_id]?.turn_active
       || (payload.status.attention.kind !== "none" && payload.status.attention.kind !== "done")
       || (payload.status.attention.kind === "done" && payload.status.attention.attention_id !== record.attention.attentionId)
     )) { delete records[payload.session_id]; changed = true; }
@@ -135,7 +142,10 @@ function retainDormantCompletions(
   for (const [sessionId, record] of Object.entries(records)) {
     const current = attentionBySession[sessionId];
     if (!current || current.kind === "none") attentionBySession[sessionId] = {
-      ...record.attention, sessionRevision: current?.sessionRevision ?? record.attention.sessionRevision,
+      // The saved revision was counted by the app that saved it. Anything the current one reports is newer.
+      ...record.attention, sessionRevision: current?.sessionRevision ?? 0,
+      // The one from before the stop is out of date.
+      seat: next.seatBySession[sessionId] ?? null,
     };
   }
   if (changed) persistDormantCompletions(records);
@@ -202,8 +212,10 @@ function persistDoneMarks(doneMarkByTab: Map<string, number>): void {
 function toSessionAttention(
   payload: FeedSessionPayload,
   occurrenceOrder: number,
+  seat: Seat | null,
 ): SessionAttention {
   return {
+    seat,
     sessionId: payload.session_id,
     sessionEpoch: payload.status.session_epoch,
     attentionId: payload.status.attention.attention_id,
@@ -216,18 +228,20 @@ function toSessionAttention(
   };
 }
 
-function applyPayload(
-  state: Pick<SessionAttentionState, "attentionBySession" | "statusSignalsBySession" | "nextOccurrenceOrder">,
-  payload: FeedSessionPayload,
-): Pick<SessionAttentionState, "attentionBySession" | "statusSignalsBySession" | "nextOccurrenceOrder"> {
+function applyPayload(state: AttentionFeedState, payload: FeedSessionPayload): AttentionFeedState {
   const previous = state.attentionBySession[payload.session_id];
-  if (previous && payload.session_revision < previous.sessionRevision) return state;
+  // Revisions restart with the app, while a saved completion keeps its old one.
+  // A newer process is therefore never stale, whatever its revision says.
+  const newerProcess = previous?.sessionEpoch != null && payload.status.session_epoch != null
+    && payload.status.session_epoch > previous.sessionEpoch;
+  if (previous && !newerProcess && payload.session_revision < previous.sessionRevision) return state;
 
   const sameAttention = previous?.attentionId === payload.status.attention.attention_id;
   const occurrenceOrder = sameAttention && previous
     ? previous.occurrenceOrder
     : state.nextOccurrenceOrder;
-  const next = toSessionAttention(payload, occurrenceOrder);
+  const seat = readSeat(payload.status.seat);
+  const next = toSessionAttention(payload, occurrenceOrder, seat);
   const signals = readSessionStatusSignals(payload.status);
   const previousSignals = state.statusSignalsBySession[payload.session_id];
   if (
@@ -240,16 +254,20 @@ function applyPayload(
     && previous.uiState === next.uiState
     && previous.stateSince === next.stateSince
     && previousSignals?.hookTurnActiveAt === signals.hookTurnActiveAt
-    && previousSignals?.doneObservedAt === signals.doneObservedAt
     && previousSignals?.activity === signals.activity
     && previousSignals?.health === signals.health
     && previousSignals?.lastOutputAt === signals.lastOutputAt
     && previousSignals?.lastMonitorAt === signals.lastMonitorAt
     && previousSignals?.lastEvidenceAt === signals.lastEvidenceAt
     && previousSignals?.processStartedAt === signals.processStartedAt
+    && JSON.stringify(state.seatBySession[payload.session_id] ?? null) === JSON.stringify(seat)
   ) {
     return state;
   }
+
+  const seatBySession = { ...state.seatBySession };
+  if (seat) seatBySession[payload.session_id] = seat;
+  else delete seatBySession[payload.session_id];
 
   return {
     attentionBySession: {
@@ -260,6 +278,7 @@ function applyPayload(
       ...state.statusSignalsBySession,
       [payload.session_id]: signals,
     },
+    seatBySession,
     nextOccurrenceOrder: sameAttention && previous
       ? state.nextOccurrenceOrder
       : state.nextOccurrenceOrder + 1,
@@ -271,9 +290,13 @@ export function isAttentionUnseen(
   attention: SessionAttention | undefined,
   seenAttentionByTab: Map<string, string>,
 ): boolean {
+  const seat = attention?.seat;
+  // A finished reply is read or not for every window and the phone alike.
+  if (seat && !seat.needs_you) return seat.kind === "ended" && seat.unread;
+  if (seat && !attention?.attentionId) return true;
   return Boolean(
     attention?.attentionId
-    && attention.kind !== "none"
+    && (seat || attention.kind !== "none")
     && seenAttentionByTab.get(tabId) !== attention.attentionId,
   );
 }
@@ -283,6 +306,9 @@ export function attentionCategory(
   attention: SessionAttention | undefined,
   seenAttentionByTab: Map<string, string>,
 ): AttentionCategory | null {
+  const seat = attention?.seat;
+  if (seat?.needs_you) return seat.kind === "needs_answer" || seat.kind === "unknown" ? "waiting" : "error";
+  if (seat) return seat.kind === "ended" && seat.unread ? "done" : null;
   if (!attention?.attentionId) return null;
   if (attention.kind === "input" || attention.kind === "approval") return "waiting";
   if (attention.kind === "error" || attention.kind === "rate_limited") return "error";
@@ -389,6 +415,7 @@ const initialDormantCompletions = readDormantCompletions();
 export const useSessionAttentionStore = create<SessionAttentionState>((set) => ({
   attentionBySession: Object.fromEntries(Object.entries(initialDormantCompletions).map(([id, record]) => [id, record.attention])),
   statusSignalsBySession: {},
+  seatBySession: {},
   seenAttentionByTab: readSeenAttention(),
   doneMarkByTab: readDoneMarks(),
   dormantCompletionsBySession: initialDormantCompletions,
@@ -398,9 +425,10 @@ export const useSessionAttentionStore = create<SessionAttentionState>((set) => (
 
   applySnapshot: (payload) => set((state) => {
     if (state.serverEpoch === payload.server_epoch && payload.seq < state.lastSeq) return state;
-    let next: Pick<SessionAttentionState, "attentionBySession" | "statusSignalsBySession" | "nextOccurrenceOrder"> = {
+    let next: AttentionFeedState = {
       attentionBySession: {},
       statusSignalsBySession: {},
+      seatBySession: {},
       nextOccurrenceOrder: 1,
     };
     const ordered = [...payload.sessions].sort((left, right) => (
@@ -416,7 +444,7 @@ export const useSessionAttentionStore = create<SessionAttentionState>((set) => (
     if (sameEpoch && payload.seq <= state.lastSeq) return state;
     const base = sameEpoch
       ? state
-      : { attentionBySession: {}, statusSignalsBySession: {}, nextOccurrenceOrder: 1 };
+      : { attentionBySession: {}, statusSignalsBySession: {}, seatBySession: {}, nextOccurrenceOrder: 1 };
     return {
       ...retainDormantCompletions(applyPayload(base, payload), state.dormantCompletionsBySession, [payload]),
       serverEpoch: payload.server_epoch,
@@ -430,7 +458,8 @@ export const useSessionAttentionStore = create<SessionAttentionState>((set) => (
       const current = state.attentionBySession[sessionId];
       if (receipt.ptySessionId !== sessionId || receipt.bytes <= 0 || !Number.isFinite(receipt.bytes)
         || !Number.isSafeInteger(receipt.savedAt) || !Number.isSafeInteger(receipt.ptyGeneration) || tabIds.length === 0
-        || (current && (current.uiState === "working" || !["none", "done"].includes(current.kind)))
+        || state.seatBySession[sessionId]?.turn_active
+        || (current && !["none", "done"].includes(current.kind))
         || (expectedAttentionId !== null && current?.attentionId !== expectedAttentionId)
         || (current?.sessionEpoch != null && current.sessionEpoch !== receipt.ptyGeneration)) return state;
       const attention: SessionAttention = current?.kind === "done" && current.attentionId ? { ...current } : {
@@ -476,12 +505,14 @@ export const useSessionAttentionStore = create<SessionAttentionState>((set) => (
     const dormantCompletionsBySession = readDormantCompletions();
     return { seenAttentionByTab: readSeenAttention(), doneMarkByTab: readDoneMarks(),
       ...retainDormantCompletions({ attentionBySession: state.attentionBySession,
-        statusSignalsBySession: state.statusSignalsBySession, nextOccurrenceOrder: state.nextOccurrenceOrder }, dormantCompletionsBySession, []) };
+        statusSignalsBySession: state.statusSignalsBySession, seatBySession: state.seatBySession,
+        nextOccurrenceOrder: state.nextOccurrenceOrder }, dormantCompletionsBySession, []) };
   }),
 
   resetForTests: () => set({
     attentionBySession: {},
     statusSignalsBySession: {},
+    seatBySession: {},
     seenAttentionByTab: new Map(),
     doneMarkByTab: new Map(),
     dormantCompletionsBySession: {},
@@ -508,6 +539,21 @@ useSessionAttentionStore.subscribe((state, previous) => {
   }
 });
 
+/** Applies one live change and records when a new state reached the screen. */
+function applyLive(payload: SessionStatusChangedPayload): void {
+  const shown = () => {
+    const seat = useSessionAttentionStore.getState().seatBySession[payload.session_id];
+    return seat && { seat, state: `${seat.kind}${seat.limit_reset ? "_reset" : ""}${seat.review ? "_review" : ""}` };
+  };
+  const before = shown()?.state;
+  useSessionAttentionStore.getState().applyChanged(payload);
+  const after = shown();
+  if (after && after.state !== before) {
+    void noteSeatShown(payload.session_id, after.state, before ?? null, after.seat.since,
+      after.seat.checked_at || null).catch(() => {});
+  }
+}
+
 export async function connectSessionAttentionStore(): Promise<() => void> {
   const store = useSessionAttentionStore.getState();
   store.hydrateSeen();
@@ -518,7 +564,7 @@ export async function connectSessionAttentionStore(): Promise<() => void> {
       buffered.push(payload);
       return;
     }
-    useSessionAttentionStore.getState().applyChanged(payload);
+    applyLive(payload);
   });
   try {
     const snapshot = await getSessionStatusSnapshot();
@@ -527,9 +573,7 @@ export async function connectSessionAttentionStore(): Promise<() => void> {
     console.warn("[attention] Failed to load session status snapshot", error);
   } finally {
     initializing = false;
-    for (const payload of buffered) {
-      useSessionAttentionStore.getState().applyChanged(payload);
-    }
+    for (const payload of buffered) applyLive(payload);
   }
   return unlisten;
 }

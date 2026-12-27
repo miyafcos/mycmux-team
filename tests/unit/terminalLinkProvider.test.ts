@@ -1,7 +1,7 @@
 import type { ILink, Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { homeDir } from "@tauri-apps/api/path";
-import { resolveLocalPathLinks } from "../../src/lib/ipc";
+import { clickedFileExists, isDirectory, isLocalDocumentPath, localLinkDrives, resolveLocalPathLinks } from "../../src/lib/ipc";
 import { getTerminalWriteCounter } from "../../src/components/terminal/terminalCache";
 
 vi.mock("@tauri-apps/api/path", () => ({
@@ -9,6 +9,10 @@ vi.mock("@tauri-apps/api/path", () => ({
 }));
 
 vi.mock("../../src/lib/ipc", () => ({
+  clickedFileExists: vi.fn(),
+  isDirectory: vi.fn(),
+  isLocalDocumentPath: vi.fn(),
+  localLinkDrives: vi.fn(),
   resolveLocalPathLinks: vi.fn(),
 }));
 
@@ -26,10 +30,13 @@ import {
   isDirectoryLikeUri,
   mergeResolvedPathLinkMatches,
   registerArtifactLinkProvider,
+  resolveDirectoryOnClick,
   resolveTextLocalPathLinks,
 } from "../../src/components/terminal/terminalLinkProvider";
 
 const mockedResolveLocalPathLinks = vi.mocked(resolveLocalPathLinks);
+const mockedIsDirectory = vi.mocked(isDirectory);
+const mockedLocalLinkDrives = vi.mocked(localLinkDrives);
 const mockedHomeDir = vi.mocked(homeDir);
 const mockedGetTerminalWriteCounter = vi.mocked(getTerminalWriteCounter);
 let nextSessionId = 0;
@@ -132,6 +139,10 @@ function createLinkProviderHarness(
     requestLinks: (callback: (links: ILink[] | undefined) => void, bufferLineNumber = 1) => {
       provider!.provideLinks(bufferLineNumber, callback);
     },
+    scroll: () => {
+      Object.assign(term.buffer.active, { viewportY: term.buffer.active.viewportY + 1 });
+      renderListener?.({ start: 0, end: Math.max(0, lines.length - 1) });
+    },
     render: () => renderListener?.({ start: 0, end: Math.max(0, lines.length - 1) }),
   };
 }
@@ -164,6 +175,9 @@ describe("terminal local file path links", () => {
     } finally { harness.dispose(); }
   });
   beforeEach(() => {
+    vi.mocked(clickedFileExists).mockReset();
+    mockedIsDirectory.mockReset().mockResolvedValue(false);
+    mockedLocalLinkDrives.mockReset().mockResolvedValue("CDX");
     mockedResolveLocalPathLinks.mockReset();
     mockedHomeDir.mockReset();
     mockedGetTerminalWriteCounter.mockReset();
@@ -172,7 +186,365 @@ describe("terminal local file path links", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it.each([
+    "X:\\team docs\\report 2026.html",
+    "y:/team/report.md",
+    "\\\\?\\X:\\docs\\manual.pdf",
+    "file:///X:/docs/notes.docx",
+    "file:///X%3A/docs/notes.docx",
+    "/x/team/report.xlsx",
+    "/Volumes/team docs/配布資料.pdf",
+    "/Volumes/External Disk/chart.html",
+    "file:///Volumes/team/report.md",
+    "\\\\server\\team docs\\report 2026.html",
+    "//server/team/report.html",
+  ])("does not look up %s on render, scroll, hover or dashboard display", async (path) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { platform: path.includes("/Volumes/") ? "MacIntel" : "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("CD");
+    const line = 'open "' + path + '"';
+    const harness = createLinkProviderHarness(line, () => "C:\\work");
+    try {
+      harness.render();
+      await vi.advanceTimersByTimeAsync(250);
+      harness.scroll();
+      await vi.advanceTimersByTimeAsync(250);
+      const links = await harness.provideLinks();
+      expect(links?.map(link => link.text)).toEqual([path]);
+      expect(isArtifactPreviewUri(path)).toBe(true);
+      expect(await resolveTextLocalPathLinks(line, "C:\\work")).toEqual([
+        { text: path, index: 6, endIndex: 6 + path.length, activationUri: path },
+      ]);
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(isLocalDocumentPath).not.toHaveBeenCalled();
+      expect(harness.onActivate).not.toHaveBeenCalled();
+      const click = {} as MouseEvent;
+      links![0].activate(click, path);
+      expect(harness.onActivate).toHaveBeenCalledWith(path, click);
+    } finally { harness.dispose(); }
+  });
+
+  it.each([
+    ["X:\\work", "X:\\work\\"],
+    ["\\\\server\\share", "\\\\server\\share\\"],
+    ["/Volumes/share", "/Volumes/share/"],
+  ])("keeps relative links under %s clickable without checking the share", async (cwd, base) => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("C");
+    const text = "docs/report.md notes.pdf を確認";
+    const links = await resolveTextLocalPathLinks(text, cwd);
+    expect(links.map(link => link.activationUri)).toEqual([base + "docs/report.md", base + "notes.pdf"]);
+    expect(links.map(link => link.text)).toEqual(["docs/report.md", "notes.pdf"]);
+    expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["X:\\team\\docs", "X:\\team\\docs", "X:\\team\\docs\\"],
+    ["X:\\team\\docs に置いた", "X:\\team\\docs", "X:\\team\\docs\\"],
+    ["X:\\案件\\docs。", "X:\\案件\\docs", "X:\\案件\\docs\\"],
+    ["/Volumes/team/docs", "/Volumes/team/docs", "/Volumes/team/docs/"],
+    ["X:\\team\\Makefile", "X:\\team\\Makefile", "X:\\team\\Makefile"],
+  ])("waits for a click to identify the shared path in %s", async (line, path, target) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { platform: path.startsWith("/Volumes/") ? "MacIntel" : "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("CD");
+    mockedIsDirectory.mockResolvedValue(!path.endsWith("Makefile"));
+    const harness = createLinkProviderHarness(line, () => "C:\\work");
+    try {
+      harness.render();
+      await vi.advanceTimersByTimeAsync(250);
+      harness.scroll();
+      await vi.advanceTimersByTimeAsync(250);
+      const links = await harness.provideLinks();
+      expect(links?.map(link => link.text)).toEqual([path]);
+      expect(await resolveTextLocalPathLinks(line, "C:\\work")).toEqual([
+        { text: path, index: 0, endIndex: path.length, activationUri: path, checkDirectoryOnClick: true },
+      ]);
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+      const click = {} as MouseEvent;
+      links![0].activate(click, path);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockedIsDirectory).toHaveBeenCalledTimes(1);
+      expect(mockedIsDirectory).toHaveBeenCalledWith(path);
+      expect(harness.onActivate).toHaveBeenCalledWith(target, click);
+    } finally { harness.dispose(); }
+  });
+
+  it.each(["X:\\team", "/Volumes/team", "\\\\server\\share"])(
+    "does not assume versions, decimals or domains are files in %s", async cwd => {
+      vi.stubGlobal("navigator", { platform: "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("C");
+      const text = "0.91.5 は 3.5 秒、example.com を見る";
+      expect(await resolveTextLocalPathLinks(text, cwd)).toEqual([]);
+      const harness = createLinkProviderHarness(text, () => cwd);
+      try {
+        expect(await harness.provideLinks()).toBeUndefined();
+        const links = await resolveTextLocalPathLinks("docs/report.csv docs/build.123 notes.md", cwd);
+        expect(links.map(link => link.text)).toEqual(["docs/report.csv", "notes.md"]);
+        expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+        expect(mockedIsDirectory).not.toHaveBeenCalled();
+      } finally { harness.dispose(); }
+    },
+  );
+
+  it.each(["X:\\資料\\", "\\\\server\\share\\", "/Volumes/team/"])(
+    "keeps the document suffix after a spaced version in %s", async base => {
+      vi.stubGlobal("navigator", { platform: base.startsWith("/") ? "MacIntel" : "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("C");
+      for (const [name, left, right] of [
+        ["報告.v2 最終.pdf", '"', '"'],
+        ["報告.v2 最終.docx", "「", "」"],
+        ["report.v3 final copy.xlsx", "", ""],
+        ["report.2 final.pdf", "", ""],
+        ["見積.ver2 修正.xlsx", "", ""],
+        ["図版.rev3 差し替え.pptx", "", ""],
+        ["plan.r2 final.docx", "", ""],
+      ]) {
+        const path = base + name;
+        const line = left + path + right + " を開く";
+        const harness = createLinkProviderHarness(line, () => "C:\\work");
+        try {
+          const links = await harness.provideLinks();
+          expect(links?.map(link => link.text)).toEqual([path]);
+          expect(isArtifactPreviewUri(links![0].text)).toBe(true);
+          const click = {} as MouseEvent;
+          links![0].activate(click, path);
+          expect(harness.onActivate).toHaveBeenCalledWith(path, click);
+          expect(await resolveTextLocalPathLinks(line, "C:\\work")).toEqual([
+            { text: path, index: left.length, endIndex: left.length + path.length, activationUri: path },
+          ]);
+        } finally { harness.dispose(); }
+      }
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["X:\\team\\", "\\\\server\\share\\", "/Volumes/team/"])(
+    "keeps bare non-preview files clickable in a shared dashboard folder %s", async base => {
+      vi.stubGlobal("navigator", { platform: base.startsWith("/") ? "MacIntel" : "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("C");
+      const names = ["report.csv", "figure.png", "archive.zip", "data.json"];
+      const links = await resolveTextLocalPathLinks(names.join(" "), base.slice(0, -1));
+      expect(links.map(link => link.text)).toEqual(names);
+      expect(links.map(link => link.activationUri)).toEqual(names.map(name => base + name));
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["X:\\案件\\", "\\\\server\\share\\", "/Volumes/team/"])(
+    "keeps dotted names and spaced parent folders intact without probing %s", async base => {
+      vi.stubGlobal("navigator", { platform: base.startsWith("/") ? "MacIntel" : "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("C");
+      for (const name of [
+        "No.1数学.pdf", "第1.5版/報告.xlsx", "2026.12.25納品/報告.xlsx", "報告.v2最終.docx",
+        "v1.2 draft/a.md", "資料.pdf改訂版.docx", "資料.xlsx旧版/報告.pdf",
+      ]) {
+        const path = base + name.replace("/", base.endsWith("/") ? "/" : "\\");
+        const harness = createLinkProviderHarness(path, () => "C:\\work");
+        try {
+          expect((await harness.provideLinks())?.map(link => link.text)).toEqual([path]);
+          expect(await resolveTextLocalPathLinks(path, "C:\\work")).toEqual([
+            { text: path, index: 0, endIndex: path.length, activationUri: path },
+          ]);
+        } finally { harness.dispose(); }
+      }
+      const bare = "No.1数学.pdf";
+      expect(await resolveTextLocalPathLinks(bare, base)).toEqual([
+        { text: bare, index: 0, endIndex: bare.length, activationUri: base + bare },
+      ]);
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["X:\\案件\\docs に 2026/12/25 の版を置きました", ["X:\\案件\\docs"]],
+    ["X:\\案件\\docs を 12/25 に開く", ["X:\\案件\\docs"]],
+    ["X:/team 2026/12.pdf を見る", ["X:/team 2026/12.pdf"]],
+    ["X:/動画/解説.mp4 と 台本.docx を置きました", ["X:/動画/解説.mp4"]],
+    ["X:/a/01.mp3 02.mp3 script.pdf", ["X:/a/01.mp3"]],
+    ["X:\\案件\\docs と X:\\案件\\img を見る", ["X:\\案件\\docs", "X:\\案件\\img"]],
+    ["X:\\案件\\docs と https://example.com/x を見る", ["X:\\案件\\docs"]],
+    ["X:\\案件\\docs と X:\\案件\\a.md を見る", ["X:\\案件\\docs", "X:\\案件\\a.md"]],
+    ["X:\\team docs\\a と /Volumes/team/b を見る", ["X:\\team docs\\a", "/Volumes/team/b"]],
+    ["X:\\案件\\docs と \\\\server\\share\\b.md", ["X:\\案件\\docs", "\\\\server\\share\\b.md"]],
+  ] as const)("separates shared paths from later references in %s", async (line, expected) => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("C");
+    const harness = createLinkProviderHarness(line, () => "C:\\work");
+    try {
+      expect((await harness.provideLinks())?.map(link => link.text)).toEqual(expected);
+      const links = await resolveTextLocalPathLinks(line, "C:\\work");
+      expect(links.map(link => link.activationUri)).toEqual(expected);
+      expect(links.map(link => line.slice(link.index, link.endIndex))).toEqual(expected);
+      expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+    } finally { harness.dispose(); }
+  });
+
+  it.each(["X:\\案件\\report.xlsx", "/Volumes/team/report.xlsx", "\\\\server\\share\\report.xlsx"])(
+    "ends %s before Japanese prose and a later filename", async path => {
+      vi.stubGlobal("navigator", { platform: "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("C");
+      const line = path + "を作り、docs を a.md に書きました";
+      const harness = createLinkProviderHarness(line);
+      try {
+        expect((await harness.provideLinks())?.map(link => link.text)).toEqual([path]);
+        expect((await resolveTextLocalPathLinks(line)).map(link => link.activationUri)).toEqual([path]);
+        expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+        expect(mockedIsDirectory).not.toHaveBeenCalled();
+      } finally { harness.dispose(); }
+    },
+  );
+
+  it.each([
+    ["file:///X%3A/team%20docs/notes", "X:/team docs/notes"],
+    ["/x/team/docs", "x:/team/docs"],
+    ["file:///Volumes/team/docs", "/Volumes/team/docs"],
+  ])("checks the OS path for %s only on activation", async (uri, path) => {
+    vi.stubGlobal("navigator", { platform: uri.includes("/Volumes/") ? "MacIntel" : "Win32" });
+    mockedIsDirectory.mockResolvedValue(true);
+    expect(await resolveDirectoryOnClick(uri)).toBe(uri + "/");
+    expect(mockedIsDirectory).toHaveBeenCalledWith(path);
+  });
+
+  it.each(["file://server/share/docs", "file:///%2Fserver/share/docs"])(
+    "does not turn %s into a filesystem lookup of another host", async uri => {
+      expect(await resolveDirectoryOnClick(uri)).toBe(uri);
+      expect(mockedIsDirectory).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an unsupported shared file available to the dashboard without probing it", async () => {
+    const file = "\\\\server\\team docs\\table.csv";
+    const links = await resolveTextLocalPathLinks(file, "C:\\work");
+    expect(links.map(link => link.activationUri)).toEqual([file]);
+    expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+  });
+
+  it("stops a bare file at Japanese punctuation on a mounted volume", async () => {
+    const links = await resolveTextLocalPathLinks("資料.pdf。", "/Volumes/share");
+    expect(links.map(link => link.activationUri)).toEqual(["/Volumes/share/資料.pdf"]);
+    expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+  });
+
+  it("only probes known local drives in a mixed batch", async () => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("CD");
+    mockedResolveLocalPathLinks.mockImplementation(async candidates => candidates.map(
+      existingPrefix => ({ existingPrefix, isDir: false }),
+    ));
+    const local = "d:/local/file.md";
+    const other = "K:/team files/talk.docx";
+    const links = await resolveTextLocalPathLinks('"' + local + '" "' + other + '"');
+    expect(mockedResolveLocalPathLinks).toHaveBeenCalledWith([local]);
+    expect(links.map(link => link.activationUri)).toEqual([local, other]);
+  });
+
+  it("does not probe an unknown drive even if drive detection fails", async () => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
+    mockedLocalLinkDrives.mockRejectedValue(new Error("no drive table"));
+    const links = await resolveTextLocalPathLinks("T:/offline/report.xlsx");
+    expect(links.map(link => link.text)).toEqual(["T:/offline/report.xlsx"]);
+    expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+  });
+
+  it.each(["X:\\work\\", "\\\\server\\share\\", "/Volumes/team/"])(
+    "resolves a product version and filename in %s only after the click", async base => {
+      vi.useFakeTimers();
+      vi.stubGlobal("navigator", { platform: base.startsWith("/") ? "MacIntel" : "Win32" });
+      mockedLocalLinkDrives.mockResolvedValue("CD");
+      const text = "mycmux-0.91.5 CHANGELOG.md";
+      const harness = createLinkProviderHarness(text, () => base);
+      try {
+        harness.render();
+        await vi.advanceTimersByTimeAsync(250);
+        harness.scroll();
+        await vi.advanceTimersByTimeAsync(250);
+        const links = await harness.provideLinks();
+        expect(links?.map(link => link.text)).toEqual([text]);
+        expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+        expect(clickedFileExists).not.toHaveBeenCalled();
+        const click = {} as MouseEvent;
+        vi.mocked(clickedFileExists).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        links![0].activate(click, text);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clickedFileExists).toHaveBeenCalledWith(base + text);
+        expect(harness.onActivate).toHaveBeenCalledWith(base + "CHANGELOG.md", click);
+        links![0].activate(click, text);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(harness.onActivate).toHaveBeenLastCalledWith(base + text, click);
+        vi.mocked(clickedFileExists).mockRejectedValueOnce(new Error("access denied"));
+        links![0].activate(click, text);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(harness.onActivate).toHaveBeenNthCalledWith(3, base + text, click);
+      } finally { harness.dispose(); }
+    },
+  );
+
+  it("links a bare versioned document by its full name where it exists and keeps later links separate", async () => {
+    const cwd = "D:\\work";
+    const name = "見積.ver2 修正.xlsx";
+    const csv = "集計.v3 最終.csv";
+    const files = [name, "見積.ver2", "修正.xlsx", "A.docx", "B.xlsx", csv, "最終.csv"].map(file => cwd + "\\" + file);
+    mockedResolveLocalPathLinks.mockImplementation(async candidates => candidates.map(candidate => {
+      const existingPrefix = files.find(file => candidate.startsWith(file));
+      return existingPrefix ? { existingPrefix, isDir: false } : null;
+    }));
+
+    expect(await resolveTextLocalPathLinks(name, cwd)).toEqual([
+      { text: name, index: 0, endIndex: name.length, activationUri: files[0] },
+    ]);
+    expect(mockedResolveLocalPathLinks).toHaveBeenCalledWith([files[0], files[2]]);
+    const links = await resolveTextLocalPathLinks(name + " と A.docx と B.xlsx と " + csv, cwd);
+    expect(links.map(link => link.text)).toEqual([name, "A.docx", "B.xlsx", csv]);
+
+    files.shift();
+    clearLocalPathResolutionCache();
+    const last = "修正.xlsx";
+    expect(await resolveTextLocalPathLinks(name, cwd)).toEqual([
+      { text: last, index: name.indexOf(last), endIndex: name.length, activationUri: cwd + "\\" + last },
+    ]);
+  });
+
+  it.each([
+    ["0.91.5 の CHANGELOG.md を更新した", "CHANGELOG.md"],
+    ["Python 3.12 main.py", "main.py"],
+    ["12.5 KB  report.md", "report.md"],
+    ["mycmux-0.91.5 の CHANGELOG.md を開く", "CHANGELOG.md"],
+    ["v0.91.5 (released) notes.md", "notes.md"],
+  ])("keeps the file after a version or a size clickable in %s", async (text, name) => {
+    vi.stubGlobal("navigator", { platform: "Win32" });
+    mockedLocalLinkDrives.mockResolvedValue("CD");
+    mockedResolveLocalPathLinks.mockImplementation(async candidates => candidates.map(candidate => (
+      candidate.startsWith("D:\\work\\" + name) ? { existingPrefix: "D:\\work\\" + name, isDir: false } : null)));
+    const index = text.indexOf(name);
+    const range = { text: name, index, endIndex: index + name.length };
+    expect(await resolveTextLocalPathLinks(text, "D:\\work")).toEqual([{ ...range, activationUri: "D:\\work\\" + name }]);
+    const harness = createLinkProviderHarness(text, () => "D:\\work");
+    try {
+      expect((await harness.provideLinks())?.map(link => link.text)).toEqual([name]);
+    } finally { harness.dispose(); }
+
+    // No one can ask a shared drive which of the two names exists.
+    mockedResolveLocalPathLinks.mockClear();
+    expect(await resolveTextLocalPathLinks(text, "X:\\work")).toEqual([{ ...range, activationUri: "X:\\work\\" + name }]);
+    expect(mockedResolveLocalPathLinks).not.toHaveBeenCalled();
+  });
+
+  it("resolves bare and relative dashboard files against the supplied folder", async () => {
+    mockedResolveLocalPathLinks.mockImplementation(async candidates => candidates.map(
+      existingPrefix => ({ existingPrefix, isDir: false }),
+    ));
+    const links = await resolveTextLocalPathLinks("docs/file.md report.csv", "/Users/test");
+    expect(links.map(link => link.activationUri)).toEqual(["/Users/test/docs/file.md", "/Users/test/report.csv"]);
   });
 
   it("offers a shared HTML document without probing the share on render or hover", async () => {
@@ -879,8 +1251,7 @@ describe("terminal local file path links", () => {
       );
     const first = createLinkProviderHarness(text, undefined, sessionId);
     void first.provideLinks();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(resolveFirst).toBeDefined()); // Windows asks for its drives first.
     first.dispose();
 
     const second = createLinkProviderHarness(text, undefined, sessionId);
@@ -904,7 +1275,7 @@ describe("terminal local file path links", () => {
     }));
     const harness = createLinkProviderHarness(text);
     const linksPromise = harness.provideLinks();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(resolveLookup).toBeDefined());
     mockedGetTerminalWriteCounter.mockReturnValue(1);
 
     resolveLookup?.([{ existingPrefix: text, isDir: false }]);
@@ -981,6 +1352,7 @@ describe("terminal local file path links", () => {
 
     const firstLinks = first.provideLinks();
     const secondLinks = second.provideLinks();
+    await vi.waitFor(() => expect(resolveLookup).toBeDefined());
     expect(mockedResolveLocalPathLinks).toHaveBeenCalledTimes(1);
     resolveLookup?.([{ existingPrefix: text, isDir: false }]);
 

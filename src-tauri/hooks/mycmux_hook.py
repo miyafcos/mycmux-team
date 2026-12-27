@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import socket
@@ -13,6 +14,13 @@ from typing import Any
 
 
 DEADLINE_SECONDS = 0.5
+# A question, an approval and the end of a reply are worth waiting for: each of
+# two tries gets this long when the first does not arrive. The CLI stops a hook
+# after 5 s, Python's start included.
+RETRIED_DEADLINE_SECONDS = 1.5
+# A refusal comes back at once: the app gets this long before the second try.
+RETRY_GAP_SECONDS = 0.4
+RETRIED_EVENT_KINDS = ("attention_required", "turn_ended", "failed", "cancelled", "rate_limited")
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_REPLY_BYTES = 64 * 1024
 NON_BLOCKING_NOTIFICATION_TYPES = (
@@ -28,6 +36,17 @@ NON_BLOCKING_NOTIFICATION_TYPES = (
     "task_complete",
     "turn_complete",
 )
+# The only notifications that mean an answer is awaited. Any other kind is just
+# a reason for the app to look at the conversation again.
+ASKING_NOTIFICATION_TYPES = ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog")
+HOOK_NAMES = (
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Notification",
+    "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "StopCancelled", "SessionEnd",
+)
+
+# Background work with one of these is over. Any other status, `pending` among
+# them, is work the conversation still waits for.
+ENDED_TASK_STATUSES = ("completed", "failed", "killed", "stopped")
 
 # Grok also runs Stop while it closes a conversation. That is not a finished reply.
 GROK_CLOSING_STOP_REASONS = ("channel_closed", "shutdown")
@@ -60,6 +79,113 @@ def _first_text(payload: dict[str, Any], *keys: str) -> str | None:
         if isinstance(value, str) and value.strip():
             return value
     return None
+
+
+def _label(value: Any, limit: int = 64) -> str | None:
+    """A short name or id. Anything that could carry free text is refused."""
+    if (
+        isinstance(value, str)
+        and 0 < len(value) <= limit
+        and value.isascii()
+        and all(char.isalnum() or char in "-_.: " for char in value)
+    ):
+        return value
+    return None
+
+
+def _cron_field(text: str, low: int, high: int) -> set[int] | None:
+    values: set[int] = set()
+    for part in text.split(","):
+        span, _, step = part.partition("/")
+        first, _, last = span.partition("-")
+        try:
+            start = low if span == "*" else int(first)
+            end = high if span == "*" else int(last) if last else high if step else start
+            stride = int(step) if step else 1
+        except ValueError:
+            return None
+        if stride < 1 or not low <= start <= end <= high:
+            return None
+        values.update(range(start, end + 1, stride))
+    return values
+
+
+def _next_run(cron: dict[str, Any], now: Any = None) -> int | None:
+    """When a scheduled prompt runs next, in Unix ms."""
+    # Only the end of a reply needs it.
+    from datetime import datetime, timedelta
+
+    text = cron.get("schedule") or cron.get("cron")
+    fields = text.split() if isinstance(text, str) else []
+    if len(fields) != 5:
+        return None
+    bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+    parsed = [_cron_field(field, low, high) for field, (low, high) in zip(fields, bounds)]
+    if any(values is None for values in parsed):
+        return None
+    minutes, hours, days, months, weekdays = parsed
+    weekdays = {day % 7 for day in weekdays}
+    # As cron does it: with a day and a weekday both given, either will do.
+    either = not fields[2].startswith("*") and not fields[4].startswith("*")
+    now = now or datetime.now()
+    # A one-time prompt for a date whose minute went by during a long reply runs
+    # when the reply ends: it is due at that passed time, not a year from now.
+    once = cron.get("recurring") is False and fields[2] != "*" and fields[3] != "*"
+    after = now - timedelta(days=1) if once else now
+    for ahead in range(367):
+        day = after + timedelta(days=ahead)
+        if day.month not in months:
+            continue
+        on_day, on_weekday = day.day in days, day.isoweekday() % 7 in weekdays
+        if not (on_day or on_weekday if either else on_day and on_weekday):
+            continue
+        for hour in sorted(hours):
+            for minute in sorted(minutes):
+                at = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if at > after:
+                    return int(at.timestamp() * 1000)
+    return None
+
+
+def _tool_key(hook_cap: str, payload: dict[str, Any]) -> str | None:
+    """Ties an approval to its tool call: the approval hook has no tool id."""
+    name = payload.get("tool_name")
+    if not isinstance(name, str) or "tool_input" not in payload:
+        return None
+    text = name + "\n" + json.dumps(payload["tool_input"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hmac.new(hook_cap.encode("utf-8"), text.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()[:16]
+
+
+def _details(payload: dict[str, Any], event_kind: str) -> dict[str, Any]:
+    """Names, counts and times the app may keep. Never a prompt, command or reply."""
+    details: dict[str, Any] = {}
+    if payload.get("hook_event_name") in HOOK_NAMES:
+        details["hook"] = payload["hook_event_name"]
+    for key in ("tool_name", "tool_use_id"):
+        value = _label(payload.get(key), 128)
+        if value is not None:
+            details[key] = value
+    if event_kind == "session_terminated":
+        reason = _label(payload.get("reason"))
+        if reason is not None:
+            details["reason"] = reason
+    if event_kind == "turn_ended":
+        # A missing list stays missing: the app must not read it as "nothing left".
+        tasks = payload.get("background_tasks")
+        if isinstance(tasks, list):
+            details["background_tasks"] = [
+                {"type": _label(task.get("type")) or "other", "running": task.get("status") not in ENDED_TASK_STATUSES}
+                for task in tasks if isinstance(task, dict)
+            ]
+        crons = payload.get("session_crons")
+        if isinstance(crons, list):
+            runs = [(_label(cron.get("id"), 128) or "", run) for cron in crons
+                    if isinstance(cron, dict) and (run := _next_run(cron))]
+            # None says nothing is scheduled; a schedule that cannot be read says nothing.
+            if runs or not crons:
+                details["cron_runs"] = runs
+                details["resume_at"] = min((run for _, run in runs), default=None)
+    return details
 
 
 def _identity(payload: dict[str, Any], provider: str, event_kind: str) -> dict[str, Any] | None:
@@ -143,6 +269,23 @@ def _exchange(stream: socket.socket, request: dict[str, Any], deadline: float) -
     return parsed if isinstance(parsed, dict) else None
 
 
+def _deliver(port: int, hook_cap: str, body: dict[str, Any], deadline: float) -> bool:
+    """False when another try could still get the event through."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=remaining) as stream:
+            reply = _exchange(
+                stream,
+                {"id": 1, "hook_cap": hook_cap, "cmd": "hook.observe", "body": body},
+                deadline,
+            )
+    except (OSError, ValueError):
+        return False
+    return reply is not None and (bool(reply.get("ok")) or reply.get("retryable") is not True)
+
+
 def _is_cursor_hook_payload(payload: dict[str, Any]) -> bool:
     """Inherited Cursor env alone must never suppress a nested Claude Code."""
     return bool(os.environ.get("CURSOR_VERSION")) and (
@@ -162,7 +305,8 @@ def _is_cursor_hook_payload(payload: dict[str, Any]) -> bool:
 
 
 def _run() -> None:
-    deadline = time.monotonic() + DEADLINE_SECONDS
+    started = time.monotonic()
+    fired_at = int(time.time() * 1000)
     hook_cap = os.environ.get("MYCMUX_HOOK_CAP")
     if not hook_cap:
         return
@@ -191,6 +335,7 @@ def _run() -> None:
     if provider == "claude" and _is_cursor_hook_payload(payload):
         return
     notification_type = payload.get("notification_type") or payload.get("notificationType")
+    wire_kind = event_kind
     subagent = False
     prompt_id = None
     own_request_only = False
@@ -221,8 +366,16 @@ def _run() -> None:
             event_kind = "turn_active"
         else:
             return
-    elif event_kind == "attention_required" and notification_type in NON_BLOCKING_NOTIFICATION_TYPES:
-        return
+    elif event_kind == "attention_required":
+        if notification_type in NON_BLOCKING_NOTIFICATION_TYPES:
+            return
+        # Codex only reports approvals here; the others also send notifications.
+        if (
+            provider != "codex"
+            and payload.get("hook_event_name") != "PermissionRequest"
+            and notification_type not in ASKING_NOTIFICATION_TYPES
+        ):
+            event_kind = "notice"
     body = _identity(payload, provider, event_kind)
     if body is None:
         return
@@ -250,29 +403,24 @@ def _run() -> None:
         if provider != "claude" or source not in ("startup", "resume", "clear", "compact", "fork"):
             return
         body["source"] = source
+    body["fired_at"] = fired_at
+    body.update(_details(payload, event_kind))
+    if wire_kind == "pre_tool_use" or payload.get("hook_event_name") == "PermissionRequest":
+        tool_key = _tool_key(hook_cap, payload)
+        if tool_key is not None:
+            body["tool_key"] = tool_key
+    if notification_type is not None:
+        body["notification_type"] = _label(notification_type) or "other"
     port_text = (_runtime_dir() / "mycmux.port").read_text(encoding="utf-8").strip()
     port = int(port_text)
     if not 1 <= port <= 65535:
         return
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return
-    with socket.create_connection(("127.0.0.1", port), timeout=remaining) as stream:
-        health = _exchange(
-            stream,
-            {"id": 1, "hook_cap": hook_cap, "cmd": "hook.health", "body": {}},
-            deadline,
-        )
-        if not health or not health.get("ok"):
-            return
-        result = health.get("result")
-        if not isinstance(result, dict) or result.get("protocol_major") != 1:
-            return
-        _exchange(
-            stream,
-            {"id": 2, "hook_cap": hook_cap, "cmd": "hook.observe", "body": body},
-            deadline,
-        )
+    retried = event_kind in RETRIED_EVENT_KINDS
+    wait = RETRIED_DEADLINE_SECONDS if retried else DEADLINE_SECONDS
+    # The second try sends the same body, so the app can tell it is the same event.
+    if not _deliver(port, hook_cap, body, started + wait) and retried:
+        time.sleep(max(0.0, min(RETRY_GAP_SECONDS, started + wait - time.monotonic())))
+        _deliver(port, hook_cap, body, min(time.monotonic() + wait, started + 2 * wait))
 
 
 def main() -> int:

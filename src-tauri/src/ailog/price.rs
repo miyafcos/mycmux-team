@@ -81,6 +81,9 @@ impl ModelProvider {
     }
 }
 
+pub(crate) const HAIKU_LONG_CONTEXT: i64 = 100_000;
+pub(crate) const GPT_LONG_CONTEXT: i64 = 272_000;
+
 /// Per-million-token rates in USD.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Price {
@@ -188,6 +191,14 @@ pub const DEFAULT_PRICES: &[(&str, Price)] = &[
         },
     ),
     ("gpt-6-astra", Price::openai_cached(10.0, 50.0, 1.0)),
+    // https://developers.openai.com/api/docs/models/gpt-6.1-terra
+    (
+        "gpt-6.1-terra",
+        Price {
+            cache_write_1h: 2.50,
+            ..Price::openai_cached(1.0, 5.0, 0.05)
+        },
+    ),
     ("gpt-6.1-sol", Price::openai_cached(2.0, 10.0, 0.10)),
     ("gpt-6-sol", Price::openai_cached(2.0, 10.0, 0.20)),
     ("gpt-6-luna", Price::openai_cached(0.10, 0.50, 0.01)),
@@ -489,18 +500,19 @@ impl PriceTable {
         if row.source != "default" {
             return Some(price);
         }
-        if row.model == "haiku-5.5" && context_tokens > 100_000 {
+        if row.model == "haiku-5.5" && context_tokens > HAIKU_LONG_CONTEXT {
             // Claude's >100K tier uses $0.50 / $2.50 per MTok, with its
             // published cache hit and write prices at this input rate.
             return Some(Price::anthropic(0.50, 2.50));
         }
-        if context_tokens > 272_000
+        if context_tokens > GPT_LONG_CONTEXT
             && matches!(
                 row.model.as_str(),
                 "gpt-6.3-astra"
                     | "gpt-6.2-astra"
                     | "gpt-6.2-sol"
                     | "gpt-6-astra"
+                    | "gpt-6.1-terra"
                     | "gpt-6.1-sol"
                     | "gpt-6-sol"
                     | "gpt-6-luna"
@@ -618,8 +630,9 @@ pub fn seed_defaults(conn: &Connection) -> Result<(), String> {
              source, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'default', ?7)",
         )
         .map_err(|err| format!("prepare price insert: {err}"))?;
+    let mut inserted = 0;
     for (model, price) in DEFAULT_PRICES {
-        stmt.execute(rusqlite::params![
+        inserted += stmt.execute(rusqlite::params![
             model,
             price.input,
             price.output,
@@ -629,6 +642,14 @@ pub fn seed_defaults(conn: &Connection) -> Result<(), String> {
             now,
         ])
         .map_err(|err| format!("seed price {model}: {err}"))?;
+    }
+    // Schema initialization seeds missing rows before the catalog migration.
+    // Combine additions and corrections into a single generation change.
+    if inserted > 0 {
+        conn.execute(
+            "INSERT OR IGNORE INTO index_state(key,value) VALUES ('price_defaults_added','1')",
+            [],
+        ).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

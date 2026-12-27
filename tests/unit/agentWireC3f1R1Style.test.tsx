@@ -224,7 +224,8 @@ function substitute(el: Element, value: string, env: Env): string {
 function customValue(el: Element, name: string, env: Env): string | undefined {
   for (let cur: Element | null = el; cur; cur = cur.parentElement) {
     const raw = cascaded(cur, name, env);
-    if (raw !== undefined) return substitute(cur, raw, env);
+    // A custom property set to `initial` has no value, so var() takes its fallback.
+    if (raw !== undefined) return raw === "initial" ? undefined : substitute(cur, raw, env);
   }
   return undefined;
 }
@@ -359,8 +360,9 @@ const fixed = (value: number) => Math.round(value * 100) / 100;
 // ---------------------------------------------------------------- F1B-03
 
 describe("F1B-03 the same speech has the same size at both entrances, and follows the reader's scale", () => {
-  // The reading size is the theme's --cmux-font-size-md (which the reader's scale and density move) times 14 / 13,
-  // so it is T3's text-sm (14px) at the standard setting; h1 is T3's 1.25rem / .875rem of it and the table is as big.
+  // The reading size is the theme's --cmux-font-size-md (which the reader's scale and density move) times 14 / 13 in
+  // whole pixels, the one conversation size, so it is T3's text-sm (14px) at the standard setting; h1 is T3's
+  // 1.25rem / .875rem of it and the table is as big.
   const measure = (host: HTMLElement, env: Env) => {
     const body = articleOf(host, "assistant").querySelector("[data-trial-markdown]")!;
     const table = body.querySelector("table")!;
@@ -377,19 +379,20 @@ describe("F1B-03 the same speech has the same size at both entrances, and follow
       const pane = measure(mount("pane", setting), env);
       const dashboard = measure(mount("dashboard", setting), env);
       expect(dashboard).toEqual(pane);
-      const body = fixed(md(setting) * 14 / 13);
+      const body = Math.round(md(setting) * 14 / 13);
       expect([pane.body![0], pane.p![0], pane.li![0], pane.table![0], pane.td![0], pane.th![0]]).toEqual([body, body, body, body, body, body]);
       expect(pane.h1![0]).toBeCloseTo(body * 1.4286, 1);
       if (setting.name === "standard") expect([pane.body![0], pane.h1![0], pane.table![0]]).toEqual([14, 20, 14]);
     });
 
     it(`follows a larger scale at both entrances alike: --cmux-font-size-md at 16px reads at 16 x 14 / 13 (trial sheet ${orderName})`, () => {
-      const setting = settings[0]!;
-      const pane = measure(mount("pane", setting, THEMES[0]!, { "--cmux-font-size-md": "16px" }), env);
-      const dashboard = measure(mount("dashboard", setting, THEMES[0]!, { "--cmux-font-size-md": "16px" }), env);
+      // 1.25 x the standard 13px is 16px.
+      const setting = { ...settings[0]!, uiFontScale: 1.25 };
+      expect(md(setting)).toBe(16);
+      const pane = measure(mount("pane", setting), env);
+      const dashboard = measure(mount("dashboard", setting), env);
       expect(dashboard).toEqual(pane);
-      expect(pane.body![0]).toBe(fixed(16 * 14 / 13));
-      expect(pane.body![0]).toBeGreaterThan(17);
+      expect(pane.body![0]).toBe(Math.round(16 * 14 / 13));
       expect(pane.table![0]).toBe(pane.body![0]);
       expect(pane.h1![0]).toBeCloseTo(pane.body![0]! * 1.4286, 1);
       expect(pane.h1![0]).toBeGreaterThan(20);

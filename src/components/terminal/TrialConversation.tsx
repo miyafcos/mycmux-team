@@ -12,7 +12,7 @@ import { TrialShineContext } from "../../lib/trialShine";
 import { trialAnswering } from "../../lib/trialWorkLog";
 import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import {
-  closeTrialConversation, editTrialDraft, editTrialQuestion, loadTrialHistory, openTrialConversation, refreshTrialWindow, respondToTrialRequest,
+  closeTrialConversation, editTrialDraft, editTrialQuestion, loadTrialHistory, openTrialConversation, refreshTrialWindow, respondToTrialRequest, retryTrialStatus,
   stopTrialTurn, submitTrialDraft, trialError, trialHistoryNotice, trialHistoryUnread, trialStartingNote, trialTerminalNote, useTrialConversationStore, useTrialEntry, type TrialQuestionDraft,
 } from "../../stores/trialConversationStore";
 import { ChatTranscript } from "../dashboard/ChatTranscript";
@@ -71,15 +71,15 @@ function TrialConversationView({ tab, visible, shown }: {
   const steerOff = row.ownsLive && activity === "turning" && (claude ? current?.steer !== true : current?.steer === false);
   const silent = row.ownsLive && current?.noResponse === true && (activity === "turning" || activity === "sending");
   const unverifiedVersion = row.ownsLive ? current?.versionUnverified : undefined;
-  const stopping = row.recovery === "trial_connection_stopping";
-  const resumable = !row.legacyCodex && row.recovery !== "trial_connection_unsaved" && row.recovery !== "trial_recovery_held_start";
+  const stopping = !row.statusFailed && row.recovery === "trial_connection_stopping";
+  const resumable = !row.statusFailed && !row.transcriptUnreadable && !row.legacyCodex && row.recovery !== "trial_connection_unsaved" && row.recovery !== "trial_recovery_held_start";
   const resumeOnSend = (activity === "stopped" || stopping && row.hasHistory)
     && !trialAgentUnavailableReason(agentWireTrialBoot(), agent);
   const tooLarge = claude && trialClaudeDraftTooLarge(row.draft);
   const canSend = resumable && !disabled && !row.sendAfterStop && !pending.length && !replaying && !steerOff
     && !tooLarge && !(claude && unavailable)
     && (activity === "ready" || activity === "turning" || !!resumeOnSend);
-  const showResume = row.stopped && resumable;
+  const showResume = row.stopped && resumable && row.rollout !== "missing";
   const resumeDisabled = disabled || !!unavailable;
   const hasEarlier = Boolean(row.history?.pages[0] && row.history.pages[0].start !== "0");
   const items = row.live?.items ?? row.savedRows ?? [];
@@ -91,7 +91,7 @@ function TrialConversationView({ tab, visible, shown }: {
     && (row.stopped || (row.ownsLive && (resumed || row.live?.omitted))));
   const visiblyFailed = current?.lastTurn?.status === "failed";
   const rateWindow = row.live?.rateLimits?.windows.find(window => window.usedPercent !== null);
-  const error = row.error ?? (row.live?.error && (acp && row.live.error.includes("trial_cancel_unconfirmed")
+  const error = row.error ?? (!row.statusFailed && !row.transcriptUnreadable && row.live?.error && (acp && row.live.error.includes("trial_cancel_unconfirmed")
     ? trialCancelUnconfirmedNoticeMessage(agent) : trialError(row.live.error, agent)));
   const terminalRefusal = error === trialTerminalNote;
   // What the agent runs with now, by its own names; the view does not change either.
@@ -103,9 +103,11 @@ function TrialConversationView({ tab, visible, shown }: {
       <div className="trial-conversation__status">
         {row.closeRunning ? "タブを閉じています…" : null}
         {!row.closeRunning && row.checking ? "会話を確認しています…" : null}
-        {!row.closeRunning && row.starting ? trialStartingNote(agent) : null}
+        {!row.closeRunning && row.starting ? row.rollout === "pending" ? "会話の記録を確認しています…" : trialStartingNote(agent) : null}
         {!row.closeRunning && !row.starting && !row.checking && activity === "stopped" ? "停止中" : null}
         {!row.closeRunning && !row.starting && !row.checking && !stopping && activity === "unknown" ? "会話の状態を確認できません" : null}
+        {row.statusFailed && !placementError && <button type="button" disabled={disabled}
+          onClick={() => void retryTrialStatus(tab.tabId)}>もう一度確認する</button>}
         {activity === "sending" ? "送信中…" : null}
         {shown && settings?.mode === "plan" && <span>計画モード</span>}
         {replaying ? "前の会話を読み込んでいます。" : null}
@@ -118,7 +120,7 @@ function TrialConversationView({ tab, visible, shown }: {
         {showResume && <button type="button" disabled={resumeDisabled}
           onClick={() => void openTrialConversation(tab.place, tab.tabId, agent === "codex" ? undefined : agent)}>会話を続ける</button>}
         {row.stopped && unavailable && <span data-trial-unavailable>{unavailable}</span>}
-        {claude && activity === "unknown" && row.claudeCancel && row.claudeCancel.allocation === tab.allocation
+        {claude && !row.statusFailed && activity === "unknown" && row.claudeCancel && row.claudeCancel.allocation === tab.allocation
           && <button type="button" disabled={disabled || !!unavailable}
             onClick={() => void openTrialConversation(tab.place, tab.tabId, agent)}>もう一度止めてから続ける</button>}
         {activeTurn && <button type="button" disabled={disabled} onClick={() => void stopTrialTurn(tab.tabId, activeTurn)}>応答を止める</button>}
@@ -129,7 +131,14 @@ function TrialConversationView({ tab, visible, shown }: {
       </div>
       {row.legacyCodex && <LegacyCodexNotice key={tab.tabId} legacy={row.legacyCodex} />}
       {row.rollout === "missing" && <div role="status">会話の記録がありません。送ると、新しい会話として始めます。</div>}
-      {row.recovery && row.rollout !== "missing" && <div role="status">{trialError(row.recovery, claude ? agent : undefined)}
+      {row.recovery && row.rollout !== "missing" && (!row.statusFailed || row.recovery === "trial_recovery_held_start")
+        && <div role="status">{trialError(row.recovery, claude ? agent : undefined)}
+        {row.sendAfterStop && "止まったら送信します。"}
+        {agent === "codex" && row.recovery === "trial_recovery_held_start" && !row.statusFailed && !placementError && <>
+          <button type="button" disabled={resumeDisabled}
+            onClick={() => void openTrialConversation(tab.place, tab.tabId)}>もう一度確認する</button>
+          前の Codex が動いていれば、止めてから会話を続けます。
+        </>}
         {row.recovery === "trial_connection_stop_failed" && <button type="button" disabled={disabled || (claude && !!unavailable)}
           onClick={() => void openTrialConversation(tab.place, tab.tabId, claude ? agent : undefined)}>もう一度止めてから続ける</button>}
       </div>}
@@ -143,6 +152,11 @@ function TrialConversationView({ tab, visible, shown }: {
       {placementError && <div role="alert" className="trial-conversation__error">
         {placementError}
         <button type="button" disabled={refreshing} onClick={() => void refreshTrialWindow()}>もう一度確認する</button>
+      </div>}
+      {row.transcriptUnreadable && <div role="alert" className="trial-conversation__error">
+        {trialError("trial_claude_transcript_unreadable", agent)}
+        <button type="button" disabled={resumeDisabled}
+          onClick={() => void openTrialConversation(tab.place, undefined, agent)}>新しい会話を始める</button>
       </div>}
       {error && !terminalRefusal && <div role="alert" className="trial-conversation__error">{error}</div>}
       <ChatTranscript trial={{ agent, items, omitted: row.live?.omitted === true,
@@ -182,7 +196,7 @@ function TrialConversationView({ tab, visible, shown }: {
         readOnly={!!row.legacyCodex || disabled || (!row.ownsLive && !row.stopped && !stopping)}
         canSend={canSend}
         sending={row.busy === true}
-        label={activity === "turning" && !steerOff ? "途中で追加" : "送信"}
+        label={row.replaceMissing ? "新しい会話に送る" : activity === "turning" && !steerOff ? "途中で追加" : "送信"}
         onChange={draft => editTrialDraft(tab.tabId, draft)}
         onSend={() => void submitTrialDraft(tab.tabId)}
       />
@@ -340,6 +354,7 @@ export function TrialRequestCard({ request, agent = "codex", verified, versionUn
             // The ACP ports put a fixed "Question" where Codex's questions have their own heading.
             (acp && question.header === "Question") || !question.header ? "質問" : display(question.header)}</legend>
           <p>{display(question.question)}{multiple && "（複数選択可）"}</p>
+          {agent === "gemini" && question.reason && <pre className="trial-request__reason" tabIndex={0}>{visibleApprovalText(question.reason)}</pre>}
           {question.options?.map((option, index) => <label key={option.label} className="trial-conversation__option">
             <input type={multiple ? "checkbox" : "radio"} name={group + question.id}
               checked={multiple ? selected.includes(option.label) : !draft?.other && draft?.text === option.label}

@@ -91,7 +91,7 @@ describe("saved account choices in workspace setup", () => {
     try {
       const onLaunch = vi.fn();
       await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
-      await click("2 Columns");
+      await click("2列");
       await selectProvider(0, "codex");
       await selectProvider(1, "grok");
       const [codex, grok] = accountRows();
@@ -136,7 +136,7 @@ describe("saved account choices in workspace setup", () => {
 it("stops opening both slots when a selected home is removed during the other slot check", async () => {
   const onLaunch = vi.fn();
   await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
-  await click("2 Columns");
+  await click("2列");
   await selectProvider(0, "codex");
   await selectProvider(1, "grok");
   const [codex, grok] = accountRows();
@@ -266,7 +266,7 @@ it.each(sharedProviderCases)("keeps separate $provider choices after ready=$read
   const fixture = installSameProviderFixture(provider);
   const onLaunch = vi.fn();
   await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
-  await click("2 Columns");
+  await click("2列");
   await selectProvider(0, provider);
   await selectProvider(1, provider);
   const [first, second] = accountRows();
@@ -309,7 +309,10 @@ it.each(providers)("reads the saved %s choice after fully closing and reopening 
   await act(async () => focused.focus());
   fixture.save();
   await changed();
+  expect(document.activeElement).toBe(focused);
   await act(async () => root.render(render(true)));
+  expect(document.activeElement).toBe(host.querySelector("input"));
+  await act(async () => focused.focus());
   await selectProvider(0, provider);
   const row = accountRows()[0];
   expect(button("Saved account", row).getAttribute("aria-pressed")).toBe("false");
@@ -326,7 +329,7 @@ describe("L12b FIX5 workspace account checks", () => {
       const onLaunch = vi.fn();
       await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
       if (scenario === "second slot fails") {
-        await click("2 Columns");
+        await click("2列");
         await selectProvider(0, "grok");
         await click("grok a", accountRows()[0]);
       }
@@ -362,7 +365,7 @@ describe("L12b FIX5 workspace account checks", () => {
       const available = order === "both slots available";
       await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
       if (!single) {
-        await click("2 Columns");
+        await click("2列");
         await selectProvider(0, "codex");
         await click("codex a", accountRows()[0]);
       }
@@ -450,7 +453,7 @@ describe("L12b FIX6 setup list results", () => {
       const rowCount = order === "single slot" ? 1 : 2;
       await act(async () => root.render(<WorkspaceSetup onLaunch={onLaunch} onCancel={() => {}} />));
       if (rowCount === 2) {
-        await click("2 Columns");
+        await click("2列");
         await selectProvider(1, "codex");
         await click("codex a", accountRows()[1]);
       }

@@ -365,7 +365,7 @@
   cursor: pointer;
 }
 
-.cmux-tab-grouping-button:hover:not(:disabled) {
+.cmux-tab-grouping-button:hover:not(:disabled):not(.is-primary) {
   background: var(--cmux-surface-raised);
 }
 
@@ -432,11 +432,50 @@
 .cmux-tab-grouping-columns {
   display: grid;
   gap: var(--cmux-space-3);
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  /* Side by side as they will be, up to ten: never wrapped onto a second row. */
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+
+.cmux-tab-grouping-kindbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cmux-space-7);
+}
+
+.cmux-tab-grouping-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--cmux-space-3);
+}
+
+.cmux-tab-grouping-stepper > .cmux-tab-grouping-note {
+  margin: 0;
+}
+
+.cmux-tab-grouping-stepper output {
+  min-width: 2ch;
+  text-align: center;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.cmux-tab-grouping-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cmux-space-2) var(--cmux-space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--cmux-text-secondary);
+  font-size: var(--cmux-font-size-xs);
 }
 
 .cmux-tab-grouping-pane {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
   gap: var(--cmux-space-2);
   min-width: 0;
   border-radius: 3px;
@@ -464,6 +503,8 @@
 .cmux-tab-grouping-chip {
   display: flex;
   min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   flex-direction: column;
   gap: 2px;
   border: 0;
@@ -600,7 +641,12 @@ button.cmux-tab-grouping-chip {
   background: var(--cmux-surface);
 }
 
+.cmux-tab-grouping-editpane-head > input {
+  max-width: 100%;
+}
+
 .cmux-tab-grouping-editpane-head {
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--cmux-border-hairline);
   padding: var(--cmux-space-3) var(--cmux-space-5);
   color: var(--cmux-text-secondary);
@@ -1043,6 +1089,28 @@ button.cmux-tab-grouping-chip {
 .cmux-tab-grouping .cmux-tab-grouping-lineage-item[data-lineage-orphan="true"] > .cmux-tab-grouping-chip,
 .cmux-tab-grouping .cmux-tab-grouping-lineage-item[data-lineage-cycle="true"] > .cmux-tab-grouping-chip {
   border-style: dashed;
+}
+
+@container (max-width: 13em) {
+  .cmux-tab-grouping-live-age {
+    display: none;
+  }
+}
+
+@container (max-width: 8em) {
+  .cmux-tab-grouping-live-agent {
+    display: none;
+  }
+
+  .cmux-tab-grouping-chip,
+  .cmux-tab-grouping-editpane-head {
+    padding-inline: var(--cmux-space-1);
+  }
+
+  .cmux-tab-grouping .cmux-tab-grouping-lineage .cmux-tab-grouping-lineage {
+    margin-inline-start: 0;
+    padding-inline-start: var(--cmux-space-1);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

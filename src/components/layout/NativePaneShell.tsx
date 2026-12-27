@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import WorkspaceView from "../workspace/WorkspaceView";
 import PaneDragOverlay from "../workspace/PaneDragOverlay";
 import { buildThemeVars } from "./themeVars";
+import { attachGlobalFontZoom } from "../terminal/terminalMouseInputFilter";
 import { isMacPlatform } from "../../lib/keybindings";
 import { useThemeStore } from "../../stores/themeStore";
 import { useTearoutStore, regrabTearoutWindow } from "../../lib/tearout/runtime";
@@ -12,7 +13,7 @@ import { useWorkspaceListStore } from "../../stores/workspaceListStore";
 import { hasDirtyArtifactDrafts, type ArtifactDiscardConsent } from "../../stores/artifactDraftStore";
 import { windowHasUnsentDrafts } from "../../lib/tearout/dockDrafts";
 import { confirmPaneClose } from "../../lib/paneCloseConfirmation";
-import { getTabDisplayLabel } from "../../lib/tabDisplayLabel";
+import { useDetachedPaneTitle } from "./useDetachedPaneTitle";
 import { closePreparedTrialWindow, closeWindowWorkspacesAndDestroy, prepareTrialWindowClose } from "./SocketListener";
 import { agentWireTrialBoot, cancelPreparedTrialClose, trialClosePresentation } from "../../lib/agentWireProduct";
 import { tearoutStrings } from "./tearoutStrings";
@@ -31,6 +32,7 @@ import { useDashboardViewStore } from "../../stores/dashboardViewStore";
 import { mountDetachedDashboardHost } from "../../lib/dashboardHost";
 import { handleDetachedDashboardKey } from "../../lib/detachedDashboardKeys";
 import { reopenClosedTrialWindow } from "../../lib/trialClosedTab";
+import { reopenLatestClosedTab } from "../../lib/closedTabRestore";
 import { TAB_RESTORE_CLOSED_EVENT } from "./tabSweep";
 import { localTearoutRefusal, LocalTearoutRefusal } from "../../lib/tearout/operation";
 import { recordTearoutRefusal } from "../../lib/tearout/refusal";
@@ -42,7 +44,7 @@ export default function NativePaneShell() {
   const workspaces = useWorkspaceListStore((state) => state.workspaces);
   const panes = workspaces.flatMap((workspace) => workspace.panes);
   const tabs = panes.flatMap((pane) => pane.tabs);
-  const title = tabs.length === 1 ? getTabDisplayLabel(tabs[0]) : tearoutStrings.windowTitle(tabs.length);
+  const title = useDetachedPaneTitle(tabs);
   const [failed, setFailed] = useState(false);
   const [closing, setClosing] = useState(false);
   const stopBand = useRef(() => {});
@@ -54,6 +56,8 @@ export default function NativePaneShell() {
   const bandRecordId = useRef<string | null>(null);
   const dashboardOpen = useDashboardViewStore(state => state.open);
   useLayoutEffect(mountDetachedDashboardHost, []);
+  // A torn-out window has no window-wide zoom; only its conversations take Ctrl+wheel here.
+  useEffect(() => attachGlobalFontZoom(window, { conversationOnly: true }), []);
   useLayoutEffect(() => {
     if (tabs.length) return;
     // A native tearout window can remain mounted while its last tab returns.
@@ -61,12 +65,13 @@ export default function NativePaneShell() {
       pinnedChatColumnTabIds: [], previewColumn: null, yourTurnTabId: null, pendingDashboardRequest: null, userTurnRequests: {} });
   }, [tabs.length]);
   useEffect(() => {
-    const reopen = agentWireTrialBoot() ? () => { void reopenClosedTrialWindow(); } : undefined;
+    const reopen = agentWireTrialBoot() ? () => { void reopenClosedTrialWindow(); }
+      : () => { void reopenLatestClosedTab(undefined, { sameWorkspaces: true }); };
     const keydown = (event: KeyboardEvent) => handleDetachedDashboardKey(event, undefined, reopen);
-    if (reopen) window.addEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
+    window.addEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
     window.addEventListener("keydown", keydown);
     return () => {
-      if (reopen) window.removeEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
+      window.removeEventListener(TAB_RESTORE_CLOSED_EVENT, reopen);
       window.removeEventListener("keydown", keydown);
     };
   }, []);
@@ -227,7 +232,7 @@ export default function NativePaneShell() {
           background: "transparent", color: "inherit", cursor: "pointer" }}>{"\u00d7"}</button>
       </>}
     </div>
-    {failed && <div role="alert" style={{ fontSize: 12, padding: "4px 10px", color: "var(--cmux-red)" }}>{tearoutStrings.failed}</div>}
+    {failed && <div role="alert" style={{ fontSize: "var(--cmux-text-12)", padding: "4px 10px", color: "var(--cmux-red)" }}>{tearoutStrings.failed}</div>}
     <DetachedDashboardSurface><div style={{ flex: 1, minHeight: 0, position: "relative" }}><WorkspaceView /></div></DetachedDashboardSurface>
     <PaneDragOverlay />
   </div>;

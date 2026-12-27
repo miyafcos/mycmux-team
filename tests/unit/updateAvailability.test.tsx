@@ -9,18 +9,23 @@ const mocks = vi.hoisted(() => ({
   relaunch: vi.fn(),
   invoke: vi.fn(),
   prepareDrafts: vi.fn(),
+  pushToast: vi.fn(),
   close: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...await importOriginal<object>(),
+  invoke: mocks.invoke,
+  Channel: class {},
+}));
 vi.mock("../../src/components/feedback/FeedbackDestinationSection", () => ({
   FeedbackDestinationSection: () => null,
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.0.0" }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ label: "main" }) }));
 vi.mock("../../src/stores/toastStore", () => ({
-  useToastStore: { getState: () => ({ pushToast: vi.fn() }) },
+  useToastStore: { getState: () => ({ pushToast: mocks.pushToast }) },
 }));
 
 let updater: typeof import("../../src/lib/forcedAutoUpdater");
@@ -70,20 +75,22 @@ async function advance(ms: number) {
 async function start() {
   await act(async () => { stops.push(scheduler.startAutomaticUpdateChecks()); });
 }
-async function event(name: "online" | "visibilitychange") {
+async function event(name: "online" | "visibilitychange" | "focus") {
   await act(async () => {
-    (name === "online" ? window : document).dispatchEvent(new Event(name));
+    (name === "visibilitychange" ? document : window).dispatchEvent(new Event(name));
   });
 }
 
 beforeEach(async () => {
   vi.resetModules();
+  localStorage.removeItem("mycmux.lastUpdateCheck");
   vi.resetAllMocks();
   vi.useFakeTimers();
   vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => window.setTimeout(() => callback(performance.now()), 16));
   vi.spyOn(window, "cancelAnimationFrame").mockImplementation((frame) => window.clearTimeout(frame));
   vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
   vi.stubEnv("DEV", false);
+  vi.stubGlobal("__MYCMUX_RELEASE_NOTES__", { version: "1.0.0", body: "" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -107,15 +114,15 @@ beforeEach(async () => {
   mocks.close.mockResolvedValue(undefined);
   context = await import("../../src/lib/windowContext");
   context.setWindowRole(true);
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  stops = [];
   updater = await import("../../src/lib/forcedAutoUpdater");
   availability = (await import("../../src/stores/updateAvailabilityStore")).useUpdateAvailabilityStore;
   scheduler = await import("../../src/lib/updateAvailabilityScheduler");
   UpdateButton = (await import("../../src/components/layout/UpdateButton")).UpdateButton;
   AppInfoTab = (await import("../../src/components/settings/tabs/AppInfoTab")).AppInfoTab;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-  stops = [];
 });
 afterEach(async () => {
   stops.forEach((stop) => stop());
@@ -210,6 +217,29 @@ describe("update mark and confirmation", () => {
     expect(mocks.relaunch).not.toHaveBeenCalled();
   });
 
+  it("keeps the update available after returning from an unconfirmed layout save", async () => {
+    await discover();
+    mocks.downloadAndInstall.mockRejectedValueOnce("update_save_cancelled");
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "skipped", updateInstalled: false });
+    expect(availability.getState()).toMatchObject({ state: "available", version: "1.1.0", message: "" });
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
+    expect(mocks.downloadAndInstall).toHaveBeenCalledTimes(2);
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
+  });
+
+  it("lets the user return from an unsaved restart and retry without reinstalling", async () => {
+    await discover();
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 1, dirty: false })
+      .mockRejectedValueOnce("update_save_cancelled");
+    expect(await updater.installAvailableUpdate()).toMatchObject({ skipped: true, updateInstalled: true });
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(availability.getState().message).toContain("再起動");
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
+    expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
+  });
+
   it("0912-010 refuses a missing window response and allows a fresh check", async () => {
     mocks.prepareDrafts.mockRejectedValueOnce("update_drafts_unconfirmed");
     await discover();
@@ -228,6 +258,16 @@ describe("update mark and confirmation", () => {
     expect(mocks.prepareDrafts).toHaveBeenCalledOnce();
     expect(mocks.relaunch).not.toHaveBeenCalled();
     expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
+  });
+
+  it("starts the restart hold timeout after the user answers the save question", async () => {
+    await discover();
+    mocks.prepareDrafts.mockResolvedValueOnce({ attempt: 1, dirty: false }).mockImplementationOnce(() => {
+      vi.setSystemTime(Date.now() + 31_000);
+      return { attempt: 2, dirty: false, heldAt: Date.now() };
+    });
+    expect(await updater.installAvailableUpdate()).toMatchObject({ phase: "ready", updateInstalled: true });
+    expect(mocks.relaunch).toHaveBeenCalledOnce();
   });
 
   it("0912-010 never relaunches on an expired reply and releases only that hold", async () => {
@@ -358,6 +398,26 @@ describe("update mark and confirmation", () => {
     expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
   });
 
+  it("ends the settings check even if a separate installation is waiting for draft confirmation", async () => {
+    await discover();
+    const drafts = deferred<{ attempt: number; dirty: boolean }>();
+    mocks.prepareDrafts.mockReturnValueOnce(drafts.promise);
+    const installation = updater.installAvailableUpdate();
+    await act(async () => {});
+    await mount(createElement(AppInfoTab));
+    await click("更新を確認");
+    await advance(30_000);
+    expect(button("更新を確認").disabled).toBe(false);
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mocks.check).toHaveBeenCalledOnce();
+    await act(async () => {
+      drafts.resolve({ attempt: 1, dirty: false });
+      await installation;
+    });
+    expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
+  });
+
   it("disposes the old handle when the feed no longer reports an update", async () => {
     await discover();
     mocks.check.mockResolvedValue(null);
@@ -391,13 +451,13 @@ describe("update mark and confirmation", () => {
 });
 
 describe("automatic discovery", () => {
-  it("checks at 30 seconds and every 60 minutes, and cleans up its timers", async () => {
+  it("checks at 30 seconds and leaves time for a slow response within 15 minutes", async () => {
     await start();
     await advance(29_999);
     expect(mocks.check).not.toHaveBeenCalled();
     await advance(1);
     expect(mocks.check).toHaveBeenCalledOnce();
-    await advance(60 * 60_000 - 1);
+    await advance(15 * 60_000 - 30_000 - 1);
     expect(mocks.check).toHaveBeenCalledOnce();
     await advance(1);
     expect(mocks.check).toHaveBeenCalledTimes(2);
@@ -408,10 +468,10 @@ describe("automatic discovery", () => {
     expect(mocks.downloadAndInstall).not.toHaveBeenCalled();
   });
 
-  it("throttles online and visible resumes for 30 minutes and ignores hidden resumes", async () => {
+  it("throttles online and visible resumes for five minutes and ignores hidden resumes", async () => {
     await start();
     await advance(30_000);
-    await advance(29 * 60_000 + 55_000);
+    await advance(4 * 60_000 + 55_000);
     await event("online");
     await event("visibilitychange");
     expect(mocks.check).toHaveBeenCalledOnce();
@@ -424,9 +484,62 @@ describe("automatic discovery", () => {
     expect(mocks.check).toHaveBeenCalledTimes(2);
     await event("online");
     expect(mocks.check).toHaveBeenCalledTimes(2);
-    await advance(30 * 60_000 + 1);
+    await advance(5 * 60_000 + 1);
     await event("online");
     expect(mocks.check).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the last check unchanged when focus returns during a long download", async () => {
+    await start();
+    await advance(30_000);
+    const last = scheduler.useLastUpdateCheck.getState().last;
+    expect(last?.phase).toBe("available");
+    const download = deferred<void>();
+    mocks.downloadAndInstall.mockReturnValueOnce(download.promise);
+    const installation = updater.installAvailableUpdate();
+    await act(async () => {});
+    expect(mocks.downloadAndInstall).toHaveBeenCalledOnce();
+
+    await event("focus");
+    await advance(30_000);
+    expect(scheduler.useLastUpdateCheck.getState().last).toBe(last);
+    expect(availability.getState().state).toBe("installing");
+    download.resolve();
+    expect((await installation).phase).toBe("ready");
+    await advance(5 * 60_000);
+    expect(scheduler.useLastUpdateCheck.getState().last).toBe(last);
+    expect(mocks.check).toHaveBeenCalledOnce();
+  });
+
+  it("checks on focus after five minutes, including after a manual check, and stops on role loss", async () => {
+    await start();
+    await advance(30_000);
+    await advance(60_000);
+    await discover();
+    await advance(5 * 60_000);
+    await event("focus");
+    expect(mocks.check).toHaveBeenCalledTimes(2);
+    await advance(1);
+    await event("focus");
+    await event("visibilitychange");
+    expect(mocks.check).toHaveBeenCalledTimes(3);
+    const remove = vi.spyOn(window, "removeEventListener");
+    await act(async () => context.setWindowRole(false));
+    expect(remove).toHaveBeenCalledWith("focus", expect.any(Function));
+    await advance(6 * 60_000);
+    await event("focus");
+    expect(mocks.check).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows the update button by the deadline even for a slow discovery", async () => {
+    await mount(createElement(UpdateButton, { testProfile: null }));
+    mocks.check.mockResolvedValueOnce(null).mockImplementationOnce(() =>
+      new Promise((resolve) => setTimeout(() => resolve(update()), 29_999)));
+    await start();
+    await advance(30_000);
+    expect(mark()).toBeNull();
+    await advance(15 * 60_000);
+    expect(mark()).not.toBeNull();
   });
 
   it("does not throttle an explicit settings check", async () => {
@@ -436,16 +549,163 @@ describe("automatic discovery", () => {
     expect(mocks.check).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps automatic communication failures invisible and retries at the next interval", async () => {
+  it("keeps automatic failures off the title bar and retries five minutes later", async () => {
     mocks.check.mockRejectedValueOnce(new Error("offline"));
     await mount(createElement(UpdateButton, { testProfile: null }));
     await start();
     await advance(30_000);
     expect(host.childNodes).toHaveLength(0);
     expect(availability.getState()).toMatchObject({ state: "none", message: "" });
-    await advance(60 * 60_000);
+    await advance(5 * 60_000 - 1);
+    expect(mocks.check).toHaveBeenCalledOnce();
+    await advance(1);
     expect(mocks.check).toHaveBeenCalledTimes(2);
     expect(mark()).not.toBeNull();
+  });
+
+  it("times out a stalled check, retries and closes a late handle without replacing newer results", async () => {
+    const stalled = deferred<ReturnType<typeof update>>();
+    const close = vi.fn(async () => {});
+    mocks.check.mockReturnValueOnce(stalled.promise);
+    await start();
+    await advance(30_000);
+    expect(mocks.check).toHaveBeenCalledWith({ timeout: 30_000 });
+    await mount(createElement(AppInfoTab));
+    await click("更新を確認");
+    await advance(29_999);
+    expect(button("更新を確認").disabled).toBe(true);
+    await advance(1);
+    expect(button("更新を確認").disabled).toBe(false);
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    await advance(5 * 60_000 - 1);
+    expect(mocks.check).toHaveBeenCalledOnce();
+    await advance(1);
+    expect(mocks.check).toHaveBeenCalledTimes(2);
+    expect(host.textContent).not.toContain("更新の確認に失敗しました");
+    await act(async () => { stalled.resolve({ ...update(), version: "1.0.1", close }); });
+    expect(close).toHaveBeenCalledOnce();
+    expect(availability.getState().version).toBe("1.1.0");
+    expect(mocks.close).not.toHaveBeenCalled();
+  });
+
+  it.each(["profile", "pending", "feed"])("ends a manual check after 30 seconds even with a stalled %s", async (stage) => {
+    await mount(createElement(AppInfoTab));
+    const stalled = deferred<null>();
+    if (stage === "profile") mocks.invoke.mockReturnValueOnce(stalled.promise);
+    if (stage === "pending") mocks.invoke.mockResolvedValueOnce(null).mockReturnValueOnce(stalled.promise);
+    if (stage === "feed") mocks.check.mockReturnValueOnce(stalled.promise);
+    await click("更新を確認");
+    await advance(30_000);
+    expect(button("更新を確認").disabled).toBe(false);
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    await click("更新を確認");
+    expect(host.textContent).not.toContain("更新の確認に失敗しました");
+    expect(availability.getState().version).toBe("1.1.0");
+    await act(async () => { stalled.resolve(null); });
+    expect(mocks.check).toHaveBeenCalledTimes(stage === "feed" ? 2 : 1);
+    expect(availability.getState().version).toBe("1.1.0");
+  });
+
+  it("ignores a restart record that arrives after its check timed out", async () => {
+    const stalled = deferred<{ version: string; currentVersion: string }>();
+    mocks.invoke.mockResolvedValueOnce(null).mockReturnValueOnce(stalled.promise);
+    const first = updater.runUpdateCheck();
+    await advance(30_000);
+    expect((await first).phase).toBe("error");
+    stalled.resolve({ version: "1.0.1", currentVersion: "1.0.0" });
+    await discover();
+    expect(availability.getState()).toMatchObject({ state: "available", version: "1.1.0" });
+  });
+
+  const shortTime = () => {
+    const now = new Date();
+    return `今日 ${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")} に確かめた`;
+  };
+
+  it("shows the last automatic failure when settings reopen, clears it on recovery and cancels the retry", async () => {
+    mocks.check.mockRejectedValueOnce(new Error("offline"));
+    await start();
+    await advance(30_000);
+    const checkedAt = shortTime();
+    await advance(60_000);
+    await mount(createElement(AppInfoTab));
+    const versionRow = button("更新を確認").closest(".cmux-set-row")!;
+    expect(versionRow.querySelector(".cmux-set-note")?.textContent).toBe(checkedAt);
+    const failureNotice = versionRow.nextElementSibling;
+    expect(failureNotice?.getAttribute("role")).toBe("alert");
+    expect(failureNotice?.textContent).toContain("更新の確認に失敗しました。時間をおいて「更新を確認」を押してください。");
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    await event("online");
+    expect(host.textContent).not.toContain("更新の確認に失敗しました");
+    expect(host.textContent).toContain(shortTime());
+    await advance(5 * 60_000);
+    expect(mocks.check).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["available", "", "0.9.0"],
+    ["ready", "v1.0.0 の更新は完了しました。もう一度押すと再起動します。", "0.9.0"],
+    ["available", "", undefined],
+  ] as const)("ignores a stale %s result on startup (case %#)", async (phase, message, appVersion) => {
+    const key = "mycmux.lastUpdateCheck";
+    localStorage.setItem(key, JSON.stringify({ appVersion, phase, message, updatedAt: Date.now() }));
+    await start();
+    await mount(createElement(AppInfoTab));
+    expect(scheduler.useLastUpdateCheck.getState().last).toBeNull();
+    expect(host.textContent).not.toContain(message || "新しい版がある");
+    expect(mocks.check).not.toHaveBeenCalled();
+
+    await advance(30_000);
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ appVersion: "1.0.0", phase: "available" });
+    expect(host.textContent).toContain("新しい版がある");
+  });
+
+  it("shares the last failure with a new window and carries recovery across a role change", async () => {
+    mocks.check.mockRejectedValueOnce(new Error("offline"));
+    await start();
+    await advance(30_000);
+    const failedAt = shortTime();
+
+    // A newly opened peer has its own store and did not see the original event.
+    stops.pop()!();
+    context.setWindowRole(false);
+    scheduler.useLastUpdateCheck.setState({ last: null });
+    await start();
+    await mount(createElement(AppInfoTab));
+    expect(host.textContent).toContain(failedAt);
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    expect(host.textContent).not.toContain("更新を確認");
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+
+    await advance(60_000);
+    const key = "mycmux.lastUpdateCheck";
+    const newValue = JSON.stringify({ appVersion: "1.0.0", phase: "latest", updatedAt: Date.now(), message: "最新版です" });
+    localStorage.setItem(key, newValue);
+    act(() => { window.dispatchEvent(new StorageEvent("storage", { key, newValue })); });
+    expect(host.textContent).toContain(shortTime());
+    expect(host.textContent).not.toContain("更新の確認に失敗しました");
+    await act(async () => context.setWindowRole(true));
+    expect(button("更新を確認")).toBeDefined();
+    expect(host.textContent).toContain(shortTime());
+    expect(mocks.check).toHaveBeenCalledOnce();
+  });
+
+  it("retries manual failures while settings are closed, then drops the next retry on cleanup", async () => {
+    await start();
+    await advance(30_000);
+    await mount(createElement(AppInfoTab));
+    mocks.check.mockRejectedValue(new Error("offline"));
+    await click("更新を確認");
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    expect(mocks.pushToast).not.toHaveBeenCalled();
+    await mount(null);
+    await advance(5 * 60_000);
+    expect(mocks.check).toHaveBeenCalledTimes(3);
+    stops.forEach((stop) => stop());
+    await advance(5 * 60_000);
+    expect(mocks.check).toHaveBeenCalledTimes(3);
   });
 
   it("finishes an explicit check that joins a failing automatic request", async () => {
@@ -457,6 +717,7 @@ describe("automatic discovery", () => {
     await act(async () => button("更新を確認").click());
     expect(button("更新を確認").disabled).toBe(true);
     await act(async () => checking.reject(new Error("offline")));
+    expect(mocks.pushToast).not.toHaveBeenCalled();
     expect(button("更新を確認").disabled).toBe(false);
     expect(host.textContent).toContain("更新の確認に失敗しました");
     expect(host.textContent).not.toContain(warning);
@@ -498,6 +759,11 @@ describe("automatic discovery", () => {
     await act(async () => context.setWindowRole(true));
     await advance(30_000);
     expect(mocks.check).toHaveBeenCalledOnce();
+    const saved = localStorage.getItem("mycmux.lastUpdateCheck");
+    expect(JSON.parse(saved ?? "null")).toMatchObject({ phase: "available" });
+    // Let jsdom deliver the queued storage event before checking scheduler teardown.
+    await advance(1);
+    expect(vi.getTimerCount()).toBe(1); // Only the periodic check remains.
     await act(async () => context.setWindowRole(false));
     expect(vi.getTimerCount()).toBe(0);
     expect(onlineRemove).toHaveBeenCalledWith("online", expect.any(Function));
@@ -508,6 +774,24 @@ describe("automatic discovery", () => {
     await act(async () => context.setWindowRole(true));
     await advance(30_000);
     expect(mocks.check).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a stalled startup profile lookup without accepting its late answer", async () => {
+    const profile = deferred<null>();
+    mocks.invoke.mockReturnValueOnce(profile.promise);
+    await start();
+    await advance(30_000);
+    expect(mocks.check).not.toHaveBeenCalled();
+    await mount(createElement(AppInfoTab));
+    expect(host.textContent).toContain("更新の確認に失敗しました");
+    await advance(5 * 60_000 - 1);
+    expect(mocks.check).not.toHaveBeenCalled();
+    await advance(1);
+    expect(mocks.check).toHaveBeenCalledOnce();
+    await act(async () => { profile.resolve(null); });
+    await advance(30_000);
+    expect(mocks.check).toHaveBeenCalledOnce();
+    expect(host.textContent).not.toContain("更新の確認に失敗しました");
   });
 
   it("does not arm timers when a pending profile lookup completes after cleanup", async () => {
@@ -543,19 +827,18 @@ describe("update scheduling and confirmation regressions", () => {
     expect(mocks.check).not.toHaveBeenCalled();
     await advance(20_000);
     expect(mocks.check).toHaveBeenCalledOnce();
-    await advance(30 * 60_000 + 1);
+    await advance(5 * 60_000 + 1);
     await event("visibilitychange");
     expect(mocks.check).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the hourly interval after a recent resume check", async () => {
+  it("keeps the periodic check after a recent resume check", async () => {
     await start();
     await advance(30_000);
-    await advance(30 * 60_000 + 30_000);
+    await advance(12 * 60_000);
     await event("visibilitychange");
     expect(mocks.check).toHaveBeenCalledTimes(2);
-    // The hourly tick is only 29m30s after this resume, inside its throttle.
-    await advance(29 * 60_000 + 30_000);
+    await advance(2 * 60_000 + 30_000);
     expect(mocks.check).toHaveBeenCalledTimes(3);
   });
 
@@ -774,7 +1057,10 @@ describe("settings confirmation", () => {
     await click("更新を確認");
     expect(button("更新して再起動")).toBeDefined();
     await act(async () => context.setWindowRole(false));
-    expect([...host.querySelectorAll("button")]).toHaveLength(0);
+    const labels = [...host.querySelectorAll("button")].map((b) => b.textContent);
+    expect(labels).not.toContain("更新を確認");
+    expect(labels).not.toContain("更新して再起動");
+    expect(host.textContent).not.toContain(warning);
   });
 });
 

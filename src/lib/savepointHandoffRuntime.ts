@@ -1,6 +1,7 @@
 import { onlineStrings } from "../components/online/onlineStrings";
 import { cliAccountSessionErrorMessage } from "./cliAccounts";
 import { focusController } from "./focusController";
+import { noteHumanSent } from "./humanSent";
 import { isSessionAlive, joinSavepointSummary, writeToSession } from "./ipc";
 import {
   resolveLiveSavepointTargetKind,
@@ -87,6 +88,7 @@ export async function commitSavepointPaste(
       useToastStore.getState().pushToast(onlineStrings.dragDropApprovalBlocked, "warning");
       return false;
     }
+    noteHumanSent(initialTarget.sessionId, initialTarget.agentSessionId);
     openingToastId ??= useToastStore
       .getState()
       .pushToast(onlineStrings.dragDropPreparingDraft, "info");

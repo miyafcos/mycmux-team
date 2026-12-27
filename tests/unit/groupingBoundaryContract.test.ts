@@ -732,7 +732,7 @@ describe("grouping production boundary contract", () => {
     expect(ticketStateBindings).toBe(1);
     expect(commitTicketArguments).toEqual(["ticket"]);
     expect(applyDeclaration).toContain("preparedPlan !== edited");
-    expect(applyDeclaration).toContain("groupingBoundary.commit(edited, ticket)");
+    expect(applyDeclaration).toContain("groupingBoundary.commit(edited, ticket, liveSessions)");
     expect(previewAfterDeclaration).toContain('mode === "confirm" && ticket && preparedPlan === edited');
     expect(previewAfterDeclaration).toContain("ticket.transaction.workspaces");
   }, 120_000);

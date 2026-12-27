@@ -182,6 +182,16 @@ describe("account UX helpers", () => {
     }
   });
 
+  it("explains the test profile restriction when switching CLI accounts", () => {
+    expect(cliAccountMessage("CLI account switching is disabled while a test profile is active"))
+      .toBe("試用版ではアカウントを切り替えられません。");
+  });
+
+  it("points a saved login to the current account list and its two actions", () => {
+    expect(cliAccountMessage("cli_account.warning.unregistered_live_login_saved"))
+      .toMatch(/「アカウント・使用量」.*「一覧に無いログイン」.*「一覧に足す」.*「捨てる」/);
+  });
+
   it("resolves coded messages and hides unknown backend text", () => {
     expect(cliAccountMessage("cli_account.error.needs_relogin")).toContain("再ログイン");
     expect(cliAccountMessage(new Error("raw backend details"))).not.toContain("raw backend details");

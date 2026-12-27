@@ -92,8 +92,9 @@ def test_pane_layout_metrics_survive_split_structure_changes() -> None:
     for snippet in [
         "const outerAllotmentRef = useRef<AllotmentHandle | null>(null);",
         "const innerAllotmentRefs = useRef(new Map<string, AllotmentHandle>());",
-        "outerAllotmentRef.current?.resize(columnWidths);",
-        "innerAllotmentRefs.current.get(columnId)?.resize(rowHeights);",
+        "handle?.resize(sizes);",
+        "resizeAxis(outerAllotmentRef.current, columnWidths);",
+        "resizeAxis(innerAllotmentRefs.current.get(columnId), rowHeights);",
         "const settled = applyAxisDrag(",
         "pushSettledAxis(outerAllotmentRef.current, settled, sizes);",
         "pushSettledAxis(innerAllotmentRefs.current.get(columnId), settled, sizes);",
@@ -414,10 +415,10 @@ def test_terminal_renderer_auto_default_keeps_transparency_safety() -> None:
     ]:
         assert_contains(appearance_tab, key, "src/components/settings/tabs/AppearanceTab.tsx")
     for snippet in [
-        "自動（推奨）",
-        "標準描画（安定性優先）",
-        "GPU描画（高速・環境依存）",
-        "自動では、壁紙や場面を表示しないとき（単色・塗りつぶしなど）はGPU描画を使い",
+        'rendererAuto: "自動"',
+        'rendererDom: "標準"',
+        'rendererWebgl: "GPU"',
+        'rendererHint: "文字が乱れるときは「標準」"',
     ]:
         assert_contains(appearance_strings, snippet, "src/lib/appearanceStrings.ts")
 
@@ -435,7 +436,7 @@ def test_selection_copy_listener_survives_cached_terminal_remounts() -> None:
         "function focusTerminalSoon(currentTerm: Terminal, sessionId?: string): void",
         "focusController.focusSessionSoon(sessionId);",
         "if (target.containsActiveElement() || attempts >= TERMINAL_FOCUS_RETRY_LIMIT) { retry.finish(); return; }",
-        "function registerSelectionCopyListener(currentTerm: Terminal, sessionId: string): void",
+        "export function registerSelectionCopyListener(\n  currentTerm: Terminal,\n  sessionId: string,\n",
         "disposeSelectionCopyListener(currentTerm);",
         "const copySelectedText = (): void => {",
         "const selectedText = currentTerm.getSelection();",
@@ -454,8 +455,8 @@ def test_selection_copy_listener_survives_cached_terminal_remounts() -> None:
         "const flushContextMenuSelectionCopy = () => {",
         'termElement?.addEventListener("contextmenu", flushContextMenuSelectionCopy);',
         'termElement?.removeEventListener("contextmenu", flushContextMenuSelectionCopy);',
-        "registerSelectionCopyListener(cached.term, sessionId);",
-        "registerSelectionCopyListener(term, sessionId);",
+        "registerSelectionCopyListener(cached.term, sessionId, cached.searchAddon);",
+        "registerSelectionCopyListener(term, sessionId, searchAddon);",
         "disposeSelectionCopyListener(term);",
         "rightClickSelectsWord: true,",
         'const TERMINAL_MOUSE_MODE_PARAMS = new Set(["9", "1000", "1002", "1003", "1005", "1006", "1007", "1015", "1016"]);',
@@ -657,10 +658,11 @@ def test_pane_tab_rename_double_click_does_not_steal_focus() -> None:
         "event.stopPropagation();",
         "suppressNextTabClick();",
         "startEditingTab(tab.id, label);",
-        "onClick={(event) => {\n        if (event.detail >= 2) {",
+        "onPointerDown={(event) => {\n        if (!isEditingTab && event.button === MIDDLE_MOUSE_BUTTON) { event.preventDefault(); return; }\n        if (isEditingTab || event.button !== 0) return;\n        if (event.detail >= 2) {",
+        "onSelectTab?.(tab.id);\n          return;\n        }\n        if (event.detail >= 2) {",
         "if (isEditingTab || focusController.shouldSuppressTabClick() || shouldSuppressClick()) {",
         "<PaneTabRenameEditor",
-        "if (pendingTabClickRef.current !== null) clearTimeout(pendingTabClickRef.current);",
+        "pendingTabClickRef.current?.cancel();",
     ]:
         assert_contains(pane_tab_bar, snippet, "src/components/workspace/PaneTabBar.tsx")
 
@@ -669,7 +671,7 @@ def test_pane_tab_rename_double_click_does_not_steal_focus() -> None:
         "onMouseDown={event => event.stopPropagation()}",
         "onDoubleClick={event => event.stopPropagation()}",
         'userSelect: "text"',
-        "if (event.nativeEvent.isComposing) return;",
+        "if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;",
     ]:
         assert_contains(rename_editor, snippet, "src/components/workspace/PaneTabRenameEditor.tsx")
     assert "if (shouldSuppressClick()) {" not in pane_tab_bar
@@ -713,8 +715,11 @@ def test_terminal_wheel_input_does_not_steal_keyboard_focus() -> None:
         "const { data: inputData, hasNonWheelInput } = filterWheelFocusInputSequences(",
         "filterTerminalMouseInputSequences(data),",
         "if (!shouldAcceptTerminalInput(sessionId)) return;",
-        "if (hasNonWheelInput) {\n          clearActiveTerminalNotification(sessionId);\n          focusTerminalIfNeeded(currentTerm, sessionId);\n        }",
-        "chunkedWrite(sessionId, inputData);",
+        # Keys and bytes both take the keyboard only for input that is not the wheel.
+        "if (hasNonWheelInput) {\n            // Live terminal replies also reach onData, even outside replay.\n            if (stripVtSequences(inputData)) noteTypedInput();",
+        "clearActiveTerminalNotification(sessionId);\n            focusTerminalIfNeeded(currentTerm, sessionId);\n          }",
+        "if (hasNonWheelInput) {\n          if (stripVtSequences(inputData)) noteTypedInput();\n          clearActiveTerminalNotification(sessionId);\n          focusTerminalIfNeeded(currentTerm, sessionId);\n        }",
+        "chunkedWrite(sessionId, inputData, answering);",
         "enqueueSessionWrite(sessionId, inputData);",
         "function registerTerminalWheelFocusGuard(currentTerm: Terminal, sessionId: string): () => void",
         "const activePaneId = useUiStore.getState().activePaneId;",
@@ -849,7 +854,7 @@ def test_terminal_batches_keep_backend_flowing_while_layout_is_unwritable() -> N
         "cached.term.options.cursorBlink = useUiStore.getState().activePaneId === sessionId;",
         "cursorBlink: useUiStore.getState().activePaneId === sessionId,",
         "frontendChannelReady",
-        "setFrontendVisibleIfChanged(Boolean(term && !termDisposed && isContainerWritable()));",
+        "return setFrontendVisibleIfChanged(visible);",
         "const visible = Boolean(term && !termDisposed && isContainerWritable());",
         "const paintChanged = refreshTerminalPaintedVisible();",
         "|| (terminalPaintedVisible && paintChanged);",
@@ -928,7 +933,9 @@ def test_terminal_batches_keep_backend_flowing_while_layout_is_unwritable() -> N
     frontend_resync = xterm_wrapper.split("const runFrontendResync = ", 1)[1].split(
         "const scheduleFrontendResync = ", 1,
     )[0]
-    assert "scrollbackRetry.reset();" in frontend_resync
+    # A repaint alone must not reopen the retries: only a tab that comes back into view does.
+    assert "scrollbackRetry.reset();" not in frontend_resync
+    assert "if (visible && wasHidden) {\n        scrollbackRetry.reset();" in xterm_wrapper
 
     # xterm.write already renders parsed output. A second pair of full visible
     # row refreshes per PTY batch starves wheel input during streaming.

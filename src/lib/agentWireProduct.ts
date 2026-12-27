@@ -1,10 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Pane, PaneTab, Workspace } from "../types";
+import type { ClosedFrom } from "../stores/closedPaneStore";
 import { getCurrentSessionEpoch } from "./attachEpoch";
 import { codexRestoreNoticeEpoch } from "./codexRestoreLifecycle";
 import type { PaneTabConfig, WindowFragment } from "./ipc";
 import { trialAgentOffMessage, trialCliMissingMessage } from "./agentWireLifecycle";
 import { isDeclaredTab } from "./tabLifecycle";
+import { shownName } from "./autoNameOwnership";
+import { closingTabLabel } from "./closingTabLabel";
 import type {
   ConversationRef, WireAnswer, WireConversationStatus, WireHistoryBoundary, WireHistoryPage, WireTranscriptEntry,
 } from "./agentWireTypes";
@@ -167,6 +170,7 @@ export interface TrialCloseResult {
   }[];
   trialTabs: string[];
   normalCloseOrder?: string | null;
+  quits?: boolean;
   supersededSessions?: string[];
   trialTargets: {
     tabId: string;
@@ -338,8 +342,8 @@ export function trialClosePresentation(
       const tabs = pane.tabs.filter(tab => expected.get(tab.id)?.place.workspaceId === workspace.id
         && expected.get(tab.id)?.place.paneId === pane.id);
       const trial = trialTargets.filter(({ place }) => place.workspaceId === workspace.id && place.paneId === pane.id);
-      const location = workspace.name + " / \u8868\u793a\u5834\u6240 " + (index + 1);
-      tabs.forEach(tab => targetLabels.push(location + " / " + (tab.label ?? tab.displayName ?? tab.agentId)));
+      const location = shownName(workspace.name) + " / \u8868\u793a\u5834\u6240 " + (index + 1);
+      tabs.forEach(tab => targetLabels.push(location + " / " + closingTabLabel(tab)));
       const counts: Partial<Record<TrialAgent, number>> = {};
       trial.forEach(({ agent = "codex" }) => {
         const number = counts[agent] = (counts[agent] ?? 0) + 1;
@@ -390,9 +394,14 @@ function releaseCloseDrafts(operation: string): void {
   closeDraftHolds.delete(operation);
 }
 
+export async function quitLastTrialWindow(): Promise<boolean> {
+  if (!agentWireTrialBoot()) return false;
+  return invoke<boolean>("quit_last_trial_window", { document: await getDocument(), publicationId: getPublicationId() });
+}
+
 export async function prepareTrialClose(
   scope: TrialCloseScope, tabs: AgentWireTab[], automatic: boolean,
-  canRetrySingleTab?: () => boolean,
+  canRetrySingleTab?: () => boolean, from?: ClosedFrom,
 ): Promise<TrialCloseResult> {
   const document = await getDocument();
   const publicationId = getPublicationId();
@@ -412,7 +421,7 @@ export async function prepareTrialClose(
   try {
     const requestedAt = performance.now();
     const prepare = (revision: string) => trialClose({ action: "prepare", placement: { generation, revision },
-      scope, tabs, automatic, ...(draftSaveFailed ? { draftSaveFailed: true } : {}) });
+      scope, tabs, automatic, ...(from ? { from } : {}), ...(draftSaveFailed ? { draftSaveFailed: true } : {}) });
     const plan = await prepare(revision).catch(async error => {
       // Publishing a new sibling can race the initial placement read. Rust
       // has not reserved anything yet. Retry once with the very same target.
@@ -535,9 +544,9 @@ export async function confirmFreshTrialClose(
   }
 }
 
-export async function cancelTrialClose(operation: string): Promise<void> {
+export async function cancelTrialClose(operation: string, removedTabIds?: string[]): Promise<void> {
   try {
-    await trialClose({ action: "cancel", operation });
+    await trialClose({ action: "cancel", operation, ...(removedTabIds?.length ? { removedTabIds } : {}) });
   } catch (error) {
     // Rust no longer holds this plan, so nothing keeps its drafts closed.
     if (String(error instanceof Error ? error.message : error).includes("trial_close_changed")) releaseCloseDrafts(operation);
@@ -618,14 +627,21 @@ export async function agentWireActor(): Promise<AgentWireActor> {
 }
 
 // The private IDs used here are never inserted into PaneTab or a PTY store.
-export interface TrialClosedTab {
+interface TrialClosedSource {
+  sourceWindow?: string;
+  display?: { closedAt: number; from: ClosedFrom; workspaceName: string; ordinal?: number | null } | null;
+}
+
+export interface TrialClosedTab extends TrialClosedSource {
   kind?: "trial";
+  agent?: TrialAgent;
+  hasSession?: boolean;
   tabId: string;
   place: AgentWirePlace;
   order: string;
 }
 
-export interface TrialRecoveryTab {
+export interface TrialRecoveryTab extends TrialClosedSource {
   kind: "recovery";
   operation: string;
   order: string;
@@ -689,21 +705,37 @@ export function acknowledgeAccountDrafts(operation: string, saved: boolean): Pro
   return trialStatus({ action: "acknowledgeAccountDrafts", operation, saved });
 }
 
+export function readTrialClosedTabs(): Promise<(TrialClosedTab | TrialRecoveryTab)[]> {
+  return trialStatus({ action: "closedTab", all: true });
+}
+
+function recoveryRef(closed: TrialRecoveryTab) {
+  return { operation: closed.operation, order: closed.order, tab: closed.snapshot.reopenId, sourceWindow: closed.sourceWindow };
+}
+
+export function claimTrialRecovery(closed: TrialRecoveryTab): Promise<TrialRecoveryTab> {
+  return trialStatus({ action: "claimRecovery", ...recoveryRef(closed) });
+}
+
+export function releaseTrialRecovery(closed: TrialRecoveryTab): Promise<void> {
+  return trialStatus({ action: "releaseRecovery", tab: closed.snapshot.reopenId });
+}
+
 export function acknowledgeTrialRecovery(closed: TrialRecoveryTab): Promise<void> {
-  return trialStatus({ action: "acknowledgeRecovery", operation: closed.operation,
-    order: closed.order, tab: closed.snapshot.reopenId });
+  return trialStatus({ action: "acknowledgeRecovery", ...recoveryRef(closed) });
 }
 
 export function restoreTrialTab(closed: TrialClosedTab, place: AgentWirePlace): Promise<void> {
-  return trialStatus({ action: "restoreTab", tab: closed.tabId, order: closed.order, place });
+  return trialStatus({ action: "restoreTab", tab: closed.tabId, order: closed.order, sourceWindow: closed.sourceWindow, place });
 }
 
 export async function startTrialConversation(
-  place: AgentWirePlace, operation: string, existingTab?: string, draft?: string, agent?: TrialAgent,
+  place: AgentWirePlace, operation: string, existingTab?: string, draft?: string, agent?: TrialAgent, replaceMissingThread?: string,
 ) {
   // Rust reads a missing agent as Codex. Every other agent must identify itself.
-  return invoke<{ tabId?: string; conversation?: ConversationRef; reason?: string; replacedThreadId?: string }>("agent_wire_start", {
-    request: { actor: await agentWireActor(), place, operation, existingTab, draft, ...(agent && agent !== "codex" ? { agent } : {}) },
+  return invoke<{ tabId?: string; conversation?: ConversationRef; reason?: string; replacedThreadId?: string; missingThreadId?: string }>("agent_wire_start", {
+    request: { actor: await agentWireActor(), place, operation, existingTab, draft, ...(agent && agent !== "codex" ? { agent } : {}),
+      ...(replaceMissingThread ? { replaceMissingThread } : {}) },
   });
 }
 

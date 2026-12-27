@@ -52,6 +52,7 @@ import {
 } from "../../src/components/layout/groupingEdit";
 import { groupingBoundary } from "../../src/components/layout/groupingBoundary";
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import type { GroupingPlan } from "../../src/components/layout/tabGrouping";
 import { useGroupingRuntimeStore } from "../../src/stores/groupingRuntimeStore";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
@@ -159,6 +160,8 @@ async function openEdit(): Promise<void> {
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
   localStorage.clear();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.value = mockGroupingAnalysis;
   boundaryHarness.preparedArgs = null;
   boundaryHarness.prepared = null;

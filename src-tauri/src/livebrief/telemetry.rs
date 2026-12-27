@@ -1,6 +1,6 @@
 //! Session-level agent telemetry reconstructed from transcript records that
-//! livebrief already reads. The one other file read is claude-codex's model
-//! table, for the context limits its transcripts do not carry.
+//! livebrief already reads. Context limits missing from claude-codex's
+//! transcripts come from its model table.
 //!
 //! Claude occupancy is the latest assistant turn's
 //! `input + cache_read + cache_creation`. Codex occupancy is
@@ -9,12 +9,13 @@
 //! for Grok, which records its own.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ailog::parse_grok::GROK_USD_PER_TICK;
+use crate::ailog::parse_grok;
 use crate::ailog::price::{self, cost_for_turn, PriceTable};
 
 const COST_SOURCE_COMPUTED: &str = "computed";
@@ -64,7 +65,7 @@ const CONTEXT_WINDOWS: &[(&str, u64)] = &[
     ("gpt-5.4", 200_000),
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,14 +133,18 @@ impl BillableTokens {
             .saturating_add(self.cache_write_1h)
     }
 
-    fn saturating_sub(&self, other: &Self) -> Self {
-        Self {
-            input: (self.input - other.input).max(0),
-            output: (self.output - other.output).max(0),
-            cache_read: (self.cache_read - other.cache_read).max(0),
-            cache_write_5m: (self.cache_write_5m - other.cache_write_5m).max(0),
-            cache_write_1h: (self.cache_write_1h - other.cache_write_1h).max(0),
-            model: self.model.clone(),
+    fn input_tier(&self) -> i64 {
+        let context = self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h);
+        // Preserve each call's tier even when many short calls add up to a long input.
+        if context > price::GPT_LONG_CONTEXT {
+            price::GPT_LONG_CONTEXT + 1
+        } else if context > price::HAIKU_LONG_CONTEXT {
+            price::HAIKU_LONG_CONTEXT + 1
+        } else {
+            0
         }
     }
 }
@@ -154,6 +159,13 @@ pub struct CodexTotals {
     pub occupancy: i64,
 }
 
+impl CodexTotals {
+    fn same_usage(&self, other: &Self) -> bool {
+        // Compaction can change occupancy without another billable response.
+        Self { occupancy: other.occupancy, ..*self } == *other
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TelemetryDelta {
     pub model: Option<String>,
@@ -161,6 +173,7 @@ pub struct TelemetryDelta {
     pub occupancy_tokens: Option<i64>,
     pub context_window: Option<u64>,
     pub billable: Option<BillableTokens>,
+    pub replaced_bill: Option<BillableTokens>,
     /// Cost the CLI recorded itself, and whether a turn came without one.
     pub reported_cost_usd: Option<f64>,
     pub cost_unreported: bool,
@@ -177,6 +190,7 @@ impl TelemetryDelta {
             && self.occupancy_tokens.is_none()
             && self.context_window.is_none()
             && self.billable.is_none()
+            && self.replaced_bill.is_none()
             && self.reported_cost_usd.is_none()
             && !self.cost_unreported
             && self.turn_inc == 0
@@ -186,16 +200,24 @@ impl TelemetryDelta {
     }
 }
 
+// A bootstrap can miss the beginning of the transcript. Only incremental
+// reads keep this accumulator. A replay rebuilds it for the new file or binding.
+#[derive(Clone, Debug)]
+struct IndexedPrefix {
+    usd: f64,
+    prices: Arc<PriceTable>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TelemetryAccumulator {
     model: Option<String>,
     effort: Option<String>,
     occupancy_tokens: Option<i64>,
     context_window: Option<u64>,
-    cost_usd: f64,
-    priced_turns: u32,
-    unpriced_turns: u32,
-    cost_reported: bool,
+    usage: HashMap<(String, i64), BillableTokens>,
+    reported_usd: Option<f64>,
+    indexed_prefix: Option<IndexedPrefix>,
+    cost_unreported: bool,
     turns: u32,
     compacts: u32,
 }
@@ -236,46 +258,84 @@ impl TelemetryAccumulator {
             self.context_window = Some(window);
         }
         if let Some(usd) = delta.reported_cost_usd {
-            self.cost_reported = true;
-            self.priced_turns = self.priced_turns.saturating_add(1);
-            self.cost_usd += usd;
+            *self.reported_usd.get_or_insert(0.0) += usd;
         }
-        if delta.cost_unreported {
-            self.unpriced_turns = self.unpriced_turns.saturating_add(1);
-        }
+        self.cost_unreported |= delta.cost_unreported;
         self.turns = self.turns.saturating_add(delta.turn_inc);
         self.compacts = self.compacts.saturating_add(delta.compact_inc);
+        if let Some(previous) = delta.replaced_bill {
+            self.adjust_usage(previous, i64::saturating_sub);
+        }
         if let Some(bill) = delta.billable {
-            if bill.mass() > 0 {
-                let model = bill
-                    .model
-                    .as_deref()
-                    .or(self.model.as_deref())
-                    .unwrap_or("");
-                let price = price_table().lookup(model).map(|row| &row.price);
-                if price.is_some() {
-                    self.priced_turns = self.priced_turns.saturating_add(1);
-                    self.cost_usd += cost_for_turn(
-                        price,
-                        bill.input,
-                        bill.output,
-                        bill.cache_read,
-                        bill.cache_write_5m,
-                        bill.cache_write_1h,
-                    )
-                    .total();
-                } else {
-                    self.unpriced_turns = self.unpriced_turns.saturating_add(1);
+            self.adjust_usage(bill, i64::saturating_add);
+        }
+    }
+
+    fn adjust_usage(&mut self, bill: BillableTokens, adjust: fn(i64, i64) -> i64) {
+        if bill.mass() <= 0 {
+            return;
+        }
+        let tier = bill.input_tier();
+        let model = bill.model.or_else(|| self.model.clone()).unwrap_or_default();
+        let total = self.usage.entry((model, tier)).or_default();
+        total.input = adjust(total.input, bill.input);
+        total.output = adjust(total.output, bill.output);
+        total.cache_read = adjust(total.cache_read, bill.cache_read);
+        total.cache_write_5m = adjust(total.cache_write_5m, bill.cache_write_5m);
+        total.cache_write_1h = adjust(total.cache_write_1h, bill.cache_write_1h);
+    }
+
+    // Reuse stored counts when a manual edit changes the price of earlier calls.
+    fn cost(&self, load: impl FnOnce() -> Arc<PriceTable>) -> Option<TelemetryCost> {
+        let mut usd = self.reported_usd;
+        let mut partial = self.cost_unreported;
+        if !self.usage.is_empty() || self.indexed_prefix.is_some() {
+            let prices = load();
+            // The cache replaces the table on a price edit. Never mix its new
+            // rates with a difference calculated from the old ones.
+            if let Some(prefix) = &self.indexed_prefix {
+                if Arc::ptr_eq(&prefix.prices, &prices) {
+                    usd.get_or_insert(prefix.usd);
                 }
             }
+            for ((model, tier), bill) in &self.usage {
+                if bill.mass() <= 0 {
+                    continue;
+                }
+                let Some(price) = prices.price_for_input(model, *tier) else {
+                    partial = true;
+                    continue;
+                };
+                *usd.get_or_insert(0.0) += cost_for_turn(
+                    Some(&price),
+                    bill.input,
+                    bill.output,
+                    bill.cache_read,
+                    bill.cache_write_5m,
+                    bill.cache_write_1h,
+                )
+                .total();
+            }
         }
+        let source = if self.reported_usd.is_some() {
+            COST_SOURCE_REPORTED
+        } else {
+            COST_SOURCE_COMPUTED
+        };
+        Some(TelemetryCost {
+            usd: usd?,
+            source: source.to_string(),
+            partial,
+        })
     }
 
     pub fn to_telemetry(&self) -> Option<AgentTelemetry> {
         if self.model.is_none()
             && self.occupancy_tokens.is_none()
-            && self.priced_turns == 0
-            && self.unpriced_turns == 0
+            && self.usage.is_empty()
+            && self.indexed_prefix.is_none()
+            && self.reported_usd.is_none()
+            && !self.cost_unreported
             && self.turns == 0
             && self.compacts == 0
         {
@@ -290,12 +350,7 @@ impl TelemetryAccumulator {
                 pct: occupancy_pct(tokens, self.context_window, self.model.as_deref()),
                 tokens: Some(tokens),
             }),
-            cost: (self.priced_turns > 0).then_some(TelemetryCost {
-                usd: self.cost_usd,
-                source: if self.cost_reported { COST_SOURCE_REPORTED } else { COST_SOURCE_COMPUTED }
-                    .to_string(),
-                partial: self.unpriced_turns > 0,
-            }),
+            cost: self.cost(price_table),
             turns: (self.turns > 0 || self.compacts > 0).then_some(TelemetryTurns {
                 count: self.turns,
                 compacts: self.compacts,
@@ -425,9 +480,160 @@ fn display_model_name(raw: &str) -> String {
     }
 }
 
-fn price_table() -> &'static PriceTable {
-    static TABLE: OnceLock<PriceTable> = OnceLock::new();
-    TABLE.get_or_init(PriceTable::from_defaults)
+// A bootstrap may see only the tail. Use the indexed session total only if
+// the index and the live reader reached the same complete file revision.
+fn indexed_cost(
+    conn: &rusqlite::Connection, kind: &str, id: &str, path: &str, end: u64, stamp: i64,
+) -> Option<f64> {
+    conn.prepare_cached(
+        "SELECT s.cost_usd FROM source_file f JOIN session s USING(kind,session_id)
+         WHERE f.path=?1 AND f.kind=?2 AND f.session_id=?3 AND f.size_bytes=?4
+           AND f.parsed_bytes=?4 AND f.mtime_ns=?5 AND f.parse_error IS NULL
+           AND s.turn_count>0 AND (f.kind='grok' OR
+               (SELECT CAST(value AS INTEGER) FROM index_state WHERE key='price_repair_cursor')=-1)",
+    ).ok()?.query_row(rusqlite::params![path, kind, id, end, stamp], |r| r.get(0)).ok()
+}
+
+static INDEX_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn refresh_indexed_costs(
+    prior: &HashMap<String, super::SessionSnapshot>,
+    next: &mut HashMap<String, super::SessionSnapshot>,
+    reused: &mut Vec<String>,
+) {
+    if cfg!(test) { return; }
+    let changed = INDEX_CHANGED.swap(false, Ordering::AcqRel);
+    if !changed && next.is_empty() { return; }
+
+    // Share one lazy reader per refresh, outside the livebrief state lock.
+    let mut reader = None;
+    refresh_indexed_costs_with(prior, next, reused, changed, |s| {
+        let binding = &s.brief.binding;
+        let path = &s.cursor.path;
+        let meta = path.metadata().ok()?;
+        if meta.len() != s.cursor.committed_offset { return None; }
+        let conn = reader.get_or_insert_with(|| {
+            crate::ailog::db_path().and_then(|path| crate::ailog::db::reader(&path)).ok()
+        }).as_ref()?;
+        indexed_cost(conn, &binding.agent_kind, &binding.agent_session_id,
+            path.to_str()?, meta.len(), crate::ailog::index::mtime_nanos(&meta))
+    });
+}
+
+fn refresh_indexed_costs_with(
+    prior: &HashMap<String, super::SessionSnapshot>,
+    next: &mut HashMap<String, super::SessionSnapshot>,
+    reused: &mut Vec<String>,
+    changed: bool,
+    mut lookup: impl FnMut(&super::SessionSnapshot) -> Option<f64>,
+) {
+    enum Correction {
+        Reported(f64),
+        Computed(Option<f64>, Arc<PriceTable>),
+    }
+    let mut correction = |s: &super::SessionSnapshot| {
+        let brief = &s.brief;
+        if brief.telemetry_health != "live" || s.cursor.committed_offset == 0 {
+            return None;
+        }
+        let current = brief.telemetry.as_ref().and_then(|t| t.cost.as_ref());
+        // Missing prices or reports alone do not establish a zero bill.
+        let differs = |usd: f64| current.map_or(usd > 0.0, |cost| (usd - cost.usd).abs() >= 1e-12);
+        if brief.binding.agent_kind == crate::ailog::KIND_GROK {
+            if !s.adapter.history_omitted() { return None; }
+            let usd = lookup(s)?;
+            return differs(usd).then_some(Correction::Reported(usd));
+        }
+        if current.is_some_and(|cost| cost.source == COST_SOURCE_REPORTED) {
+            return None;
+        }
+        let prices = price_table();
+        let total = lookup(s);
+        let prefix = s.reducer.telemetry.indexed_prefix.as_ref();
+        if prefix.is_none_or(|p| Arc::ptr_eq(&p.prices, &prices)) && !differs(total?) {
+            return None;
+        }
+        // A price change also invalidates a previous match when the index
+        // has not yet caught up to the live file.
+        Some(Correction::Computed(total, prices))
+    };
+    let apply = |s: &mut super::SessionSnapshot, update| {
+        let acc = &mut s.reducer.telemetry;
+        acc.indexed_prefix = None;
+        match update {
+            // The matched total already includes the tail. Only later reports add to it.
+            Correction::Reported(usd) => acc.reported_usd = Some(usd),
+            Correction::Computed(Some(total), prices) => {
+                let tail = acc.cost(|| prices.clone());
+                let usd = total - tail.as_ref().map_or(0.0, |cost| cost.usd);
+                if usd.abs() >= 1e-12 {
+                    acc.indexed_prefix = Some(IndexedPrefix { usd, prices });
+                }
+            }
+            Correction::Computed(None, _) => {}
+        }
+        s.brief.telemetry = acc.to_telemetry();
+    };
+    for (id, snapshot) in next.iter_mut() {
+        // Appends already include the saved prefix. A replay must match again.
+        if !changed && prior.get(id).is_some_and(|old| {
+            super::can_advance_prior(old, &snapshot.cursor.path, &snapshot.brief.binding)
+                && old.cursor.committed_offset < snapshot.cursor.committed_offset
+                && (old.reducer.telemetry.indexed_prefix.is_none()
+                    || snapshot.reducer.telemetry.indexed_prefix.is_some())
+        }) {
+            continue;
+        }
+        if let Some(update) = correction(snapshot) {
+            apply(snapshot, update);
+        }
+    }
+    if changed {
+        // An import or price edit can change a total even with no new messages.
+        reused.retain(|id| {
+            let Some(old) = prior.get(id) else { return true; };
+            let Some(update) = correction(old) else { return true; };
+            let mut snapshot = old.clone();
+            apply(&mut snapshot, update);
+            snapshot.brief.last_successful_read_at = Some(super::unix_ms());
+            next.insert(id.clone(), snapshot);
+            false
+        });
+    }
+}
+
+static PRICES: Mutex<Option<Arc<PriceTable>>> = Mutex::new(None);
+
+impl AgentTelemetry {
+    pub(crate) fn indexed_costs_changed() {
+        INDEX_CHANGED.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn invalidate_prices() {
+        *PRICES.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        Self::indexed_costs_changed();
+    }
+}
+
+fn price_table() -> Arc<PriceTable> {
+    let mut cached = PRICES.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(prices) = cached.as_ref() {
+        return prices.clone();
+    }
+    let loaded = if cfg!(test) {
+        Ok(PriceTable::from_defaults())
+    } else {
+        crate::ailog::db_path()
+            .and_then(|path| crate::ailog::db::reader(&path))
+            .and_then(|conn| PriceTable::load(&conn))
+    };
+    let Ok(prices) = loaded else {
+        // A transient read failure must not pin defaults over a user override.
+        return Arc::new(PriceTable::from_defaults());
+    };
+    let prices = Arc::new(prices);
+    *cached = Some(prices.clone());
+    prices
 }
 
 pub fn extract_claude(
@@ -496,25 +702,26 @@ pub fn extract_claude(
         .or_else(|| value.get("uuid").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
-    let (turn_inc, billable) = if turn_key.is_empty() {
-        (1, Some(billed))
+    let (turn_inc, billable, replaced_bill) = if turn_key.is_empty() {
+        (1, Some(billed), None)
     } else if let Some(previous) = billed_by_key.get(&turn_key) {
-        if billed.mass() > previous.mass() {
-            let increment = billed.saturating_sub(previous);
-            billed_by_key.insert(turn_key, billed);
-            (0, Some(increment))
+        if (billed.output, billed.mass()) > (previous.output, previous.mass()) {
+            // A streamed correction can cross a pricing threshold for the entire call.
+            let replaced = billed_by_key.insert(turn_key, billed.clone());
+            (0, Some(billed), replaced)
         } else {
-            (0, None)
+            (0, None, None)
         }
     } else {
         billed_by_key.insert(turn_key, billed.clone());
-        (1, Some(billed))
+        (1, Some(billed), None)
     };
     Some(TelemetryDelta {
         model,
         effort,
         occupancy_tokens: Some(occupancy),
         billable,
+        replaced_bill,
         turn_inc,
         real_turn: true,
         ..TelemetryDelta::default()
@@ -522,7 +729,7 @@ pub fn extract_claude(
 }
 
 /// Codex rollout telemetry. Occupancy is the current turn (`last_token_usage`).
-/// Billable cost is the positive diff of cumulative `total_token_usage`.
+/// Use the same per-call counters as the index. Totals detect repeated notifications.
 pub fn extract_codex(
     value: &Value,
     current_model: &mut Option<String>,
@@ -586,29 +793,25 @@ pub fn extract_codex(
             if last.is_null() || !last.is_object() {
                 return None;
             }
-            let total_value = info
-                .get("total_token_usage")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let last_input = json_i64(last, "input_tokens");
-            let last_cached = json_i64(last, "cached_input_tokens");
+            let total_value = info.get("total_token_usage").unwrap_or(&Value::Null);
+            let last_input = json_i64(last, "input_tokens").max(0);
+            let last_cached = json_i64(last, "cached_input_tokens").clamp(0, last_input);
+            let last_write =
+                json_i64(last, "cache_write_input_tokens").clamp(0, last_input - last_cached);
             let last_output = json_i64(last, "output_tokens");
             let occupancy = last
                 .get("total_tokens")
                 .and_then(Value::as_i64)
                 .unwrap_or_else(|| last_input.saturating_add(last_output));
             let totals = CodexTotals {
-                input: json_i64(&total_value, "input_tokens"),
-                cached: json_i64(&total_value, "cached_input_tokens"),
-                cache_write: json_i64(&total_value, "cache_write_input_tokens"),
-                output: json_i64(&total_value, "output_tokens"),
-                total: json_i64(&total_value, "total_tokens"),
+                input: json_i64(total_value, "input_tokens"),
+                cached: json_i64(total_value, "cached_input_tokens"),
+                cache_write: json_i64(total_value, "cache_write_input_tokens"),
+                output: json_i64(total_value, "output_tokens"),
+                total: json_i64(total_value, "total_tokens"),
                 occupancy,
             };
-            if last_total
-                .as_ref()
-                .is_some_and(|prev| prev.total == totals.total && prev.occupancy == occupancy)
-            {
+            if last_total.as_ref() == Some(&totals) {
                 return None;
             }
             let window = info
@@ -620,28 +823,13 @@ pub fn extract_codex(
                         .and_then(|n| u64::try_from(n).ok())
                 });
             let (billable, turn_inc) = match last_total.as_ref() {
-                Some(prev) if prev.total == totals.total => (None, 0),
-                Some(prev) => {
-                    let d_input = (totals.input - prev.input).max(0);
-                    let d_cached = (totals.cached - prev.cached).max(0);
-                    (
-                        Some(BillableTokens {
-                            input: (d_input - d_cached).max(0),
-                            output: (totals.output - prev.output).max(0),
-                            cache_read: d_cached,
-                            cache_write_5m: (totals.cache_write - prev.cache_write).max(0),
-                            cache_write_1h: 0,
-                            model: current_model.clone(),
-                        }),
-                        1,
-                    )
-                }
-                None => (
+                Some(prev) if prev.same_usage(&totals) => (None, 0),
+                _ => (
                     Some(BillableTokens {
-                        input: (last_input - last_cached).max(0),
+                        input: last_input - last_cached - last_write,
                         output: last_output,
                         cache_read: last_cached,
-                        cache_write_5m: json_i64(last, "cache_write_input_tokens"),
+                        cache_write_5m: last_write,
                         cache_write_1h: 0,
                         model: current_model.clone(),
                     }),
@@ -704,10 +892,7 @@ pub fn extract_grok(value: &Value, current_model: &mut Option<String>) -> Option
     let occupancy = (usage.get("modelCalls").and_then(Value::as_i64) == Some(1))
         .then(|| usage.get("inputTokens").and_then(Value::as_i64))
         .flatten();
-    let cost = usage
-        .get("costUsdTicks")
-        .and_then(Value::as_i64)
-        .map(|ticks| ticks as f64 * GROK_USD_PER_TICK);
+    let cost = parse_grok::reported_cost_usd(usage);
     Some(TelemetryDelta {
         model,
         occupancy_tokens: occupancy,
@@ -1227,6 +1412,276 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn indexed_total_requires_the_same_conversation_and_complete_record() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::ailog::schema::init(&conn).unwrap();
+        crate::ailog::migrate::apply(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session(kind,session_id,turn_count,cost_usd) VALUES ('codex','s',50,4.25);
+             INSERT INTO source_file(path,kind,size_bytes,mtime_ns,parsed_bytes,parsed_lines,session_id,last_indexed)
+             VALUES ('record','codex',80000000,12,80000000,50,'s',1);",
+        ).unwrap();
+        let cost = |id, end, stamp| indexed_cost(&conn, "codex", id, "record", end, stamp);
+        assert_eq!(cost("s", 80_000_000, 12), Some(4.25));
+        assert_eq!(cost("s", 80_000_001, 12), None);
+        assert_eq!(cost("s", 80_000_000, 13), None);
+        assert_eq!(cost("other", 80_000_000, 12), None);
+        conn.execute("UPDATE index_state SET value='0' WHERE key='price_repair_cursor'", []).unwrap();
+        assert_eq!(cost("s", 80_000_000, 12), None);
+        conn.execute("UPDATE index_state SET value='-1' WHERE key='price_repair_cursor'", []).unwrap();
+        conn.execute("UPDATE source_file SET parsed_bytes=40000000", []).unwrap();
+        assert_eq!(cost("s", 80_000_000, 12), None);
+    }
+
+    fn claude_turn(id: &str) -> String {
+        let value = json!({
+            "type": "assistant", "requestId": id, "uuid": id,
+            "message": {
+                "id": id, "role": "assistant", "model": "claude-sonnet-4-6",
+                "content": [{"type":"text", "text":id}],
+                "usage": claude_usage(100_000, 0, 0, 0)
+            }
+        });
+        format!("{value}\n")
+    }
+
+    fn displayed_usd(snapshot: &crate::livebrief::SessionSnapshot) -> f64 {
+        snapshot.brief.telemetry.as_ref().unwrap().cost.as_ref().unwrap().usd
+    }
+
+    #[test]
+    fn indexed_total_survives_a_windowed_transcript_append_and_reindex() {
+        use crate::livebrief::{
+            advance_transcript_with_history, bootstrap_transcript_windowed, dormancy_binding,
+            TranscriptHistory,
+        };
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("record.jsonl");
+        let binding = dormancy_binding("claude", "session", "pty");
+        let tail = claude_turn("second");
+        std::fs::write(&path, claude_turn("first") + &tail).unwrap();
+        let snapshot = bootstrap_transcript_windowed(
+            &path, "claude", &binding, "epoch", tail.len() as u64 + 1,
+        ).unwrap();
+        let turn = displayed_usd(&snapshot);
+        assert!((turn - 0.3).abs() < 1e-12);
+        let mut prior = HashMap::from([("pty".to_owned(), snapshot)]);
+        refresh_indexed_costs_with(&HashMap::new(), &mut prior, &mut vec![], false, |_| Some(2.0 * turn));
+        assert!((displayed_usd(&prior["pty"]) - 2.0 * turn).abs() < 1e-12);
+
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(claude_turn("third").as_bytes()).unwrap();
+        let advanced = advance_transcript_with_history(
+            prior["pty"].clone(), &path.metadata().unwrap(), &binding, "epoch",
+            &mut TranscriptHistory::default(),
+        ).unwrap();
+        let mut next = HashMap::from([("pty".to_owned(), advanced)]);
+        refresh_indexed_costs_with(&prior, &mut next, &mut vec![], false, |_| panic!("unchanged index"));
+        assert!((displayed_usd(&next["pty"]) - 3.0 * turn).abs() < 1e-12);
+
+        // A fresh match replaces the old difference, even if the tail did not change.
+        let mut updated = HashMap::new();
+        let mut reused = vec!["pty".to_owned()];
+        refresh_indexed_costs_with(&next, &mut updated, &mut reused, true, |_| Some(1.25));
+        assert!(reused.is_empty());
+        let refreshed = &updated["pty"];
+        assert!((displayed_usd(refreshed) - 1.25).abs() < 1e-12);
+        assert!((refreshed.reducer.telemetry.to_telemetry().unwrap().cost.unwrap().usd - 1.25).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn grok_windowed_total_keeps_reported_cost_on_append_and_reindex() {
+        use crate::ailog::{index, KIND_GROK};
+        use crate::livebrief::{
+            advance_transcript_with_history, bootstrap_transcript_windowed, dormancy_binding,
+            SessionSnapshot, TranscriptHistory,
+        };
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let root = dir.path().join("logs");
+        let path = root.join("g").join("updates.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let turn = |id: &str, ticks| {
+            let mut value = grok_turn(1, 100, ticks);
+            value["params"]["update"]["prompt_id"] = json!(id);
+            value["params"]["_meta"] = json!({"eventId": id, "agentTimestampMs": 1_780_000_000_000_i64});
+            value
+        };
+        let first = turn("first", Some(10_000_000_000));
+        let tail = turn("second", Some(2_500_000_000));
+        std::fs::write(&path, format!("{first}\n{tail}\n")).unwrap();
+        let binding = dormancy_binding(KIND_GROK, "g", "pty");
+        // Keep just the last record, with the previous newline at the window boundary.
+        let reopen = |last: &Value| bootstrap_transcript_windowed(
+            &path, KIND_GROK, &binding, "epoch", last.to_string().len() as u64 + 2,
+        ).unwrap();
+        let snapshot = reopen(&tail);
+        assert_eq!(displayed_usd(&snapshot), 0.25);
+
+        let mut options = index::IndexOptions::new(dir.path().join("ailog.db"));
+        options.roots = vec![(KIND_GROK, root)];
+        let import = || index::run_index(options.clone(), Arc::new(AtomicBool::new(false)), None);
+        import().await.unwrap();
+        let conn = crate::ailog::open_db(&options.db_path).unwrap();
+        let lookup = |s: &SessionSnapshot| {
+            let binding = &s.brief.binding;
+            indexed_cost(&conn, &binding.agent_kind, &binding.agent_session_id,
+                s.cursor.path.to_str().unwrap(), s.cursor.committed_offset,
+                index::mtime_nanos(&s.cursor.path.metadata().unwrap()))
+        };
+        let mut prior = HashMap::from([("pty".to_owned(), snapshot)]);
+        refresh_indexed_costs_with(&HashMap::new(), &mut prior, &mut vec![], false, lookup);
+        assert_eq!(displayed_usd(&prior["pty"]), 1.25);
+        conn.execute("UPDATE index_state SET value='0' WHERE key='price_repair_cursor'", []).unwrap();
+        assert_eq!(lookup(&prior["pty"]), Some(1.25));
+
+        let mut third = turn("third", None);
+        third["params"]["update"]["usage"]["modelUsage"]["grok-4.6-build"]["costUsdTicks"] =
+            json!(5_000_000_000_i64);
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{third}").unwrap();
+        drop(file);
+        let advanced = advance_transcript_with_history(
+            prior["pty"].clone(), &path.metadata().unwrap(), &binding, "epoch",
+            &mut TranscriptHistory::default(),
+        ).unwrap();
+        assert_eq!(lookup(&advanced), None);
+        let cost = advanced.brief.telemetry.as_ref().unwrap().cost.as_ref().unwrap();
+        assert_eq!((cost.usd, cost.source.as_str(), cost.partial), (1.75, "reported", false));
+
+        // The same import must also catch up a tab reopened before indexing finished.
+        let reopened = reopen(&third);
+        assert_eq!(displayed_usd(&reopened), 0.5);
+        import().await.unwrap();
+        assert_eq!(lookup(&advanced), Some(1.75));
+        for snapshot in [advanced, reopened] {
+            let prior = HashMap::from([("pty".to_owned(), snapshot)]);
+            let mut updated = HashMap::new();
+            let mut reused = vec!["pty".to_owned()];
+            refresh_indexed_costs_with(&prior, &mut updated, &mut reused, true, lookup);
+            let latest = updated.get("pty").unwrap_or(&prior["pty"]);
+            assert_eq!(displayed_usd(latest), 1.75);
+            assert_eq!(latest.brief.telemetry.as_ref().unwrap().cost.as_ref().unwrap().source, "reported");
+        }
+    }
+
+    #[test]
+    fn indexed_total_expires_on_replay_or_price_change_even_with_no_usage_in_the_tail() {
+        use crate::livebrief::{bootstrap_transcript, bootstrap_transcript_seeded, dormancy_binding, TranscriptHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::unit_test_dirs::fixture_home(&dir);
+        let path = dir.path().join("record.jsonl");
+        let binding = dormancy_binding("claude", "session", "pty");
+        let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
+        std::fs::write(&path, line).unwrap();
+        let snapshot = bootstrap_transcript(&path, "claude", &binding, "epoch").unwrap();
+        let mut prior = HashMap::from([("pty".to_owned(), snapshot)]);
+        refresh_indexed_costs_with(&HashMap::new(), &mut prior, &mut vec![], false, |_| Some(4.25));
+        let old = &prior["pty"];
+        assert_eq!(old.reducer.telemetry.to_telemetry().unwrap().cost.unwrap().usd, 4.25);
+        let other = dir.path().join("other.jsonl");
+        std::fs::write(&other, line).unwrap();
+        let other_binding = dormancy_binding("claude", "other", "pty");
+        for (file, conversation) in [(&other, &binding), (&path, &other_binding)] {
+            let replay = bootstrap_transcript_seeded(
+                file, "claude", conversation, "epoch", &mut TranscriptHistory::default(), 1024, Some(old),
+            ).unwrap();
+            assert!(replay.brief.telemetry.and_then(|t| t.cost).is_none());
+        }
+
+        // Simulate a replaced price table without mutating the process-wide cache.
+        let acc = &mut prior.get_mut("pty").unwrap().reducer.telemetry;
+        acc.indexed_prefix.as_mut().unwrap().prices = Arc::new(PriceTable::from_defaults());
+        assert!(acc.cost(price_table).is_none());
+        let mut next = HashMap::new();
+        refresh_indexed_costs_with(&prior, &mut next, &mut vec!["pty".to_owned()], true, |_| None);
+        assert!(next["pty"].brief.telemetry.as_ref().and_then(|t| t.cost.as_ref()).is_none());
+        let mut matched = HashMap::new();
+        refresh_indexed_costs_with(&next, &mut matched, &mut vec!["pty".to_owned()], true, |_| Some(5.0));
+        assert_eq!(displayed_usd(&matched["pty"]), 5.0);
+    }
+
+    #[test]
+    fn terra_matches_analysis_for_short_long_and_manually_priced_turns() {
+        const TERRA: &str = "gpt-6.1-terra";
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::ailog::schema::init(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO session (kind, session_id) VALUES ('codex', 'sample')", []).unwrap();
+        for (seq, input, output) in [(1, 171_000, 80), (2, 171_001, 90)] {
+            tx.execute(
+                "INSERT INTO turn (kind, session_id, seq, ts, model, input_tokens, output_tokens,
+                                   cache_read_tokens, cache_write_5m_tokens)
+                 VALUES ('codex', 'sample', ?1, ?1, ?2, ?3, ?4, 100000, 1000)",
+                rusqlite::params![seq, TERRA, input, output],
+            ).unwrap();
+        }
+        let indexed = |prices: &PriceTable| {
+            crate::ailog::index::recompute_session(&tx, "codex", "sample", prices).unwrap();
+            tx.query_row("SELECT cost_usd FROM session", [], |r| r.get::<_, f64>(0)).unwrap()
+        };
+
+        let mut acc = TelemetryAccumulator::default();
+        let mut model = Some(TERRA.to_owned());
+        let mut effort = None;
+        let mut totals = None;
+        for (ordinal, input, output, total_input, total_output) in [
+            (1, 272_000, 80, 272_000, 80),
+            (2, 272_001, 90, 544_001, 170),
+        ] {
+            let mut event = token_count(
+                ordinal, "t", total_input + total_output, input, 100_000, output, None,
+                total_input, ordinal * 100_000, total_output, None,
+            );
+            event["payload"]["info"]["last_token_usage"]["cache_write_input_tokens"] = json!(1000);
+            event["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = json!(1000 * ordinal);
+            acc.apply(extract_codex(&event, &mut model, &mut effort, &mut totals).unwrap());
+        }
+        let cost = acc.to_telemetry().unwrap().cost.unwrap();
+        assert!(!cost.partial && cost.usd > 0.0);
+        assert!((cost.usd - indexed(&PriceTable::load(&tx).unwrap())).abs() < 1e-9);
+
+        tx.execute(
+            "UPDATE price SET source='user', input_per_mtok=7 WHERE model=?1", [TERRA],
+        ).unwrap();
+        let prices = Arc::new(PriceTable::load(&tx).unwrap());
+        let edited = acc.cost(|| prices.clone()).unwrap();
+        assert!(edited.usd > cost.usd);
+        assert!((edited.usd - indexed(&prices)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn streamed_claude_usage_keeps_the_final_input_tier_per_message() {
+        let mut acc = TelemetryAccumulator::default();
+        let mut billed = HashMap::new();
+        for (id, input, output) in [("a", 90_000, 1), ("a", 90_001, 20), ("b", 90_000, 10)] {
+            let event = json!({
+                "type": "assistant",
+                "message": {
+                    "id": id,
+                    "model": "claude-haiku-5-5",
+                    "usage": claude_usage(input, output, 9_000, 1_000)
+                }
+            });
+            acc.apply(extract_claude(&event, &mut billed).unwrap());
+        }
+        let prices = PriceTable::from_defaults();
+        let short = prices.price_for_input("claude-haiku-5-5", 100_000);
+        let long = prices.price_for_input("claude-haiku-5-5", 100_001);
+        let expected = cost_for_turn(long.as_ref(), 90_001, 20, 9_000, 1_000, 0).total()
+            + cost_for_turn(short.as_ref(), 90_000, 10, 9_000, 1_000, 0).total();
+        let telemetry = acc.to_telemetry().unwrap();
+        assert_eq!(telemetry.turns.unwrap().count, 2);
+        assert!((telemetry.cost.unwrap().usd - expected).abs() < 1e-9);
     }
 
     #[test]

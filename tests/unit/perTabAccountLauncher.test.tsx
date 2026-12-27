@@ -482,6 +482,27 @@ describe("L12b launcher reads saved registrations", () => {
     expect(env()?.MYCMUX_LAUNCH_ACCOUNT).toBe("claude-ready");
   });
 
+  it.each([true, false])("checks the chosen Grok account before asking for its latest conversation (loaded %s)", async loaded => {
+    if (!loaded) mocks.accountState.profiles = [];
+    await act(async () => root.render(<LauncherPane workspaceId="ws" paneId="pane" tabId="tab" sessionId="session" isActive />));
+    if (loaded) {
+      await click("Grok" + S.continuePreview);
+    } else {
+      act(() => host.querySelector("input")!.focus());
+      const index = Number(button("Grok" + S.continuePreview).dataset.nav);
+      for (let i = 0; i < index; i++) await key("ArrowDown");
+      await key("Tab");
+    }
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-launcher-spec]")?.textContent).not.toContain(S.modelLabel);
+    await click("grok ready", accountRow());
+    mocks.homes.mockResolvedValueOnce([]);
+    await click(S.launchButton);
+    expect(mocks.layout.addTabToPaneWithOptions).not.toHaveBeenCalled();
+    await click(S.launchButton);
+    expect(env()).toEqual({ MYCMUX_LAUNCH_TARGET: "grok-resume", MYCMUX_LAUNCH_ACCOUNT: "grok-ready" });
+  });
+
   it("stops a previously selected home removed in another window even before notification", async () => {
     await open("grok");
     await click("grok ready", accountRow());

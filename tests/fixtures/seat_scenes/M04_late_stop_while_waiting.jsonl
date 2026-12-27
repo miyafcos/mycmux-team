@@ -1,0 +1,14 @@
+{"t":-1000,"src":"session","id":"session_0001","made":true}
+{"t":-1000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":0,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:00.100Z"},"made":true}
+{"t":200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":5000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:05.000Z"},"made":true}
+{"t":5500,"src":"record","row":{"type":"system","subtype":"turn_duration","timestamp":"2026-01-05T00:00:05.500Z"},"made":true}
+{"t":6000,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:06.000Z"},"made":true}
+{"t":6200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":8000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{}}]},"timestamp":"2026-01-05T00:00:08.000Z"},"made":true}
+{"t":9000,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false,"content":"x"}]},"toolUseResult":{"isAsync":true,"agentId":"task_0001"},"timestamp":"2026-01-05T00:00:09.000Z"},"made":true}
+{"t":12000,"src":"record","row":{"type":"assistant","message":{"id":"msg_c","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:12.000Z"},"made":true}
+{"t":12500,"src":"record","row":{"type":"system","subtype":"turn_duration","pendingBackgroundAgentCount":1,"timestamp":"2026-01-05T00:00:12.500Z"},"made":true}
+{"t":20000,"src":"hook","event":"Stop","background_tasks":[],"fired_at":5200,"made":true}

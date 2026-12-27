@@ -47,6 +47,7 @@ import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
 import { useAiSettingsStore } from "../../src/stores/aiSettingsStore";
 import { useJevSettingsStore } from "../../src/stores/jevSettingsStore";
 import type { Workspace } from "../../src/types";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const NOW = Date.now();
 const EMPTY = { working: false, waiting: null, unreadCompletion: false };
@@ -113,6 +114,21 @@ describe("grouping attention scan", () => {
     expect(scan.tabs[0].attention?.waiting).toBe("question");
     scan = await scanGroupingContext(source({ questionsBySession: { "session-a": { screen: null, stopReason: null } } }));
     expect(scan.tabs[0].attention).toEqual(EMPTY);
+  });
+
+  it("distinguishes a failed first read from a lost question until the seat decides", async () => {
+    useAskQuestionStore.getState().clearScreen("session-a", "read_failure");
+    const first = useAskQuestionStore.getState().bySession["session-a"];
+    const waiting = async (question: typeof first, seat?: SessionAttention["seat"]) =>
+      (await scanGroupingContext(source({
+        attentionBySession: { "session-a": attention({ seat }) },
+        questionsBySession: { "session-a": question },
+      }))).tabs[0].attention?.waiting;
+    expect(await waiting(first)).toBeNull();
+    expect(await waiting({ ...first, revision: 1 })).toBe("question");
+    expect(await waiting({ ...first, inFlight: true })).toBe("question");
+    expect(await waiting({ ...first, revision: 1 }, sampleSeat("ended"))).toBeNull();
+    expect(await waiting(first, sampleSeat("needs_answer"))).toBe("input");
   });
 
   it("uses tab-specific seen IDs for completion and rejects a completion without an occurrence ID", async () => {
@@ -210,10 +226,10 @@ describe("strategy payloads and full-plan compatibility", () => {
     expect(result.parsed.plans[0].groups[0].tabIds).toEqual(["a"]);
   });
 
-  it("falls back to recommended if reading storage throws", () => {
+  it("falls back to the plan by kind if reading storage throws", () => {
     localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "active_watch");
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
-    expect(readGroupingPreset()).toBe("recommended");
+    expect(readGroupingPreset()).toBe("kind");
   });
 });
 

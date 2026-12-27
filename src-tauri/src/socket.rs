@@ -55,7 +55,7 @@ const FRONTEND_SOCKET_COMMAND_NAMES: &[&str] = &[
 const RUST_SOCKET_COMMAND_NAMES: &[&str] = &[
     "system.version", "status.subscribe", "status.snapshot", "launch.issue_hook_cap",
     "app.open_paths", "app.activate", "session.state_view", "agent.hooks.status", "agent.capabilities",
-    "agent_design.refresh", "app.reload_ui",
+    "agent_design.refresh", "app.reload_ui", "session.opened", "session.set_done",
 ];
 #[cfg(feature = "e2e")]
 const E2E_SOCKET_COMMAND_NAMES: &[&str] = &[
@@ -140,6 +140,24 @@ pub struct SocketRequest {
     pub id: usize,
     pub cmd: String,
     pub args: Value,
+}
+
+impl SocketRequest {
+    // Capture the caller before window routing or a handoff can outlive its conversation.
+    fn capture_delegation_parent(&mut self, manager: &crate::pty::manager::SessionManager) {
+        if !matches!(self.cmd.as_str(), "pane.spawn" | "pane.spawn_tab" | "pane.declare_tab") {
+            return;
+        }
+        let Some(args) = self.args.as_object_mut() else { return };
+        args.remove("anchorAgentSessionId");
+        let Some(pty) = ["anchorSessionId", "anchor_session_id"].into_iter()
+            .find_map(|key| args.get(key)?.as_str().filter(|id| !id.trim().is_empty())) else { return };
+        let current = manager.trusted_agent_identity(pty).map(|identity| identity.session_id)
+            .or_else(|| manager.current_requested_conversation(pty).map(|(_, id)| id));
+        if let Some(id) = current {
+            args.insert("anchorAgentSessionId".into(), Value::String(id));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,11 +741,12 @@ async fn serve_status_connection(
 
 async fn handle_connection(
     stream: TcpStream,
-    app: AppHandle,
+    app: impl std::ops::Deref<Target = AppHandle>,
+    state: &SocketState,
+    store: &crate::session_state::SessionStateStore,
     auth: Arc<SocketAuth>,
     peer: SocketAddr,
 ) {
-    let state = app.state::<SocketState>();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
 
@@ -899,8 +918,11 @@ async fn handle_connection(
                             continue;
                         }
                         if cmd == "launch.issue_hook_cap" {
-                            let response = issue_hook_capability(&app, id, &args).await;
+                            let confirm = obj.get("confirm_delivery").and_then(Value::as_bool) == Some(true);
+                            let response = issue_hook_capability(&app, id, &args,
+                                confirm.then_some((&mut reader, &mut writer))).await;
                             let _ = write_json_line(&mut writer, &response).await;
+                            if confirm { return; }
                             continue;
                         }
                         if cmd == "app.open_paths" {
@@ -962,6 +984,12 @@ async fn handle_connection(
                             let _ = write_json_line(&mut writer, &response).await;
                             continue;
                         }
+                        if let Some(told) = crate::commands::seat::from_socket(store, &cmd, &args) {
+                            let result = told.is_ok().then(|| serde_json::json!({}));
+                            let response = SocketResponse { id, result, error: told.err() };
+                            let _ = write_json_line(&mut writer, &response).await;
+                            continue;
+                        }
                         if cmd == "session.state_view" {
                             let response = match state_view_session_id(&args) {
                                 Ok(session_id) => {
@@ -1004,7 +1032,6 @@ async fn handle_connection(
                             let _ = write_json_line(&mut writer, &response).await;
                             continue;
                         }
-                        let store = &app.state::<crate::AppState>().session_state_store;
                         match guard_send_text_request(store, id, &cmd, &args) {
                             Ok(Some(response)) => {
                                 let _ = write_json_line(&mut writer, &response).await;
@@ -1025,7 +1052,8 @@ async fn handle_connection(
 
                         state.pending_requests.insert(id, tx);
 
-                        let req = SocketRequest { id, cmd, args };
+                        let mut req = SocketRequest { id, cmd, args };
+                        req.capture_delegation_parent(&app.state::<crate::AppState>().session_manager);
                         if app.emit("socket-request", &req).is_ok() {
                             // Wait for frontend response, bounded so an
                             // unresponsive frontend cannot leak this task or
@@ -1059,7 +1087,27 @@ async fn handle_connection(
     }
 }
 
-async fn issue_hook_capability(app: &AppHandle, id: usize, args: &Value) -> SocketResponse {
+// A successful TCP write alone does not mean the launcher was still waiting.
+async fn confirm_hook_delivery(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: usize,
+    grant: &crate::agent_state::CapabilityGrant,
+) -> bool {
+    let mut result = serde_json::json!(grant);
+    result["confirm_delivery"] = Value::Bool(true);
+    let offer = SocketResponse { id, result: Some(result), error: None };
+    if write_json_line(writer, &offer).await.is_err() { return false; }
+    matches!(
+        tokio::time::timeout(Duration::from_millis(900), read_bounded_line(reader, 16)).await,
+        Ok(Ok(BoundedLine::Line(line))) if line == b"received"
+    )
+}
+
+async fn issue_hook_capability(
+    app: &AppHandle, id: usize, args: &Value,
+    receipt: Option<(&mut BufReader<OwnedReadHalf>, &mut OwnedWriteHalf)>,
+) -> SocketResponse {
     let terminal_session_id = args
         .get("terminal_session_id")
         .and_then(Value::as_str)
@@ -1084,14 +1132,33 @@ async fn issue_hook_capability(app: &AppHandle, id: usize, args: &Value) -> Sock
         };
     }
     let pane_id = pane_id_from_terminal_session(terminal_session_id);
-    match state
-        .hook_service
-        .issue_capability(terminal_session_id.to_string(), provider, pane_id)
-        .await
-    {
+    let confirming = receipt.is_some();
+    let issued = if let Some((reader, writer)) = receipt {
+        let abandoned = || SocketResponse { id, result: None, error: Some("launch abandoned".into()) };
+        let epoch = state.session_manager.session_observation(terminal_session_id).map(|v| v.0);
+        if epoch.is_none() { return abandoned(); }
+        if provider == crate::agent_state::Provider::Grok && args.get("grok_picker") == Some(&Value::Bool(true)) {
+            let _ = app.emit("grok-picker-opened", serde_json::json!({ "session_id": terminal_session_id }));
+        }
+        let grant = crate::agent_state::CapabilityGrant::offer();
+        if !confirm_hook_delivery(reader, writer, id, &grant).await
+            || state.session_manager.session_observation(terminal_session_id).map(|v| v.0) != epoch
+        {
+            return abandoned();
+        }
+        // Closing this connection cancels an issuance still waiting in the queue.
+        tokio::select! {
+            biased;
+            _ = reader.fill_buf() => return abandoned(),
+            result = state.hook_service.accept_capability(terminal_session_id.to_string(), provider, pane_id, grant) => result,
+        }
+    } else {
+        state.hook_service.issue_capability(terminal_session_id.to_string(), provider, pane_id).await
+    };
+    match issued {
         Ok(grant) => SocketResponse {
             id,
-            result: serde_json::to_value(grant).ok(),
+            result: if confirming { Some(serde_json::json!({ "ready": true })) } else { serde_json::to_value(grant).ok() },
             error: None,
         },
         Err(response) => SocketResponse {
@@ -1260,7 +1327,11 @@ pub fn start_socket_listener(app: AppHandle) {
                         let app_clone = app.clone();
                         let auth = auth.clone();
                         tauri::async_runtime::spawn(async move {
-                            handle_connection(stream, app_clone, auth, peer_addr).await;
+                            let state = app_clone.state::<SocketState>();
+                            let app_state = app_clone.state::<crate::AppState>();
+                            handle_connection(
+                                stream, &app_clone, &state, &app_state.session_state_store, auth, peer_addr,
+                            ).await;
                         });
                     }
                 }
@@ -1279,6 +1350,51 @@ mod tests {
         AttentionKind, Evidence, EvidenceSignal, EvidenceSource, MonitorStatus, SessionStateStore,
     };
 
+    #[tokio::test]
+    async fn a_launcher_must_acknowledge_the_offer_on_its_own_connection() {
+        for (ack, expected) in [("", false), ("other\n", false), ("received\r\n", true)] {
+            let (server, client) = tokio::io::duplex(1024);
+            let (read, mut write) = tokio::io::split(server);
+            let mut reader = BufReader::new(read);
+            let offer = crate::agent_state::CapabilityGrant::offer();
+            let (confirmed, ()) = tokio::join!(
+                confirm_hook_delivery(&mut reader, &mut write, 7, &offer),
+                async {
+                    let mut client = BufReader::new(client);
+                    let mut line = String::new();
+                    client.read_line(&mut line).await.unwrap();
+                    let response: SocketResponse = serde_json::from_str(&line).unwrap();
+                    assert_eq!(response.id, 7);
+                    let result = response.result.unwrap();
+                    assert_eq!(result["confirm_delivery"], true);
+                    assert!(result["hook_cap"].as_str() == Some(offer.hook_cap.as_str()));
+                    client.get_mut().write_all(ack.as_bytes()).await.unwrap();
+                }
+            );
+            assert_eq!(confirmed, expected);
+        }
+    }
+
+    #[test]
+    fn delegation_captures_the_current_launch_and_never_reuses_a_departed_conversation() {
+        let manager = crate::pty::manager::SessionManager::new();
+        manager.install_fixture_owner("pty", 0, std::time::Duration::ZERO, crate::pty::monitor::new_metadata_store());
+        manager.remember_requested_conversation("pty", "codex", "current");
+        for cmd in ["pane.spawn", "pane.spawn_tab", "pane.declare_tab"] {
+            let mut req = SocketRequest { id: 1, cmd: cmd.into(), args: serde_json::json!({
+                "anchorSessionId": "pty", "anchorAgentSessionId": "unverified"
+            }) };
+            req.capture_delegation_parent(&manager);
+            assert_eq!(req.args["anchorAgentSessionId"], "current");
+        }
+        manager.leave_requested_conversation("pty", "current");
+        let mut req = SocketRequest { id: 2, cmd: "pane.spawn_tab".into(), args: serde_json::json!({
+            "anchor_session_id": "pty", "anchorAgentSessionId": "current"
+        }) };
+        req.capture_delegation_parent(&manager);
+        assert!(req.args.get("anchorAgentSessionId").is_none());
+    }
+
     #[test]
     fn system_version_reports_build_protocol_commands_and_capability() {
         let payload = system_version_payload();
@@ -1292,6 +1408,8 @@ mod tests {
         assert!(commands.contains(&serde_json::json!("account.use_reset_ticket")));
         assert!(commands.contains(&serde_json::json!("account.usage")));
         assert!(commands.contains(&serde_json::json!("session.state_view")));
+        assert!(commands.contains(&serde_json::json!("session.opened")));
+        assert!(commands.contains(&serde_json::json!("session.set_done")));
         assert!(commands.contains(&serde_json::json!("agent.hooks.status")));
         assert!(!commands.contains(&serde_json::json!("agent.hooks.set")));
         assert!(commands.contains(&serde_json::json!("pane.spawn")));
@@ -1841,6 +1959,53 @@ mod tests {
         }
         expectations.session_revision = Some(before.session_revision + 2);
         assert_eq!(stale_send_text_result(&store, &expectations).unwrap()["reason"], "session_revision");
+    }
+
+    #[tokio::test]
+    async fn phone_marks_are_dispatched_on_the_authenticated_socket() {
+        use serde_json::json;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let auth = Arc::new(enforcing_auth());
+        let tab = "socket-mark-pty";
+        let cases = [
+            ("session.opened", json!({"session_ids": [tab]}), true),
+            ("session.set_done", json!({"session_id": tab, "done": true}), true),
+            ("session.opened", json!({}), false),
+            ("session.set_done", json!({"session_id": tab}), false),
+            ("session.set_done", json!({"done": true}), false),
+        ];
+        for (cmd, args, _) in &cases {
+            let request = json!({"cmd": cmd, "args": args, "token": auth.expected_token.as_ref()});
+            write_json_line(&mut client, &request).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+
+        // Any fallthrough to the frontend must fail without waiting for the bridge timeout.
+        let app: std::sync::LazyLock<AppHandle> =
+            std::sync::LazyLock::new(|| panic!("unexpected UI dispatch"));
+        let state = SocketState {
+            pending_requests: Default::default(),
+            next_id: AtomicUsize::new(1),
+        };
+        handle_connection(stream, app, &state, &SessionStateStore::new(), auth, peer).await;
+
+        let mut lines = BufReader::new(client).lines();
+        for (i, (cmd, _, ok)) in cases.into_iter().enumerate() {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let expected = if ok {
+                json!({"id": i + 1, "result": {}, "error": null})
+            } else {
+                json!({"id": i + 1, "result": null, "error": format!("invalid {cmd} arguments")})
+            };
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+        }
+        assert!(lines.next_line().await.unwrap().is_none());
+        let marks = crate::session_state::seat_inputs::seat_inputs().marks();
+        assert!(marks.opened_at.contains_key(tab));
+        assert!(marks.done_at.contains_key(tab));
     }
 
     #[tokio::test]

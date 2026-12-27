@@ -32,6 +32,25 @@ async function renderToast(action?: ToastAction, actions?: ToastAction[]): Promi
 }
 
 describe("ToastHost action layout", () => {
+  it("keeps notices above the dashboard sweep button without blocking toast actions", async () => {
+    const run = vi.fn();
+    useToastStore.getState().pushToast("Sweep cancelled", "info", { label: "Undo", run });
+    await act(async () => root.render(<ToastHost />));
+    const card = host.querySelector<HTMLElement>('[role="status"]')!;
+    expect(Number.parseFloat(card.parentElement!.style.bottom)).toBeGreaterThanOrEqual(48);
+    expect(card.style.pointerEvents).toBe("auto");
+    await act(async () => card.querySelector<HTMLButtonElement>("button")!.click());
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a refused-send warning clear of the send button and its hint", async () => {
+    useToastStore.getState().pushToast("Waiting for an answer", "warning");
+    await act(async () => root.render(<ToastHost />));
+    const stack = host.querySelector<HTMLElement>('[role="status"]')!.parentElement!;
+    expect(stack.style.position).toBe("fixed");
+    expect(Number.parseFloat(stack.style.bottom)).toBeGreaterThanOrEqual(80);
+  });
+
   it.each(["legacy", "single", "two"] as const)("places %s actions below the full-width message", async (variant) => {
     const actions = [{ label: "Retry attachment", run: vi.fn() }, { label: "Visit the pane", run: vi.fn() }];
     const toast = await renderToast(variant === "legacy" ? actions[0] : undefined,

@@ -5,6 +5,9 @@ import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import { disposeLiveTailObserver, LIVE_TAIL_READ_TIMEOUT_MS } from "../../src/stores/liveTailStore";
 import type { Workspace } from "../../src/types";
+import { __resetPtyReadGenerationsForTests } from "../../src/lib/ptyReadGeneration";
+import { setLiveTailSeat } from "../fixtures/liveTailList";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 const mocks = vi.hoisted(() => ({ getSessionOutputSnapshot: vi.fn(), getPtyMetadataSnapshot: vi.fn(), getWindowFragments: vi.fn(), hasTerminalBuffer: vi.fn(), getTerminalBufferLines: vi.fn() }));
 vi.mock("../../src/lib/ipc", () => mocks);
@@ -22,7 +25,9 @@ beforeEach(() => {
     panes: [{ id: "pane", agentId: "claude", sessionId: "session", activeTabId: "tab", tabs: [{ id: "tab", sessionId: "session", agentId: "claude", agentKind: "claude", label: "Sample Seat", type: "terminal" }] }] };
   useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: "workspace", lastActivePaneByWorkspace: {} });
 });
-afterEach(() => { disposeLiveTailObserver(); vi.useRealTimers(); });
+afterEach(() => {
+  disposeLiveTailObserver(); useSessionAttentionStore.getState().resetForTests(); __resetPtyReadGenerationsForTests(); vi.useRealTimers();
+});
 
 describe("pane.live_tails control API", () => {
   it("publishes both command names", () => {
@@ -40,6 +45,27 @@ describe("pane.live_tails control API", () => {
       expect(mocks.getTerminalBufferLines).toHaveBeenCalledTimes(1);
     });
   }
+  it.each([
+    ["error", sampleSeat("error"), "done"],
+    ["cut", sampleSeat("cut"), "done"],
+    ["limit", sampleSeat("limit"), "done"],
+    ["question", sampleSeat("needs_answer"), "waiting"],
+    ["question beside work", sampleSeat("needs_answer", { turn_active: true,
+      ask: { kind: "input", since: 7, count: 1, blocking: false } }), "working"],
+    ["question after work", sampleSeat("needs_answer", {
+      ask: { kind: "input", since: 7, count: 1, blocking: false } }), "done"],
+  ] as const)("keeps reading %s and agrees with pane.list about waiting for a reply", async (_name, seat, status) => {
+    setLiveTailSeat("session", seat);
+    const list = await handleSocketCommand("pane.list", {}) as { panes: { tabs: { agentStatus: string }[] }[] };
+    const listed = list.panes[0].tabs[0].agentStatus;
+    expect(listed).toBe(status);
+    expect(await handleSocketCommand("pane.live_tails", {})).toMatchObject({
+      tabs: [{ sessionId: "session", waitingForReply: listed === "waiting" }],
+    });
+    expect(mocks.getTerminalBufferLines).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(mocks.getTerminalBufferLines).toHaveBeenCalledTimes(2);
+  });
   it("returns within the declared bound even when no first observation can complete", async () => {
     mocks.getWindowFragments.mockReturnValue(new Promise(() => {}));
     const result = handleSocketCommand("pane.live_tails", {});

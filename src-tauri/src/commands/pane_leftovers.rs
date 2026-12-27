@@ -40,7 +40,22 @@ fn sensitive_key(key: &str) -> bool {
     .any(|part| key.contains(part))
 }
 
-#[cfg(test)]
+fn user_option_value(previous: &str, value: &str) -> bool {
+    let previous = previous.trim_matches(['\'', '"']);
+    let value = value.trim_matches(['\'', '"']);
+    if matches!(previous, "--user" | "--proxy-user")
+        || value.starts_with("--user=")
+        || value.starts_with("--proxy-user=")
+        || (value.starts_with("-u") && value.contains(':'))
+    {
+        return true;
+    }
+    // Python also uses -u. A drive letter before a path is not a login.
+    previous == "-u" && value.split_once(':').is_some_and(|(name, rest)| {
+        !(name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic() && rest.starts_with(['/', '\\']))
+    })
+}
+
 fn command_tokens(command: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;
@@ -67,6 +82,18 @@ fn command_tokens(command: &str) -> Vec<&str> {
     tokens
 }
 
+fn shell_has_user_value(command: &str) -> bool {
+    if !command.contains("-u") || !command.contains(char::is_whitespace) {
+        return false;
+    }
+    // Quotes can enclose just the executable or the entire command.
+    let mut words = command_tokens(command);
+    if words.len() == 1 {
+        words = command_tokens(command.trim_matches(['\'', '"']));
+    }
+    words.windows(2).any(|pair| user_option_value(pair[0], pair[1]))
+}
+
 fn long_secret(token: &str) -> bool {
     let value = token.trim_matches(['\'', '"']);
     value.chars().count() >= 32
@@ -75,29 +102,38 @@ fn long_secret(token: &str) -> bool {
 }
 
 fn redact_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> String {
+    let auth_scheme = |s: &str| s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic");
     let mut hide_next = false;
+    let mut previous = "";
     let tokens: Vec<String> = tokens
         .into_iter()
         .map(|token| {
             let value = token.trim_matches(['\'', '"']);
-            if hide_next {
-                hide_next = value.eq_ignore_ascii_case("bearer");
+            let user_value = user_option_value(previous, value);
+            previous = value;
+            if hide_next || user_value {
+                hide_next = auth_scheme(value) || (value.starts_with('-') && sensitive_key(value));
                 return REDACTED.to_string();
             }
-            if let Some((key, value)) = token.split_once('=') {
-                if sensitive_key(key) {
-                    let value = value.trim_matches(['\'', '"']);
-                    hide_next = value.is_empty() || value.eq_ignore_ascii_case("bearer");
-                    return format!("{key}={REDACTED}");
-                }
-            } else if let Some((key, _)) =
-                token.split_once(':').filter(|(key, _)| sensitive_key(key))
-            {
-                return format!("{key}:{REDACTED}");
+            if (value.contains("://") && value.contains('@')) || shell_has_user_value(token) {
+                return REDACTED.to_string();
             } else if sensitive_key(value) {
+                // Only keep a simple option or header name. A shell argument can
+                // contain an unrelated '=' on either side of the secret.
+                if let Some(index) = token.find(['=', ':']) {
+                    let key = &token[..index];
+                    if sensitive_key(key)
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        let rest = token[index + 1..].trim().trim_matches(['\'', '"']);
+                        hide_next = rest.is_empty() || auth_scheme(rest);
+                        return format!("{}{REDACTED}", &token[..=index]);
+                    }
+                    return REDACTED.to_string();
+                }
                 if value.contains(char::is_whitespace) {
-                    // Shell commands and HTTP headers can be one argv entry.
-                    // Hide the whole entry rather than leaking an embedded value.
                     return REDACTED.to_string();
                 }
                 hide_next = true;
@@ -293,9 +329,11 @@ fn probe_pane_identity(pid: Pid) -> Option<(u64, Option<String>)> {
     ))
 }
 
-fn probe_pane_process(pid: Pid) -> Option<PaneLeftoverProcess> {
-    // Command and environment share sysinfo's per-process OS parameter read.
-    // Raw values stay inside this probe; only a redacted row can escape it.
+fn inspect_pane_process<T>(
+    pid: Pid,
+    inspect: impl FnOnce(&System, &sysinfo::Process, String) -> Option<T>,
+) -> Option<T> {
+    // Keep the command and environment inside a single process-local probe.
     let mut probe = System::new();
     probe.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -306,19 +344,85 @@ fn probe_pane_process(pid: Pid) -> Option<PaneLeftoverProcess> {
             .with_memory(),
     );
     let process = probe.process(pid)?;
-    let pane_session_id = pane_id_from_environment(process.environ())?;
-    let name = process.name().to_string_lossy().into_owned();
-    Some(PaneLeftoverProcess {
-        pid: pid.as_u32(),
-        parent_pid: None,
-        shared: is_shared_service(&name, process.cmd()),
-        name,
-        started_at: process.start_time(),
-        memory_bytes: process.memory(),
-        command: redact_arguments(process.cmd()),
-        pane_session_id,
-        pane_running: false,
+    inspect(&probe, process, pane_id_from_environment(process.environ())?)
+}
+
+fn probe_pane_process(pid: Pid) -> Option<PaneLeftoverProcess> {
+    inspect_pane_process(pid, |_, process, pane_session_id| {
+        let name = process.name().to_string_lossy().into_owned();
+        Some(PaneLeftoverProcess {
+            pid: pid.as_u32(),
+            parent_pid: None,
+            shared: is_shared_service(&name, process.cmd()),
+            name,
+            started_at: process.start_time(),
+            memory_bytes: process.memory(),
+            command: redact_arguments(process.cmd()),
+            pane_session_id,
+            pane_running: false,
+        })
     })
+}
+
+fn layout_agent_matches(
+    kind: &str, conversation: &str, saved_pane: Option<&str>,
+    agent: &str, args: &[String], pane: &str,
+) -> bool {
+    // A hybrid launched through a wrapper can outlive it as plain Claude.
+    if !(agent == kind || (kind == "claude-codex" && agent == "claude"))
+        || crate::agent_state::is_noninteractive_agent(agent, args)
+        || args.iter().any(|arg| arg == "--fork-session")
+    {
+        return false;
+    }
+    match crate::pty::monitor::session_id_from_args(args, agent == "codex") {
+        Some(id) => id.eq_ignore_ascii_case(conversation),
+        // A new session need not have received its eventual id on argv.
+        None => saved_pane == Some(pane),
+    }
+}
+
+fn same_layout_profile(environment: &[OsString], runtime_dir: &std::path::Path) -> bool {
+    environment.iter().filter_map(|entry| {
+        entry.as_encoded_bytes().strip_prefix(b"MYCMUX_RUNTIME_DIR=")
+    }).all(|dir| dir == runtime_dir.as_os_str().as_encoded_bytes())
+}
+
+pub(super) fn leftover_uses_conversation(
+    manager: &SessionManager, kind: &str, conversation: &str, saved_pane: Option<&str>,
+) -> bool {
+    use crate::pty::monitor::agent_kind_from_process;
+
+    let Ok(runtime_dir) = crate::test_profile::runtime_dir() else { return false; };
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    let mut rows = process_rows(&system);
+    let normal = descendants(&child_index(&rows), &running_pty_pids(manager));
+    for (pid, _, pane) in &mut rows {
+        if normal.contains(pid) { continue; }
+        let pid = Pid::from_u32(*pid);
+        let Some(initial) = system.process(pid) else { continue; };
+        // On Windows each single-process probe takes an OS snapshot. Only CLI
+        // executables and their interpreters can own a saved conversation.
+        if agent_kind_from_process(&system, pid).is_none()
+            && !matches!(initial.name().to_string_lossy().to_ascii_lowercase().as_str(),
+                "node" | "node.exe" | "bun" | "bun.exe")
+        {
+            continue;
+        }
+        *pane = inspect_pane_process(pid, |probe, process, pane| {
+            if initial.start_time() != process.start_time()
+                || !same_layout_profile(process.environ(), &runtime_dir)
+                || is_shared_service(&process.name().to_string_lossy(), process.cmd())
+            {
+                return None;
+            }
+            let agent = agent_kind_from_process(probe, pid)?.display_kind();
+            let args: Vec<_> = process.cmd().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            layout_agent_matches(kind, conversation, saved_pane, agent, &args, &pane).then_some(pane)
+        });
+    }
+    !group_leftover_pids(&rows, &running_pty_pids(manager), std::process::id()).is_empty()
 }
 
 fn scan_leftovers(manager: &SessionManager) -> Vec<PaneLeftoverProcess> {
@@ -655,12 +759,40 @@ mod windows_stop {
 
 #[cfg(not(windows))]
 fn stop_tree(plan: &[PlannedProcess], system: &System) -> Result<(), String> {
+    stop_tree_with(
+        plan,
+        |pid| {
+            // A cached entry can still describe the previous owner of this PID.
+            let pid = Pid::from_u32(pid);
+            let mut probe = System::new();
+            probe.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            probe.process(pid).map(|process| process.start_time())
+        },
+        |pid| {
+            system
+                .process(Pid::from_u32(pid))
+                .is_some_and(|process| process.kill())
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn stop_tree_with(
+    plan: &[PlannedProcess],
+    mut current_start: impl FnMut(u32) -> Option<u64>,
+    mut kill: impl FnMut(u32) -> bool,
+) -> Result<(), String> {
     let mut failures = Vec::new();
     for planned in plan.iter().rev() {
-        if let Some(process) = system.process(Pid::from_u32(planned.pid)) {
-            if process.start_time() == planned.started_at && !process.kill() {
-                failures.push(planned.pid);
-            }
+        if current_start(planned.pid) == Some(planned.started_at)
+            && !kill(planned.pid)
+            && current_start(planned.pid) == Some(planned.started_at)
+        {
+            failures.push(planned.pid);
         }
     }
     stop_result(&failures)
@@ -692,6 +824,40 @@ pub async fn stop_pane_leftover_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_blocks_the_same_orphan_conversation_without_matching_other_tabs_or_prompts() {
+        let id = "00112233-4455-6677-8899-aabbccddeeff";
+        let other = "11112233-4455-6677-8899-aabbccddeeff";
+        let matches = |kind, agent, args: &[&str], pane| {
+            let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+            layout_agent_matches(kind, id, Some("original"), agent, &args, pane)
+        };
+        assert!(matches("claude", "claude", &["claude", "--session-id", id], "another"));
+        assert!(matches("claude-codex", "claude", &["claude", "--resume", id], "original"));
+        assert!(matches("codex", "codex", &["codex", "resume", id], "another"));
+        assert!(matches("grok", "grok", &["grok", "--resume", id], "original"));
+        assert!(matches("codex", "codex", &["codex"], "original"));
+        assert!(!matches("claude", "codex", &["codex", "resume", id], "original"));
+        assert!(!matches("claude", "claude", &["claude", "--resume", other], "original"));
+        assert!(!matches("claude", "claude", &["claude", id], "another"));
+        assert!(!matches("claude", "claude", &["claude", "--resume", id, "--fork-session"], "original"));
+        assert!(!matches("codex", "codex", &["codex", "exec", id], "original"));
+        assert!(!matches("codex", "codex", &["codex"], "another"));
+    }
+
+    #[test]
+    fn layout_ignores_unrelated_terminals_other_profiles_and_current_pty_descendants() {
+        let runtime = std::path::Path::new("profile-a");
+        let mut env = vec![OsString::from("MYCMUX_RUNTIME_DIR=profile-a")];
+        assert!(pane_id_from_environment(&env).is_none());
+        env.push(OsString::from("MYCMUX_PANE_SESSION_ID=original"));
+        assert!(same_layout_profile(&env, runtime));
+        assert!(!same_layout_profile(&env, std::path::Path::new("profile-b")));
+        let rows = [(1, None, None), (2, Some(1), pane_id_from_environment(&env))];
+        assert!(group_leftover_pids(&rows, &[1], 4).is_empty());
+        assert_eq!(group_leftover_pids(&rows, &[], 4)["original"], [2]);
+    }
 
     #[test]
     fn redacts_long_tokens_but_preserves_paths_and_uuids() {
@@ -764,6 +930,89 @@ mod tests {
             result,
             "app -c [redacted] --header Authorization:[redacted] Authorization:[redacted]"
         );
+    }
+
+    #[test]
+    fn leftover_commands_hide_headers_even_when_equals_signs_are_present() {
+        for argument in [
+            "Authorization: Basic sample==",
+            "curl -H 'Authorization: Bearer sample' https://example.invalid/?q=1",
+            "export A=1; curl -H 'Authorization: Bearer sample' https://example.invalid/",
+            "--header=Authorization: Bearer sample/x",
+        ] {
+            let command = redact_arguments(&["app", argument, "--safe", "ok"].map(OsString::from));
+            assert!(!command.contains("sample"));
+            assert!(command.contains(REDACTED));
+            assert!(command.ends_with(" --safe ok"));
+        }
+    }
+
+    #[test]
+    fn leftover_commands_hide_url_and_user_option_values() {
+        for arguments in [
+            vec!["curl", "https://guest:sample@example.invalid/?q=1"],
+            vec!["curl", "-u", "guest:sample"],
+            vec!["sh", "-c", "curl -u guest:sample https://example.invalid/"],
+        ] {
+            let args: Vec<_> = arguments.into_iter().map(OsString::from).collect();
+            let command = redact_arguments(&args);
+            assert!(!command.contains("guest"));
+            assert!(!command.contains("sample"));
+            assert!(command.contains(REDACTED));
+        }
+    }
+
+    #[test]
+    fn curl_user_options_hide_separate_and_attached_values_in_argv_and_shell_commands() {
+        for options in [
+            vec!["-u", "guest:sample"],
+            vec!["-uguest:sample"],
+            vec!["--user", "guest:sample"],
+            vec!["--user=guest:sample"],
+            vec!["--proxy-user", "guest:sample"],
+            vec!["--proxy-user=guest:sample"],
+        ] {
+            let mut args = vec![OsString::from("curl")];
+            args.extend(options.iter().copied().map(OsString::from));
+            let shell = format!("curl {}", options.join(" "));
+            let quoted = format!(r#""/tools/curl" {}"#, options.join(" "));
+            for command in [
+                redact_arguments(&args),
+                redact_arguments(&["sh", "-c", shell.as_str()].map(OsString::from)),
+                redact_arguments(&["sh", "-c", quoted.as_str()].map(OsString::from)),
+            ] {
+                assert!(!command.contains("guest"));
+                assert!(!command.contains("sample"));
+                assert!(command.contains(REDACTED));
+            }
+        }
+    }
+
+    #[test]
+    fn python_unbuffered_mode_keeps_the_script_name_visible() {
+        for script in ["server.py", r"C:\work\server.py", "D:/work/server.py"] {
+            let direct = ["python", "-u", script].map(OsString::from);
+            let shell = format!("python -u {script}");
+            assert_eq!(redact_arguments(&direct), shell);
+            assert_eq!(
+                redact_arguments(&["sh", "-c", shell.as_str()].map(OsString::from)),
+                format!("sh -c {shell}"),
+            );
+        }
+    }
+
+    #[test]
+    fn split_auth_schemes_and_flags_after_u_still_hide_the_value() {
+        for arguments in [
+            vec!["app", "Authorization:", "Basic", "sample=="],
+            vec!["app", "Authorization: Basic", "sample=="],
+            vec!["app", "-u", "--token", "sample"],
+        ] {
+            let args: Vec<_> = arguments.into_iter().map(OsString::from).collect();
+            let command = redact_arguments(&args);
+            assert!(!command.contains("sample"));
+            assert!(command.contains(REDACTED));
+        }
     }
 
     #[test]
@@ -1010,6 +1259,91 @@ mod tests {
             stop_result(&[123, 456]).unwrap_err(),
             "2 件の停止を確認できないため、「再読み込み」で一覧を確認してください（識別番号 123, 456）。"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stop_skips_a_pid_reused_only_after_the_snapshot() {
+        let rows = [(10, None, 100)];
+        let plan = build_stop_plan(&rows, 10, 100);
+        assert_eq!(plan[0].started_at, rows[0].2);
+        let mut probes = Vec::new();
+        let mut signals = Vec::new();
+        let result = stop_tree_with(
+            &plan,
+            |pid| {
+                probes.push(pid);
+                Some(101)
+            },
+            |pid| {
+                signals.push(pid);
+                true
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(probes, [10]);
+        assert!(signals.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stop_checks_children_first_and_only_reports_still_matching_failures() {
+        let rows = [
+            (10, None, 100),
+            (20, Some(10), 120),
+            (30, Some(10), 130),
+            (40, Some(10), 140),
+        ];
+        let plan = build_stop_plan(&rows, 10, 100);
+        let mut reads = [
+            (40, None),
+            (30, Some(130)),
+            (30, None),
+            (20, Some(120)),
+            (20, Some(121)),
+            (10, Some(100)),
+            (10, Some(100)),
+        ]
+        .into_iter();
+        let mut signals = Vec::new();
+        let result = stop_tree_with(
+            &plan,
+            |pid| {
+                let (expected, start) = reads.next().unwrap();
+                assert_eq!(pid, expected);
+                start
+            },
+            |pid| {
+                signals.push(pid);
+                false
+            },
+        );
+        assert!(reads.next().is_none());
+        assert_eq!(signals, [30, 20, 10]);
+        assert_eq!(result, stop_result(&[10]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_terminates_its_own_child_and_skips_it_after_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let started_at = system.process(Pid::from_u32(pid)).unwrap().start_time();
+        let plan = [PlannedProcess { pid, started_at }];
+        assert_eq!(stop_tree(&plan, &system), Ok(()));
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(stop_tree(&plan, &system), Ok(()));
     }
 
     #[cfg(windows)]

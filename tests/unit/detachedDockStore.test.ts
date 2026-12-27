@@ -7,14 +7,14 @@ const mocks = vi.hoisted(() => ({
   scaleFactor: vi.fn(async () => 1.5),
   handoff: vi.fn(async () => {}),
   close: vi.fn(async () => {}),
-  getAllWindows: vi.fn(async () => [{ label: "child" }]),
+  liveWindowLabels: vi.fn(async () => ["child"]),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ emitTo: mocks.handoff, listen: vi.fn(async (name, callback) => {
   mocks.listeners.set(name, callback); return () => mocks.listeners.delete(name);
 }) }));
+vi.mock("../../src/lib/liveWindows", () => ({ liveWindowLabels: mocks.liveWindowLabels }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ label: mocks.label, outerPosition: mocks.outerPosition, scaleFactor: mocks.scaleFactor }),
-  getAllWindows: mocks.getAllWindows,
   Window: { getByLabel: vi.fn(async () => ({ close: mocks.close })) },
 }));
 import { detachedDockTarget, useDetachedDockStore, listenForDetachedDock,
@@ -174,7 +174,7 @@ describe("detached dock target", () => {
     try {
       await send("start");
       if (mode === "destroyed") {
-        mocks.getAllWindows.mockResolvedValueOnce([]);
+        mocks.liveWindowLabels.mockResolvedValueOnce([]);
         mocks.listeners.get(WINDOW_REGISTRY_CHANGED_EVENT)!({ payload: 1 });
         await Promise.resolve(); await Promise.resolve();
       } else await send(mode === "cancel" ? "cancel" : "end", 999);

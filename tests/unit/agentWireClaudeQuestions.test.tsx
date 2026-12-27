@@ -43,21 +43,22 @@ const write = (target: HTMLTextAreaElement, value: string) => act(() => {
 const reason = "サブエージェントからの依頼\nフォルダの外: D:\\sample\\a.txt\n確認の理由 (hook): " +
   preview + "\n" + "内容を確認してください。".repeat(100) + "\n末尾";
 
+function expectPlainReason(card: HTMLElement) {
+  expect(card.querySelector(".trial-request__reason")?.textContent).toBe(reason);
+  expect(card.textContent?.split(reason)).toHaveLength(2);
+  expect(card.querySelector("img,b")).toBeNull();
+}
+
 it("shows the first Claude question's full reason once on every page as plain text", async () => {
   const { card, button, checks } = await show([{ ...many, reason }, one]);
-  const checkReason = () => {
-    expect(card.querySelector(".trial-request__reason")?.textContent).toBe(reason);
-    expect(card.textContent?.split(reason)).toHaveLength(2);
-    expect(card.querySelector("img,b")).toBeNull();
-  };
-  checkReason();
+  expectPlainReason(card);
   act(() => checks()[0]!.click());
   act(() => button("次へ").click());
   expect(card.textContent).toContain(one.question);
-  checkReason();
+  expectPlainReason(card);
   act(() => button("前へ").click());
   expect(card.textContent).toContain(many.question);
-  checkReason();
+  expectPlainReason(card);
 });
 
 it.each(["commandApproval", "fileApproval"] as const)("shows the full Claude reason below the %s content", async type => {
@@ -142,7 +143,8 @@ it("shows the unverified Claude version and renders previews as text while confi
 
 it.each(["codex", "gemini", "grok"] as const)("keeps %s on single choice even with a multiSelect field", async agent => {
   const { card, checks, radios, button, sent } = await show([{ ...many, reason }], agent);
-  expect(card.textContent).not.toContain(reason);
+  if (agent === "gemini") expectPlainReason(card);
+  else expect(card.textContent).not.toContain(reason);
   expect(checks()).toHaveLength(0);
   act(() => radios()[0]!.click());
   act(() => radios()[1]!.click());

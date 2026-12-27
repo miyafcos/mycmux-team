@@ -31,14 +31,16 @@ pub struct LiveBriefReducer {
     pending: Option<(String, String, String, PendingInputKind, Vec<PendingOption>)>,
     event_seq: u64,
     last_event_at: Option<i64>,
-    telemetry: TelemetryAccumulator,
+    pub(super) telemetry: TelemetryAccumulator,
 }
 
 impl LiveBriefReducer {
     pub fn new() -> Self { Self { task: None, latest_instruction: None, task_source_event_ids: Vec::new(), naming: Default::default(), open_tools: Vec::new(), activity: None, checkpoint: None, pending: None, event_seq: 0, last_event_at: None, telemetry: TelemetryAccumulator::default() } }
 
     pub(crate) fn naming_source(&mut self, start: u64, end: u64, unknown: bool, pending: bool) { self.naming.source(start, end, unknown, pending); }
-    pub(crate) fn naming_evicted(&mut self, event: &SemanticEventEnvelope) { self.naming.evicted(event); }
+    pub(crate) fn naming_evicted(&mut self, event: &SemanticEventEnvelope) {
+        if !image_only_input(event) { self.naming.evicted(event); }
+    }
     pub(crate) fn naming_unknown(&mut self) { self.naming.unknown(); }
     pub(crate) fn naming_retains(&self, id: &str) -> bool { self.naming.retains(id) }
     pub(crate) fn naming_plan(&self) -> super::naming::NamingPlan { self.naming.plan() }
@@ -71,6 +73,8 @@ impl LiveBriefReducer {
     pub fn apply(&mut self, event: &SemanticEventEnvelope) {
         self.event_seq = self.event_seq.saturating_add(1);
         self.last_event_at = Some(event.occurred_at);
+        // An image-only receipt advances the stream but supplies no task or title text.
+        if image_only_input(event) { return; }
         // Capture the proof before a mixed record resolves the open question.
         let choice = matches!(&event.kind, SemanticEventKind::UserMessage {text, ..}
             if self.pending.as_ref().is_some_and(|pending| pending.4.iter().any(|option| text == &option.id || text == &option.label)));
@@ -91,7 +95,7 @@ impl LiveBriefReducer {
                 self.open_tools.retain(|(id, _, _, _)| id != call_id);
                 self.open_tools.push((call_id.clone(), tool.clone(), target.clone(), event.event_id.clone()));
             },
-            SemanticEventKind::ToolEnd { call_id, tool, target, ok, summary } => {
+            SemanticEventKind::ToolEnd { call_id, tool, target, ok, summary, .. } => {
                 self.open_tools.retain(|(open_id, _, _, _)| open_id != call_id);
                 self.activity = Some((tool.clone(), activity_text(tool, target.as_deref()), event.event_id.clone()));
                 if tool.eq_ignore_ascii_case("bash") || tool.contains("test") || tool.contains("build") {
@@ -154,6 +158,10 @@ impl LiveBriefReducer {
     }
 }
 
+fn image_only_input(event: &SemanticEventEnvelope) -> bool {
+    matches!(&event.kind, SemanticEventKind::UserMessage { text, .. } if text.trim().is_empty())
+}
+
 fn activity_text(tool: &str, target: Option<&str>) -> String {
     let verb = match tool.to_ascii_lowercase().as_str() { "read" => "Inspecting", "edit" | "apply_patch" => "Updating", "search" | "rg" => "Searching", "bash" | "shell_command" => "Running", _ => "Using" };
     target.filter(|target| !target.is_empty()).map(|target| format!("{verb} {target}")).unwrap_or_else(|| format!("{verb} {tool}"))
@@ -189,6 +197,27 @@ mod tests {
             kind: PendingInputKind::Choice, options: vec![PendingOption::new("A".into(), label.into(), String::new())]}));
         reducer.apply(&event("choice", SemanticEventKind::UserMessage {kind: UserMessageKind::Correction, text: label.into(), digest: String::new()}));
         assert!(reducer.naming_plan().latest_input.unwrap().choice); assert_eq!(reducer.latest_instruction.as_deref(), Some(label));
+    }
+    #[test]
+    fn image_only_receipts_do_not_replace_the_task_or_title_input() {
+        let mut reducer = LiveBriefReducer::new();
+        let user = |id: &str, kind, text: &str| event(id, SemanticEventKind::UserMessage {
+            kind, text: text.into(), digest: String::new(),
+        });
+        let first = user("first", UserMessageKind::TaskStart, "");
+        reducer.apply(&first);
+        assert!(reducer.task.is_none() && reducer.latest_instruction.is_none());
+        assert!(reducer.naming_plan().latest_input.is_none());
+        reducer.apply(&user("instruction", UserMessageKind::TaskStart, "Look here"));
+        reducer.apply(&user("last", UserMessageKind::TaskChange, ""));
+        reducer.naming_evicted(&first);
+        assert_eq!(reducer.event_seq, 3);
+        assert_eq!(reducer.task.as_deref(), Some("Look here"));
+        assert_eq!(reducer.latest_instruction.as_deref(), Some("Look here"));
+        assert_eq!(reducer.task_source_event_ids, ["instruction"]);
+        let plan = reducer.naming_plan();
+        assert_eq!(plan.latest_input.unwrap().event_id, "instruction");
+        assert!(plan.coverage.count_loss.is_none());
     }
     #[test]
     fn latest_instruction_follows_task_changes_but_not_replies() {

@@ -1,9 +1,10 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -105,6 +106,79 @@ pub fn load(base: &Path, id: &str) -> Result<StoredSnapshot, String> {
         &fs::read_to_string(path).map_err(|error| format!("Failed to read snapshot: {error}"))?,
     )
     .map_err(|error| format!("Failed to parse snapshot: {error}"))
+}
+
+/// File times trail the clock by a system tick, and by up to two seconds on some
+/// file systems. Only a file written clearly before a capture is older than it.
+const WRITE_TIME_SLACK: Duration = Duration::from_secs(2);
+
+/// The refreshes of one Claude login can move its end by the time they take.
+const CLAUDE_LOGIN_END_SLACK_MS: i64 = 10 * 60 * 1000;
+
+/// The saved copy holds a newer login than `live`: one renewed in the app that
+/// no switch has applied yet. Filing `live` over it would destroy the new login.
+///
+/// Claude's file says when its login ends. Nothing in the file of Codex or Grok
+/// says which login is newer, so there the times decide: a copy taken after the
+/// live files were last written is the newer one. A capture time that cannot be
+/// read, or that lies ahead, decides nothing.
+pub(super) fn saved_login_is_newer(
+    base: &Path,
+    profile: &CliAccountProfile,
+    live: &StoredSnapshot,
+    live_files: &[&Path],
+) -> bool {
+    // The provider refused this copy, or it holds the tokens of someone else.
+    if profile.refresh_rejected_at.is_some() || profile.foreign_token_owner.is_some() {
+        return false;
+    }
+    let Ok(saved) = load(base, &profile.id) else {
+        return false;
+    };
+    let captured_at = match (&saved, live) {
+        (StoredSnapshot::Claude(saved), StoredSnapshot::Claude(live)) => {
+            return claude_login_is_newer(&saved.credentials_text, &live.credentials_text)
+        }
+        (StoredSnapshot::Codex(saved), StoredSnapshot::Codex(live))
+            if saved.auth_text != live.auth_text => &saved.captured_at,
+        // A refused Grok login is recorded in the keepalive's history, not on the row.
+        (StoredSnapshot::Grok(saved), StoredSnapshot::Grok(live))
+            if saved.grok_auth_text != live.grok_auth_text
+                && !super::GrokHistory::read(base)
+                    .snapshot_was_rejected(&saved.grok_auth_text, &profile.identity_key) => &saved.captured_at,
+        _ => return false,
+    };
+    let Ok(captured) = DateTime::parse_from_rfc3339(captured_at).map(SystemTime::from) else {
+        return false;
+    };
+    let written = live_files
+        .iter()
+        .filter_map(|path| fs::metadata(path).and_then(|file| file.modified()).ok())
+        .max();
+    captured <= SystemTime::now()
+        && written.is_some_and(|written| written + WRITE_TIME_SLACK < captured)
+}
+
+/// Another login that ends later. When both end together, the one whose token was
+/// issued last. The times of the files say nothing here: the CLI keeps rewriting
+/// `.claude.json`, and on a Mac the tokens are in the keychain.
+fn claude_login_is_newer(saved: &str, live: &str) -> bool {
+    let login = |text: &str| {
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|mut value| value.get_mut("claudeAiOauth").map(Value::take))
+    };
+    let (Some(saved), Some(live)) = (login(saved), login(live)) else {
+        return false;
+    };
+    let later_by = |key: &str| {
+        Some(saved.get(key)?.as_i64()?.saturating_sub(live.get(key)?.as_i64()?))
+    };
+    saved.get("refreshToken") != live.get("refreshToken")
+        && match later_by("refreshTokenExpiresAt") {
+            Some(gap) if gap.saturating_abs() > CLAUDE_LOGIN_END_SLACK_MS => gap > 0,
+            _ => later_by("expiresAt").is_some_and(|gap| gap > 0),
+        }
 }
 
 pub fn save_orphan(

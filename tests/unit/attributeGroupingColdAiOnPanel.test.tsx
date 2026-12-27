@@ -115,6 +115,8 @@ it("M1 completes the first cold AI-on panel plan with one move and no manual rea
   await act(async () => { root!.render(<TabGroupingPanel open visible onClose={() => {}} />); });
   await vi.waitFor(() => expect(firstPlan()?.textContent).toContain("移動 0"), { timeout: 10_000 });
   await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  // Opening reads Codex's model list again.
+  expect(harness.invoke.mock.calls.filter(([command]) => command === "codex_model_choices")).toHaveLength(1);
   expect(harness.attributeJudge).not.toHaveBeenCalled();
   await act(async () => {
     harness.registry!.resolve(loadedView);

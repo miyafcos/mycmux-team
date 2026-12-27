@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import postcss from "postcss";
 
-const surface = readFileSync(new URL("../../src/components/dashboard/DashboardChatSurface.css", import.meta.url), "utf8");
+const read = (name: string) => readFileSync(new URL(`../../src/components/dashboard/${name}`, import.meta.url), "utf8");
+const surface = read("DashboardChatSurface.css");
+const conversation = read("Conversation.css");
 
 describe("dashboard chat surface boundary", () => {
   it("P-8 redeclares only theme-derived aliases on the dashboard root", () => {
@@ -10,12 +12,13 @@ describe("dashboard chat surface boundary", () => {
     expect(root?.type).toBe("rule");
     if(root?.type !== "rule") return;
     expect(root.nodes.filter(node => node.type === "decl").map(node => node.type === "decl" ? node.prop : "")).toEqual([
-      "--cmux-chat-meta-size", "--cmux-chat-code-size", "--cmux-chat-lane", "--cmux-chat-column-color",
+      "--cmux-chat-meta-size", "--cmux-chat-code-size", "--cmux-chat-column-color",
     ]);
-    expect(surface).toContain("calc(42 * var(--cmux-read-font-size))");
+    const scope = postcss.parse(conversation).nodes.find(node => node.type === "rule" && node.selector === ".cmux-conversation");
+    expect(scope?.toString()).toContain("--cmux-chat-lane: calc(68 * var(--cmux-read-font-size))");
+    expect(scope?.toString()).toContain("--cmux-read-font-size: var(--cmux-chat-text-size, calc(var(--cmux-font-size-md) * 1.1))");
     expect(surface).not.toContain("--cmux-chat-space-9");
     const globals = readFileSync("src/global.css", "utf8");
-    expect(globals).toContain("--cmux-chat-tool-indent: 18px");
     expect(globals).toContain("--cmux-chat-status-height: 18px");
   });
 
@@ -27,33 +30,38 @@ describe("dashboard chat surface boundary", () => {
   });
 
   it("keeps archive positioning immediate and disables replayed message entrances", () => {
-    expect(surface).not.toMatch(/scroll-behavior\s*:\s*smooth/);
-    const message = postcss.parse(surface).nodes.find((node) => node.type === "rule" && node.selector === ".cmux-dashboard-view .cmux-dashboard-msg");
+    for (const sheet of [surface, conversation]) {
+      expect(sheet).not.toMatch(/scroll-behavior\s*:\s*smooth/);
+      expect(sheet).toContain("prefers-reduced-motion: reduce");
+    }
+    const message = postcss.parse(conversation).nodes.find(node => node.type === "rule" && node.selector === ".cmux-conversation .cmux-dashboard-msg");
     expect(message?.toString()).toContain("animation: none");
-    expect(surface).toContain("prefers-reduced-motion: reduce");
   });
 
-  it("uses the UI face for chat, monospace for code, and a static reduced-motion indicator", () => {
+  it("uses the reading face for chat, monospace for code, and a static work line with reduced motion", () => {
     const rules = new Map<string, string>();
-    postcss.parse(surface).walkRules(rule => {
+    postcss.parse(conversation).walkRules(rule => {
       const parent = rule.parent;
-      const reduced = parent?.type === "atrule" && parent.params.includes("prefers-reduced-motion");
-      const key = (reduced ? "reduced " : "") + rule.selector;
-      rules.set(key, (rules.get(key) ?? "") + rule.toString());
+      const reduced = parent?.type === "atrule" && parent.params === "(prefers-reduced-motion: reduce)";
+      for (const selector of rule.selectors) {
+        const key = (reduced ? "reduced " : "") + selector;
+        rules.set(key, (rules.get(key) ?? "") + rule.toString());
+      }
     });
-    const body = rules.get(".cmux-dashboard-view .cmux-dashboard-chat-column-body");
-    expect(body).toContain("--cmux-dash-body-font: var(--cmux-font-ui)");
-    for (const part of ["code", "inline-code"]) {
-      expect(rules.get(".cmux-dashboard-view .cmux-dashboard-markdown-" + part)).toContain("var(--cmux-font-mono)");
+    for (const part of ["archive-log", "dashboard-chat", "dashboard-msg", "dashboard-thinking"]) {
+      const body = rules.get(".cmux-conversation .cmux-" + part);
+      expect(body).toContain("font-family: var(--cmux-font-read)");
+      expect(body).toContain("font-size: var(--cmux-read-font-size)");
     }
-    const dot = ".cmux-dashboard-view .cmux-dashboard-thinking > span";
-    expect(rules.get(dot)).toContain("animation: cmux-spin");
-    expect(rules.get("reduced " + dot)).toContain("animation: none");
-    expect(rules.get("reduced " + dot)).toContain("background: var(--cmux-accent-text)");
+    for (const part of ["code", "inline-code"]) {
+      expect(rules.get(".cmux-conversation .cmux-dashboard-markdown-" + part)).toContain("font-family: var(--cmux-font-mono)");
+    }
+    expect(rules.get(".cmux-conversation .cmux-dashboard-thinking > span")).toContain("display: none");
+    expect(rules.get("reduced .cmux-conversation .cmux-turn-line .cmux-turn-toggle svg.lucide")).toContain("transition: none");
   });
 
   it("keeps the local typography and geometry tokens free of self references", () => {
-    postcss.parse(surface).walkDecls((declaration) => {
+    for (const sheet of [surface, conversation]) postcss.parse(sheet).walkDecls((declaration) => {
       if (!declaration.prop.startsWith("--")) return;
       expect(declaration.value, declaration.prop).not.toMatch(new RegExp(`var\\(\\s*${declaration.prop}\\s*[,)]`));
     });

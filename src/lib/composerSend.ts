@@ -134,13 +134,21 @@ export function shiftEnterSequence(input: ComposerTargetInput): string {
   return resolveComposerTarget(input) === "codex" ? CODEX_SHIFT_ENTER : `${PASTE_START}\n${PASTE_END}`;
 }
 
-export function normalizeComposerText(text: string): string {
+export function normalizeComposerText(text: string, keepTabs = false): string {
   return text
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/[ \t]+$/, ""))
+    .map((line) => line.replace(keepTabs ? / +$/ : /[ \t]+$/, ""))
     .join("\n")
     .replace(/\n+$/, "");
+}
+
+// Expand only at the writer: both the original length and the program in front matter.
+export function expandCodexTabs(text: string): string {
+  if (!text.includes("\t")) return text;
+  const plain = text.split(CODEX_SHIFT_ENTER).join("\n");
+  if (!plain.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(plain)) return text;
+  return text.replace(/\t/g, "    ");
 }
 
 export interface ComposerPayload {
@@ -160,7 +168,8 @@ export interface ComposerPayload {
 }
 
 export function buildComposerPayload(args: { text: string; target: ComposerTarget }): ComposerPayload {
-  const text = normalizeComposerText(args.text);
+  // A trailing tab can be the empty last column of a Codex table.
+  const text = normalizeComposerText(args.text, args.target === "codex" && !!args.text.trim());
   if (!text) return { body: "", submitKey: "", foldedNewlines: false };
 
   switch (args.target) {

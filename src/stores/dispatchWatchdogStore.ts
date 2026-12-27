@@ -1,16 +1,22 @@
 import { create } from "zustand";
 
+import { readAwake } from "../lib/awakeClock";
 import { focusController } from "../lib/focusController";
-import { dispatchClaimWatchdog, dispatchScan, type DispatchEntry } from "../lib/ipc";
+import { dispatchClaimWatchdog, dispatchScan, getWindowTabIndex, type DispatchEntry, type WindowTabIndex } from "../lib/ipc";
+import { openSessionInWindow } from "../lib/agentResumeOwner";
+import { delegationReadWithTimeout } from "../components/dashboard/delegationModel";
+import { canonicalPeerWindowTabs, parsePeerWindowTabIndex } from "../components/dashboard/peerWindowTabs";
 import { getTabDisplayLabel } from "../lib/tabDisplayLabel";
 import type { Pane, PaneTab, Workspace } from "../types";
 import { useDashboardViewStore } from "./dashboardViewStore";
 import { useSettingsStore } from "./settingsStore";
 import { type StallEntry, useStallStore } from "./stallStore";
+import type { Seat } from "../lib/seat";
 import { usePaneMetadataStore, useUiStore, useWorkspaceLayoutStore, useWorkspaceListStore } from "./workspaceStore";
 import { useSessionAttentionStore } from "./sessionAttentionStore";
 import { useToastStore } from "./toastStore";
 import { delegationWatchStrings } from "../components/settings/settingsStrings";
+import { shownName } from "../lib/autoNameOwnership";
 
 const MINUTE_MS = 60_000;
 const SPAWN_GRACE_MS = 5 * MINUTE_MS;
@@ -62,7 +68,6 @@ export interface WatchdogItem {
 }
 
 export interface WatchdogAttention {
-  uiState?: string;
   attentionId?: string | null;
   stateSince?: number;
 }
@@ -112,6 +117,41 @@ export interface BuildWatchdogQueueInput {
   now: number;
   stallMinutes: number;
   attentionBySession?: Readonly<Record<string, WatchdogAttention | undefined>>;
+  seatBySession?: Readonly<Record<string, Seat | undefined>>;
+  lastOutputBySession?: Readonly<Record<string, number | null | undefined>>;
+  ageMs?: (key: string, timestamp: number) => number;
+}
+
+const WORKING_QUIET_MS = 60_000;
+
+/**
+ * Whether an old record can mean a stalled run. A run that waits for its own work, for an
+ * answer or for a limit is not stalled; one that is writing a reply is, only once its
+ * terminal is quiet too.
+ */
+function mayBeStalled(seat: Seat | undefined, quietMs: number | null): boolean {
+  if (seat?.kind === "working") return quietMs !== null && quietMs >= WORKING_QUIET_MS;
+  return seat?.kind !== "background" && seat?.kind !== "needs_answer" && seat?.kind !== "limit";
+}
+
+// Wall times identify writes. Once observed, only the awake clock ages them.
+// Keep just the writes represented by the current scan.
+function watchAges() {
+  let previous = new Map<string, { timestamp: number; from: number }>();
+  let last: { at: number; wall: number; sleeps: number } | undefined;
+  return (at: number, wall: number, sleeps: number) => {
+    const known = previous;
+    const current = new Map<string, { timestamp: number; from: number }>();
+    const interval = !last ? Infinity : last.sleeps !== sleeps || wall < last.wall ? 0 : Math.max(0, at - last.at);
+    last = { at, wall, sleeps };
+    previous = current;
+    return (key: string, timestamp: number) => {
+      const old = known.get(key);
+      const from = old?.timestamp === timestamp ? old.from : at - Math.min(interval, Math.max(0, wall - timestamp));
+      current.set(key, { timestamp, from });
+      return Math.max(0, at - from);
+    };
+  };
 }
 
 function parseTimestamp(value: string | null | undefined): number | null {
@@ -142,6 +182,7 @@ export function buildWatchdogQueue(input: BuildWatchdogQueueInput): { queue: Wat
   const queue: WatchdogItem[] = [];
   const abandonedSlugs: string[] = [];
   const ledgerSessionIds = new Set<string>();
+  const age = input.ageMs ?? ((_key: string, timestamp: number) => Math.max(0, input.now - timestamp));
 
   for (const entry of input.entries) {
     if (entry.tabSessionId) ledgerSessionIds.add(entry.tabSessionId);
@@ -154,8 +195,12 @@ export function buildWatchdogQueue(input: BuildWatchdogQueueInput): { queue: Wat
 
     const spawnedAt = parseTimestamp(entry.ts);
     if (spawnedAt === null) continue;
-    const elapsed = Math.max(0, input.now - spawnedAt);
-    const logAgeMs = entry.sessionLogAgeMinutes * MINUTE_MS;
+    const elapsed = age(`spawn:${entry.slug}`, spawnedAt);
+    const logAgeMs = entry.sessionLogMtimeMs == null ? entry.sessionLogAgeMinutes * MINUTE_MS
+      : age(`log:${entry.slug}:${entry.sessionLogName ?? ""}`, entry.sessionLogMtimeMs);
+    const output = input.lastOutputBySession?.[entry.tabSessionId];
+    const quietMs = typeof output === "number" && Number.isFinite(output) && output > 0
+      ? age(`output:${entry.tabSessionId}`, output) : null;
     let item: Omit<WatchdogItem, "confirmations"> | null = null;
 
     // no_log intentionally remains eligible after 90 seconds. Applying the
@@ -179,8 +224,8 @@ export function buildWatchdogQueue(input: BuildWatchdogQueueInput): { queue: Wat
     } else if (entry.hasVerdict && entry.verify === "auto-fail") {
       item = ledgerItem(entry, "done_needs_review", entry.verdictMtimeMs ?? entry.doneMtimeMs ?? spawnedAt);
     } else {
-      if (entry.sessionLogAgeMinutes >= input.stallMinutes && input.attentionBySession?.[entry.tabSessionId ?? ""]?.uiState !== "working") {
-        const since = input.now - logAgeMs;
+      if (logAgeMs >= input.stallMinutes * MINUTE_MS && mayBeStalled(input.seatBySession?.[entry.tabSessionId], quietMs)) {
+        const since = entry.sessionLogMtimeMs ?? input.now - logAgeMs;
         item = ledgerItem(entry, "stalled", since);
       } else if (elapsed >= TIMEOUT_MS) {
         item = ledgerItem(entry, "timeout", spawnedAt);
@@ -191,13 +236,15 @@ export function buildWatchdogQueue(input: BuildWatchdogQueueInput): { queue: Wat
 
   for (const [sessionId, entry] of Object.entries(input.stallEntries)) {
     if (ledgerSessionIds.has(sessionId) || entry.reason === "pty_dead") continue;
-    const kind = entry.reason === "no_output"
-      ? "tab_no_output"
-      : entry.reason === "queued_input"
-        ? "tab_queued_input"
-        : "tab_silent";
+    const kind = `tab_${entry.reason}` as const;
+    const key = `${sessionId}:${kind}:${entry.since}`;
+    if (entry.unreadable) {
+      const held = previous.get(key);
+      if (held) queue.push({ ...held, confirmations: 0 });
+      continue;
+    }
     queue.push(withConfirmation({
-      key: `${sessionId}:${kind}:${entry.since}`,
+      key,
       kind,
       sessionId,
       since: entry.since,
@@ -276,6 +323,7 @@ export function openWatchdogSession(sessionId: string): void {
   const { workspace, pane, tab } = location;
   const dashboard = useDashboardViewStore.getState();
   if (dashboard.open) dashboard.close();
+  useUiStore.getState().setWorkspaceSetupVisible(false);
   if (useWorkspaceListStore.getState().activeWorkspaceId !== workspace.id) {
     useWorkspaceListStore.getState().setActiveWorkspace(workspace.id);
   }
@@ -292,13 +340,20 @@ export function openWatchdogSession(sessionId: string): void {
 function describeWatchdogItem(item: WatchdogItem & { kind: NotifyKind; sessionId: string }, location: SessionLocation): string {
   const { metadata, volatileMetadata } = usePaneMetadataStore.getState();
   const paneLabel = getTabDisplayLabel(location.tab, location.tab.id === location.pane.activeTabId, metadata, volatileMetadata);
-  return delegationWatchStrings.toastItem(paneLabel, location.workspace.name, delegationWatchStrings.toastSituations[item.kind]);
+  return delegationWatchStrings.toastItem(paneLabel, shownName(location.workspace.name), delegationWatchStrings.toastSituations[item.kind]);
+}
+
+function notificationsAllowed(): boolean {
+  const settings = useSettingsStore.getState();
+  return settings.dispatchWatchdogEnabled && settings.notificationsEnabled && settings.dispatchWatchdogNotify;
 }
 
 export function connectDispatchWatchdog(): () => void {
   let intervalId: number | undefined;
   let disposed = false;
   let tickRunning = false;
+  let seenSleeps = 0;
+  const ages = watchAges();
 
   const setTelemetrySafely = (telemetry: Partial<DispatchWatchdogTelemetry>): void => {
     try {
@@ -306,6 +361,13 @@ export function connectDispatchWatchdog(): () => void {
     } catch (error) {
       console.warn("[dispatch-watchdog] Telemetry update failed", error);
     }
+  };
+
+  const watchEnabled = (): boolean => {
+    if (useSettingsStore.getState().dispatchWatchdogEnabled) return true;
+    setTelemetrySafely(telemetryForSkip("disabled"));
+    useDispatchWatchdogStore.getState().replaceQueue([]);
+    return false;
   };
 
   const tick = async (): Promise<void> => {
@@ -317,43 +379,86 @@ export function connectDispatchWatchdog(): () => void {
     tickRunning = true;
     const checkedAt = Date.now();
     try {
-      const settings = useSettingsStore.getState();
-      if (!settings.dispatchWatchdogEnabled) {
-        setTelemetrySafely(telemetryForSkip("disabled"));
-        useDispatchWatchdogStore.getState().replaceQueue([]);
-        return;
+      if (!watchEnabled()) return;
+      const screensAtStart = useStallStore.getState().sleeps;
+      let started = await readAwake();
+      let ownsNotificationLease: boolean;
+      let entries: DispatchEntry[];
+      let index: WindowTabIndex[] | null;
+      // A sleep during either the ledger or peer read invalidates both.
+      for (;;) {
+        const interval = useSettingsStore.getState().dispatchWatchdogIntervalMinutes;
+        ownsNotificationLease = await dispatchClaimWatchdog(interval * MINUTE_MS * 3);
+        entries = await dispatchScan();
+        if (disposed) return;
+        index = entries.length
+          ? await delegationReadWithTimeout(getWindowTabIndex()).then(parsePeerWindowTabIndex, () => null)
+          : [];
+        const finished = await readAwake();
+        if (disposed || !watchEnabled() || document.visibilityState !== "visible") return;
+        const uninterrupted = started.sleeps === finished.sleeps;
+        started = finished;
+        if (uninterrupted) break;
       }
-      const ownsNotificationLease = await dispatchClaimWatchdog(settings.dispatchWatchdogIntervalMinutes * MINUTE_MS * 3);
-      const entries = await dispatchScan();
-      if (disposed) return;
-      const notificationsAllowed = settings.notificationsEnabled && settings.dispatchWatchdogNotify;
-      setTelemetrySafely(telemetryForTick(checkedAt, settings.dispatchWatchdogIntervalMinutes, notificationsAllowed));
+      const { at, sleeps } = started;
+      const settings = useSettingsStore.getState();
+      setTelemetrySafely(telemetryForTick(checkedAt, settings.dispatchWatchdogIntervalMinutes, notificationsAllowed()));
+      const store = useDispatchWatchdogStore.getState();
+      if (sleeps !== seenSleeps) {
+        seenSleeps = sleeps;
+        store.replaceQueue(store.queue.map(item => ({ ...item, confirmations: 0 })));
+      }
+      const stall = useStallStore.getState();
+      // Preserve occurrence keys until both the ledger and the screens have been read again.
+      if (screensAtStart !== sleeps || stall.sleeps !== sleeps) return;
+      const ids = knownSessionIds();
+      const peers = canonicalPeerWindowTabs(index ?? [], useWorkspaceListStore.getState().workspaces)
+        .filter((peer) => !peer.pending && !ids.has(peer.tab.sessionId));
+      for (const peer of peers) ids.add(peer.tab.sessionId);
+      const now = Date.now();
+      const previous = useDispatchWatchdogStore.getState().queue;
       const queue = buildWatchdogQueue({
         entries,
-        stallEntries: useStallStore.getState().entries,
-        knownSessionIds: knownSessionIds(),
-        previous: useDispatchWatchdogStore.getState().queue,
-        now: Date.now(),
+        stallEntries: stall.entries,
+        knownSessionIds: ids,
+        previous,
+        now,
+        ageMs: ages(at, now, sleeps),
         stallMinutes: settings.dispatchStallMinutes,
         attentionBySession: useSessionAttentionStore.getState().attentionBySession,
+        seatBySession: useSessionAttentionStore.getState().seatBySession,
+        lastOutputBySession: Object.fromEntries(Object.entries(usePaneMetadataStore.getState().volatileMetadata)
+          .map(([sessionId, metadata]) => [sessionId, metadata.backendLastOutputAt])),
       }).queue;
+      // A failed index read is not evidence that a peer's question was resolved.
+      if (!index) queue.push(...previous.filter((item) => item.slug && item.sessionId && !ids.has(item.sessionId)));
       useDispatchWatchdogStore.getState().replaceQueue(queue);
-      if (!ownsNotificationLease || !notificationsAllowed) return;
+      if (!ownsNotificationLease) return;
 
       const state = useDispatchWatchdogStore.getState();
       const notified: string[] = [];
       for (const item of queue) {
-        if (notified.length >= MAX_TOASTS_PER_TICK) break;
-        if (!isNotifyKind(item.kind) || !item.sessionId || item.confirmations < 2 || state.notifiedKeys.has(item.key)) continue;
-        const location = locateSession(item.sessionId);
-        if (!location) continue;
+        if (notified.length >= MAX_TOASTS_PER_TICK || !notificationsAllowed()) break;
+        if (!isNotifyKind(item.kind) || !item.sessionId || item.confirmations < 2
+          || state.notifiedKeys.has(item.key) || notified.includes(item.key)) continue;
         const sessionId = item.sessionId;
+        const peer = peers.find((candidate) => candidate.tab.sessionId === sessionId);
+        const location = peer ?? locateSession(sessionId);
+        if (!location) continue;
         useToastStore.getState().pushToast(
           describeWatchdogItem({ ...item, kind: item.kind, sessionId }, location),
           "warning",
-          { label: delegationWatchStrings.toastOpenAction, run: () => openWatchdogSession(sessionId) },
+          {
+            label: delegationWatchStrings.toastOpenAction,
+            run: () => {
+              if (!peer) return openWatchdogSession(sessionId);
+              void openSessionInWindow(peer.windowLabel, sessionId).catch(() => {
+                useToastStore.getState().pushToast(delegationWatchStrings.toastOpenFailed, "error");
+              });
+            },
+          },
         );
-        usePaneMetadataStore.getState().incrementNotification(sessionId);
+        if (!peer) usePaneMetadataStore.getState().incrementNotification(sessionId);
         notified.push(item.key);
       }
       // Only the items we actually showed are marked as seen, so anything past

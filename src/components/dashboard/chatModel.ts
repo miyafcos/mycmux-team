@@ -47,10 +47,15 @@ export type ChatTranscriptRow =
  * (tool work above all) ends the run: an answer written after a tool call must
  * appear after that tool group, not be folded into the bubble above it, or the
  * newest text lands mid-transcript while the tail only shows "ツール実行 N件".
+ * Without `includeTools` neither a failed tool nor its test result becomes a message.
  */
-export function toChatMessages(events: readonly SemanticEventEnvelope[], agentKind = "none"): ChatMessage[] {
+export function toChatMessages(events: readonly SemanticEventEnvelope[], agentKind = "none", includeTools = true): ChatMessage[] {
   const messages: ChatMessage[] = [];
   let previousWasAgentMessage = false;
+  // The error of a failed tool comes from the same record as its end.
+  const toolRecords = new Set(includeTools ? [] : events.flatMap(event => (
+    event.kind.type === "toolEnd" ? [event.sourceByteStart] : []
+  )));
   for (const envelope of events) {
     const event = envelope.kind;
     if (event.type === "agentMessage") {
@@ -67,8 +72,9 @@ export function toChatMessages(events: readonly SemanticEventEnvelope[], agentKi
     previousWasAgentMessage = false;
     if (event.type === "userMessage") messages.push({ id: envelope.eventId, role: "user", text: event.text, at: envelope.occurredAt });
     else if (event.type === "question") messages.push({ id: envelope.eventId, role: "question", text: event.prompt, at: envelope.occurredAt });
-    else if (event.type === "error") messages.push({ id: envelope.eventId, role: "error", text: event.text, at: envelope.occurredAt });
-    else if (event.type === "testResult" && event.fail > 0) messages.push({
+    else if (event.type === "error" && !toolRecords.has(envelope.sourceByteStart)) {
+      messages.push({ id: envelope.eventId, role: "error", text: event.text, at: envelope.occurredAt });
+    } else if (event.type === "testResult" && event.fail > 0 && includeTools) messages.push({
       id: envelope.eventId,
       role: "error",
       text: `テスト結果: ${event.fail}件失敗、${event.pass}件成功`,
@@ -81,10 +87,10 @@ export function toChatMessages(events: readonly SemanticEventEnvelope[], agentKi
 /**
  * Keeps content-bearing events in source order while folding adjacent tool work.
  * The first tool event id is deliberately retained as the stable disclosure key.
+ * A conversation (`includeTools` false) draws no tool work at all.
  */
 export function toChatTranscriptRows(events: readonly SemanticEventEnvelope[], agentKind = "none", includeTools = true): ChatTranscriptRow[] {
-  const messages = toChatMessages(events, agentKind);
-  // Keep tool boundaries between answers, but never build their summaries for chat.
+  const messages = toChatMessages(events, agentKind, includeTools);
   if (!includeTools) return messages.map(message => ({ kind: "message", message }));
   const messageById = new Map(messages.map((message) => [message.id, message] as const));
   const endByCallId = new Map(events.flatMap((event) => (

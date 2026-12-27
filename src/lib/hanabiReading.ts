@@ -4,12 +4,12 @@ import type { NightRect } from "./hanabiScene";
 // Measure terminal bounds for the still and burst placement without reading output.
 const transcript = ".cmux-dashboard-chat, .cmux-archive-log";
 const targets = `[data-hanabi-terminal-surface], .cmux-composer-shell, .input, ${transcript}, .message, .cmux-dashboard-msg,
-  .agent-tab-live-strip, .agent-tab-conversation-question`;
+  .cmux-conversation-ask`;
 
-// Live and archived full-tab conversations use the same centered column. A log
+// Live and archived conversations use the same centered column. A log
 // can mount empty. Re-measure when the first row arrives, not on every output.
-const tabLog = ".terminal-transcript-panel--tab :is(.cmux-archive-log, .cmux-dashboard-chat)";
-const firstRow = ":scope > :is(.cmux-archive-row, .cmux-dashboard-msg)";
+const tabLog = ".cmux-conversation :is(.cmux-archive-log, .cmux-dashboard-chat)";
+const firstRow = ":scope > :is(.cmux-archive-row, .cmux-own, .cmux-dashboard-msg)";
 function readingWidth(node: Element, viewport: DOMRect, pending: WeakSet<Element>) {
   if (!node.matches(tabLog)) return viewport;
   const row = node.querySelector(firstRow)?.getBoundingClientRect();

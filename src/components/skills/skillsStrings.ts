@@ -89,7 +89,7 @@ export const skillsStrings = {
   diff: "行ごとの差分",
   diffTooLarge: "大きすぎるため、エディタで比べてください",
   noPlaces: "置き場所の記録がありません",
-  bundledReadOnly: "mycmux 同梱の導入状態です。導入と更新は設定の AI の欄から行います",
+  bundledReadOnly: "mycmux 同梱の導入状態です。導入と更新は設定の「スキル」から行います",
   fileKinds: { md: "Markdown", text: "テキスト", image: "画像", pdf: "PDF", binary: "外部ファイル", folder: "フォルダ" } as Record<string, string>,
   groups: {"name":"名前と説明","trigger":"きっかけの語","body":"本文"} as Record<string, string>,
   tabs: {"content":"中身","folder":"フォルダ","places":"置き場所"} as Record<string, string>,

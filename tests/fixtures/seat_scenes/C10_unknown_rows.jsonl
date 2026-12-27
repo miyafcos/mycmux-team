@@ -1,0 +1,7 @@
+{"t":0,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":5000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:05.000Z","type":"event_msg","payload":{"type":"brand_new_event"}}}
+{"t":10000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:10.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"x"}}}
+{"t":20000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:20.000Z","type":"event_msg","payload":{"type":"brand_new_event"}}}
+{"t":25000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:25.000Z","type":"response_item","payload":{"type":"brand_new_item"}}}
+{"t":30000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:30.000Z","type":"brand_new_top","payload":{"type":"x"}}}
+{"t":35000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:35.000Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}}

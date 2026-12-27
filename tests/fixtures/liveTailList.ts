@@ -1,10 +1,24 @@
 import { cropLiveTail, unreadableLiveTail } from "../../src/lib/liveTail/crop";
 import type { LiveTailFactKind } from "../../src/lib/liveTail/facts";
 import type { LiveTailEntry, LiveTailTarget } from "../../src/stores/liveTailStore";
+import { replacePtyReadOwners } from "../../src/lib/ptyReadGeneration";
+import type { Seat } from "../../src/lib/seat";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
 import type { PaneTab, Workspace } from "../../src/types";
 
 export const LIVE_TAIL_TEST_NOW = 1_800_000_000_000;
 export const LIVE_TAIL_KINDS: LiveTailFactKind[] = ["progress", "cmd", "stale", "frozen", "unreadable", "error", "idle", "alive"];
+
+const owner = Symbol("live-tail-fixture");
+
+/** Deliver a seat with the epoch of the terminal under test. */
+export function setLiveTailSeat(sessionId: string, seat: Seat) {
+  replacePtyReadOwners(owner, new Set([sessionId]));
+  useSessionAttentionStore.setState({ seatBySession: { [sessionId]: seat }, attentionBySession: { [sessionId]: {
+    sessionId, sessionEpoch: 17, sessionRevision: 1, attentionId: null, kind: "none",
+    detail: null, uiState: "idle", stateSince: LIVE_TAIL_TEST_NOW, occurrenceOrder: 1,
+  } } });
+}
 
 export function liveTailFixtureEntry(kind: LiveTailFactKind, now = LIVE_TAIL_TEST_NOW): LiveTailEntry {
   const rawRows = kind === "error"

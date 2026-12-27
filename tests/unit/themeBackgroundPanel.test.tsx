@@ -57,6 +57,18 @@ function click(text: string) {
   act(() => { button(text).click(); });
 }
 
+// The list under the background row, and the buttons of one row's segmented control.
+const openList = () => act(() => {
+  [...host.querySelectorAll("button")].find(node => node.textContent?.startsWith("選ぶ"))!.click();
+});
+const source = (text: string) => act(() => {
+  [...host.querySelectorAll<HTMLButtonElement>('[aria-label="背景の絵"] button')].find(node => node.textContent === text)!.click();
+});
+const pressedIn = (label: string) =>
+  host.querySelector(`[aria-label="${label}"] button[aria-pressed="true"]`)?.textContent;
+const toggleIn = (name: string) => host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${name}"]`)!;
+const resetBackground = () => act(() => { current().resetThemeBackground(); });
+
 function startDownload() {
   let finish!: (value: string) => void;
   vi.mocked(downloadWallpaper).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
@@ -87,11 +99,13 @@ afterEach(() => {
 
 describe("background trial in the settings panel", () => {
   it("controls the scene itself and its black or white overlay independently of the surface", () => {
+    openList();
     const controls = [...host.querySelectorAll<HTMLInputElement>(".bg-scene-adjust input[type=range]")];
     expect(controls.map(input => [input.min, input.max, input.value])).toEqual([["0", "100", "100"], ["-85", "85", "0"]]);
     const set = (field: HTMLInputElement, value: string) => act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
       field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
     });
     set(controls[0], "30");
     set(controls[1], "-25");
@@ -101,50 +115,92 @@ describe("background trial in the settings panel", () => {
   });
 
   it("opts into the dashboard background independently, round-trips it and restores the opaque default", () => {
-    const label = [...host.querySelectorAll("label")].find(node => node.textContent?.includes("ダッシュボードにも背景を出す"))!;
-    const toggle = label.querySelector("input")!;
-    expect(toggle.checked).toBe(false);
-    expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent).toContain("配置図");
-    expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent).toContain("会話とパネル");
+    const toggle = toggleIn("ダッシュボードにも出す");
+    const checked = () => toggle.getAttribute("aria-checked") === "true";
+    expect(checked()).toBe(false);
     const before = saved();
     act(() => toggle.click());
     expect(saved()).toEqual({ ...before, showOnDashboard: true });
     const stored = JSON.parse(JSON.stringify(current().themeTweaks));
     act(() => { current().hydrateSettings({ themeId: "hanabi", themeTweaks: stored }); });
-    expect(toggle.checked).toBe(true);
+    expect(checked()).toBe(true);
     act(() => toggle.click());
     expect(saved()).toEqual(before);
     act(() => { current().hydrateSettings({ themeTweaks: { background: { ...before, showOnDashboard: "true" } } }); });
-    expect(toggle.checked).toBe(false);
+    expect(checked()).toBe(false);
     act(() => toggle.click());
-    click("背景を初期化");
-    expect(toggle.checked).toBe(false);
+    resetBackground();
+    expect(toggleIn("ダッシュボードにも出す").getAttribute("aria-checked")).toBe("false");
   });
 
   it("keeps a dashboard preview out of saved preferences until adoption", () => {
-    click("読みやすい設定を試す");
-    const label = [...host.querySelectorAll("label")].find(node => node.textContent?.includes("ダッシュボードにも背景を出す"))!;
-    act(() => label.querySelector("input")!.click());
+    click("試す");
+    act(() => toggleIn("ダッシュボードにも出す").click());
     expect(displayedBackground(current()).showOnDashboard).toBe(true);
     expect(saved().showOnDashboard).toBeUndefined();
     click("キャンセル");
     expect(displayedBackground(current()).showOnDashboard).toBeUndefined();
   });
 
+  function dragScene() {
+    openList();
+    const input = host.querySelector<HTMLInputElement>(".bg-scene-adjust input[type=range]")!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      set.call(input, "32");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(displayedBackground(current()).sceneOpacity).toBe(0.32);
+    return () => act(() => {
+      // A native change may still report the position at release.
+      set.call(input, "32");
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  it("discards an unfinished scene adjustment on Escape, including its late release", () => {
+    const before = saved();
+    click("試す");
+    const release = dragScene();
+    expect(saved()).toBe(before);
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => { document.dispatchEvent(escape); });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(current().backgroundPreview).toBeNull();
+    expect(current().dragPreview).toBeNull();
+    expect(displayedBackground(current())).toBe(before);
+    release();
+    expect(saved()).toBe(before);
+    expect(displayedBackground(current())).toBe(before);
+    expect(current().dragPreview).toBeNull();
+  });
+
+  it("drops an unfinished drag when closing the list removes its slider", () => {
+    const before = saved();
+    const release = dragScene();
+    openList();
+    expect(host.querySelector(".bg-scene-adjust")).toBeNull();
+    expect(current().dragPreview).toBeNull();
+    expect(displayedBackground(current())).toBe(before);
+    release();
+    expect(saved()).toBe(before);
+  });
+
   it("returns focus on Escape and leaves no draft after the panel closes", () => {
     const original = saved();
-    expect(host.textContent).toContain("今の見え方を使用中");
-    click("読みやすい設定を試す");
+    expect(host.textContent).toContain("読みやすい濃さにする");
+    click("試す");
     expect(document.activeElement).toBe(button("採用"));
-    click("背景を初期化");
+    resetBackground();
     expect(displayedBackground(current()).mode).toBe("solid");
     expect(saved()).toBe(original);
     const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
     act(() => { document.dispatchEvent(escape); });
     expect(escape.defaultPrevented).toBe(true);
-    expect(document.activeElement).toBe(button("読みやすい設定を試す"));
+    expect(document.activeElement).toBe(button("試す"));
     expect(displayedBackground(current())).toBe(original);
-    click("読みやすい設定を試す");
+    click("試す");
+    source("動く景色");
     click("冬の夜空");
     act(() => { root.render(null); });
     expect(current().backgroundPreview).toBeNull();
@@ -152,7 +208,8 @@ describe("background trial in the settings panel", () => {
   });
 
   it("keeps a composing Escape local to the editor, then commits only the displayed choice", () => {
-    click("読みやすい設定を試す");
+    click("試す");
+    openList();
     click("冬の夜空");
     const escape = new KeyboardEvent("keydown", { key: "Escape", isComposing: true, cancelable: true });
     act(() => { document.dispatchEvent(escape); });
@@ -163,16 +220,15 @@ describe("background trial in the settings panel", () => {
     expect(saved()).toEqual(choice);
     expect(saved()).toMatchObject({ surfacePolicy: "direct-v2", sceneId: "winter-night",
       terminalOpacity: readingPlan(current().theme, { ...initial, mode: "scene", sceneId: "winter-night", surfacePolicy: "readable-v1" }).paint.terminalOpacity });
-    expect(host.textContent).not.toContain("読みやすい設定を試す");
-    click("背景を初期化");
-    expect(button("背景を初期化").disabled).toBe(true);
-    click("テーマの単色");
-    expect(button("背景を初期化").disabled).toBe(true);
+    expect([...host.querySelectorAll("button")].map(node => node.textContent)).not.toContain("試す");
+    resetBackground();
+    source("単色");
     expect(saved().backgroundCustomized).toBeUndefined();
     expect(saved().surfacePolicy).toBe("direct-v2");
   });
 
   it("moves through all eleven cards in display order with exactly one tab stop", () => {
+    openList();
     const cards = [...host.querySelectorAll<HTMLButtonElement>("[data-scene-id]")];
     expect(cards).toHaveLength(11);
     expect(cards.map(card => card.textContent)).toEqual(HANABI_SCENES.map(scene => scene.label));
@@ -203,26 +259,88 @@ describe("finding and restoring a background", () => {
     return input;
   }
 
-  it("marks the selected scene beside its name and explains how to reveal hidden artwork", () => {
+  it("marks the selected scene beside its name and brings hidden artwork back by hand", () => {
     act(() => { current().setThemeBackground({ solidSurfaces: true }); });
+    openList();
     click("山あいの温泉街");
-    const selected = host.querySelector('[data-scene-id][aria-checked="true"]')!;
+    const selected = host.querySelector('[data-scene-id][aria-pressed="true"]')!;
     expect(selected.querySelector(".bg-choice-name")?.textContent).toBe("山あいの温泉街");
     expect(selected.querySelector(".bg-choice-name .bg-check")).not.toBeNull();
-    expect(host.querySelector(".bg-sources")?.textContent).toContain("背景を再び見せる");
+    expect(pressedIn("文字の後ろの濃さ")).toBe("絵を隠す");
     expect(saved()).toMatchObject({ sceneId: "onsen-autumn", solidSurfaces: true });
-    click("背景を再び見せる");
+    click("手動");
     expect(saved()).toMatchObject({ sceneId: "onsen-autumn", solidSurfaces: false, terminalOpacity: 0.31 });
-    expect(host.querySelector(".bg-sources")?.textContent).not.toContain("背景を再び見せる");
-    const reset = button("背景を初期化");
-    act(() => { reset.focus(); reset.click(); });
-    expect(document.activeElement).toBe(button("単色"));
-    expect(button("単色").getAttribute("aria-pressed")).toBe("true");
-    expect(reset.disabled).toBe(true);
+    resetBackground();
+    expect(pressedIn("背景の絵")).toBe("単色");
+  });
+
+  it("returns to the painted scene when closing the wallpaper list without a choice", () => {
+    source("壁紙");
+    expect(pressedIn("背景の絵")).toBe("壁紙");
+    openList();
+    expect(host.querySelector(".bg-wallpapers")).toBeNull();
+    expect(pressedIn("背景の絵")).toBe("動く景色");
+    expect(displayedBackground(current())).toEqual(initial);
+    expect(downloadWallpaper).not.toHaveBeenCalled();
+    openList();
+    expect(host.querySelector(".bg-scenes")).not.toBeNull();
+  });
+
+  it("shows the download percentage in the wallpaper badge", () => {
+    vi.mocked(useWallpaperCache).mockReturnValue({ ...EMPTY_WALLPAPER_CACHE, progress: { jellyfish: 54 } });
+    source("壁紙");
+    expect(host.querySelector('[data-wallpaper-id="jellyfish"] .bg-badge')?.textContent).toBe("54%");
+  });
+
+  it("keeps the scene selected after closing a failed wallpaper download", async () => {
+    source("壁紙");
+    vi.mocked(downloadWallpaper).mockResolvedValueOnce("");
+    await act(async () => { button("クラゲ").click(); });
+    vi.mocked(useWallpaperCache).mockReturnValue({ ...EMPTY_WALLPAPER_CACHE, errors: { jellyfish: "Could not reach" } });
+    act(() => { root.render(<Panel />); });
+    expect(host.querySelector("[role=alert]")?.textContent).toContain("取得失敗");
+    openList();
+    expect(pressedIn("背景の絵")).toBe("動く景色");
+    expect(displayedBackground(current())).toEqual(initial);
+  });
+
+  it("shows the failure reason and retry once under the saved wallpaper row, open or closed", () => {
+    vi.mocked(useWallpaperCache).mockReturnValue({
+      ...EMPTY_WALLPAPER_CACHE, errors: { jellyfish: "Could not reach the wallpaper pack: internal detail" },
+    });
+    act(() => { current().hydrateSettings({ themeTweaks: { background: { ...initial, mode: "preset", presetId: "jellyfish" } } }); });
+    const before = saved();
+    const row = host.querySelector('[aria-label="背景の絵"]')!.closest(".cmux-set-row")!;
+    for (const [index, open] of [false, true, false].entries()) {
+      if (index) openList();
+      expect(Boolean(host.querySelector(".bg-wallpapers"))).toBe(open);
+      const alerts = host.querySelectorAll("[role=alert]");
+      expect(alerts).toHaveLength(1);
+      expect(row.nextElementSibling).toBe(alerts[0]);
+      expect(alerts[0].textContent).toContain("クラゲ（取得失敗）");
+      expect(alerts[0].textContent).toContain("接続を確認");
+      expect(host.textContent).not.toContain("internal detail");
+      expect(host.textContent?.match(/取得失敗/g)).toHaveLength(1);
+      expect(host.textContent?.match(/再試行/g)).toHaveLength(1);
+    }
+    click("再試行");
+    expect(downloadWallpaper).toHaveBeenCalledWith("jellyfish");
+    expect(saved()).toBe(before);
+  });
+
+  it("explains what clearing downloads removes and when the background becomes solid", () => {
+    source("壁紙");
+    click("雪山");
+    const remove = button("消す");
+    expect(remove.disabled).toBe(false);
+    const notice = remove.closest(".cmux-set-row")!.nextElementSibling;
+    expect(notice?.textContent).toContain("保存済みの全件を削除");
+    expect(notice?.textContent).toContain("使用中の壁紙を削除すると単色に戻ります");
+    expect(remove.getAttribute("aria-describedby")).toBe(notice?.id);
   });
 
   it("only explains downloads for results that need one, and keeps focus in search after clearing", () => {
-    click("壁紙");
+    source("壁紙");
     const legend = () => host.querySelector(".bg-results")!.textContent!;
     expect(legend()).toContain("ダウンロード");
     const field = searchFor("雪山");
@@ -249,7 +367,7 @@ describe("finding and restoring a background", () => {
       pride: "内部の診断情報",
     };
     vi.mocked(useWallpaperCache).mockReturnValue({ ...EMPTY_WALLPAPER_CACHE, errors });
-    click("壁紙");
+    source("壁紙");
     const alerts = [...host.querySelectorAll('[role="alert"]')];
     expect(alerts).toHaveLength(5);
     expect(alerts.every(row => row.querySelector("button")?.textContent === "再試行")).toBe(true);
@@ -265,7 +383,7 @@ describe("finding and restoring a background", () => {
 
 describe("wallpaper selection races", () => {
   it("keeps the previous choice on failure and applies a successful retry explicitly", async () => {
-    click("壁紙");
+    source("壁紙");
     expect(downloadWallpaper).not.toHaveBeenCalled();
     vi.mocked(downloadWallpaper).mockResolvedValueOnce("");
     await act(async () => { button("クラゲ").click(); });
@@ -283,7 +401,7 @@ describe("wallpaper selection races", () => {
     for (const cache of [{ progress: { jellyfish: 54 } }, { errors: { jellyfish: "取得失敗" } }]) {
       vi.mocked(useWallpaperCache).mockReturnValue({ ...EMPTY_WALLPAPER_CACHE, ...cache });
       act(() => { current().hydrateSettings({ themeTweaks: JSON.parse(JSON.stringify({ background: preset })) }); });
-      expect(host.querySelector(".bg-modes")).toBeNull();
+      expect(host.querySelector('[aria-label="文字の後ろの濃さ"]')!.closest(".cmux-set-row")!.classList.contains("is-off")).toBe(true);
       expect(host.textContent).toContain("壁紙を取得するまで単色で表示します。");
       const paint = readingPlan(current().theme, { ...preset, mode: "preset", sceneId: "summer-seaside", surfacePolicy: "readable-v1" }).paint;
       expect(saved()).toEqual({ ...paint, surfacePolicy: "direct-v2" });
@@ -292,7 +410,7 @@ describe("wallpaper selection races", () => {
   });
 
   it("ignores a late download after a cached choice, external reload or unmount", async () => {
-    click("壁紙");
+    source("壁紙");
     const first = startDownload();
     click("雪山");
     await first();
@@ -309,18 +427,18 @@ describe("wallpaper selection races", () => {
   });
 
   it("does not revive a pre-trial request when cancel restores the same saved object", async () => {
-    click("壁紙");
+    source("壁紙");
     const finish = startDownload();
-    click("読みやすい設定を試す");
+    click("試す");
     click("キャンセル");
     await finish();
     expect(saved()).toEqual(initial);
   });
 
   it("blocks clearing during a trial and cannot apply its pending download after cancellation", async () => {
-    click("読みやすい設定を試す");
-    click("壁紙");
-    expect(button("ダウンロード済みの壁紙を削除").disabled).toBe(true);
+    click("試す");
+    source("壁紙");
+    expect(button("消す").disabled).toBe(true);
     const finish = startDownload();
     click("キャンセル");
     await finish();
@@ -329,24 +447,19 @@ describe("wallpaper selection races", () => {
   });
 });
 
-it.each(["標準", "標準に戻す"])("adopts one stable standard from a legacy setting using %s", action => {
+it("adopts one stable standard from a legacy setting", () => {
   expect(saved().surfacePolicy).toBeUndefined();
-  const pick = () => act(() => {
-    if (action === "標準") host.querySelector<HTMLInputElement>('.bg-modes input[value="frosted"]')!.click();
-    else button(action).click();
-  });
-  pick();
+  click("標準");
   const first = saved();
-  expect(host.querySelector(".bg-status")?.textContent).toBe("標準");
-  expect(host.querySelector<HTMLInputElement>('.bg-modes input[value="frosted"]')?.checked).toBe(true);
-  pick();
+  expect(pressedIn("文字の後ろの濃さ")).toBe("標準");
+  click("標準");
   expect(saved()).toEqual(first);
 });
 
 it("warns next to the sliders and restores the original appearance even after adoption", () => {
   const old = saved();
   expect(host.querySelector(".bg-surfaces")?.textContent).toContain("見え方");
-  click("読みやすい設定を試す");
+  click("試す");
   act(() => current().setThemeBackground({ panelOpacity: 0.03 }));
   click("採用");
   expect(saved().surfacePolicy).toBe("direct-v2");

@@ -40,7 +40,9 @@ export const GEMINI_ADD_ACCOUNT =
 
 const MESSAGES: Record<string, string> = {
   "cli_account.error.gemini_unsupported":
-    "原因: この PC では Gemini のアカウントを切り替えられません (Windows だけで使えます)。",
+    "アカウントの切り替えは Windows だけで使えます",
+  "cli_account.error.gemini_trial":
+    "試用版ではアカウントを切り替えられません",
   "cli_account.error.gemini_credential_unreadable":
     "原因: agy のログイン情報を読み取れませんでした。次にすること: agy でログイン状態を確かめてください。",
   "cli_account.error.gemini_switch_rolled_back":
@@ -96,6 +98,10 @@ function normalize(value: unknown): GeminiAccounts {
     live: accounts.live ?? empty.live,
     supported: accounts.supported === true,
   };
+}
+
+export function checkGeminiLogin(): Promise<void> {
+  return invoke<void>("check_gemini_login");
 }
 
 export async function listGeminiAccounts(): Promise<GeminiAccounts> {

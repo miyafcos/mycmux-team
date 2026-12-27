@@ -36,6 +36,7 @@ export function snapshotImageTargets(targets: readonly DashboardCardModel[]): Im
       live?.liveAgentKind, live?.liveAgentSessionId, live?.liveAgentStartedAt,
       brief?.ptySessionId, brief?.ptyInstanceId, brief?.ptyGeneration, brief?.agentKind, brief?.agentSessionId,
       brief?.promptEventId, brief?.promptHash, brief?.ptyInputRevision, brief?.operationalState === "needsHuman",
+      brief?.agentKind === "codex" && brief.operationalState === "needsHuman" ? brief.sourceRevision : null,
     ]);
     return { card: { ...card, tab, brief }, binding };
   });

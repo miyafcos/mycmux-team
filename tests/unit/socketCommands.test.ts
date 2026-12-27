@@ -10,6 +10,7 @@ import {
   serializePaneForSocket,
 } from "../../src/components/layout/socketCommands";
 import { liveTerms } from "../../src/components/terminal/terminalCache";
+import { updateBrowserTabTitle } from "../../src/lib/browserTabTitles";
 import * as ipc from "../../src/lib/ipc";
 import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useUiStore } from "../../src/stores/uiStore";
@@ -17,6 +18,8 @@ import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { useSettingsStore } from "../../src/stores/settingsStore";
 import { getClosedPaneCount, popClosedPane } from "../../src/stores/closedPaneStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { sampleSeat } from "../helpers/sampleSeat";
 
 describe("resolveSpawnPlan", () => {
   it("starts Cursor with a model and a fresh prompt file without a tracked session", () => {
@@ -750,7 +753,8 @@ describe("pane socket responses", () => {
     expect(replace).toHaveBeenCalledTimes(1);
     expect(useWorkspaceListStore.getState().workspaces).toEqual([]);
     expect(useWorkspaceListStore.getState().activeWorkspaceId).toBeNull();
-    expect(getClosedPaneCount()).toBe(3);
+    // A tab that never started has nothing to reopen.
+    expect(getClosedPaneCount()).toBe(0);
     replace.mockRestore();
   });
 
@@ -851,6 +855,9 @@ describe("pane socket responses", () => {
         [staleTab.sessionId]: { processIsShell: false, agentStatusAt: 456 },
       },
     });
+    useSessionAttentionStore.setState({ seatBySession: {
+      [liveTab.sessionId]: sampleSeat("needs_answer", { since: 789 }),
+    } });
     liveTerms.set(liveTab.sessionId, {} as never);
 
     const result = await handleSocketCommand("pane.list", {}) as {
@@ -879,14 +886,14 @@ describe("pane socket responses", () => {
       agentSessionId: "agent-session",
       lastProcess: "claude.exe",
       agentStatus: "waiting",
-      agentStatusAt: 123,
+      agentStatusAt: 789,
       agentStatusStale: false,
       lastOutputAt: null,
     });
     expect(result.panes[0].tabs[1]).toMatchObject({
       sessionId: staleTab.sessionId,
-      agentStatus: "working",
-      agentStatusAt: 456,
+      agentStatus: null,
+      agentStatusAt: null,
       agentStatusStale: true,
       lastOutputAt: null,
     });
@@ -1063,6 +1070,46 @@ describe("pane socket responses", () => {
     });
   });
 
+  it("lists the current browser title only for unnamed tabs without changing their layout", async () => {
+    const web: PaneTab = { id: "web", sessionId: "web", agentId: "shell", type: "web", presetId: "browser", label: "ブラウザ" };
+    const workspace = socketWorkspace("workspace-a", "Workspace A", "pane-a", [
+      web,
+      { ...web, id: "named", sessionId: "named", displayName: "資料" },
+      { ...web, id: "typed", sessionId: "typed", label: "目次", labelSource: "user" },
+    ]);
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+    const { layoutRevision } = useWorkspaceListStore.getState();
+    try {
+      for (const title of ["手引き", "次のページ"]) {
+        for (const tab of workspace.panes[0].tabs) updateBrowserTabTitle(tab.id, title);
+        expect(await handleSocketCommand("pane.list", {})).toMatchObject({
+          panes: [{ tabs: [
+            { label: "ブラウザ", display_name: title },
+            { display_name: "資料" },
+            { label: "目次", display_name: null },
+          ] }],
+        });
+        expect(useWorkspaceListStore.getState().layoutRevision).toBe(layoutRevision);
+        expect(web.displayName).toBeUndefined();
+      }
+      const fragments = vi.spyOn(ipc, "getWindowFragments").mockResolvedValueOnce([{
+        window_label: "mycmux-w2",
+        workspaces: [{
+          id: "peer", name: "Peer", grid_template_id: "1x1", created_at: 1,
+          panes: [{ pane_id: "p", agent_id: "shell", label: null, tabs: [{
+            tab_id: "remote", session_id: "remote", agent_id: "shell", type: "web", preset_id: "browser",
+            label: "ブラウザ", display_name: "索引",
+          }] }],
+        }],
+      }]);
+      const all = await handleSocketCommand("pane.list_all", {}) as { panes: Array<{ tabs: unknown[] }> };
+      expect(fragments).toHaveBeenCalledWith("pane.list_all");
+      expect(all.panes[1].tabs[0]).toMatchObject({ label: "ブラウザ", display_name: "索引" });
+    } finally {
+      for (const tab of workspace.panes[0].tabs) usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    }
+  });
+
   it("returns stored layout metrics when they match the normalized layout", async () => {
     const workspace = socketWorkspace("workspace-a", "Workspace A", "pane-a", [{
       id: "tab-a",
@@ -1199,6 +1246,49 @@ describe("pane socket responses", () => {
     expect(storedPane.activeTabId).toBe(firstTab.id);
     expect(storedPane.sessionId).toBe(firstTab.sessionId);
     expect(storedPane.tabs.map((tab) => tab.label)).toEqual([undefined, "Review notes"]);
+  });
+
+  it.each([["ai", "ai"], [undefined, "user"]])("takes a rename marked %s as a %s name", async (source, expected) => {
+    const tab: PaneTab = { id: "tab-a", sessionId: "session-a", agentId: "shell-starter", type: "terminal" };
+    const workspace = socketWorkspace("workspace-a", "Workspace A", "pane-a", [tab]);
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+
+    await handleSocketCommand("pane.rename_tab", { sessionId: tab.sessionId, label: "Review notes", source });
+    expect(useWorkspaceListStore.getState().getWorkspace(workspace.id)!.panes[0].tabs[0].labelSource).toBe(expected);
+  });
+
+  it.each(["screen", "phone"])("protects a %s label from both agent rename and clear", async source => {
+    const tab: PaneTab = { id: "tab-a", sessionId: "session-a", agentId: "shell-starter", type: "terminal" };
+    const workspace = socketWorkspace("workspace-a", "Workspace A", "pane-a", [tab]);
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+    const personal = "自分で付けた名前";
+    if (source === "screen") {
+      useWorkspaceLayoutStore.getState().setTabLabel(workspace.id, "pane-a", tab.id, personal);
+    } else {
+      await handleSocketCommand("pane.rename_tab", { sessionId: tab.sessionId, label: personal });
+    }
+    const before = useWorkspaceListStore.getState().getWorkspace(workspace.id)!;
+    expect(before.panes[0].tabs[0]).toMatchObject({ label: personal, labelSource: "user" });
+    const save = vi.spyOn(ipc, "saveTabNames").mockResolvedValue({});
+    for (const label of ["国語の動画直し", ""]) {
+      await expect(handleSocketCommand("pane.rename_tab", { sessionId: tab.sessionId, label, source: "ai" }))
+        .resolves.toMatchObject({ label: personal });
+      expect(useWorkspaceListStore.getState().getWorkspace(workspace.id)).toBe(before);
+      expect(save).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps a CLI title sent as a launch label eligible for automatic naming", async () => {
+    const tab: PaneTab = { id: "tab-a", sessionId: "session-a", agentId: "shell-starter", type: "terminal" };
+    const workspace = socketWorkspace("workspace-a", "Workspace A", "pane-a", [tab]);
+    useWorkspaceListStore.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+    vi.spyOn(ipc, "createSession").mockResolvedValue(undefined);
+    const label = "国語の動画直し";
+    await handleSocketCommand("pane.spawn_tab", { target: "codex", anchorSessionId: tab.sessionId, label });
+    const child = useWorkspaceListStore.getState().getWorkspace(workspace.id)!.panes[0].tabs[1];
+    expect(child).toMatchObject({ label, labelSource: "launch" });
+    const { commandName } = await import("../../src/lib/tabNames");
+    expect(commandName(child)).toBe(label);
   });
 
   it("clears an explicit tab label when rename receives an empty string", async () => {

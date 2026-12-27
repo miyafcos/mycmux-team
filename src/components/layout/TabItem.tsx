@@ -3,14 +3,17 @@ import { ATTENTION_REASON_COLOR, ATTENTION_REASON_LABEL, unseenAttentionLabel } 
 import { resolveWorkspaceColor, workspaceRowBackground } from "../../lib/workspaceColors";
 import { isPreparingLayoutQuit } from "../../lib/layoutQuit";
 import PetSprite, { type PetSpriteState } from "../workspace/PetSprite";
+import TabNameText from "../common/TabNameText";
+import type { PaneTab } from "../../types";
 import type { AttentionCategory } from "../../stores/sessionAttentionStore";
+import "./TabItem.css";
 
 interface TabItemProps {
   uiVariant?: "default" | "cmux";
   name: string;
   description?: string;
   tabCount: number;
-  activeTabLabels?: readonly string[];
+  activeTabs?: readonly { tab: PaneTab; label: string }[];
   remainingTabCount?: number;
   notificationCount?: number;
   petState?: PetSpriteState;
@@ -68,13 +71,39 @@ function UnseenAttentionRing({ count, category }: { count: number; category: Att
         flexShrink: 0,
       }} />
       {count > 1 && (
-        <span style={{ fontSize: 10, color, fontWeight: 600, lineHeight: 1 }}>{count}</span>
+        <span style={{ fontSize: "var(--cmux-text-10)", color, fontWeight: 600, lineHeight: 1 }}>{count}</span>
       )}
     </span>
   );
 }
 
-export default memo(function TabItem({ uiVariant = "default", name, description, tabCount, activeTabLabels = [], remainingTabCount = 0, notificationCount, petState = "resting", petAtlasUrl, showPet = true, unseenAttentionCount = 0, unseenAttentionCategory = null, color, active, onClick, onClose, onMenu, onRename, renameSignal = 0 }: TabItemProps) {
+function WorkspaceName({ name, description, active }: Pick<TabItemProps, "name" | "description" | "active">) {
+  const full = useRef<HTMLSpanElement>(null);
+  const [showTail, setShowTail] = useState(false);
+
+  useEffect(() => {
+    if (!full.current || typeof ResizeObserver === "undefined") return;
+    // Measure the uncut name so a wider sidebar or a smaller font can restore it.
+    const observer = new ResizeObserver(([entry]) => {
+      const line = parseFloat(getComputedStyle(entry.target).lineHeight);
+      setShowTail(entry.contentRect.height > 2 * line + 1);
+    });
+    observer.observe(full.current);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <span className="cmux-workspace-name" title={description ? `${name}\n${description}` : name}
+      style={{ fontWeight: active ? 600 : 500 }}>
+      <span style={{ display: "block", overflow: "hidden", maxHeight: showTail ? "1.25em" : "2.5em" }}>
+        <span className="cmux-workspace-name-full" ref={full}>{name}</span>
+      </span>
+      {showTail && <span className="cmux-workspace-name-tail" dir="rtl" aria-hidden="true"><bdi>{name}</bdi></span>}
+    </span>
+  );
+}
+
+export default memo(function TabItem({ uiVariant = "default", name, description, tabCount, activeTabs = [], remainingTabCount = 0, notificationCount, petState = "resting", petAtlasUrl, showPet = true, unseenAttentionCount = 0, unseenAttentionCategory = null, color, active, onClick, onClose, onMenu, onRename, renameSignal = 0 }: TabItemProps) {
   const hasUnseenAttention = unseenAttentionCount > 0 && unseenAttentionCategory !== null;
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState(name);
@@ -103,7 +132,7 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
 
   const commitRename = useCallback(() => {
     const trimmed = editValue.trim();
-    if (!isPreparingLayoutQuit() && trimmed && onRename) {
+    if (!isPreparingLayoutQuit() && trimmed && trimmed !== name.trim() && onRename) {
       onRename(trimmed);
     }
     setEditing(false);
@@ -115,6 +144,8 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
   }, [onRename]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    // On a Mac the key that ends a conversion comes after its end, marked only by the key code.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter") commitRename();
     if (e.key === "Escape") setEditing(false);
   }, [commitRename]);
@@ -148,7 +179,7 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
           active ? "var(--cmux-selected)" : "transparent",
         ),
         color: active ? "var(--cmux-text)" : "var(--cmux-text-secondary)",
-        fontSize: "13px",
+        fontSize: "var(--cmux-text-13)",
         fontFamily: "var(--cmux-font-ui)",
         userSelect: "none",
         borderRadius: uiVariant === "cmux" ? "0 6px 6px 0" : "0 6px 6px 0",
@@ -168,82 +199,95 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
           animate={showPet}
         />
       )}
-      <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0, overflow: "hidden", flex: 1 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          {notificationCount ? (
-            <span key={`waiting-${notificationCount}`} className="cmux-badge-pop" title={ATTENTION_REASON_LABEL.waiting} style={{
-              background: "var(--status-waiting)",
-              color: "var(--cmux-on-waiting)",
-              fontSize: "10px",
-              fontWeight: "bold",
-              borderRadius: "50%",
-              width: "14px",
-              height: "14px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0
+      <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0, flex: 1 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 6px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 auto" }}>
+            {notificationCount ? (
+              <span key={`waiting-${notificationCount}`} className="cmux-badge-pop" title={ATTENTION_REASON_LABEL.waiting} style={{
+                background: "var(--status-waiting)",
+                color: "var(--cmux-on-waiting)",
+                fontSize: "var(--cmux-text-10)",
+                fontWeight: "bold",
+                borderRadius: "50%",
+                width: "14px",
+                height: "14px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0
+              }}>
+                {notificationCount}
+              </span>
+            ) : null}
+            {editing ? (
+              <input
+                ref={inputRef}
+                value={editValue}
+                onChange={(e) => setEditValue(e.target.value)}
+                onBlur={commitRename}
+                onKeyDown={handleKeyDown}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  background: "var(--cmux-selected)",
+                  border: "1px solid var(--cmux-accent, #007aff)",
+                  borderRadius: 4,
+                  color: "inherit",
+                  fontSize: "inherit",
+                  fontWeight: 600,
+                  fontFamily: "inherit",
+                  padding: "1px 4px",
+                  outline: "none",
+                  width: "100%",
+                  minWidth: 0,
+                }}
+              />
+            ) : (
+              <WorkspaceName name={name} description={description} active={active} />
+            )}
+          </div>
+          <div className="cmux-workspace-actions">
+            <span className="cmux-pill" style={{
+              flexShrink: 0,
+              background: active ? "color-mix(in srgb, var(--cmux-text) 16%, transparent)" : "color-mix(in srgb, var(--cmux-text) 9%, transparent)",
+              color: active ? "var(--cmux-text)" : "var(--cmux-text-tertiary)"
             }}>
-              {notificationCount}
+              {/* The overflow line under this card reads "ほか N", so an English
+                  plural here left one small card speaking two languages. */}
+              タブ {tabCount}
             </span>
-          ) : null}
-          {editing ? (
-            <input
-              ref={inputRef}
-              value={editValue}
-              onChange={(e) => setEditValue(e.target.value)}
-              onBlur={commitRename}
-              onKeyDown={handleKeyDown}
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                background: "var(--cmux-selected)",
-                border: "1px solid var(--cmux-accent, #007aff)",
-                borderRadius: 4,
-                color: "inherit",
-                fontSize: "inherit",
-                fontWeight: 600,
-                fontFamily: "inherit",
-                padding: "1px 4px",
-                outline: "none",
-                width: "100%",
-                minWidth: 0,
+            {onMenu && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  onMenu(rect.left, rect.bottom + 4);
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+                title="ワークスペースのメニュー"
+                aria-haspopup="menu"
+                className="tab-close-btn"
+              >
+                ⋮
+              </button>
+            )}
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
               }}
-            />
-          ) : (
-            <span
-              title={description ? `${name}\n${description}` : name}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                display: "-webkit-box",
-                WebkitLineClamp: 2,
-                WebkitBoxOrient: "vertical",
-                overflow: "hidden",
-                wordBreak: "break-word",
-                fontSize: 14,
-                fontWeight: active ? 600 : 500,
-                lineHeight: 1.25,
-              }}
+              title="ワークスペースを閉じる"
+              className="tab-close-btn"
             >
-              {name}
-            </span>
-          )}
-          <span className="cmux-pill" style={{
-            flexShrink: 0,
-            background: active ? "color-mix(in srgb, var(--cmux-text) 16%, transparent)" : "color-mix(in srgb, var(--cmux-text) 9%, transparent)",
-            color: active ? "var(--cmux-text)" : "var(--cmux-text-tertiary)"
-          }}>
-            {/* The overflow line under this card reads "ほか N", so an English
-                plural here left one small card speaking two languages. */}
-            タブ {tabCount}
-          </span>
+              ×
+            </button>
+          </div>
         </div>
-        {active && activeTabLabels.map((label, index) => (
+        {active && activeTabs.map(({ tab, label }) => (
           <span
-            key={`${index}-${label}`}
+            key={tab.id}
             title={label}
             style={{
-              fontSize: "12px",
+              fontSize: "var(--cmux-text-12)",
               color: "var(--cmux-text-secondary)",
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -251,11 +295,11 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
               lineHeight: 1.2,
             }}
           >
-            {label}
+            <TabNameText tab={tab} label={label} besides={[name]} />
           </span>
         ))}
         {active && remainingTabCount > 0 && (
-          <span style={{ fontSize: "12px", color: "var(--cmux-text-tertiary)", lineHeight: 1.2 }}>
+          <span style={{ fontSize: "var(--cmux-text-12)", color: "var(--cmux-text-tertiary)", lineHeight: 1.2 }}>
             ほか {remainingTabCount}
           </span>
         )}
@@ -267,54 +311,6 @@ export default memo(function TabItem({ uiVariant = "default", name, description,
           </div>
         )}
       </div>
-
-      {onMenu && (
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = e.currentTarget.getBoundingClientRect();
-            onMenu(rect.left, rect.bottom + 4);
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          style={{
-            background: "none",
-            border: "none",
-            color: "var(--cmux-text-tertiary)",
-            cursor: "pointer",
-            fontSize: "12px",
-            padding: "2px 4px",
-            lineHeight: 1,
-            flexShrink: 0,
-            opacity: 0,
-          }}
-          title="ワークスペースのメニュー"
-          aria-haspopup="menu"
-          className="tab-close-btn"
-        >
-          ⋮
-        </button>
-      )}
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          onClose();
-        }}
-        style={{
-          background: "none",
-          border: "none",
-          color: "var(--cmux-text-tertiary)",
-          cursor: "pointer",
-          fontSize: "12px",
-          padding: "2px 4px",
-          lineHeight: 1,
-          flexShrink: 0,
-          opacity: 0,
-        }}
-        title="ワークスペースを閉じる"
-        className="tab-close-btn"
-      >
-        ×
-      </button>
     </div>
   );
 });

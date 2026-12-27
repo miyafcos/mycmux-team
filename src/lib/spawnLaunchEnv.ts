@@ -76,7 +76,9 @@ export function buildSpawnLaunchEnv(
   explicit?: Record<string, string>,
 ): Record<string, string> {
   const env = Object.fromEntries(
-    Object.entries(inherited ?? {}).filter(([key]) => !EPHEMERAL_LAUNCH_ENV_KEYS.has(key.toUpperCase())),
+    // The Codex record survives a restart of its own tab only.
+    Object.entries(inherited ?? {}).filter(([key]) =>
+      key.toUpperCase() !== "MYCMUX_CODEX_LIST_SOURCE" && !EPHEMERAL_LAUNCH_ENV_KEYS.has(key.toUpperCase())),
   );
   const explicitEnv = Object.fromEntries(
     Object.entries(explicit ?? {}).filter(([key]) => key.toUpperCase() !== "MYCMUX_GROK_KEEPALIVE"),

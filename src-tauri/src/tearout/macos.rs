@@ -159,6 +159,25 @@ fn focus_snapshot() -> (bool, usize) {
     }
 }
 
+pub(super) fn reveal_ordinary_child(window: &tauri::Window, focus: bool) -> Result<(), String> {
+    unsafe {
+        let native = ns_window(window)?;
+        let can_focus = super::reveal_in_foreground(
+            || focus && focus_snapshot().0,
+            || {
+                let _: () = msg_send![native, orderFront: std::ptr::null::<AnyObject>()];
+                let visible: bool = msg_send![native, isVisible];
+                if !visible { return Err("tearout_window_not_visible".into()); }
+                Ok(())
+            },
+        )?;
+        if can_focus {
+            let _: () = msg_send![native, makeKeyWindow];
+        }
+    }
+    Ok(())
+}
+
 fn focus_changed(before: (bool, usize), after: (bool, usize), moving: usize) -> bool {
     after.0 && (!before.0 || before.1 != after.1 && after.1 != moving)
 }

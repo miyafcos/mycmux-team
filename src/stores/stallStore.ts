@@ -1,6 +1,9 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
+import { windowLabel } from "../lib/windowContext";
 
-import { getPtyMetadataSnapshot, getSessionScrollback, type PtyMetadataSnapshot, type SessionAttentionKind, type SessionUiState } from "../lib/ipc";
+import { readAwake } from "../lib/awakeClock";
+import { getPtyMetadataSnapshot, getSessionScrollback, type PtyMetadataSnapshot } from "../lib/ipc";
+import type { Seat } from "../lib/seat";
 import { fingerprintDormancySemanticState } from "../lib/agentDormancy";
 import { sessionDraft } from "../lib/inputLineDraft";
 import { detectPromptShape } from "../lib/promptShape";
@@ -28,20 +31,25 @@ export interface StallEntry {
   reason: StallReason;
   since: number;
   detail?: string;
+  /** Activity stamps at the time the screen was read, in source order. */
+  activity?: readonly number[];
+  unreadable?: boolean;
 }
 
 export interface StallStageOneSession {
   sessionId: string;
   type: PaneTab["type"];
-  attentionKind?: SessionAttentionKind;
-  attentionUiState?: SessionUiState;
+  seat?: Seat;
   lastLogAt?: number;
+  lastOutputAt?: number;
   screenStatusAt?: number;
   agentStatusAt?: number;
   processStatusReason: string | null;
   hasLivePty: boolean;
   hasTerminalBuffer: boolean;
   processActivity?: SessionActivity;
+  /** How long it has been quiet while this window was awake. Without it, the two clocks decide. */
+  quietMs?: number;
 }
 
 export interface StallStageOneCandidate {
@@ -49,6 +57,8 @@ export interface StallStageOneCandidate {
   since: number;
   ptyDead: boolean;
   processActivity: SessionActivity;
+  /** A reply is being written: text left in the box is not what is stuck. */
+  replying?: true;
 }
 
 interface ScreenObservation {
@@ -77,18 +87,73 @@ export function observeScreenActivity(
   };
 }
 
+export type PeerSilence = Record<string, Record<string, number>>;
+
 interface StallStoreState {
+  peerSilence: PeerSilence;
   entries: Record<string, StallEntry>;
+  /** The sleep count of `readAwake` after which the screens of these entries were read. */
+  sleeps: number;
   replaceEntries: (entries: Record<string, StallEntry>) => void;
 }
 
 export const useStallStore = create<StallStoreState>((set) => ({
   entries: {},
+  peerSilence: {},
+  sleeps: 0,
   replaceEntries: (entries) => set((state) => state.entries === entries ? state : { entries }),
 }));
 
-export function latestStallActivityAt(session: Pick<StallStageOneSession, "lastLogAt" | "screenStatusAt" | "agentStatusAt">): number {
-  return Math.max(session.lastLogAt ?? 0, session.screenStatusAt ?? 0, session.agentStatusAt ?? 0);
+// The owning window reads the screen. Other windows need only a time for each silent row,
+// never the text of a draft or a second watchdog finding.
+export function shareSilentSessions(label: string, store: StoreApi<StallStoreState>): () => void {
+  let channel: BroadcastChannel;
+  try {
+    channel = new BroadcastChannel("mycmux-silent-sessions");
+  } catch {
+    return () => {};
+  }
+  let sent = "";
+  const publish = (join = false, force = false) => {
+    const silent = Object.fromEntries(Object.values(store.getState().entries)
+      .filter(entry => entry.reason === "silent").map(entry => [entry.sessionId, entry.since]));
+    const key = JSON.stringify(silent);
+    if (!force && sent === key) return;
+    sent = key;
+    channel.postMessage({ label, silent, join });
+  };
+  channel.onmessage = ({ data }) => {
+    if (!data || typeof data.label !== "string" || data.label === label || !data.silent || typeof data.silent !== "object") return;
+    const peerSilence = { ...store.getState().peerSilence };
+    if (Object.keys(data.silent).length) peerSilence[data.label] = data.silent;
+    else delete peerSilence[data.label];
+    store.setState({ peerSilence });
+    if (data.join) publish(false, true);
+  };
+  const stop = store.subscribe((state, previous) => {
+    if (state.entries !== previous.entries) publish();
+  });
+  publish(true);
+  return () => {
+    stop();
+    channel.postMessage({ label, silent: {} });
+    channel.close();
+  };
+}
+
+export function latestStallActivityAt(session: Pick<StallStageOneSession, "lastLogAt" | "screenStatusAt" | "agentStatusAt" | "lastOutputAt">): number {
+  return Math.max(session.lastLogAt ?? 0, session.screenStatusAt ?? 0, session.agentStatusAt ?? 0, session.lastOutputAt ?? 0);
+}
+
+/**
+ * Quiet means something only while a reply is being written: such a conversation stays
+ * "working" however long its terminal says nothing. Text left in the box, and a terminal
+ * that is gone, matter only when nothing runs and nothing waits for the user.
+ */
+export function stallApplies(reason: StallReason, seat: Seat | undefined): boolean {
+  if (seat?.dormant) return false;
+  if (reason === "silent" || reason === "no_output") return seat?.kind === "working";
+  return !seat || seat.kind === "idle" || seat.kind === "stopped";
 }
 
 export function selectStallCandidates(
@@ -98,16 +163,16 @@ export function selectStallCandidates(
   const candidates: StallStageOneCandidate[] = [];
   for (const session of sessions) {
     if (session.type === "browser" || session.type === "online") continue;
-    if (session.attentionKind && session.attentionKind !== "none") continue;
-    if (session.attentionUiState && session.attentionUiState !== "idle") continue;
+    if (!stallApplies("silent", session.seat) && !stallApplies("queued_input", session.seat)) continue;
     const since = latestStallActivityAt(session);
     if (session.processStatusReason === "no_live_pty_session") {
       candidates.push({ sessionId: session.sessionId, since, ptyDead: true, processActivity: session.processActivity ?? "unknown" });
       continue;
     }
     if (!session.hasLivePty && !session.hasTerminalBuffer) continue;
-    if (now - since < TAB_SWEEP_IDLE_MS) continue;
-    candidates.push({ sessionId: session.sessionId, since, ptyDead: false, processActivity: session.processActivity ?? "unknown" });
+    if ((session.quietMs ?? now - since) < TAB_SWEEP_IDLE_MS) continue;
+    candidates.push({ sessionId: session.sessionId, since, ptyDead: false, processActivity: session.processActivity ?? "unknown",
+      ...(stallApplies("queued_input", session.seat) ? {} : { replying: true as const }) });
   }
   return candidates;
 }
@@ -134,7 +199,7 @@ export function classifyStallCandidate(
   screenAdvanced = false,
   screenSilentMs = 0,
 ): StallEntry | null {
-  const queuedInput = stallInputPreview(candidate.sessionId, tail);
+  const queuedInput = candidate.replying ? undefined : stallInputPreview(candidate.sessionId, tail);
   const verdict = resolveStallVerdict({
     processActivity: candidate.processActivity ?? "unknown",
     queuedInput: Boolean(queuedInput),
@@ -180,24 +245,29 @@ function sessionMap(): Map<string, PaneTab> {
   return tabs;
 }
 
+function activityTimes(sessionId: string): number[] {
+  const state = usePaneMetadataStore.getState();
+  const metadata = state.metadata[sessionId];
+  return [
+    state.lastLogAt[sessionId], metadata?.screenStatusAt, metadata?.agentStatusAt,
+    state.volatileMetadata[sessionId]?.backendLastOutputAt,
+    useSessionAttentionStore.getState().statusSignalsBySession[sessionId]?.lastOutputAt,
+  ].map(time => typeof time === "number" && Number.isFinite(time) && time > 0 ? time : 0);
+}
+
+function currentEntry(entry: StallEntry): boolean {
+  const { sessionId, activity } = entry;
+  if (!stallApplies(entry.reason, useSessionAttentionStore.getState().seatBySession[sessionId])) return false;
+  const times = activityTimes(sessionId);
+  return activity ? times.every((time, index) => time === activity[index]) : Math.max(...times) <= entry.since;
+}
+
 function clearEntriesWithCurrentActivity(): void {
-  const metadataState = usePaneMetadataStore.getState();
-  const attention = useSessionAttentionStore.getState().attentionBySession;
   const current = useStallStore.getState().entries;
   let changed = false;
   const next: Record<string, StallEntry> = {};
   for (const [sessionId, entry] of Object.entries(current)) {
-    const metadata = metadataState.metadata[sessionId];
-    const activityAt = latestStallActivityAt({
-      lastLogAt: metadataState.lastLogAt[sessionId],
-      screenStatusAt: metadata?.screenStatusAt,
-      agentStatusAt: metadata?.agentStatusAt,
-    });
-    if (
-      activityAt > entry.since
-      || (attention[sessionId]?.kind && attention[sessionId]?.kind !== "none")
-      || (attention[sessionId]?.uiState && attention[sessionId]?.uiState !== "idle")
-    ) {
+    if (!currentEntry(entry)) {
       changed = true;
       continue;
     }
@@ -207,51 +277,73 @@ function clearEntriesWithCurrentActivity(): void {
 }
 
 export function connectStallStore(): () => void {
+  const stopSharing = shareSilentSessions(windowLabel(), useStallStore);
   let intervalId: number | undefined;
   let disposed = false;
   let tickRunning = false;
   let roundRobinCursor = 0;
   const screenObservations = new Map<string, ScreenObservation>();
+  // The activity each session was last seen with, and when in awake time its quiet began.
+  let quiet = new Map<string, { times: readonly number[]; from: number }>();
+  // Awake time of the last check. No more quiet than the time since then can be counted
+  // for activity first seen now, so this begins when the watch begins, shown or not.
+  let checkedAt: number | undefined;
+  const watching = readAwake().then(({ at }) => { checkedAt = at; }, () => {});
 
   const tick = async (): Promise<void> => {
-    if (disposed || tickRunning || document.visibilityState !== "visible") return;
+    if (disposed || tickRunning) return;
+    // A visible peer can be displaying a row owned by a minimized window.
+    if (document.visibilityState !== "visible" && !Object.values(useSessionAttentionStore.getState().seatBySession)
+      .some(seat => seat.kind === "working")) return;
     tickRunning = true;
     try {
-      let processMetadata: PtyMetadataSnapshot = {};
-      let processMetadataAvailable = true;
+      await watching;
+      const { at, sleeps } = await readAwake();
+      const refresh = sleeps !== useStallStore.getState().sleeps;
+      let processMetadata: PtyMetadataSnapshot;
       try {
         processMetadata = await getPtyMetadataSnapshot();
       } catch {
-        processMetadataAvailable = false;
+        // A missing snapshot is not evidence that the terminal or its draft disappeared.
+        return;
       }
       if (disposed) return;
 
-      const metadataState = usePaneMetadataStore.getState();
-      const attentionBySession = useSessionAttentionStore.getState().attentionBySession;
-      const statusSignalsBySession = useSessionAttentionStore.getState().statusSignalsBySession;
-      const sessions = [...sessionMap().values()].map((tab) => {
-        const metadata = metadataState.metadata[tab.sessionId];
-        const processStatusReason = processStatusReasonForTab(
-          tab.type,
-          processMetadata[tab.sessionId],
-          processMetadataAvailable,
-        );
+      const { seatBySession, statusSignalsBySession } = useSessionAttentionStore.getState();
+      const unwatched = Math.max(0, at - (checkedAt ?? at));
+      checkedAt = at;
+      const seen = new Map<string, { times: readonly number[]; from: number }>();
+      const timed = [...sessionMap().values()].map(({ sessionId, type }) => {
+        const snapshot = processMetadata[sessionId];
+        const reason = processStatusReasonForTab(type, snapshot, true);
+        const times = activityTimes(sessionId);
+        const output = snapshot?.last_output_at;
+        times.push(typeof output === "number" && Number.isFinite(output) && output > 0 ? output : 0);
+        const known = quiet.get(sessionId);
+        // Compare each source independently, even when a newer write has a smaller timestamp.
+        const changes = times.filter((time, index) => time !== known?.times[index]);
+        const written = Math.max(0, ...changes);
+        const from = known && !changes.length ? known.from
+          : at - Math.min(Math.max(0, Date.now() - written), unwatched);
+        if (changes.length) screenObservations.delete(sessionId);
+        seen.set(sessionId, { times, from });
         return {
-          sessionId: tab.sessionId,
-          type: tab.type,
-          attentionKind: attentionBySession[tab.sessionId]?.kind,
-          attentionUiState: attentionBySession[tab.sessionId]?.uiState,
-          lastLogAt: metadataState.lastLogAt[tab.sessionId],
-          screenStatusAt: metadata?.screenStatusAt,
-          agentStatusAt: metadata?.agentStatusAt,
-          processStatusReason,
-          hasLivePty: processStatusReason !== "no_live_pty_session" && processStatusReason !== "snapshot_unavailable",
-          hasTerminalBuffer: hasTerminalBuffer(tab.sessionId),
-          processActivity: statusSignalsBySession[tab.sessionId]?.activity ?? "unknown",
+          sessionId, type, seat: seatBySession[sessionId], quietMs: at - from,
+          lastLogAt: times[0], screenStatusAt: times[1], agentStatusAt: times[2],
+          lastOutputAt: Math.max(...times.slice(3)),
+          processStatusReason: reason,
+          hasLivePty: reason !== "no_live_pty_session",
+          hasTerminalBuffer: hasTerminalBuffer(sessionId),
+          processActivity: statusSignalsBySession[sessionId]?.activity ?? "unknown",
         } satisfies StallStageOneSession;
       });
-      const candidates = selectStallCandidates(sessions, Date.now());
-      const selected = stageTwoSlice(candidates, roundRobinCursor);
+      for (const id of screenObservations.keys()) if (!seen.has(id)) screenObservations.delete(id);
+      quiet = seen;
+      const candidates = selectStallCandidates(timed, Date.now());
+      // After a sleep every screen is read again at once, so nothing judged before it stays.
+      const selected = !refresh
+        ? stageTwoSlice(candidates, roundRobinCursor)
+        : candidates.filter((candidate) => !candidate.ptyDead);
       const tailCandidateCount = candidates.filter((candidate) => !candidate.ptyDead).length;
       if (tailCandidateCount > STALL_STAGE_TWO_LIMIT) {
         roundRobinCursor = (roundRobinCursor + STALL_STAGE_TWO_LIMIT) % tailCandidateCount;
@@ -270,6 +362,8 @@ export function connectStallStore(): () => void {
           next[candidate.sessionId] = previous[candidate.sessionId];
         }
       }
+      let failed = false;
+      const observations = new Map<string, ScreenObservation>();
       const confirmed = await Promise.all(selected.map(async (candidate) => {
         try {
           const [tail, scrollback] = await Promise.all([
@@ -283,27 +377,30 @@ export function connectStallStore(): () => void {
           } catch {
             semanticFingerprint = null;
           }
-          const previous = screenObservations.get(candidate.sessionId);
-          const observation = observeScreenActivity(previous, scrollback.endOffset, semanticFingerprint, Date.now());
-          const screenAdvanced = observation.screenAdvanced;
-          screenObservations.set(candidate.sessionId, observation);
-          return classifyStallCandidate(
-            candidate,
-            tail,
-            screenAdvanced,
-            Math.max(0, Date.now() - observation.lastActivityAt),
-          );
+          const prior = screenObservations.get(candidate.sessionId);
+          // The first read comes after the quiet interval, not at its beginning.
+          const initial = seen.get(candidate.sessionId)?.from ?? at;
+          const observation = observeScreenActivity(prior, scrollback.endOffset, semanticFingerprint, prior ? at : initial);
+          observations.set(candidate.sessionId, observation);
+          return classifyStallCandidate(candidate, tail, observation.screenAdvanced, at - observation.lastActivityAt);
         } catch {
-          return null;
+          failed = true;
+          const old = previous[candidate.sessionId];
+          return old ? { ...old, unreadable: true } : null;
         }
       }));
+      if (disposed || (refresh && failed)) return;
+      if ((await readAwake()).sleeps !== sleeps || disposed) return;
+      for (const [id, observation] of observations) screenObservations.set(id, observation);
       for (const entry of confirmed) {
         if (entry) next[entry.sessionId] = entry;
       }
-      if (!disposed) {
-        useStallStore.getState().replaceEntries(next);
-        clearEntriesWithCurrentActivity();
+      for (const [id, entry] of Object.entries(next)) {
+        const observed = entry.activity ? entry : { ...entry, activity: seen.get(id)?.times };
+        if (currentEntry(observed)) next[id] = observed;
+        else delete next[id];
       }
+      useStallStore.setState({ entries: next, sleeps });
     } catch (error) {
       console.warn("[stall] Detection tick failed", error);
     } finally {
@@ -317,7 +414,6 @@ export function connectStallStore(): () => void {
   };
   const startInterval = (): void => {
     stopInterval();
-    if (document.visibilityState !== "visible") return;
     void tick();
     intervalId = window.setInterval(() => void tick(), STALL_CHECK_INTERVAL_MS);
   };
@@ -333,6 +429,7 @@ export function connectStallStore(): () => void {
     document.removeEventListener("visibilitychange", onVisibilityChange);
     unsubscribeMetadata();
     unsubscribeAttention();
+    stopSharing();
     useStallStore.getState().replaceEntries({});
   };
 }

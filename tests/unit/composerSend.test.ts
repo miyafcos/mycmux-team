@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildComposerPayload,
   composerKeyIntent,
+  expandCodexTabs,
   normalizeComposerText,
   resolveComposerAgentLabelKind,
   resolveComposerTarget,
@@ -153,6 +154,20 @@ describe("normalizeComposerText", () => {
   });
 });
 
+describe("expandCodexTabs", () => {
+  it("keeps the original length until the sender knows the live target", () => {
+    const body = buildComposerPayload({ text: "\tfirst\t\tlast\nx\ty", target: "codex" }).body;
+    expect(body).toBe("\tfirst\t\tlast" + CODEX_SHIFT_ENTER + "x\ty");
+    expect(expandCodexTabs(body)).toBe("    first        last" + CODEX_SHIFT_ENTER + "x    y");
+  });
+
+  it.each(["\t", "\t\t", "\x1b[B\t\r", "a\t\x13b", "\x1b[200~a\tb\x1b[201~"])(
+    "leaves literal keys and terminal control sequences unchanged (case %#)", text => {
+      expect(expandCodexTabs(text)).toBe(text);
+    },
+  );
+});
+
 describe("buildComposerPayload", () => {
   it("wraps Claude input in a bracketed paste", () => {
     expect(buildComposerPayload({ text: "one\ntwo", target: "claude" })).toEqual({
@@ -160,6 +175,18 @@ describe("buildComposerPayload", () => {
       submitKey: "\r",
       foldedNewlines: false,
     });
+  });
+
+  it("keeps an empty final column until the Codex writer expands tabs", () => {
+    const table = "item\tvalue\na\t1\nb\t\nc\t3\nd\t4";
+    const payload = buildComposerPayload({ text: table, target: "codex" });
+    expect(payload.body).toBe(table.split("\n").join(CODEX_SHIFT_ENTER));
+    expect(expandCodexTabs(payload.body)).toBe(table.replace(/\t/g, "    ").split("\n").join(CODEX_SHIFT_ENTER));
+    expect(buildComposerPayload({ text: "\t\t", target: "codex" }).body).toBe("");
+    for (const target of ["claude", "shell"] as const) {
+      expect(buildComposerPayload({ text: table, target })).toEqual(
+        buildComposerPayload({ text: table.replace("b\t", "b"), target }));
+    }
   });
 
   it("sends Codex newlines as its Shift+Enter key report", () => {

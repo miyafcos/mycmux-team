@@ -65,10 +65,13 @@ export const TRIAL_STORE_UNAVAILABLE = "trial_store_unavailable";
 export const trialStoreUnavailableMessage =
   "会話の表示の記録を読み取れないため、中止しました。mycmux を起動し直すまで、この状態が続きます。";
 
-/** Saving the ledger failed once in this boot; it refuses further use until the next start (review F-06, SA-06). */
+export const TRIAL_STORE_SAVE_FAILED = "trial_store_save_failed";
+export const trialStoreSaveFailedMessage = "保存できませんでした。もう一度お試しください。";
+
+/** The previous ledger could not be verified. */
 export const TRIAL_STORE_UNCONFIRMED = "trial_store_unconfirmed";
 export const trialStoreUnconfirmedMessage =
-  "会話の表示の記録を保存できなかったため、先に進めません。mycmux を終了して起動し直すまで、この状態が続きます。";
+  "会話の表示の記録を保存できたか確認できません。少し待ってから、もう一度お試しください。直らないときは、書きかけの文をほかの場所に写してから、mycmux を終了して起動し直してください。";
 
 /** The drafts of the conversations could not be shown to be saved before an account switch. */
 export const trialAccountDraftsUnconfirmedMessage =
@@ -105,15 +108,13 @@ export function trialAccountSwitchingMessage(code: string): string | undefined {
  */
 export const TRIAL_SWITCH_HOLDS: ReadonlySet<string> = new Set([
   ...TRIAL_STOP_UNCONFIRMED_BY_AGENT.keys(), ...TRIAL_STOP_WAITING_BY_AGENT.keys(), TRIAL_ACCOUNT_DRAFTS_UNCONFIRMED,
-  TRIAL_LIFECYCLE_BUSY, TRIAL_LIFECYCLE_FAILED, TRIAL_STORE_UNAVAILABLE, TRIAL_STORE_UNCONFIRMED,
+  TRIAL_LIFECYCLE_BUSY, TRIAL_LIFECYCLE_FAILED, TRIAL_STORE_UNAVAILABLE, TRIAL_STORE_UNCONFIRMED, TRIAL_STORE_SAVE_FAILED,
   ...Object.keys(TRIAL_STOP_CONFIRMATION), ...Object.keys(TRIAL_ACCOUNT_SWITCHING),
 ]);
 
 /**
- * Holds that waiting does not end in this boot (review SA-06): the ledger could not be read or saved
- * (until mycmux starts again), or a child could not be shown to have stopped. The automatic switch turns
- * itself off on one of them and says why, instead of waiting. The others end when what runs finishes or
- * when the person answers.
+ * The automatic switch pauses until the person intervenes. A manual retry may verify
+ * the ledger again, but an unconfirmed save at startup can hold it for the whole boot.
  */
 export const TRIAL_LASTING_HOLDS: ReadonlySet<string> = new Set([
   ...TRIAL_STOP_UNCONFIRMED_BY_AGENT.keys(), TRIAL_STORE_UNAVAILABLE, TRIAL_STORE_UNCONFIRMED,
@@ -136,6 +137,7 @@ export function trialHoldMessage(code: unknown): string | undefined {
   case TRIAL_LIFECYCLE_BUSY: return trialLifecycleBusyMessage;
   case TRIAL_LIFECYCLE_FAILED: return trialLifecycleFailedMessage;
   case TRIAL_STORE_UNAVAILABLE: return trialStoreUnavailableMessage;
+  case TRIAL_STORE_SAVE_FAILED: return trialStoreSaveFailedMessage;
   case TRIAL_STORE_UNCONFIRMED: return trialStoreUnconfirmedMessage;
   default: return TRIAL_STOP_CONFIRMATION[code];
   }
@@ -154,6 +156,7 @@ export function trialHoldReason(code: string): string | undefined {
   case TRIAL_LIFECYCLE_BUSY: return "ほかの更新や終了、タブやウィンドウを閉じる処理が進んでいるため";
   case TRIAL_LIFECYCLE_FAILED: return "会話の表示の処理を始められなかったため";
   case TRIAL_STORE_UNAVAILABLE: return "会話の表示の記録を読み取れないため";
+  case TRIAL_STORE_SAVE_FAILED:
   case TRIAL_STORE_UNCONFIRMED: return "会話の表示の記録を保存できなかったため";
   case "trial_lifecycle_cancelled": return "Codex を止めなかったため";
   case "trial_lifecycle_confirmation_expired": return "確認の画面を開いてから時間がたったため";

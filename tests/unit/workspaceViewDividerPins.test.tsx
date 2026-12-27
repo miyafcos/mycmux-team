@@ -269,6 +269,34 @@ describe("TerminalGrid divider wiring", () => {
   // allotment captures the reset callback on mount and never swaps it, so
   // these two cover the double click that arrives after the layout has moved
   // on from what that callback was handed.
+  it("keeps the page when panes are added before the first measurement of a hidden window", () => {
+    render(seedWorkspace({
+      panes: [pane("a")],
+      splitColumns: [["a"]],
+      columnWidths: [1],
+      rowHeightsPerCol: [[1]],
+      columnDividerPins: [],
+      rowDividerPinsPerCol: [[]],
+    }));
+    // allotment has no views yet, so it reads `minimumSize` of a missing one.
+    for (const probe of probes()) {
+      probe.resize.mockImplementation(() => { throw new TypeError("undefined is not an object (evaluating 'i.minimumSize')"); });
+    }
+
+    render(seedWorkspace({
+      panes: [pane("a"), pane("b"), pane("c")],
+      splitColumns: [["a", "c"], ["b"]],
+      columnWidths: [0.5, 0.5],
+      rowHeightsPerCol: [[0.5, 0.5], [1]],
+      columnDividerPins: [false],
+      rowDividerPinsPerCol: [[false], []],
+    }));
+
+    expect(outerAllotment().resize).toHaveBeenCalled();
+    expect(innerAllotments()).toHaveLength(2);
+    expect(stored().columnWidths).toEqual([0.5, 0.5]);
+  });
+
   it("answers a double click with the columns that are on screen now", () => {
     render(seedWorkspace({
       panes: [pane("a"), pane("b")],

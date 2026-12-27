@@ -1,0 +1,10 @@
+{"t":-1000,"src":"session","id":"session_0001","made":true}
+{"t":-1000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":0,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":100,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-05T00:00:00.100Z"},"made":true}
+{"t":200,"src":"own","status":"busy","waitingFor":null,"pid":"p1","at":-10000000,"made":true}
+{"t":3000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"SendMessage","input":{}}]},"timestamp":"2026-01-05T00:00:03.000Z"},"made":true}
+{"t":4000,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"x"}]},"toolUseResult":{"success":true,"resumedAgentId":"task_0001"},"timestamp":"2026-01-05T00:00:04.000Z"},"made":true}
+{"t":5000,"src":"process","id":null,"at":null,"made":true}
+{"t":40000,"src":"process","id":"p2","at":39000,"made":true}
+{"t":40500,"src":"own","status":"idle","waitingFor":null,"pid":"p2","at":39000,"made":true}

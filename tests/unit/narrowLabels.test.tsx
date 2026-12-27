@@ -37,18 +37,20 @@ beforeEach(() => {
 afterEach(async () => { if (root) await act(async () => root!.unmount()); root = undefined; host.remove(); style.remove(); vi.unstubAllGlobals(); });
 
 describe("narrow dashboard labels", () => {
-  it("ellipsizes the status text inside its shrinkable flex parents", () => {
-    host.innerHTML = `<div class="cmux-dashboard-chat-identity"><div class="cmux-dashboard-chat-header-meta">${renderToStaticMarkup(
-      <DashboardStatusMark state="done" label={stateLabels("done").tooltip} />,
-    )}</div></div>`;
-    for (const selector of [".cmux-dashboard-chat-identity", ".cmux-dashboard-chat-header-meta", ".cmux-dashboard-status-mark", ".cmux-dashboard-status-text"]) {
-      const css = getComputedStyle(host.querySelector(selector)!);
-      expect(css.minWidth, selector).toBe("0px");
-      expect(css.overflow, selector).toBe("hidden");
-      expect(css.whiteSpace, selector).toBe("nowrap");
-    }
-    expect(getComputedStyle(host.querySelector(".cmux-dashboard-chat-header-meta")!).flexShrink).toBe("1");
-    expect(getComputedStyle(host.querySelector(".cmux-dashboard-status-text")!).textOverflow).toBe("ellipsis");
+  it("shrinks the column name first and wraps long status text instead of clipping it", () => {
+    host.innerHTML = `<header class="cmux-dashboard-chat-header"><div class="cmux-dashboard-chat-identity">
+      <strong>名前の長い会話</strong><div class="cmux-dashboard-chat-header-meta">${renderToStaticMarkup(<>
+        <DashboardStatusMark state="stopped" label="終了済み" />
+        <DashboardStatusMark state="stopped" className="cmux-dashboard-chat-header-stall" label="端末終了" />
+      </>)}</div></div></header>`;
+    const name = getComputedStyle(host.querySelector("strong")!);
+    expect(name.minWidth).toBe("0px");
+    expect(name.flexBasis).toBe("0px");
+    expect(name.textOverflow).toBe("ellipsis");
+    const status = getComputedStyle(host.querySelector(".cmux-dashboard-status-text")!);
+    expect(status.whiteSpace).toBe("normal");
+    expect(status.textOverflow).not.toBe("ellipsis");
+    expect(getComputedStyle(host.querySelector(".cmux-dashboard-chat-header-stall")!).display).toBe("none");
   });
 
   it.each(["done", "needsHuman", "noUpdate"] as const)("keeps the complete %s status available without a context menu", state => {
@@ -58,9 +60,9 @@ describe("narrow dashboard labels", () => {
     expect(mark.getAttribute("title")).toBe(text);
     expect(mark.getAttribute("aria-label")).toBe(text);
     const column = read("ChatColumn.tsx");
-    expect(column).toContain('const stateTooltip = stateLabels(displayState, isAgentCard(card)).tooltip;');
-    expect(column).toContain('className="cmux-dashboard-chat-header-meta" title={stateTooltip}');
-    expect(column).toContain('label={card.neverStarted ? dashboardStrings.stateNotStarted : stateTooltip}');
+    expect(column).toContain('const words = cardWords(card);');
+    expect(column).toContain('className="cmux-dashboard-chat-header-meta" title={words?.hint ?? words?.label}');
+    expect(column).toContain('<DashboardStatusMark showUnknown state={words.mark} label={words.label} title={words.hint ?? undefined} />');
     expect(stateLabels(state, true).tooltip).toBe(text);
   });
 

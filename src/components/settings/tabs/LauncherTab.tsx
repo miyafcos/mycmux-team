@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAgentServiceVisibility } from "../../../hooks/useAgentServiceVisibility";
 import { useSettingsStore } from "../../../stores/settingsStore";
@@ -11,22 +11,28 @@ import { RULE_TYPES, formatCandidate, readLastScan, readRule, ruleForm, ruleId, 
 import type { LauncherRule, RuleForm, RuleMode } from "../../../lib/launcherDirsModel";
 import { dirSections, launchItems, middleEllipsis } from "../../workspace/launcherModel";
 import { AgentKindIcon } from "../../icons/AgentIcons";
-import { checkboxLabelStyle, dialogButtonStyle, dividerStyle, sectionHeadingStyle } from "../tabStyles";
-import { agentServiceVisibilityStrings } from "../../../lib/agentServiceVisibilityStrings";
-import { AgentServicesTab } from "./AgentServicesTab";
+import {
+  SettingCard, SettingCheck, SettingDetail, SettingHeading, SettingOpener, SettingRow, SettingScreenName,
+  SettingSegmented, SettingSwitch,
+} from "../SettingControls";
+import { dialogButtonStyle } from "../tabStyles";
 import { ResumeTab } from "./ResumeTab";
 import { launcherTabStrings as T } from "./launcherTabStrings";
 
 const smallButton: CSSProperties = {
-  ...dialogButtonStyle, padding: "3px 7px", fontSize: "var(--cmux-font-size-xs)",
+  ...dialogButtonStyle, padding: "3px 9px", fontSize: "var(--cmux-text-13)",
   fontFamily: "inherit", whiteSpace: "nowrap",
 };
-const noteStyle: CSSProperties = { fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-text-dim)" };
-const pathStyle: CSSProperties = {
-  ...noteStyle, fontFamily: "var(--cmux-font-mono)", minWidth: 0,
-  overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+const noteStyle: CSSProperties = { fontSize: "var(--cmux-text-12)", color: "var(--cmux-text-secondary)", overflowWrap: "anywhere" };
+const errorStyle: CSSProperties = { ...noteStyle, color: "var(--cmux-red)", padding: "0 16px 8px" };
+const checksStyle: CSSProperties = { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "4px 14px" };
+const checkTextStyle: CSSProperties = { display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 6 };
+const toolsStyle: CSSProperties = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "8px 16px" };
+// Group names have no length limit, and buttons side by side do not wrap inside their frame.
+const groupNameStyle: CSSProperties = {
+  display: "inline-block", maxWidth: "12em", overflow: "hidden", textOverflow: "ellipsis",
+  whiteSpace: "nowrap", verticalAlign: "bottom",
 };
-const detailsRow: CSSProperties = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "5px 0" };
 
 function formatWhen(iso: string | null): string {
   if (!iso) return "";
@@ -74,7 +80,7 @@ function EditableLabel({ value, disabled, onSave, onEmpty }: {
       style={{
         width: "100%", minWidth: 0, boxSizing: "border-box", border: "1px solid var(--cmux-accent)",
         borderRadius: 4, background: "var(--cmux-surface)", color: "var(--cmux-text)",
-        font: "inherit", fontSize: "var(--cmux-font-size-sm)", padding: "2px 3px",
+        font: "inherit", padding: "2px 3px",
       }}
     />
   );
@@ -98,32 +104,30 @@ function EditableLabel({ value, disabled, onSave, onEmpty }: {
 const fieldStyle: CSSProperties = {
   width: "100%", minWidth: 0, boxSizing: "border-box", padding: "5px 7px", borderRadius: 4,
   border: "1px solid var(--cmux-border)", background: "var(--cmux-surface)", color: "var(--cmux-text)",
-  font: "inherit", fontSize: "var(--cmux-font-size-sm)",
+  font: "inherit", fontSize: "var(--cmux-text-13)",
 };
-const cardStyle: CSSProperties = { border: "1px solid var(--cmux-border-hairline)", borderRadius: 8, padding: "8px 10px", marginBottom: 8 };
-const accentButton: CSSProperties = { ...smallButton, borderColor: "var(--cmux-accent)", color: "var(--cmux-accent-text)" };
+const editorStyle: CSSProperties = { padding: "10px 16px", borderTop: "1px solid var(--cmux-border-hairline)" };
+const fieldRow: CSSProperties = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "5px 0" };
+const modeOptions: ReadonlyArray<{ value: RuleMode; label: string }> = [
+  { value: "suggest", label: T.modeSuggest },
+  { value: "auto", label: T.modeAuto },
+];
 
-function ModeFields({ name, mode, onChange, disabled }: { name: string; mode: RuleMode; onChange: (mode: RuleMode) => void; disabled: boolean }) {
-  return <span style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-    {(["suggest", "auto"] as const).map((value) => <label key={value} style={{ ...checkboxLabelStyle, padding: 0, fontSize: "var(--cmux-font-size-xs)" }}>
-      <input type="radio" name={name} value={value} checked={mode === value} disabled={disabled} onChange={() => onChange(value)} />
-      {value === "suggest" ? T.modeSuggest : T.modeAuto}
-    </label>)}
-  </span>;
-}
-
-function RuleEditor({ initial, sections, busy, onSave, onCancel }: {
-  initial: RuleForm; sections: LauncherDirSection[]; busy: boolean;
+// What is typed lives in the caller, so closing the row or a reload keeps it.
+function RuleEditor({ form, sections, busy, gone, onForm, onSave, onCancel }: {
+  form: RuleForm; sections: LauncherDirSection[]; busy: boolean;
+  /** The rule being edited was removed elsewhere: it can only be saved as a new one. */
+  gone: boolean;
+  onForm: (update: (old: RuleForm) => RuleForm) => void;
   onSave: (rule: LauncherRule) => Promise<boolean>; onCancel: () => void;
 }) {
-  const [form, setForm] = useState(initial);
   const [error, setError] = useState<string | null>(null);
-  const set = <K extends keyof RuleForm>(key: K, value: RuleForm[K]) => setForm((old) => ({ ...old, [key]: value }));
+  const set = <K extends keyof RuleForm>(key: K, value: RuleForm[K]) => onForm((old) => ({ ...old, [key]: value }));
   const isGit = form.type === "git-parents", isFolder = form.type === "folder-root", isCwd = form.type === "session-cwd";
   const pick = async () => {
     try {
       const path = await openDialog({ directory: true, multiple: false, title: T.pickFolderForRule });
-      if (typeof path === "string") setForm((old) => isGit ? { ...old, parents: [old.parents.trim(), path].filter(Boolean).join("\n") } : { ...old, root: path });
+      if (typeof path === "string") onForm((old) => isGit ? { ...old, parents: [old.parents.trim(), path].filter(Boolean).join("\n") } : { ...old, root: path });
     } catch (error) { setError(String(error)); }
   };
   const textField = (key: "parents" | "root" | "depth_overrides" | "exclude_prefixes" | "exclude_names" | "exclude_substrings" | "top_level_exclude", label: string, multiline = true) => <label style={{ display: "block", marginTop: 8 }}>
@@ -135,19 +139,22 @@ function RuleEditor({ initial, sections, busy, onSave, onCancel }: {
     <span style={{ display: "block", ...noteStyle, marginBottom: 3 }}>{label}</span>
     <input aria-label={label} type="number" min="1" step="1" value={form[key]} onChange={(event) => set(key, event.target.value)} style={fieldStyle} />
   </label>;
-  return <form noValidate style={{ ...cardStyle, borderColor: "var(--cmux-accent)" }} onSubmit={(event) => {
+  return <form noValidate style={editorStyle} onSubmit={(event) => {
     event.preventDefault();
     if (busy) return;
-    const checked = validateRuleForm(form, T);
+    const checked = validateRuleForm(gone ? { ...form, id: "" } : form, T);
     setError(checked.error);
     if (checked.rule) void onSave(checked.rule).then((saved) => { if (saved) onCancel(); });
   }}>
-    <div style={{ fontWeight: 600, marginBottom: 8 }}>{initial.id ? T.editorTitleEdit : T.editorTitleNew}{" \u00b7 "}{ruleTypeLabel(form.type, T)}</div>
+    <div style={{ fontWeight: 600, marginBottom: 8 }}>{form.id ? T.editorTitleEdit : T.editorTitleNew}{" \u00b7 "}{ruleTypeLabel(form.type, T)}</div>
+    {gone && <div role="alert" style={{ ...noteStyle, color: "var(--cmux-red)", marginBottom: 8 }}>{T.editedRuleGone}</div>}
     <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-      <div style={detailsRow}><span style={noteStyle}>{T.fieldSection}</span>
-        {sections.map((section) => <button key={section.id} type="button" aria-pressed={form.section === section.id} style={form.section === section.id ? accentButton : smallButton} onClick={() => set("section", section.id)}>{section.label}</button>)}
+      <div className="cmux-launcher-rule-target" style={fieldRow}><span style={noteStyle}>{T.fieldSection}</span>
+        <SettingSegmented label={T.fieldSection} value={form.section} options={sections.map((section) => ({ value: section.id, label: <span style={groupNameStyle} title={section.label}>{section.label}</span> }))} onChange={(value) => set("section", value)} />
       </div>
-      <div style={detailsRow}><span style={noteStyle}>{T.fieldMode}</span><ModeFields name={`edit-${form.id || "new"}`} mode={form.mode} onChange={(mode) => set("mode", mode)} disabled={busy} /></div>
+      <div style={fieldRow}><span style={noteStyle}>{T.fieldMode}</span>
+        <SettingSegmented label={T.fieldMode} value={form.mode} options={modeOptions} onChange={(mode) => set("mode", mode)} />
+      </div>
       {isGit ? textField("parents", T.fieldParents) : textField("root", isCwd ? T.fieldRootOptional : T.fieldRoot, false)}
       <button type="button" style={{ ...smallButton, marginTop: 4 }} onClick={() => { void pick(); }}>{T.pickFolderForRule}{isGit ? ` ${T.addFolderToList}` : ""}</button>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 10 }}>
@@ -166,19 +173,20 @@ function RuleEditor({ initial, sections, busy, onSave, onCancel }: {
       </>}
       {isFolder && textField("top_level_exclude", T.fieldTopLevelExclude)}
       {error && <div role="alert" style={{ ...noteStyle, color: "var(--cmux-red)", marginTop: 8 }}>{error}</div>}
-      <div style={{ ...detailsRow, marginTop: 8 }}>
-        <button type="submit" style={accentButton}>{T.saveRule}</button>
+      <div style={{ ...fieldRow, marginTop: 8 }}>
+        <button type="submit" style={smallButton}>{gone ? T.saveAsNewRule : T.saveRule}</button>
         <button type="button" style={smallButton} onClick={onCancel}>{T.cancelEdit}</button>
       </div>
     </fieldset>
   </form>;
 }
 
+type Part = "folders" | "candidates" | "rules" | "details";
+
 export function LauncherTab({ onOpenCrsmPalette, onClose }: {
   onOpenCrsmPalette?: () => void;
   onClose?: () => void;
 } = {}) {
-  const launchScopeNoteId = useId();
   const serviceVisible = useAgentServiceVisibility();
   const hiddenIds = useSettingsStore((state) => state.launcherHiddenIds);
   const hidden = new Set(hiddenIds);
@@ -207,10 +215,12 @@ export function LauncherTab({ onOpenCrsmPalette, onClose }: {
     () => new Map(items.filter((entry) => entry.kind === "agent" && !serviceVisible(entry.target)).map((entry) => [entry.target, entry.label])),
     [items, serviceVisible],
   );
-  const [errorArea, setErrorArea] = useState<"folders" | "candidates" | "rules" | "details">("folders");
+  // The part the last operation belongs to and, inside it, the row it was made on.
+  const [errorAt, setErrorAt] = useState<{ area: Part; row?: string }>({ area: "folders" });
   const [localError, setLocalError] = useState<string | null>(null);
   const [editingRule, setEditingRule] = useState<RuleForm | null>(null);
   const [choosingType, setChoosingType] = useState(false);
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const scan = readLastScan(view?.doc.last_scan);
   const rules = view?.doc.rules ?? [];
 
@@ -232,20 +242,21 @@ export function LauncherTab({ onOpenCrsmPalette, onClose }: {
       return [...next];
     });
   };
-  const run = (area: "folders" | "candidates" | "rules" | "details", operation: () => Promise<unknown>) => {
-    setErrorArea(area);
+  const run = (area: Part, operation: () => Promise<unknown>, row?: string) => {
+    setErrorAt({ area, row });
     setLocalError(null);
     void operation().catch((error: unknown) => setLocalError(error instanceof Error ? error.message : String(error)));
   };
   const pickFolder = (sectionId: string) => run("folders", async () => {
     const path = await openDialog({ directory: true, multiple: false, title: T.pickFolderTitle });
     if (typeof path === "string") await store.addEntry(sectionId, path);
-  });
-  const emptyLabel = () => { setErrorArea("folders"); setLocalError("label is empty"); };
+  }, `section:${sectionId}`);
+  const emptyLabel = (row: string) => { setErrorAt({ area: "folders", row }); setLocalError("label is empty"); };
   const rawError = localError ?? store.error;
   const errorText = (() => {
     if (!rawError) return null;
     const bare = rawError.startsWith("invalid rule: ") ? rawError.slice("invalid rule: ".length) : rawError;
+    if (bare === "scan already running") return T.scanBusy(errorAt.area === "rules" ? T.scanNow : T.refreshCandidates);
     if (bare === "label is empty") return T.labelEmpty;
     if (bare === "not a directory") return T.notADirectory;
     if (bare.startsWith("not a directory: ")) return T.validationNotADirectory(bare.slice("not a directory: ".length));
@@ -255,30 +266,52 @@ export function LauncherTab({ onOpenCrsmPalette, onClose }: {
     if (sectionId) return T.alreadyRegistered(view?.doc.sections.find((section) => section.id === sectionId)?.label ?? sectionId);
     return T.saveFailed(rawError);
   })();
-  const errorBlock = (area: "folders" | "candidates" | "rules" | "details") => errorArea === area && errorText ? (
-    <div role="alert" style={{ fontSize: "var(--cmux-font-size-xs)", color: "var(--cmux-red)", marginTop: 8, overflowWrap: "anywhere" }}>{errorText}</div>
-  ) : null;
+  // Under the row that was operated on; under its part when that row is not on screen.
+  const rowsOnScreen = new Set<string>([
+    ...sections.flatMap((section) => [`section:${section.id}`,
+      ...(opened.has(`group-${section.id}`) ? section.items.map((item) => `item:${item.id}`) : [])]),
+    ...(opened.has("candidates") ? (scan?.candidates ?? []).map((candidate) => `candidate:${candidate.path}`) : []),
+    ...(opened.has("rules") ? rules.map((value) => `rule:${ruleId(value)}`) : []),
+    ...(opened.has("rules") && editingRule ? [`rule:${editingRule.id}`] : []),
+    ...(opened.has("ignored") ? (view?.doc.ignored_paths ?? []).map((path) => `ignored:${path}`) : []),
+  ]);
+  const errorKey = errorAt.row && rowsOnScreen.has(errorAt.row) ? errorAt.row : errorAt.area;
+  const errorBlock = (key: string) => errorKey === key && errorText ? <div role="alert" style={errorStyle}>{errorText}</div> : null;
 
-  const row = (id: string, label: string, iconKind?: string, note?: string) => {
-    const sharedFolderLabel = folderLabelsById.get(id);
-    const fullNote = sharedFolderLabel
-      ? [note, T.sharedFolderSectionToggleNote(sharedFolderLabel)].filter(Boolean).join(" / ")
-      : note;
-    return (
-      <label key={id} style={{ ...checkboxLabelStyle, alignItems: "flex-start" }}>
-        <input type="checkbox" checked={!hidden.has(id)} onChange={(event) => toggle(id, event.target.checked)} />
-        <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          {iconKind ? <AgentKindIcon kind={iconKind} size={16} /> : null}
-          <span style={{ minWidth: 0 }}>
-            <span style={{ display: "block" }}>{label}</span>
-            {fullNote ? <span style={{ display: "block", ...noteStyle }}>{fullNote}</span> : null}
-          </span>
-        </span>
-      </label>
-    );
+  const launchCheck = (id: string, label: string, iconKind?: string) => {
+    const folder = folderLabelsById.get(id);
+    return <SettingCheck key={id} checked={!hidden.has(id)} onChange={(show) => toggle(id, show)} label={
+      <span style={checkTextStyle}>
+        {iconKind ? <AgentKindIcon kind={iconKind} size={15} /> : null}
+        {label}
+        {folder ? <span style={noteStyle}>（{T.sharedFolderSectionToggleNote(folder)}）</span> : null}
+      </span>
+    } />;
   };
-  const editor = (initial: RuleForm) => <RuleEditor key={initial.id || "new-rule"} initial={initial} sections={view?.doc.sections ?? []} busy={loading}
-    onCancel={() => setEditingRule(null)} onSave={(rule) => { setErrorArea("rules"); setLocalError(null); return store.upsertRule(rule); }} />;
+  const checksRow = (name: string, checks: ReactNode) => (
+    <SettingRow name={name}><div role="group" aria-label={name} style={checksStyle}>{checks}</div></SettingRow>
+  );
+  const flip = (key: string) => setOpened((old) => {
+    const next = new Set(old);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
+  const opener = (key: string, label: string) => (
+    <SettingOpener open={opened.has(key)} controls={`cmux-launcher-${key}`} onToggle={() => flip(key)}>{label}</SettingOpener>
+  );
+  const under = (key: string, content: () => ReactNode) =>
+    opened.has(key) ? <SettingDetail id={`cmux-launcher-${key}`}>{content()}</SettingDetail> : null;
+  const action = (label: string, onClick: () => void, options: { disabled?: boolean; title?: string } = {}) => (
+    <button type="button" style={smallButton} disabled={options.disabled ?? loading} title={options.title} onClick={onClick}>{label}</button>
+  );
+  const editingGone = !!editingRule?.id && !rules.some((value) => ruleId(value) === editingRule.id);
+  const editor = (form: RuleForm) => <Fragment key={form.id || "new-rule"}>
+    <RuleEditor form={form} sections={view?.doc.sections ?? []} busy={loading} gone={editingGone}
+      onForm={(update) => setEditingRule((old) => old && update(old))}
+      onCancel={() => setEditingRule(null)}
+      onSave={(rule) => { setErrorAt({ area: "rules", row: `rule:${form.id}` }); setLocalError(null); return store.upsertRule(rule); }} />
+    {errorBlock(`rule:${form.id}`)}
+  </Fragment>;
   const scanNow = (area: "candidates" | "rules") => run(area, store.scanNow);
   const ruleLabel = (id: string) => {
     const rule = readRule(rules.find((value) => ruleId(value) === id));
@@ -289,186 +322,165 @@ export function LauncherTab({ onOpenCrsmPalette, onClose }: {
   const writtenAt = formatWhen(view?.doc.export.roots_txt_written_at ?? null);
   const mergedAt = formatWhen(view?.doc.export.last_external_merge_at ?? null);
 
-  return (
-    <div style={{ fontSize: "var(--cmux-font-size-sm)", minWidth: 0 }}>
-      <AgentServicesTab />
-      <div style={dividerStyle} />
-      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} aria-describedby={launchScopeNoteId}>
-        <legend style={sectionHeadingStyle}>{T.launchHeading}</legend>
-        <div id={launchScopeNoteId} style={{ ...noteStyle, marginBottom: 6 }}>{T.launchScopeNote}</div>
-        {visibleAgents.map((entry) => row(entry.target, entry.short, entry.iconKind, entry.label))}
-        {row("shell", T.terminalRow, "shell")}
-        <div style={noteStyle}>{agentServiceVisibilityStrings.launcherMoreNote}</div>
-      </fieldset>
-      <div style={dividerStyle} />
-      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-        <legend style={sectionHeadingStyle}>{T.webHeading}</legend>
-        {webItems.map((entry) => row(entry.target, entry.short, entry.iconKind))}
-      </fieldset>
-      <div style={dividerStyle} />
-      {row("resume", T.resumeRow, undefined, T.resumeNote)}
-      <div style={dividerStyle} />
-      <ResumeTab onOpenCrsmPalette={onOpenCrsmPalette} onClose={onClose} />
+  const itemRow = (item: (typeof sections)[number]["items"][number], manualIds: string[]) => {
+    const index = manualIds.indexOf(item.id);
+    const isManual = item.source === "manual";
+    const key = `item:${item.id}`;
+    const act = (operation: () => Promise<unknown>) => run("folders", operation, key);
+    return <Fragment key={item.id}><SettingRow
+      name={<EditableLabel value={item.label} disabled={loading} onEmpty={() => emptyLabel(key)} onSave={(label) => act(() => store.updateEntry(item.id, label))} />}
+      note={<span style={{ overflowWrap: "anywhere" }}>
+        <span title={item.path}>{middleEllipsis(item.path, 48)}</span>
+        {item.mark ? <span title={T.markLegend}> {item.mark}</span> : null}
+        {!item.exists ? <span style={{ color: "var(--cmux-red)" }}> {T.missing}</span> : null}
+      </span>}>
+      {isManual ? <>
+        <button type="button" title={T.moveUp} aria-label={T.moveUp} disabled={loading || index === 0} style={smallButton} onClick={() => act(() => store.moveEntry(item.id, "up"))}>&#8593;</button>
+        <button type="button" title={T.moveDown} aria-label={T.moveDown} disabled={loading || index === manualIds.length - 1} style={smallButton} onClick={() => act(() => store.moveEntry(item.id, "down"))}>&#8595;</button>
+        {action(T.remove, () => act(() => store.removeEntry(item.id)))}
+      </> : <>
+        <span style={noteStyle}>{T.badgeAuto}</span>
+        {action(T.pin, () => act(() => store.pinEntry(item.id)), { title: T.pinTooltip })}
+        {action(T.ignore, () => act(() => store.ignorePath(item.path)), { title: T.ignoreTooltip })}
+      </>}
+    </SettingRow>{errorBlock(key)}</Fragment>;
+  };
+  const sectionRows = sections.map((section) => {
+    const manualIds = section.items.filter((item) => item.source === "manual").map((item) => item.id);
+    const missing = section.items.filter((item) => !item.exists).length;
+    const launchRow = renderedLaunchRowsById.get(section.id);
+    const hiddenService = hiddenGlobalAgentById.get(section.id);
+    const shared = launchRow !== undefined ? T.sharedWithLaunchRowStatus(launchRow, !hidden.has(section.id))
+      : hiddenService !== undefined ? T.sharedWithHiddenServiceNote(hiddenService) : null;
+    return <Fragment key={section.id}>
+      <SettingRow
+        name={<EditableLabel value={section.label} disabled={loading} onEmpty={() => emptyLabel(`section:${section.id}`)} onSave={(label) => run("folders", () => store.setSectionLabel(section.id, label), `section:${section.id}`)} />}
+        note={shared || missing ? <>
+          {shared}
+          {missing ? <span style={{ color: "var(--cmux-red)" }}> {T.missingCount(missing)}</span> : null}
+        </> : undefined}>
+        {action(T.pickFolder, () => pickFolder(section.id))}
+        <span title={T.countByOrigin(manualIds.length, section.items.length - manualIds.length)}>
+          {opener(`group-${section.id}`, T.count(section.items.length))}
+        </span>
+        {launchRow === undefined && <SettingSwitch label={`${section.label}: ${T.showSection}`} checked={!hidden.has(section.id)} onChange={(show) => toggle(section.id, show)} />}
+      </SettingRow>
+      {errorBlock(`section:${section.id}`)}
+      {under(`group-${section.id}`, () => section.items.length === 0
+        ? <div style={{ ...noteStyle, padding: "8px 16px" }}>{T.sectionEmpty}</div>
+        : section.items.map((item) => itemRow(item, manualIds)))}
+    </Fragment>;
+  });
 
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{T.foldersHeading}</div>
-      <div style={{ ...noteStyle, marginBottom: 10 }}>{T.foldersNote}</div>
-      {loading && <div role="status" style={{ ...noteStyle, marginBottom: 8 }}>{T.loading}</div>}
-      {sections.map((section) => {
-        const manual = section.items.filter((item) => item.source === "manual");
-        return (
-          <div key={section.id} style={{ border: "1px solid var(--cmux-border-hairline)", borderRadius: 8, padding: "8px 10px", marginBottom: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-              <div style={{ fontWeight: 600, minWidth: 60, maxWidth: "100%" }}>
-                <EditableLabel value={section.label} disabled={loading} onEmpty={emptyLabel} onSave={(label) => run("folders", () => store.setSectionLabel(section.id, label))} />
-              </div>
-              <span style={noteStyle}>{T.sectionCount(section.items.length, manual.length, section.items.length - manual.length)}</span>
-              {renderedLaunchRowsById.has(section.id) ? (
-                <span style={{ ...noteStyle, marginLeft: "auto" }}>
-                  {T.sharedWithLaunchRowStatus(renderedLaunchRowsById.get(section.id)!, !hidden.has(section.id))}
-                </span>
-              ) : (
-                <label style={{ ...checkboxLabelStyle, marginLeft: "auto", padding: 0, fontSize: "var(--cmux-font-size-xs)" }}>
-                  <input type="checkbox" checked={!hidden.has(section.id)} onChange={(event) => toggle(section.id, event.target.checked)} />
-                  <span>
-                    {T.showSection}
-                    {hiddenGlobalAgentById.has(section.id) ? `（${T.sharedWithHiddenServiceNote(hiddenGlobalAgentById.get(section.id)!)}）` : ""}
-                  </span>
-                </label>
-              )}
-              <button type="button" style={smallButton} disabled={loading} onClick={() => pickFolder(section.id)}>{T.pickFolder}</button>
-            </div>
-            {section.items.length === 0 ? <div style={{ ...noteStyle, padding: "6px 0" }}>{T.sectionEmpty}</div> : section.items.map((item) => {
-              const index = manual.findIndex((entry) => entry.id === item.id);
-              const isManual = item.source === "manual";
-              return (
-                <div key={item.id} style={{
-                  display: "grid", gridTemplateColumns: "44px minmax(70px, 1fr) minmax(70px, 1fr) auto auto auto", gap: 6,
-                  alignItems: "center", borderTop: "1px solid var(--cmux-border-hairline)", padding: "6px 0",
-                  color: item.exists ? "var(--cmux-text)" : "var(--cmux-text-dim)",
-                }}>
-                  <span style={{ display: "flex", gap: 2 }}>
-                    {isManual && <>
-                      <button type="button" title={T.moveUp} aria-label={T.moveUp} disabled={loading || index === 0} style={{ ...smallButton, padding: "2px 4px" }} onClick={() => run("folders", () => store.moveEntry(item.id, "up"))}>&#8593;</button>
-                      <button type="button" title={T.moveDown} aria-label={T.moveDown} disabled={loading || index === manual.length - 1} style={{ ...smallButton, padding: "2px 4px" }} onClick={() => run("folders", () => store.moveEntry(item.id, "down"))}>&#8595;</button>
-                    </>}
-                  </span>
-                  <span style={{ minWidth: 0 }}>
-                    <EditableLabel value={item.label} disabled={loading} onEmpty={emptyLabel} onSave={(label) => run("folders", () => store.updateEntry(item.id, label))} />
-                    {!item.exists && <span style={{ display: "block", ...noteStyle }}>{T.missing}</span>}
-                  </span>
-                  <span title={item.path} style={pathStyle}>{middleEllipsis(item.path, 42)}</span>
-                  <span style={{ ...noteStyle, fontFamily: "var(--cmux-font-mono)", whiteSpace: "nowrap" }}>{item.mark}</span>
-                  <span style={{ fontSize: "var(--cmux-font-size-xs)", whiteSpace: "nowrap", border: "1px solid var(--cmux-border)", borderRadius: 4, padding: "0 5px", color: !item.exists ? "var(--cmux-text-dim)" : isManual ? "var(--cmux-text-secondary)" : "var(--cmux-accent-text)" }}>
-                    {isManual ? T.badgeManual : T.badgeAuto}
-                  </span>
-                  <span style={{ display: "flex", gap: 3 }}>
-                    {isManual ? (
-                      <button type="button" style={smallButton} disabled={loading} onClick={() => run("folders", () => store.removeEntry(item.id))}>{T.remove}</button>
-                    ) : <>
-                      <button type="button" style={smallButton} disabled={loading} title={T.pinTooltip} onClick={() => run("folders", () => store.pinEntry(item.id))}>{T.pin}</button>
-                      <button type="button" style={smallButton} disabled={loading} title={T.ignoreTooltip} onClick={() => run("folders", () => store.ignorePath(item.path))}>{T.ignore}</button>
-                    </>}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        );
-      })}
-      <div style={noteStyle}>{T.markLegend}</div>
-      {errorBlock("folders")}
-
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{T.candidatesHeading}</div>
-      <div style={noteStyle}>{T.candidatesNote}</div>
-      <div style={detailsRow}>
-        <button type="button" style={smallButton} disabled={loading || store.scanning} onClick={() => scanNow("candidates")}>{store.scanning ? T.scanning : T.refreshCandidates}</button>
-        <span role="status" style={noteStyle}>{scan ? T.lastScan(formatWhen(scan.at)) : T.lastScanNever}</span>
+  const candidates = scan?.candidates ?? [];
+  const results = Object.entries(scan?.results ?? {});
+  const resultText = ([id, result]: (typeof results)[number]) =>
+    `${result.error ? T.scanFailed(ruleLabel(id), result.error) : `${ruleLabel(id)}: ${result.count}`}${result.truncated ? ` (${T.scanTruncated})` : ""}`;
+  const candidateRows = <>
+    <SettingRow name={T.candidatesHeading} note={T.candidatesNote}>
+      {action(store.scanning ? T.scanning : T.refreshCandidates, () => scanNow("candidates"), { disabled: loading || store.scanning })}
+      {opener("candidates", T.count(candidates.length + (scan?.more ?? 0)))}
+    </SettingRow>
+    {results.filter(([, result]) => result.error).map((entry) => <div key={entry[0]} style={errorStyle}>{resultText(entry)}</div>)}
+    {errorBlock("candidates")}
+    {under("candidates", () => <>
+      <div style={{ ...noteStyle, padding: "8px 16px" }}>
+        <div role="status">{scan ? T.lastScan(formatWhen(scan.at)) : T.lastScanNever}</div>
+        {results.filter(([, result]) => !result.error).map((entry) => <div key={entry[0]}>{resultText(entry)}</div>)}
+        {scan && candidates.length === 0 && !scan.more && <div>{T.noCandidates}</div>}
       </div>
-      {scan && Object.entries(scan.results).map(([id, result]) => <div key={id} style={{ ...noteStyle, marginBottom: 3, overflowWrap: "anywhere", color: result.error ? "var(--cmux-red)" : noteStyle.color }}>
-        {result.error ? T.scanFailed(ruleLabel(id), result.error) : `${ruleLabel(id)}: ${result.count}`}
-        {result.truncated ? ` (${T.scanTruncated})` : ""}
-      </div>)}
-      {!scan?.candidates.length ? <div style={{ ...noteStyle, padding: "6px 0" }}>{T.noCandidates}</div> : scan.candidates.map((candidate) => {
+      {candidates.map((candidate) => {
         const formatted = formatCandidate(candidate, T);
-        return <div key={candidate.path} style={{ borderTop: "1px solid var(--cmux-border-hairline)", padding: "7px 0" }}>
-          <div style={{ display: "flex", gap: 7, alignItems: "baseline", minWidth: 0 }}>
-            <span style={noteStyle}>{formatted.mark}</span>
-            <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{candidate.label}</span>
-            <span style={{ ...noteStyle, marginLeft: "auto", whiteSpace: "nowrap" }}>{formatted.signal}</span>
-          </div>
-          <div style={{ ...detailsRow, paddingBottom: 0 }}>
-            <span title={formatted.title} style={{ ...pathStyle, flex: "1 1 200px" }}>{formatted.path}</span>
-            {view?.doc.sections.map((section) => <button key={section.id} type="button" disabled={loading}
-              style={candidate.section === section.id ? accentButton : smallButton}
-              onClick={() => run("candidates", () => store.registerCandidate(section.id, candidate.path))}>{T.registerTo(section.label)}</button>)}
-            <button type="button" style={smallButton} disabled={loading} title={T.ignoreTooltip} onClick={() => run("candidates", () => store.ignorePath(candidate.path))}>{T.ignore}</button>
-          </div>
-        </div>;
+        const key = `candidate:${candidate.path}`;
+        return <Fragment key={candidate.path}><SettingRow name={candidate.label}
+          note={<span style={{ overflowWrap: "anywhere" }}><span title={formatted.title}>{formatted.path}</span> {formatted.mark}{formatted.signal}</span>}>
+          {view?.doc.sections.map((section) => <button key={section.id} type="button" disabled={loading}
+            style={candidate.section === section.id ? { ...smallButton, fontWeight: 700 } : smallButton}
+            title={T.registerTo(section.label)} aria-label={T.registerTo(section.label)}
+            onClick={() => run("candidates", () => store.registerCandidate(section.id, candidate.path), key)}>{T.registerToOpen}<span style={groupNameStyle}>{section.label}</span>{T.registerToClose}</button>)}
+          {action(T.ignore, () => run("candidates", () => store.ignorePath(candidate.path), key), { title: T.ignoreTooltip })}
+        </SettingRow>{errorBlock(key)}</Fragment>;
       })}
-      {scan && scan.more > 0 && <div style={{ ...noteStyle, marginTop: 5 }}>{T.moreCandidates(scan.more)}</div>}
-      {errorBlock("candidates")}
+      {scan && scan.more > 0 && <div style={{ ...noteStyle, padding: "8px 16px" }}>{T.moreCandidates(scan.more)}</div>}
+    </>)}
+  </>;
 
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{T.rulesHeading}</div>
-      <div style={{ ...noteStyle, marginBottom: 8 }}>{T.rulesNote}</div>
-      {rules.length === 0 && <div style={{ ...noteStyle, padding: "6px 0" }}>{T.noRules}</div>}
+  const ruleRows = <>
+    <SettingRow name={T.rulesHeading} note={view?.test_profile_active ? T.scheduleOffInTest : T.rulesSchedule}>
+      {action(store.scanning ? T.scanning : T.scanNow, () => scanNow("rules"), { disabled: loading || store.scanning })}
+      {opener("rules", T.ruleCount(rules.length))}
+    </SettingRow>
+    {errorBlock("rules")}
+    {under("rules", () => <>
+      {rules.length === 0 && <div style={{ ...noteStyle, padding: "8px 16px" }}>{T.noRules}</div>}
       {rules.map((value, index) => {
         const rule = readRule(value), id = ruleId(value);
-        if (id && editingRule?.id === id) return editor(editingRule);
-        return <div key={id ?? `unknown-${index}`} style={{ ...cardStyle, opacity: rule ? 1 : 0.55 }}>
-          <div style={{ fontWeight: 600 }}>{rule ? ruleLabel(rule.id) : T.ruleTypeUnknown}</div>
-          <div title={ruleSummary(value, view?.home_path ?? "", T)} style={{ ...noteStyle, margin: "3px 0 6px", overflowWrap: "anywhere" }}>{ruleSummary(value, view?.home_path ?? "", T)}</div>
-          <div style={detailsRow}>
-            {rule && <>
-              <ModeFields name={rule.id} mode={rule.mode} disabled={loading} onChange={(mode) => run("rules", () => store.setRuleMode(rule.id, mode))} />
-              <label style={{ ...checkboxLabelStyle, padding: 0, fontSize: "var(--cmux-font-size-xs)", marginLeft: "auto" }}>
-                <input type="checkbox" checked={rule.enabled} disabled={loading} onChange={(event) => run("rules", () => store.setRuleEnabled(rule.id, event.target.checked))} />{T.ruleEnabled}
-              </label>
-            </>}
-            <button type="button" style={smallButton} disabled={loading || !rule} onClick={() => { if (rule) { setChoosingType(false); setEditingRule(ruleForm(rule.type, rule.section, rule)); } }}>{T.editRule}</button>
-            <button type="button" style={smallButton} disabled={loading || id === null} title={T.deleteRuleNote} onClick={() => { if (id !== null) run("rules", () => store.deleteRule(id)); }}>{T.deleteRule}</button>
-          </div>
-        </div>;
+        if (id && editingRule?.id === id) return <Fragment key={id}>{editor(editingRule)}</Fragment>;
+        const type = rule ? ruleTypeLabel(rule.type, T) : T.ruleTypeUnknown;
+        const section = rule ? view?.doc.sections.find((entry) => entry.id === rule.section)?.label ?? rule.section : null;
+        const key = `rule:${id}`;
+        return <Fragment key={id ?? `unknown-${index}`}><SettingRow name={type}
+          note={rule ? `${ruleSummary(value, view?.home_path ?? "", T)} → ${section}` : undefined}>
+          {rule && <SettingSegmented label={type} value={rule.mode}
+            options={modeOptions.map((option) => ({ ...option, disabled: loading }))}
+            onChange={(mode) => { if (mode !== rule.mode) run("rules", () => store.setRuleMode(rule.id, mode), key); }} />}
+          {action(T.editRule, () => { if (rule) { setChoosingType(false); setEditingRule(ruleForm(rule.type, rule.section, rule)); } }, { disabled: loading || !rule })}
+          {action(T.deleteRule, () => { if (id !== null) run("rules", () => store.deleteRule(id), key); }, { disabled: loading || id === null, title: T.deleteRuleNote })}
+          {rule && <SettingSwitch label={`${type}: ${T.ruleEnabled}`} checked={rule.enabled} disabled={loading}
+            onChange={(enabled) => run("rules", () => store.setRuleEnabled(rule.id, enabled), key)} />}
+        </SettingRow>{errorBlock(key)}</Fragment>;
       })}
-      {editingRule?.id === "" && editor(editingRule)}
-      {choosingType && <div style={{ ...detailsRow, marginBottom: 8 }}>
+      {editingRule && (editingRule.id === "" || editingGone) && editor(editingRule)}
+      {choosingType && <div style={toolsStyle}>
         {RULE_TYPES.map((type) => <button key={type} type="button" style={smallButton} title={ruleTypeNote(type, T)} disabled={loading} onClick={() => {
           setEditingRule(ruleForm(type, view?.doc.sections[0]?.id ?? "dev")); setChoosingType(false);
         }}>{ruleTypeLabel(type, T)}</button>)}
       </div>}
-      <div style={detailsRow}>
+      <div style={toolsStyle}>
         <button type="button" style={smallButton} disabled={loading || editingRule !== null} aria-expanded={choosingType} onClick={() => setChoosingType(!choosingType)}>{T.addRule}</button>
-        <button type="button" style={smallButton} disabled={loading || store.scanning} onClick={() => scanNow("rules")}>{store.scanning ? T.scanning : T.scanNow}</button>
       </div>
-      <div style={noteStyle}>{view?.test_profile_active ? T.scheduleOffInTest : T.scheduleNote}</div>
-      {errorBlock("rules")}
+    </>)}
+  </>;
 
-      <div style={dividerStyle} />
-      <div style={sectionHeadingStyle}>{T.detailsHeading}</div>
-      {view && <>
-        <div style={detailsRow}>
-          <span style={noteStyle}>{T.jsonLabel}</span>
-          <span style={{ ...pathStyle, whiteSpace: "normal", overflowWrap: "anywhere" }}>{view.json_path}</span>
-          <button type="button" style={smallButton} onClick={() => run("details", () => revealInExplorer(view.json_path))}>{T.open}</button>
-        </div>
-        <div style={detailsRow}>
-          <span style={noteStyle}>{T.rootsLabel}</span>
-          <span style={{ ...pathStyle, whiteSpace: "normal", overflowWrap: "anywhere" }}>{view.roots_txt_path}</span>
-          <span style={noteStyle}>{writtenAt ? T.rootsWrittenAt(writtenAt) : T.rootsNeverWritten}</span>
-          <button type="button" style={smallButton} disabled={loading} onClick={() => run("details", store.exportRoots)}>{T.exportNow}</button>
-        </div>
-        {view.doc.export.last_external_merge_at && <div style={{ ...noteStyle, padding: "5px 0" }}>{T.externalMerged(mergedAt)}</div>}
-        <div style={{ ...noteStyle, marginTop: 10, fontWeight: 600 }}>{T.ignoredHeading}</div>
-        {view.doc.ignored_paths.length === 0 ? <div style={{ ...noteStyle, padding: "5px 0" }}>{T.ignoredEmpty}</div> : view.doc.ignored_paths.map((path) => (
-          <div key={path} style={detailsRow}>
-            <span title={path} style={{ ...pathStyle, flex: "1 1 auto" }}>{middleEllipsis(path, 72)}</span>
-            <button type="button" style={smallButton} disabled={loading} onClick={() => run("details", () => store.unignorePath(path))}>{T.unignore}</button>
-          </div>
-        ))}
-      </>}
-      {errorBlock("details")}
+  const ignored = view?.doc.ignored_paths ?? [];
+  const fileNote = view ? (writtenAt ? T.rootsWrittenAt(writtenAt) : T.rootsNeverWritten) : undefined;
+  const fileRows = <>
+    <SettingRow name={T.ignoredHeading}>{opener("ignored", T.count(ignored.length))}</SettingRow>
+    {under("ignored", () => ignored.length === 0 ? <div style={{ ...noteStyle, padding: "8px 16px" }}>{T.noCandidates}</div> : ignored.map((path) => (
+      <Fragment key={path}>
+        <SettingRow name={<span title={path} style={{ fontWeight: 400, overflowWrap: "anywhere" }}>{middleEllipsis(path, 72)}</span>}>
+          {action(T.unignore, () => run("details", () => store.unignorePath(path), `ignored:${path}`))}
+        </SettingRow>
+        {errorBlock(`ignored:${path}`)}
+      </Fragment>
+    )))}
+    {view && <SettingRow name={T.jsonLabel} note={fileNote}>
+      {action(T.open, () => run("details", () => revealInExplorer(view.json_path)), { disabled: false, title: view.json_path })}
+      {action(T.exportNow, () => run("details", store.exportRoots), { title: view.roots_txt_path })}
+    </SettingRow>}
+    {view?.doc.export.last_external_merge_at && <div style={{ ...noteStyle, padding: "0 16px 8px" }}>{T.externalMerged(mergedAt)}</div>}
+    {errorBlock("details")}
+  </>;
+
+  return (
+    <div style={{ minWidth: 0 }}>
+      <SettingScreenName>{T.tabLabel}</SettingScreenName>
+      <SettingCard>
+        <SettingHeading>{T.launchHeading}</SettingHeading>
+        {checksRow(T.rowAi, visibleAgents.map((entry) => launchCheck(entry.target, entry.short, entry.iconKind)))}
+        {checksRow(T.rowWeb, webItems.map((entry) => launchCheck(entry.target, entry.short, entry.iconKind)))}
+        {checksRow(T.rowOther, <>{launchCheck("shell", T.terminalRow)}{launchCheck("resume", T.resumeRow)}</>)}
+      </SettingCard>
+      <SettingCard>
+        <SettingHeading>{T.foldersHeading}</SettingHeading>
+        {loading && <div role="status" style={{ ...noteStyle, padding: "8px 16px" }}>{T.loading}</div>}
+        {sectionRows}
+        {errorBlock("folders")}
+        {candidateRows}
+        {ruleRows}
+        {fileRows}
+      </SettingCard>
+      <ResumeTab onOpenCrsmPalette={onOpenCrsmPalette} onClose={onClose} />
     </div>
   );
 }

@@ -2,7 +2,7 @@
 // A6. Only local IPC fixtures are used. A pending stop never starts another child by itself.
 import { act } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { useTrialConversationStore } from "../../src/stores/trialConversationStore";
+import { refreshTrialWindow, useTrialConversationStore } from "../../src/stores/trialConversationStore";
 import { acpStatus, agentSaid, bootOf, cleanup, mountConversation, notice, projectionOf, ref } from "./agentWireC3aS6Fixtures";
 
 vi.mock("@tauri-apps/api/core", async original => ({ ...(await original<object>()), invoke: vi.fn(), isTauri: () => false }));
@@ -10,7 +10,7 @@ vi.mock("@tauri-apps/api/event", async original => ({ ...(await original<object>
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 afterEach(cleanup);
 
-it.each(["interrupt-error", "notice", "different-generation", "different-thread"] as const)(
+it.each(["interrupt-error", "notice", "status-read-failed", "different-generation", "different-thread"] as const)(
   "offers an explicit retry only for the interrupted Claude conversation without resending (%s)", async path => {
   const tab = projectionOf("claude", "cancel-tab");
   const first = ref(tab.tabId);
@@ -21,10 +21,12 @@ it.each(["interrupt-error", "notice", "different-generation", "different-thread"
   const transcript = [agentSaid(history)];
   let state: "running" | "unconfirmed" | "resumed" = "running";
   let readUnknown = false;
+  let failStatus = false;
   let confirmStop!: () => void;
   const stopped = new Promise<void>(resolve => { confirmStop = resolve; });
 
   const view = await mountConversation(tab, id => {
+    if (failStatus) throw new Error("status unavailable");
     if (state === "unconfirmed") {
       readUnknown = true;
       return { tabId: id, activity: "unknown", reason: "trial_cancel_unconfirmed", draft, transcript, hasHistory: true,
@@ -74,6 +76,19 @@ it.each(["interrupt-error", "notice", "different-generation", "different-thread"
   expect(calls("agent_wire_start")).toHaveLength(0);
   expect(send().disabled).toBe(true);
   noReplay();
+
+  if (path === "status-read-failed") {
+    expect(button("もう一度止めてから続ける")?.disabled).toBe(false);
+    failStatus = true;
+    await act(async () => { await refreshTrialWindow(); });
+    expect(button("もう一度止めてから続ける")).toBeUndefined();
+    expect(button("もう一度確認する")?.disabled).toBe(false);
+    failStatus = false;
+    await act(async () => button("もう一度確認する")!.click());
+    expect(button("もう一度確認する")).toBeUndefined();
+    expect(calls("agent_wire_start")).toHaveLength(0);
+    noReplay();
+  }
 
   const retry = button("もう一度止めてから続ける");
   if (path === "different-generation") {

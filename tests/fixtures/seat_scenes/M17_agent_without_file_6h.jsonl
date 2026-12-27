@@ -1,0 +1,9 @@
+{"t":-21541000,"src":"session","id":"session_0001","made":true}
+{"t":-21541000,"src":"process","id":"p1","at":-10000000,"made":true}
+{"t":-21540000,"src":"hook","event":"UserPromptSubmit","made":true}
+{"t":-21539900,"src":"record","row":{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-04T18:01:00.100Z"},"made":true}
+{"t":-21537000,"src":"record","row":{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{}}]},"timestamp":"2026-01-04T18:01:03.000Z"},"made":true}
+{"t":-21536000,"src":"record","row":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":false,"content":"x"}]},"toolUseResult":{"isAsync":true,"agentId":"task_0001"},"timestamp":"2026-01-04T18:01:04.000Z"},"made":true}
+{"t":-21534000,"src":"record","row":{"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"claude","stop_reason":"end_turn","content":[{"type":"text","text":"x"}]},"timestamp":"2026-01-04T18:01:06.000Z"},"made":true}
+{"t":-21533700,"src":"hook","event":"Stop","background_tasks":[{"type":"subagent","status":"running"}],"made":true}
+{"t":-21533000,"src":"record","row":{"type":"system","subtype":"turn_duration","pendingBackgroundAgentCount":1,"timestamp":"2026-01-04T18:01:07.000Z"},"made":true}

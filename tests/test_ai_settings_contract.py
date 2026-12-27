@@ -18,90 +18,49 @@ def assert_snippets(relative_path: str, snippets: list[str]) -> None:
         assert snippet in text, f"Missing snippet in {relative_path}: {snippet}"
 
 
-def test_settings_dialog_separates_ai_and_automation_tabs() -> None:
+def test_settings_dialog_puts_ai_and_automation_on_one_screen() -> None:
     assert_snippets(
         "src/components/settings/SettingsDialog.tsx",
         [
-            '| "ai"',
-            '| "automation"',
-            '{ id: "ai", label: aiSettingsStrings.tabLabel }',
-            '{ id: "automation", label: aiSettingsStrings.automationTabLabel }',
-            'activeTab === "ai" && <AiTab onNavigate={navigateFromBody} />',
-            'activeTab === "automation" && <AutomationTab />',
+            '| "features"',
+            '{ id: "features", label: settingsStrings.tabs.features }',
+            'ai: "features",',
+            'automation: "features",',
+            'activeTab === "features" && <FeaturesTab />',
         ],
     )
+    assert_snippets(
+        "src/components/settings/tabs/FeaturesTab.tsx",
+        ["<AiTab />", "<AutomationTab />"],
+    )
 
 
-def test_ai_tab_lists_the_eight_declared_features() -> None:
+def test_each_call_outside_the_tab_judge_names_its_feature() -> None:
+    # Which set a call runs on is not visible to the tests of the sets themselves.
+    resolve = r"crate::ai::resolve\(&\w+, crate::ai::AiFeature::(\w+)\)"
+    ailog = read_repo_text("src-tauri/src/commands/ailog.rs")
+    # The summary batch, one summary, and the daily digest.
+    assert re.findall(resolve, ailog) == ["SessionSummary"] * 3
+    assert ailog.count("crate::ai::resolve(") == 3
+    jev = read_repo_text("src-tauri/src/commands/jev.rs")
+    assert re.findall(resolve, jev) == ["TabRearrange"]
+
+
+def test_ai_card_lists_the_six_features_and_what_each_sends() -> None:
     text = read_repo_text("src/components/settings/tabs/AiTab.tsx")
-    tabs_and_input = read_repo_text("src/components/settings/tabs/TabsAndInputTab.tsx")
     strings = read_repo_text("src/components/settings/settingsStrings.ts")
-    expected_copy = (
-        "AI機能を有効にする",
-        "オフにするとAIを使う機能が止まります。AIを使わないタブの自動命名は利用できます。",
-        "使用する AI",
-        "モデル",
-        "カスタム…",
-        "選択したAIを使う機能",
-        "自動",
-        "ボタンで実行",
-        "タブの自動命名",
-        "Claude Code の会話の題名、直近の依頼、起動時の名前の順に短い表示名を付けます。手で付けた名前は保持します。 (AI は使いません)",
-        "ワークスペース名を中身から自動で付ける",
-        "すべてのタブの作業から名前をまとめます。既存の名前と手で付けた名前は、自動では変更しません。 (AI は使いません)",
-        "返信案の準備",
-        "会話の最後の部分と、タブの名前、作業フォルダ、セッションIDを送ります。",
-        "報告インボックスの要約",
-        "指示の種類、各タブの名前、報告が届いた件数や報告内容の抜粋などを送ります。",
-        "タブ整理のAI判定",
-        "判定するタブのID、名前、作業フォルダに加え、画面の末尾を最大8行送ります。",
-        "AIログのセッション要約",
-        "セッションIDと、発言、返答、エラー、ファイルのパス、再実行したコマンド、使用量などの抜粋（最大12,000文字）を送ります。トークンを多く消費します。",
-        "AIログの一括要約",
-        "指定した期間の対象セッションごとに、IDとログの抜粋（発言、エラー、ファイルのパスなど）を送ります。件数が増えるほどトークンを使います。",
-        "タブ再配置",
-        "案件登録、作業フォルダ、会話の題名から作る配置案は、AIがオフでも使えます。AIがオンのときは、「属性でまとめる」で会話の題名、ラベル、作業フォルダ、案件登録を「使用する AI」に送ります。Jevもオンにすると、「役割で見渡す」と「属性でまとめる」の両方で、タブの名前、作業フォルダ、題名、親子関係などをOpenRouterに送って役割を判定します。",
-        "保存しました。Jevによる役割判定をオフにしました。",
-    )
-    for snippet in expected_copy:
-        assert snippet in strings, f"Missing approved copy: {snippet}"
-    assert text.count("<FeatureRow") == 1
-    assert tuple(re.findall(r"label=\{aiSettingsStrings\.features\.(\w+)\.label\}", text)) == ("replyDraft",)
-    fixed_features = (
-        "reportInboxSummary",
-        "tabSweep",
-        "ailogSession",
-        "ailogBatch",
-        "tabRelayout",
-    )
-    paired_defs = tuple(
-        re.findall(
-            r"key:\s*\"(\w+)\"[\s\S]*?label:\s*aiSettingsStrings\.features\.(\w+)\.label[\s\S]*?disclosure:\s*aiSettingsStrings\.features\.(\w+)\.disclosure",
-            text,
-        )
-    )
-    assert paired_defs == tuple((name, name, name) for name in fixed_features)
-    ul_block = re.search(r"<ul\b[^>]*>([\s\S]*?)</ul>", text)
-    assert ul_block, "Missing fixed AI features <ul> in AiTab.tsx"
-    assert "{FIXED_AI_FEATURES.map((item) => (" in ul_block.group(1)
-    assert "filter(" not in ul_block.group(1) and "slice(" not in ul_block.group(1)
-    assert "{item.label}" in ul_block.group(1) and "{item.disclosure}" in ul_block.group(1)
-    for feature in ("autoPaneNaming", "autoWorkspaceNaming"):
-        block = re.search(rf"\b{feature}: \{{(.*?)\n\s*\}},", strings, re.S)
-        assert block, f"Missing declared feature: {feature}"
-        disclosure = re.search(r'disclosure: "([^"]+)"', block.group(1))
-        assert disclosure and "AI は使いません" in disclosure.group(1), feature
-        assert f"disclosure={{aiSettingsStrings.features.{feature}.disclosure}}" in tabs_and_input
-        assert f"aiSettingsStrings.features.{feature}" not in text
+    listed = re.search(r"const FEATURES: readonly AiFeature\[\] = \[(.*?)\];", text, re.S)
+    assert listed, "Missing the feature list in AiTab.tsx"
+    assert re.findall(r'"(\w+)"', listed.group(1)) == [
+        "reply_draft", "presend", "session_summary", "tab_naming", "tab_sweep", "tab_rearrange",
+    ]
+    for feature in re.findall(r'"(\w+)"', listed.group(1)):
+        block = re.search(rf"\n    {feature}: \{{(.*?)\n    \}},", strings, re.S)
+        assert block, f"Missing copy for {feature}"
+        for field in ("name", "note", "sent"):
+            assert re.search(rf'{field}: "[^"]+"', block.group(1)), f"{feature}.{field}"
+    assert "text.sent(sent)" in text
     assert "AutomationTab" not in text
-    assert 'checked={replyDraftSuggestionsEnabled}' in text
-    assert 'checked={autoPaneNamingEnabled}' in tabs_and_input
-    assert 'checked={autoWorkspaceNamingEnabled}' in tabs_and_input
-    assert 'onNavigate("tabsAndInput")' in text
-    assert "aiSettingsStrings.presendReadingLinkAction" in text
-    assert "JevSettingsSection" in text
-    assert "ペイン再配置（準備中）" not in strings
-    assert "監査完了まで利用できません" not in strings
 
 
 def test_watchdog_settings_keep_the_existing_store_keys_and_setters() -> None:
@@ -109,13 +68,14 @@ def test_watchdog_settings_keep_the_existing_store_keys_and_setters() -> None:
     for snippet in (
         "dispatchWatchdogEnabled",
         "dispatchWatchdogIntervalMinutes",
-        "dispatchStallMinutes",
-        "setDispatchWatchdogEnabled",
+        "setDispatchWatchdogNotifyEnabled",
         "setDispatchWatchdogIntervalMinutes",
         "setDispatchStallMinutes",
-        "setDispatchWatchdogNotify",
     ):
         assert snippet in text, f"Watchdog store contract changed: {snippet}"
+    store = read_repo_text("src/stores/settingsStore.ts")
+    for setter in ("setDispatchWatchdogEnabled", "setDispatchWatchdogNotify", "setDispatchWatchdogNotifyEnabled"):
+        assert f"{setter}:" in store
 
 
 def test_ai_feature_flags_use_option_semantics_with_approved_defaults() -> None:
@@ -132,17 +92,10 @@ def test_ai_feature_flags_use_option_semantics_with_approved_defaults() -> None:
     assert "DEFAULT_REPLY_DRAFT_SUGGESTIONS_ENABLED = false" in ai_store
 
 
-def test_ai_tab_uses_provider_bound_selects_with_a_custom_escape() -> None:
+def test_ai_card_picks_the_model_from_the_families_of_the_service() -> None:
     assert_snippets(
         "src/components/settings/tabs/AiTab.tsx",
-        [
-            "<select",
-            "AI_PROVIDERS.map",
-            "def.presets.map",
-            "CUSTOM_MODEL_VALUE",
-            "customModelMode",
-            'aria-label={aiSettingsStrings.customModelLabel}',
-        ],
+        ["AI_PROVIDERS.map", "aiModelChoices", "STORED_MODEL", "AI_EFFORTS.map"],
     )
 
 
@@ -159,32 +112,28 @@ def test_storage_defaults_delegate_instead_of_repeating_a_model_name() -> None:
 
 
 def test_defaults_agree_across_the_rust_typescript_boundary() -> None:
-    # The catalog is TypeScript-only on purpose; the default pair is the one
+    # The catalog is TypeScript-only on purpose; the initial pair is the one
     # value that exists on both sides, so pin the two together.
     runner = read_repo_text("src-tauri/src/ai/mod.rs")
     catalog = read_repo_text("src/lib/aiModels.ts")
 
-    rust_defaults = {
-        "codex": re.search(r'Self::Codex\s*=>\s*"(gpt-[^"]+)"', runner),
-        "claude-code": re.search(r'Self::ClaudeCode\s*=>\s*"(claude-[^"]+)"', runner),
+    rust = {
+        "codex": re.search(r'INITIAL_CODEX_MODEL: &str = "([^"]+)"', runner),
+        "claude-code": re.search(r'INITIAL_CLAUDE_MODEL: &str = "([^"]+)"', runner),
     }
-    ts_defaults = dict(re.findall(
-        r'id: "(codex|claude-code)",(?:(?!\bid:).)*?defaultModel: "([^"]+)"', catalog, re.S
-    ))
-    for provider, expected in {"codex": "gpt-5.6-luna", "claude-code": "claude-haiku-4-5-20251001"}.items():
-        rust_default = rust_defaults[provider]
-        assert rust_default and rust_default.group(1) == expected
-        assert ts_defaults[provider] == expected
+    initial = re.search(r"INITIAL_AI_SETS[^=]*=\s*\{(.*?)\n\};", catalog, re.S)
+    assert initial, "src/lib/aiModels.ts: INITIAL_AI_SETS not found"
+    screen = dict(re.findall(r'"?(codex|claude-code)"?: \{ model: "([^"]+)"', initial.group(1)))
+    for provider, expected in {"codex": "gpt-6.3-astra", "claude-code": "haiku"}.items():
+        assert rust[provider] and rust[provider].group(1) == expected
+        assert screen[provider] == expected
 
     ts_provider = re.search(
         r'DEFAULT_AI_PROVIDER:\s*AiProviderId\s*=\s*"([^"]+)"', catalog,
     )
-    ts_model = re.search(r'DEFAULT_AI_MODEL\s*=\s*"([^"]+)"', catalog)
     assert ts_provider, "src/lib/aiModels.ts: DEFAULT_AI_PROVIDER not found"
-    assert ts_model, "src/lib/aiModels.ts: DEFAULT_AI_MODEL not found"
-
     assert ts_provider.group(1) == "codex", "the default provider must stay codex on both sides"
-    assert ts_model.group(1) == ts_defaults["codex"], "the global and Codex defaults must agree"
+    assert "DEFAULT_AI_MODEL = INITIAL_AI_SETS.codex.model" in catalog
 
 
 def test_ai_settings_round_trip_through_data_json() -> None:

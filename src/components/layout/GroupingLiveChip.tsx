@@ -2,43 +2,39 @@ import { memo } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { tabGroupingStrings } from "../dashboard/dashboardStrings";
+import { AGENT_DISPLAY_NAMES, normalizeDisplayAgentKind } from "../../lib/agentDisplayKind";
+import { seatText, seatWords } from "../../lib/seatPresentation";
 import { usePaneMetadataStore } from "../../stores/paneMetadataStore";
-import {
-  groupingLiveInfo,
-  type GroupingLiveInfo,
-  type GroupingLiveStatus,
-} from "./groupingLineage";
+import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
+import { groupingLiveInfo, type GroupingLiveStatus } from "./groupingLineage";
 import { formatLastOutputAgeCompact } from "./tabSweep";
-
-type AttentionCategory = "waiting" | "error" | "done" | null | undefined;
 
 export function useGroupingLiveInfo(
   sessionId: string,
   options: {
     declared: boolean;
-    attentionCategory: AttentionCategory;
     tabAgentKind: string | null;
   },
-): GroupingLiveInfo {
+) {
   const { metadata, volatile } = usePaneMetadataStore(useShallow((state) => ({
     metadata: state.metadata[sessionId],
     volatile: state.volatileMetadata[sessionId],
   })));
-  return groupingLiveInfo({
+  const seat = useSessionAttentionStore((state) => state.seatBySession[sessionId]);
+  const live = groupingLiveInfo({
     declared: options.declared,
     metadata,
     volatile,
-    attentionCategory: options.attentionCategory,
+    seat,
     tabAgentKind: options.tabAgentKind,
   });
+  return { ...live, seat };
 }
 
-function statusLabel(status: GroupingLiveStatus): string {
-  if (status === "working") return tabGroupingStrings.liveStatusWorking;
-  if (status === "waiting") return tabGroupingStrings.liveStatusWaiting;
-  if (status === "done") return tabGroupingStrings.liveStatusDone;
-  if (status === "error") return tabGroupingStrings.liveStatusError;
-  return tabGroupingStrings.liveStatusIdle;
+export function groupingLiveDescription(live: ReturnType<typeof useGroupingLiveInfo>, now: number) {
+  const age = formatLastOutputAgeCompact(live.lastOutputAt, now);
+  const words = seatWords(live.seat, now);
+  return { age, label: words ? tabGroupingStrings.liveChipAriaDescription(seatText(words), age) : undefined };
 }
 
 function statusMark(status: GroupingLiveStatus): string {
@@ -52,7 +48,6 @@ function statusMark(status: GroupingLiveStatus): string {
 export type GroupingLiveChipBadgeProps = {
   sessionId: string;
   declared: boolean;
-  attentionCategory: AttentionCategory;
   tabAgentKind: string | null;
   now: number;
 };
@@ -60,25 +55,25 @@ export type GroupingLiveChipBadgeProps = {
 function GroupingLiveChipBadgeView({
   sessionId,
   declared,
-  attentionCategory,
   tabAgentKind,
   now,
 }: GroupingLiveChipBadgeProps) {
   const live = useGroupingLiveInfo(sessionId, {
     declared,
-    attentionCategory,
     tabAgentKind,
   });
-  const age = formatLastOutputAgeCompact(live.lastOutputAt, now);
+  const { age, label } = groupingLiveDescription(live, now);
+  const kind = normalizeDisplayAgentKind(live.agentKind);
+  const agent = kind ? AGENT_DISPLAY_NAMES[kind] : live.agentKind;
   return (
     <span
       className="cmux-tab-grouping-live"
       data-status={live.status}
-      role="img"
-      aria-label={tabGroupingStrings.liveChipAriaDescription(statusLabel(live.status), age)}
+      role={label ? "img" : undefined}
+      aria-label={label}
     >
       <span className="cmux-tab-grouping-live-mark">{statusMark(live.status)}</span>
-      {live.agentKind ? <span className="cmux-tab-grouping-live-agent">{live.agentKind}</span> : null}
+      {agent ? <span className="cmux-tab-grouping-live-agent">{agent}</span> : null}
       {age ? <span className="cmux-tab-grouping-live-age">{age}</span> : null}
     </span>
   );

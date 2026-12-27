@@ -12,7 +12,17 @@ import type { ClaudeLaunchProfile, SavedClaudeLaunch } from "../../lib/claudeLau
 import Fuse from "fuse.js";
 import type { IFuseOptions } from "fuse.js";
 import { AGENT_CATALOG, type AgentCatalogEntry } from "../../lib/agentCatalog";
-import type { LauncherDirEntry, LauncherDirsView } from "../../lib/ipc";
+import {
+  checkGrokResume, getAgentConversationOwner, getWindowFragments, getWindowTabIndex, sessionOpenCheck,
+  type CrsmSessionEntry, type LauncherDirEntry, type LauncherDirsView,
+} from "../../lib/ipc";
+import { openAgentResumeOwner, openSessionInWindow } from "../../lib/agentResumeOwner";
+import { forgetSavedConversation } from "../../lib/liveAgentMetadata";
+import { cliHasExited, usePaneMetadataStore } from "../../stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../stores/sessionAttentionStore";
+import { agentSessionIdentityKey, useWorkspaceListStore } from "../../stores/workspaceListStore";
+import type { PaneTab } from "../../types";
+import { canonicalPeerWindowTabs } from "../dashboard/peerWindowTabs";
 import { WEB_PRESET_MARKS } from "../../lib/tabMark";
 import { launcherStrings as S } from "./launcherStrings";
 
@@ -63,7 +73,7 @@ export interface LauncherCommandItem {
 
 export type LauncherSavedItem = { kind: "saved"; entry: SavedClaudeLaunch; label: string };
 
-/** A CLI whose records the session list cannot read: the row asks the CLI for its own last conversation. */
+/** This shortcut delegates the choice of the last conversation to the CLI. */
 export interface LauncherContinueItem {
   kind: "continue";
   /** `MYCMUX_LAUNCH_TARGET` both launchers dispatch on. */
@@ -131,12 +141,13 @@ const ICON_KINDS: Record<string, string> = {
   omp: "omp",
   cursor: "cursor",
   ...Object.fromEntries(
-    Object.entries(WEB_PRESET_MARKS).map(([presetId, mark]) => [`web-${presetId}`, mark.kind]),
+    Object.entries(WEB_PRESET_MARKS).map(([presetId, mark]) => [`web-${presetId}`, mark.icon ?? mark.kind]),
   ),
 };
 
 /** The Web section heading already says " (Web)". */
 export function shortLabel(entry: AgentCatalogEntry): string {
+  if (entry.target === "web-browser") return S.browser;
   return entry.label.replace(/\s*\(Web\)$/, "");
 }
 
@@ -216,6 +227,118 @@ function fuseOptions<T>(): IFuseOptions<T> {
  */
 export function resumeIdentityKey(kind: string, id: string): string {
   return `${kind}:${id}`;
+}
+
+/** Tabs of this window that keep the conversation of a CLI that has left them, as an interrupted reply does. */
+function endedHistoryTabs(row: CrsmSessionEntry): PaneTab[] {
+  const key = resumeIdentityKey(row.kind, row.id);
+  return useWorkspaceListStore.getState().workspaces.flatMap(ws => ws.panes.flatMap(pane => pane.tabs)).filter(tab =>
+    tab.agentAccountId == null && cliHasExited(tab.sessionId)
+      && agentSessionIdentityKey(tab.agentKind, tab.agentSessionId, tab.claudeSessionId) === key);
+}
+
+/** A terminal whose reply was cut off, with no CLI in sight. It can also be one whose CLI is only starting. */
+function showsCutReply(sessionId: string, live: { ptyAlive?: boolean; liveAgentKind?: string | null } | undefined): boolean {
+  return Boolean(live?.ptyAlive) && !live?.liveAgentKind && useSessionAttentionStore.getState().seatBySession[sessionId]?.kind === "cut";
+}
+
+// A dormant tab still owns its conversation, even when no CLI process is visible. A shell its CLI has left does not.
+export async function focusHistoryOwner(row: CrsmSessionEntry, current: () => boolean): Promise<boolean> {
+  const [running, windows] = await Promise.all([
+    getAgentConversationOwner(row.kind, row.id), getWindowTabIndex(),
+  ]).catch(() => { throw new Error(S.resumeCheckFailed); });
+  if (!current()) return true;
+  const workspaces = useWorkspaceListStore.getState().workspaces;
+  const key = resumeIdentityKey(row.kind, row.id);
+  const matches = (tab: PaneTab) => !tab.lifecycle && (running
+    ? tab.sessionId === running
+    : tab.agentAccountId == null && agentSessionIdentityKey(tab.agentKind, tab.agentSessionId, tab.claudeSessionId) === key);
+  const ended = running ? [] : endedHistoryTabs(row);
+  const local = workspaces.flatMap(ws => ws.panes.flatMap(pane => pane.tabs)).find(tab => matches(tab) && !ended.includes(tab));
+  if (local) {
+    if (local.agentAccountId != null) throw new Error(S.resumeWrongAccount);
+    await openAgentResumeOwner(local.sessionId).catch(() => { throw new Error(S.resumeCheckFailed); });
+    // Whether its CLI has left is known only while this page lasts, and only in the window that saw it.
+    if (!running && showsCutReply(local.sessionId, usePaneMetadataStore.getState().volatileMetadata[local.sessionId])) {
+      throw new Error(S.resumeTabWithoutAgent);
+    }
+    return true;
+  }
+
+  const peer = canonicalPeerWindowTabs(windows, workspaces).find(candidate => matches(candidate.tab));
+  // A running session with no tab can be reopened through the launcher's conflict panel.
+  if (!peer) return false;
+  if (peer.pending) throw new Error(S.resumeCheckFailed);
+  // The compact window index omits account IDs. Only fetch the full layout for a match.
+  const fragments = await getWindowFragments().catch(() => { throw new Error(S.resumeCheckFailed); });
+  if (!current()) return true;
+  const tab = fragments.find(f => !f.pending && f.window_label === peer.windowLabel)?.workspaces
+    .flatMap(ws => ws.panes.flatMap(pane => pane.tabs ?? []))
+    .find(t => t.session_id === peer.tab.sessionId && t.tab_id === peer.tab.id);
+  if (!tab || (!running && agentSessionIdentityKey(tab.agent_kind ?? undefined, tab.agent_session_id ?? undefined,
+    tab.claude_session_id ?? undefined) !== key)) throw new Error(S.resumeCheckFailed);
+  if (tab.agent_account_id != null) throw new Error(S.resumeWrongAccount);
+  await openSessionInWindow(peer.windowLabel, peer.tab.sessionId).catch(() => { throw new Error(S.resumeCheckFailed); });
+  // Only that window can take the conversation off its shell.
+  if (!running && showsCutReply(peer.tab.sessionId, peer)) throw new Error(S.resumeTabWithoutAgent);
+  return true;
+}
+
+const SESSION_VALIDATE_TIMEOUT_MS = 6000;
+
+async function checkRecord(row: CrsmSessionEntry, cwd: string) {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      sessionOpenCheck({ ...row, cwd }),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(reject, SESSION_VALIDATE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    throw new Error(S.resumeCheckFailed);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function checkedHistoryFolder(row: CrsmSessionEntry, current: () => boolean): Promise<{
+  cwd: string;
+  launchEnv: Record<string, string>;
+} | null> {
+  if (row.account_id != null) throw new Error(S.resumeWrongAccount);
+  if (await focusHistoryOwner(row, current)) return null;
+  const cwd = row.kind === "grok" ? await checkGrokResume(row.id) : row.cwd;
+  if (!current()) return null;
+  const result = await checkRecord(row, cwd);
+  if (!current()) return null;
+  if (result.status === "already_open") {
+    if (!await focusHistoryOwner(row, current)) throw new Error(S.resumeCheckFailed);
+    return null;
+  }
+  if (result.status !== "ready") {
+    const hint = result.status === "missing_record" ? "。一覧を開き直してください。"
+      : result.status === "missing_folder" && row.kind !== "claude" ? "。フォルダを戻してから、もう一度選んでください。" : "";
+    throw new Error(result.message + hint);
+  }
+  // Claude may have changed directories after the project record was created.
+  const claude = row.kind === "claude" || row.kind === "claude-codex";
+  if (result.kind !== row.kind || result.id !== row.id || result.account_id !== null
+    || !result.cwd || (!claude && result.cwd !== cwd)) {
+    throw new Error(S.resumeCheckFailed);
+  }
+  const launchEnv: Record<string, string> = {};
+  if (result.codex_source != null) {
+    if (row.kind !== "codex" || !result.codex_source || result.codex_source !== row.source_path) {
+      throw new Error(S.resumeCheckFailed);
+    }
+    launchEnv.MYCMUX_CODEX_LIST_SOURCE = result.codex_source;
+  }
+  // The record check may have taken long enough for another window to open it.
+  if (await focusHistoryOwner(row, current)) return null;
+  // The new tab takes the conversation over. Two tabs that keep it would both resume it after a restart.
+  for (const tab of endedHistoryTabs(row)) forgetSavedConversation(tab.sessionId);
+  return { cwd: result.cwd, launchEnv };
 }
 
 export function searchItems<T extends LauncherItem>(items: readonly T[], query: string): T[] {

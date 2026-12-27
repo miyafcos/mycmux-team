@@ -27,6 +27,7 @@ vi.mock("../../src/components/workspace/webPaneApi", () => apiMocks);
 vi.mock("@tauri-apps/api/event", () => ({ listen: eventMocks.listen }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ listen: eventMocks.listen }) }));
 
+import { openResumePanel } from "../helpers/openResumePanel";
 import WebPaneController from "../../src/components/workspace/WebPaneController";
 import { PaneTabRenameEditor } from "../../src/components/workspace/PaneTabRenameEditor";
 
@@ -125,6 +126,36 @@ describe("WebPaneController lifecycle", () => {
     } finally {
       await act(async () => root.unmount());
       popup.remove(); hosts.forEach(host => host.remove()); vi.useRealTimers();
+    }
+  });
+  it("keeps the web tab visible outside the resume list and hides it only on overlap", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 16));
+    vi.stubGlobal("cancelAnimationFrame", (timer: number) => clearTimeout(timer));
+    const host = document.body.appendChild(document.createElement("div"));
+    host.dataset.webPaneHostTabId = "web-tab";
+    host.getBoundingClientRect = () => new DOMRect(50, 40, 300, 400);
+    const list = await openResumePanel();
+    try {
+      let left = 400;
+      list.panel.getBoundingClientRect = () => new DOMRect(left, 60, 420, 200);
+      await act(async () => root.render(<WebPaneController />));
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      expect(apiMocks.createWebPane.mock.calls[0]?.[0]).toBe("web-tab");
+      expect(apiMocks.createWebPane.mock.calls[0]?.[2]).toEqual({ x: 50, y: 40, width: 300, height: 400 });
+      left = 300;
+      list.panel.style.left = "300px";
+      await act(async () => { await vi.advanceTimersByTimeAsync(80); });
+      expect(apiMocks.updateWebPane).toHaveBeenLastCalledWith("web-tab", null, false, expect.any(Array));
+      left = 400;
+      list.panel.style.left = "400px";
+      await act(async () => { await vi.advanceTimersByTimeAsync(80); });
+      expect(apiMocks.updateWebPane).toHaveBeenLastCalledWith("web-tab", { x: 50, y: 40, width: 300, height: 400 }, true, expect.any(Array));
+    } finally {
+      await act(async () => root.unmount());
+      await list.close();
+      host.remove();
+      vi.useRealTimers();
     }
   });
   it("hides the native webview for the real rename editor and restores it on close", async () => {
@@ -279,6 +310,21 @@ describe("WebPaneController lifecycle", () => {
       host.remove();
       vi.useRealTimers();
     }
+  });
+
+  it("clears a pending link notice on unmount without destroying the native webview", async () => {
+    vi.useFakeTimers();
+    try {
+      const timers = vi.getTimerCount();
+      await act(async () => root.render(<WebPaneController />));
+      const notify = eventMocks.listen.mock.calls.find(([name]) => name === "web-pane-link-blocked")![1];
+      await act(async () => { notify({ payload: null }); });
+      expect(document.querySelector('[role="status"]')).not.toBeNull();
+      await act(async () => root.render(null));
+      expect(document.querySelector('[role="status"]')).toBeNull();
+      expect(vi.getTimerCount()).toBe(timers);
+      expect(apiMocks.destroyWebPane).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it("destroys the native webview when its web tab leaves the workspace state", async () => {

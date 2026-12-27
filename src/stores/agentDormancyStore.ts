@@ -12,17 +12,19 @@ export interface AgentDormancyProposal {
   processStatusAt: number | null;
   idleMinutes: number;
   stage: DormancyStage;
+  unknownWork?: boolean;
 }
 export interface AgentDormancyApproval extends AgentDormancyProposal { approvedAt: number }
 
 export function matchesDormancyApproval(
   approval: AgentDormancyApproval | undefined,
-  target: Pick<AgentDormancyProposal, "sessionId" | "resumeSessionId" | "agentKind" | "lastActivityAt" | "processStatusAt">,
-  now: number,
+  target: Pick<AgentDormancyProposal, "sessionId" | "resumeSessionId" | "agentKind" | "lastActivityAt" | "processStatusAt" | "unknownWork">,
 ): boolean {
-  return Boolean(approval && now >= approval.approvedAt && now - approval.approvedAt <= 60_000
+  // No time limit: many approvals wait their turn. Any activity since the proposal voids one.
+  return Boolean(approval
     && approval.sessionId === target.sessionId && approval.resumeSessionId === target.resumeSessionId
     && approval.agentKind === target.agentKind && approval.lastActivityAt === target.lastActivityAt
+    && Boolean(approval.unknownWork) === Boolean(target.unknownWork)
     && approval.processStatusAt === target.processStatusAt);
 }
 

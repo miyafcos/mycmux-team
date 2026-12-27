@@ -11,7 +11,9 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::executor::{mark_spawn_in_flight, spawn_request_template, write_item_handoff};
-use super::store::{insert_spawn_outbox, record_audit, transition_work_item_state};
+use super::store::{
+    insert_spawn_outbox, record_audit, started_by_user, transition_work_item_state,
+};
 use super::{
     load_plan, render_work_item_prompt, scopes_overlap, ExecutorError, PlanSnapshot, SpawnRequest,
     WorkItem, WorkItemId, WorkItemState, WorkOrderId,
@@ -152,6 +154,25 @@ pub fn decide_advance(input: &AdvanceInput) -> AdvanceDecision {
     AdvanceDecision { dispatch, blocked }
 }
 
+pub(crate) fn resume_plan(
+    conn: &mut Connection,
+    id: &WorkOrderId,
+    plan_version: u32,
+    handoff_dir: &Path,
+    now_ms: i64,
+) -> Result<AdvanceOutcome, ExecutorError> {
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !super::paused_plans(&transaction)?
+        .iter()
+        .any(|plan| &plan.work_order_id == id && plan.plan_version == plan_version)
+    {
+        return Err(ExecutorError::InvalidPlan("plan is no longer paused".into()));
+    }
+    super::store::record_user_start(&transaction, id, plan_version, now_ms)?;
+    transaction.commit()?;
+    advance(conn, id, handoff_dir, now_ms)
+}
+
 /// Persist the next dispatches for the sealed current plan. It never emits a
 /// frontend event itself; callers emit `spawn_requests` after this returns.
 pub fn advance(
@@ -160,10 +181,12 @@ pub fn advance(
     handoff_dir: &Path,
     now_ms: i64,
 ) -> Result<AdvanceOutcome, ExecutorError> {
-    if !super::autonomy_settings(conn)?.auto_advance {
+    let plan_version = current_plan_version(conn, work_order_id)?;
+    if !super::autonomy_settings(conn)?.auto_advance
+        && !started_by_user(conn, work_order_id, plan_version)?
+    {
         return Ok(AdvanceOutcome::default());
     }
-    let plan_version = current_plan_version(conn, work_order_id)?;
     let order_state: String = conn.query_row(
         "SELECT state FROM work_orders WHERE id=?1",
         [work_order_id.as_str()],
@@ -195,6 +218,12 @@ pub fn advance(
 
     for work_item_id in decision.dispatch {
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if current_plan_version(&transaction, work_order_id)? != plan_version
+            || (!super::autonomy_settings(&transaction)?.auto_advance
+                && !started_by_user(&transaction, work_order_id, plan_version)?)
+        {
+            break;
+        }
         let live_plan = load_plan(&transaction, work_order_id, plan_version)?;
         if live_plan.sealed_at.is_none() {
             transaction.commit()?;
@@ -559,6 +588,130 @@ mod tests {
 
         assert_eq!(autonomy_settings(&conn).unwrap().auto_advance, true);
         let outcome = advance(&mut conn, &id, tempdir().unwrap().path(), 6).unwrap();
+        assert_eq!(outcome.dispatched, vec![item_id("b")]);
+    }
+
+    #[test]
+    fn a_plan_an_older_build_left_stopped_waits_until_the_user_starts_it() {
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("held.db");
+        let mut conn = Connection::open(&database).unwrap();
+        schema::init(&conn).unwrap();
+        let id = seal(&mut conn, &plan(4, false, "src/b", "src/c"));
+        // Keep the start recorded by the newer build across the downgrade.
+        set_autonomy_settings(
+            &mut conn,
+            AutonomySettingsPatch {
+                auto_advance: Some(false),
+                attention_cards: None,
+            },
+            3,
+        )
+        .unwrap();
+
+        // Starting a different plan does not release this one.
+        let other = WorkOrderId::try_new("work-order-other").unwrap();
+        create_draft(&mut conn, &other, &plan(4, false, "src/b", "src/c"), 7).unwrap();
+        seal_plan(&mut conn, &other, Default::default(), 8).unwrap();
+        drop(conn);
+        let mut conn = crate::workorder::writer(&database).unwrap();
+        let paused = crate::workorder::paused_plans(&conn).unwrap();
+        assert_eq!(paused.len(), 1);
+        let restored = &paused[0];
+        assert_eq!(restored.work_order_id, id);
+        assert_eq!(restored.plan_version, 1);
+        assert_eq!(restored.goal, "finish the DAG");
+
+        // A late spawn acknowledgement, report and verification cannot release it.
+        complete_a(&mut conn, &id);
+        assert_eq!(item_state(&conn, &id, "a"), "verified");
+        let held = advance(&mut conn, &id, temp.path(), 9).unwrap();
+        assert_eq!(held, AdvanceOutcome::default());
+        assert_eq!(item_state(&conn, &id, "b"), "pending");
+        assert_eq!(spawn_outbox_count(&conn, &id, "b"), 0);
+        assert!(resume_plan(&mut conn, &id, 2, temp.path(), 10).is_err());
+
+        let released = resume_plan(
+            &mut conn,
+            &restored.work_order_id,
+            restored.plan_version,
+            temp.path(),
+            11,
+        )
+        .unwrap();
+        assert_eq!(released.dispatched, vec![item_id("b")]);
+        assert_eq!(released.spawn_requests.len(), 1);
+        let request = &released.spawn_requests[0];
+        assert_eq!(request.request_id, "advance-order:1:b:spawn");
+        assert_eq!(request.cwd, "C:\\sealed-worktree");
+        assert_eq!(spawn_outbox_count(&conn, &id, "a"), 1);
+        assert_eq!(spawn_outbox_count(&conn, &id, "b"), 1);
+        assert!(crate::workorder::paused_plans(&conn).unwrap().is_empty());
+        assert!(resume_plan(&mut conn, &id, 1, temp.path(), 12).is_err());
+        crate::workorder::record_spawn_result(
+            &mut conn,
+            &request.request_id,
+            SpawnResult {
+                session_id: Some("session-b".into()),
+                error: None,
+            },
+            13,
+        )
+        .unwrap();
+        assert_eq!(item_state(&conn, &id, "b"), "running");
+    }
+
+    #[test]
+    fn only_a_user_start_for_the_current_version_after_the_last_stop_releases_it() {
+        let mut conn = memory_connection();
+        let id = seal(&mut conn, &plan(4, false, "src/b", "src/c"));
+        complete_a(&mut conn, &id);
+        // Clocks can move backwards between builds. Audit order is authoritative.
+        for enabled in [false, true, false] {
+            set_autonomy_settings(
+                &mut conn,
+                AutonomySettingsPatch {
+                    auto_advance: Some(enabled),
+                    attention_cards: None,
+                },
+                1,
+            )
+            .unwrap();
+            if enabled {
+                super::super::store::record_user_start(&conn, &id, 1, 7).unwrap();
+            }
+        }
+        super::super::store::record_user_start(&conn, &id, 2, 8).unwrap();
+        record_audit(&conn, &id, 1, 9, "engine", "start", serde_json::json!({})).unwrap();
+        let temp = tempdir().unwrap();
+        assert_eq!(
+            advance(&mut conn, &id, temp.path(), 10).unwrap(),
+            AdvanceOutcome::default()
+        );
+        assert_eq!(crate::workorder::paused_plans(&conn).unwrap().len(), 1);
+        let outcome = resume_plan(&mut conn, &id, 1, temp.path(), 1).unwrap();
+        assert_eq!(outcome.dispatched, vec![item_id("b")]);
+    }
+
+    #[test]
+    fn a_saved_stop_without_a_toggle_record_uses_its_timestamp_and_remembers_resume() {
+        let temp = tempdir().unwrap();
+        let database = temp.path().join("legacy.db");
+        let mut conn = crate::workorder::writer(&database).unwrap();
+        let id = seal(&mut conn, &plan(4, false, "src/b", "src/c"));
+        conn.execute(
+            "INSERT INTO autonomy_settings(key, value, updated_at) VALUES ('auto_advance','off',3)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(crate::workorder::paused_plans(&conn).unwrap().len(), 1);
+        let resumed = resume_plan(&mut conn, &id, 1, temp.path(), 4).unwrap();
+        assert!(resumed.spawn_requests.is_empty());
+        drop(conn);
+        let mut conn = crate::workorder::writer(&database).unwrap();
+        assert!(crate::workorder::paused_plans(&conn).unwrap().is_empty());
+        complete_a(&mut conn, &id);
+        let outcome = advance(&mut conn, &id, temp.path(), 6).unwrap();
         assert_eq!(outcome.dispatched, vec![item_id("b")]);
     }
 

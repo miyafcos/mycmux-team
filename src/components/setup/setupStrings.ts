@@ -11,7 +11,10 @@ export const setupStrings = {
   launch: "開く",
   layout: "レイアウト",
   agents: (paneCount: number) => `エージェント (${paneCount} タブ)`,
+  launchMenu: "> 起動メニュー",
+  shell: "$ シェル",
   modelPlaceholder: "モデル（既定）",
+  effortDefault: "思考量（既定）",
   paneModelLabel: (slot: number) => `タブ ${slot} のモデル`,
   paneEffortLabel: (slot: number) => `タブ ${slot} の思考量`,
 } as const;

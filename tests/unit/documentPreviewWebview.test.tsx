@@ -122,6 +122,28 @@ describe("webPaneUrl", () => {
     expect(decodeURIComponent(new URL("img/x.png", url).pathname.slice(1))).toBe("C:/a/img/x.png");
   });
 
+  it.each(["X:/team/", "//server/team/", "/Volumes/team/"])("keeps the preview under %s in the document webview", (folder) => {
+    const path = folder + "report.html";
+    const [preview] = collectWebPaneTabs(workspaceWith(tab({ htmlPath: path, sourcePath: path, previewPath: path })));
+    expect(preview.presetId).toBe(DOCUMENT_PREVIEW_PRESET_ID);
+    const url = webPaneUrl(preview)!;
+    expect(decodeURIComponent(new URL("chart.png", url).pathname.slice(1))).toBe(folder + "chart.png");
+    expect(decodeURIComponent(new URL("media/sample.mp4", url).pathname.slice(1))).toBe(folder + "media/sample.mp4");
+  });
+
+  it("keeps both loopback test pages in the same Web tab outside the document preview", () => {
+    const pages = ["http://127.0.0.1:8080/first", "http://localhost:8080/next"];
+    const views = pages.map(webInitialUrl => collectWebPaneTabs(workspaceWith(
+      tab({ type: "web", presetId: "browser", webInitialUrl }),
+    ))[0]);
+    expect(webPaneIdentity(views[0])).toBe(webPaneIdentity(views[1]));
+    for (const [index, view] of views.entries()) {
+      expect(view.presetId).toBe("browser");
+      expect(view.previewPath).toBeUndefined();
+      expect(webPaneUrl(view)).toBe(pages[index]);
+    }
+  });
+
   it("has no address for a preview with no file", () => {
     expect(webPaneUrl({ tabId: "t", presetId: DOCUMENT_PREVIEW_PRESET_ID })).toBeUndefined();
   });

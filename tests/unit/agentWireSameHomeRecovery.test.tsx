@@ -60,6 +60,7 @@ async function setup(modes: Mode[] = ["ready"], held?: "trial_recovery_held" | "
   let delayedRead: { tab: string; wait: Promise<void> } | undefined;
   let delayedOperation: { wait: Promise<void>; reject: boolean } | undefined;
   let failRead = false;
+  let reads = 0;
   const snapshot = (i: number) => {
     const id = ids[i]!, mode = modes[i]!, phase = phases[i];
     const hasHistory = mode !== "missing";
@@ -90,6 +91,7 @@ async function setup(modes: Mode[] = ["ready"], held?: "trial_recovery_held" | "
       if (request.action === "closedTab") return null;
       if (request.action === "draft") { drafts[i] = request.draft!; return; }
       if (request.action === "conversation") {
+        reads++;
         if (failRead) throw new Error("trial_connection_unconfirmed");
         const value = snapshot(i);
         if (delayedRead && delayedRead.tab === ids[i]) {
@@ -160,7 +162,8 @@ async function setup(modes: Mode[] = ["ready"], held?: "trial_recovery_held" | "
     delayHistory: (wait: Promise<void>) => { delayedHistory = wait; },
     delayRead: (wait: Promise<void>) => { delayedRead = { tab: target, wait }; },
     delayOperation: (wait: Promise<void>, reject: boolean) => { delayedOperation = { wait, reject }; },
-    failRead: () => { failRead = true; },
+    failRead: (fail = true) => { failRead = fail; },
+    reads: () => reads,
   };
 }
 
@@ -302,6 +305,7 @@ it.each(["stopped", "failed"] as const)("waits for a pending stop before the req
   expect(h.pane().textContent).not.toContain(failed);
   expect(h.send().disabled).toBe(false);
   await act(async () => { h.send().click(); h.send().click(); });
+  expect(h.pane().textContent).toContain("止まったら送信します。");
   expect(h.calls).toHaveLength(0);
   expect(h.starts).toHaveLength(0);
   await h.phase(result);
@@ -454,4 +458,34 @@ it("keeps the reboot guidance only for a previous child whose identity cannot be
   expect(h.button("もう一度止めてから続ける")).toBeUndefined();
   expect(h.send().disabled).toBe(true);
   expect(h.starts).toHaveLength(0);
+});
+
+it.each([1, 4])("waits for a manual check after %i failed reads at disconnect and never replays the waiting draft", async failures => {
+  const h = await setup();
+  await h.phase("stopping");
+  await act(async () => h.send().click());
+  h.failRead();
+  const reads = h.reads();
+  await h.phase("stopped");
+  for (let failed = 1; failed <= failures; failed++) {
+    const retry = h.button("もう一度確認する");
+    expect(retry?.disabled).toBe(false);
+    expect(h.pane().textContent).not.toContain(stopping);
+    expect(h.pane().textContent).not.toContain("止まったら送信します。");
+    expect(h.send().disabled).toBe(true);
+    expect(h.draft().value).toBe("draft-" + h.target);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); await refreshTrialWindow(); });
+    expect(h.reads()).toBe(reads + failed);
+    expect(h.starts).toHaveLength(0);
+    if (failed === failures) h.failRead(false);
+    await act(async () => retry!.click());
+  }
+  expect(h.reads()).toBe(reads + failures + 1);
+  expect(h.button("もう一度確認する")).toBeUndefined();
+  expect(h.send().disabled).toBe(false);
+  expect(h.calls).toHaveLength(0);
+  expect(h.starts).toHaveLength(0);
+  await act(async () => h.send().click());
+  expect(h.starts).toEqual([h.target]);
+  expect(h.calls.map(call => call.text)).toEqual(["draft-" + h.target]);
 });

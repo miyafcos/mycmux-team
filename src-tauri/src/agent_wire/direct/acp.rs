@@ -1274,12 +1274,7 @@ impl Coordinator {
                         connection.peer.server().commit_acp_turn(placements, live, Some(&connection.rpc), operation, &check_turn, &text)?;
                         check_committed.store(true, Ordering::SeqCst);
                         if let Some(store) = store.as_mut() {
-                            let _ = store.edit(|data| {
-                                if let Some(entry) = data.conversations.get_mut(&tab).filter(|entry| entry.draft == text) {
-                                    entry.draft.clear();
-                                }
-                                Ok(())
-                            });
+                            store.clear_accepted_draft(tab, &text);
                         }
                     }
                     if let Some(sender) = check_signal.lock().unwrap_or_else(|error| error.into_inner()).take() {

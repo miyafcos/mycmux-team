@@ -20,8 +20,12 @@ def body(source,name):
 def test_i4_restoration_is_quiet_and_preserves_live_child_defaults():
     source=(ROOT/'src-tauri/src/commands/window.rs').read_text(encoding='utf-8')
     quiet=body(source,'reserve_child_window_label')
-    assert '.resolve(|| all_window_labels(app), label)' in quiet
-    assert '.set_focus(' not in quiet and '.show(' not in quiet
+    assert 'resolve_window_label(app, label)' in quiet
+    # A window whose creation failed keeps its label, so it is neither reused nor asked for.
+    resolve=body(source,'resolve_window_label')
+    assert 'label.filter(|label| !unbuilt_windows().contains(label))' in resolve
+    assert '.resolve(|| app.windows().into_keys().collect(), label)' in resolve
+    for part in (quiet, resolve): assert '.set_focus(' not in part and '.show(' not in part
     restore=body(source,'restore_child_window_frame')
     assert 'app.get_window(label)' in restore and 'get_webview_window' not in restore
     assert restore.index('.set_size(')<restore.index('clamp_saved_window_origin(')<restore.index('.set_position(')

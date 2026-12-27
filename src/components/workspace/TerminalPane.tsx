@@ -225,10 +225,11 @@ type RetainedTerminalSessionProps = Pick<ComponentProps<typeof XTermWrapper>,
   tab: PaneTab;
   visible: boolean;
   historyVisible: boolean;
+  openedFromLauncher: boolean;
 };
 
 const RetainedTerminalSession = memo(function RetainedTerminalSession({
-  pane, tab, visible, historyVisible, workspaceId, onZoomToggle, onUrlClick, onArtifactLinkClick,
+  pane, tab, visible, historyVisible, openedFromLauncher, workspaceId, onZoomToggle, onUrlClick, onArtifactLinkClick,
 }: RetainedTerminalSessionProps) {
   const { paneCwd, resolvedAgentId, agent, savedAgentSession, launchCommand, launchArgs, launchEnv, restoreReason } = useTerminalPaneLaunch(pane, tab);
   const agentKind = usePaneMetadataStore(state => state.metadata[tab.sessionId]?.agentKind);
@@ -240,6 +241,7 @@ const RetainedTerminalSession = memo(function RetainedTerminalSession({
       <ErrorBoundary>
         <XTermWrapper
           workspaceId={workspaceId} sessionId={tab.sessionId} historyVisible={historyVisible}
+          openedFromLauncher={openedFromLauncher}
           command={launchCommand} args={launchArgs} agentId={resolvedAgentId}
           agentKind={savedAgentSession?.kind ?? tab.agentKind ?? agentKind}
           onZoomToggle={onZoomToggle} onUrlClick={onUrlClick} onArtifactLinkClick={onArtifactLinkClick}
@@ -282,6 +284,13 @@ const TerminalPane = memo(function TerminalPane({
   );
   const savepointDragItem = useSavepointDragStore((state) => state.item);
   const activeTab = pane.tabs.find((t) => t.id === pane.activeTabId) ?? pane.tabs[0];
+  // Launcher clicks and Enter both replace the picker with a newly created tab.
+  const launcherPane = useRef<Pane | null>(null);
+  const openedFromLauncher = !!launcherPane.current && !!activeTab && isPaneVisible
+    && !launcherPane.current.tabs.some(tab => tab.id === activeTab.id);
+  useLayoutEffect(() => {
+    launcherPane.current = isPaneVisible && activeTab?.type === "launcher" ? pane : null;
+  }, [pane, activeTab, isPaneVisible]);
   const [startupSessionPending, setStartupSessionPending] = useState(() =>
     activeTab ? isStartupSessionPending(activeTab.sessionId) : false,
   );
@@ -836,9 +845,10 @@ const TerminalPane = memo(function TerminalPane({
 
   const { paneCwd, resolvedAgentId, agent, savedAgentSession, launchCommand, launchArgs, launchEnv } = useTerminalPaneLaunch(pane, activeTab);
   useTearoutAttachmentRevision();
+  const terminalVisible = !!activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && !!agent
+    && isPaneVisible && !trialTab && !startupSessionPending && !isTearoutSessionDormant(activeTab.sessionId);
   const hoverFocusEnabled = usePaneHoverFocus(hoverContentRef, {
-    enabled: !!activeTab && isTerminalTab(activeTab) && isRestorableTab(activeTab) && !!agent
-      && isPaneVisible && !trialTab && !startupSessionPending && !isTearoutSessionDormant(activeTab.sessionId),
+    enabled: terminalVisible,
     workspaceId, paneId: pane.id, tabId: activeTab?.id ?? "", sessionId: activeTab?.sessionId ?? "",
     kind: "terminal", onActivate: (focusGuard, commitHoverSelection, onHoverFocusAborted) => activatePane({ source: "hover", focusGuard, commitHoverSelection, onHoverFocusAborted }),
   });
@@ -901,6 +911,7 @@ const TerminalPane = memo(function TerminalPane({
         hasNotification={hasNotification}
         isZoomed={isZoomed}
         isVisible={isPaneVisible}
+        terminalVisible={terminalVisible}
         onClose={onClose ? () => {
           onClose();
           focusController.focusSessionSoon(useUiStore.getState().activePaneId);
@@ -924,7 +935,7 @@ const TerminalPane = memo(function TerminalPane({
         <div
           style={{
             color: "var(--cmux-red)",
-            fontSize: 11,
+            fontSize: "var(--cmux-text-11)",
             padding: "2px 8px",
             borderBottom: "1px solid var(--cmux-border)",
             background: "color-mix(in srgb, var(--cmux-red) 10%, transparent)",
@@ -990,14 +1001,27 @@ const TerminalPane = memo(function TerminalPane({
         ) : activeTab && isDeclaredTab(activeTab) ? (
           <div
             data-declared-tab-placeholder="true"
-            style={{ display: "grid", placeItems: "center", height: "100%", color: "var(--cmux-text-secondary)", fontSize: 12 }}
+            style={{ display: "grid", placeItems: "center", height: "100%", color: "var(--cmux-text-secondary)", fontSize: "var(--cmux-text-12)" }}
           >
             まだ起動していません
           </div>
         ) : null}
         {activeTab && !isDeclaredTab(activeTab) && isTearoutSessionDormant(activeTab.sessionId) && (
           <div data-dormant-transfer-placeholder="true" style={{ display: "grid", placeItems: "center", height: "100%" }}>
-            <button onClick={() => startDormantTearoutSession(activeTab.sessionId)}>{"\u3053\u306e\u30bf\u30d6\u3092\u8d77\u52d5\u3059\u308b"}</button>
+            <button
+              type="button"
+              className="pane-action-btn"
+              style={{
+                padding: "var(--cmux-space-3) var(--cmux-space-6)",
+                border: "1px solid var(--cmux-border)",
+                color: "var(--cmux-text)",
+                fontSize: "var(--cmux-font-size-sm)",
+                lineHeight: 1.4,
+              }}
+              onClick={() => startDormantTearoutSession(activeTab.sessionId)}
+            >
+              このタブを起動する
+            </button>
           </div>
         )}
         {pane.tabs.filter(tab => retainedTabIds.includes(tab.id) && !isTearoutSessionDormant(tab.sessionId))
@@ -1008,6 +1032,7 @@ const TerminalPane = memo(function TerminalPane({
             tab={tab}
             workspaceId={workspaceId}
             visible={!trialTab && tab.id === activeTab?.id}
+            openedFromLauncher={openedFromLauncher && tab.id === activeTab?.id}
             historyVisible={!trialTab && isPaneVisible && tab.id === activeTab?.id}
             onZoomToggle={handleZoomToggle}
             onUrlClick={handleUrlClick}

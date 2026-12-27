@@ -31,11 +31,13 @@ function wrapperAttach(createSession: (...args: any[]) => Promise<unknown>, id: 
     recoveryLaunch: null, launchParamsRef: { current: {} }, buildLaunchRequest: () => ({ command: "shell", args: [] }),
     createSession, restoreConfirmed: false, ackBatch: vi.fn(), enqueueFrontendBatch: vi.fn(),
     getSessionChannelId: () => 7, ownedChannelId: undefined, streamHealth: { attached: vi.fn() },
-    frontendChannelReady: false, firstSpawnRead: false, isContainerWritable: () => true,
+    frontendChannelReady: false, attachedInThisMount: false, releaseOpenHold: undefined,
+    firstSpawnRead: false, isContainerWritable: () => true,
     term: null, registerReadAuthority: vi.fn(),
     consumeCodexRestoreReason: vi.fn(), consumeHandoffLaunchEnv: vi.fn(),
     lastSentCols: 0, lastSentRows: 0, terminalSizeCache: new Map(), resizeSession: async () => {},
-    frontendVisible: null, refreshFrontendVisible: vi.fn(), terminalScrollbackResyncNeeded: new Set(),
+    frontendVisible: null as boolean | null, refreshFrontendVisible() { this.frontendVisible = this.isContainerWritable(); },
+    recheckPrompt: false, scheduleBackgroundScan: vi.fn(), terminalScrollbackResyncNeeded: new Set(),
     syncDroppedBatchScrollbackIfNeeded: async () => {}, scheduleFrontendResync: vi.fn(),
     // R1: the attach's size send waits for the refit hold of a terminal coming back from the cache.
     replayFitHold: null, releaseReplayFitHold: vi.fn(), fittedTerminals: new WeakSet(), sizeSendSerial: 0,
@@ -45,6 +47,7 @@ function wrapperAttach(createSession: (...args: any[]) => Promise<unknown>, id: 
 }
 beforeEach(() => {
   native.contexts.clear(); native.channels.clear(); native.live.clear(); native.events = []; native.spawns = 0;
+  native.invoke.mockReset();
   native.send.mockReset();
   Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
   native.invoke.mockImplementation(async (command: string, args: any = {}) => {
@@ -82,13 +85,15 @@ it("A04 rejects an old real XTermWrapper success after a new expectation is regi
     await gate.promise;
     return { context: await args[9]?.attachment?.context, channelId: 7 };
   });
-  const run = wrapperAttach(create, id)(80, 24);
+  const releaseOpenHold = vi.fn();
+  const run = wrapperAttach(create, id, { releaseOpenHold })(80, 24);
   await vi.waitFor(() => expect(create).toHaveBeenCalledOnce(), { timeout: 10000 });
   const current = attachments.expectTearoutAttachments([id]);
   let resolved = false;
   void current.ready.then(() => { resolved = true; }, () => {});
   gate.resolve(); await run; await Promise.resolve();
   expect(resolved, "old completion must not resolve the new attachment expectation").toBe(false);
+  expect(releaseOpenHold).not.toHaveBeenCalled();
   old.dispose(); current.dispose();
 });
 
@@ -136,6 +141,26 @@ it.each(["success", "failure"] as const)("A04 old IPC %s and dispose preserve th
   emitOutput(id, "current-output");
   expect(received).toEqual(["current-output"]); expect(rejected).toBe(false);
   current.dispose();
+});
+it.each(["written", "pending"] as const)("releases the open hold on channel readiness and waits for replay before rechecking a prompt (%s)", async result => {
+  const id = "pty-open-" + result;
+  const releaseOpenHold = vi.fn(() => ipc.getSessionChannelId(id));
+  const scheduleBackgroundScan = vi.fn();
+  const replay = deferred<typeof result>();
+  const syncDroppedBatchScrollbackIfNeeded = vi.fn(() => replay.promise);
+  const run = wrapperAttach(ipc.createSession, id, {
+    getSessionChannelId: ipc.getSessionChannelId, releaseOpenHold, recheckPrompt: true,
+    syncDroppedBatchScrollbackIfNeeded, scheduleBackgroundScan,
+  })(80, 24);
+  expect(releaseOpenHold).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(syncDroppedBatchScrollbackIfNeeded).toHaveBeenCalledOnce());
+  expect(ipc.getSessionChannelId(id)).toBeDefined();
+  expect(releaseOpenHold).toHaveBeenCalledOnce();
+  expect(releaseOpenHold).toHaveReturnedWith(ipc.getSessionChannelId(id));
+  expect(scheduleBackgroundScan).not.toHaveBeenCalled();
+  replay.resolve(result); await run;
+  expect(scheduleBackgroundScan).toHaveBeenCalledTimes(result === "written" ? 1 : 0);
+  expect(releaseOpenHold).toHaveBeenCalledOnce();
 });
 it("A03 ordinary mounts require backend contexts and do not duplicate a newly created PTY", async () => {
   const id = "pty-normal"; await actualAttach(id)(80, 24); await actualAttach(id)(80, 24);

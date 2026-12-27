@@ -153,21 +153,22 @@ describe("attribute preset production and storage",()=>{
       expect(attributeCalls()[0][1]?.prompt).not.toContain('"tail"');
     }
   });
-  it("keeps recommended as the default and preserves the completed attribute plan on repeated hydration",async()=>{
-    expect(readGroupingPreset()).toBe("recommended");
+  it("opens on the plan by kind by default and preserves the completed attribute plan on repeated hydration",async()=>{
+    expect(readGroupingPreset()).toBe("kind");
     const {plan,analysis}=attributePlan(await generateForegroundGroupingAnalysis(true,undefined,"attribute"));
     const hydrated=withRequestedGroupingPlan(analysis,"attribute");
     if(hydrated.parsed.status!=="ok") throw new Error("invalid");
     expect(hydrated.parsed.plans[0]).toBe(plan);
     expect(plan.rationale).not.toContain("判定待ち");
   });
-  it.each(["off","invalid","error"] as const)("falls back to fixed-only categories after %s",async failure=>{
+  it.each(["off","invalid","error","refused"] as const)("falls back to fixed-only categories after %s",async failure=>{
     if(failure==="off") useAiSettingsStore.setState({aiEnabled:false});
     if(failure==="invalid") harness.raw="not JSON";
     if(failure==="error") harness.fail={code:"cli_failed"};
+    if(failure==="refused") harness.fail={code:"model_unavailable"};
     const {plan}=attributePlan(await generateForegroundGroupingAnalysis(true,undefined,"attribute"));
     expect(plan.rationale).toContain("AI の判定なし");
-    expect(plan.rationale).toContain(failure==="off"?"AI がオフ":failure==="invalid"?"JSON":"AI の呼び出しに失敗");
+    expect(plan.rationale).toContain({off:"AI がオフ",invalid:"JSON",error:"AI の呼び出しに失敗",refused:"モデルを選び直してください"}[failure]);
     expect(plan.groups.find(g=>g.disposition==="keep")?.tabIds).toContain("b");
     if(failure==="off") expect(attributeCalls()).toHaveLength(0);
   });
@@ -267,6 +268,23 @@ describe("FIX5 cold registry identity", () => {
     expect(attributeCalls()).toHaveLength(1);
     expect(localStorage.getItem("mycmux.groupingPrecompute.dailyBudget.v1")).toBeNull();
   });
+  it("skips background plans by kind and judges roles on switching to recommended", async () => {
+    vi.useFakeTimers();
+    rememberGroupingPreset("kind");
+    coldRegistry();
+    const roleCalls = () => harness.invoke.mock.calls.filter(([command]) => command === "run_jev_grouping_judge");
+    markGroupingInterest();
+    await vi.advanceTimersByTimeAsync(GROUPING_STRUCTURE_DEBOUNCE_MS + 1);
+    expect(harness.invoke.mock.calls.some(([command]) => command === "launcher_dirs_get")).toBe(false);
+    expect(roleCalls()).toHaveLength(0);
+    expect(peekGroupingPrecompute().kind).toBe("miss");
+
+    rememberGroupingPreset("recommended");
+    expect((await generateForegroundGroupingAnalysis()).kind).toBe("ready");
+    expect(roleCalls().length).toBeGreaterThan(0);
+    expect(peekGroupingPrecompute().kind).toBe("fresh");
+  });
+
   it("M1 preserves the first cold recommended request without the attribute judge", async () => {
     rememberGroupingPreset("recommended");
     useJevSettingsStore.setState({ enabled: false });

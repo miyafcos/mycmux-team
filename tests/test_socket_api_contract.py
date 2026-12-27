@@ -113,6 +113,14 @@ def test_reload_ui_is_an_authenticated_native_dispatch() -> None:
     assert socket_rs.index("if !auth.authorize(provided_token.as_deref())") < socket_rs.index('if cmd == "app.reload_ui"')
 
 
+def test_the_phone_tells_what_it_opened_and_marked_through_an_authenticated_dispatch() -> None:
+    socket_rs = read_repo_text("src-tauri/src/socket.rs")
+    registry = function_slice(socket_rs, "const RUST_SOCKET_COMMAND_NAMES:", '#[cfg(feature = "e2e")]')
+    assert '"session.opened"' in registry and '"session.set_done"' in registry
+    # Actual requests and replies are checked by phone_marks_are_dispatched_on_the_authenticated_socket.
+    assert socket_rs.index("if !auth.authorize(provided_token.as_deref())") < socket_rs.index("crate::commands::seat::from_socket(")
+
+
 def test_one_shot_tab_command_is_not_persisted() -> None:
     socket_listener = read_repo_text("src/components/layout/SocketListener.tsx")
     assert "command_argv" not in socket_listener
@@ -120,6 +128,11 @@ def test_one_shot_tab_command_is_not_persisted() -> None:
     to_config_start = socket_listener.index("export function toConfig(")
     to_config_end = socket_listener.index("\nlet _resolveLoaded", to_config_start)
     to_config = socket_listener[to_config_start:to_config_end]
+    # Whether there was a command decides if the kind of its CLI is saved, and a Grok command
+    # says whether to resume. The command itself is not saved.
+    for read_only in ("tab.commandArgv?.length", "grokResumeIntent(tab.launchEnv, tab.commandArgv)"):
+        assert read_only in to_config
+        to_config = to_config.replace(read_only, "")
     assert "commandArgv" not in to_config
 
 
@@ -150,7 +163,7 @@ def test_human_activation_paths_remain_explicit() -> None:
     dashboard = read_repo_text("src/components/dashboard/DashboardView.tsx")
 
     workspace_jump = function_slice(app_shell, 'case "workspace.jump.1":', 'case "workspace.jump.9":')
-    assert 'if (ws[num - 1]) setActiveWorkspace(ws[num - 1].id);' in workspace_jump
+    assert 'if (ws[num - 1]) { leaveComposer(); setActiveWorkspace(ws[num - 1].id); }' in workspace_jump
     assert_contains(
         app_shell,
         'focusController.request("keyboard", { sessionId: targetSessionId, focus: true });',

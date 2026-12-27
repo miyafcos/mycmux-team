@@ -21,6 +21,7 @@ for filename in ("tmctl.py", "drive.py", "cdp.py", "sock.py", "win.ps1", "suite.
     destination = E2E / filename
     if not destination.exists():
         shutil.copy2(ROOT / "tmp/tearout-verification/resume3/e2e" / filename, destination)
+shutil.copy2(ROOT / "scripts/test-profile.ps1", E2E / "test-profile.ps1")
 shutil.copy2(Path(__file__).with_name("tearout_i3_launch.ps1"), E2E / "launch_tm.ps1")
 sys.path.insert(0, str(E2E))
 import drive
@@ -584,6 +585,7 @@ def main():
     args = parser.parse_args()
     assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.profile), args.profile
     for path in (Path.home()/f".mycmux-{args.profile}", Path(os.environ["APPDATA"])/"com.miyazaki.mycmux/profiles"/args.profile,
+                 Path(os.environ["LOCALAPPDATA"])/"com.miyazaki.mycmux/profiles"/args.profile,
                  Path(os.environ["LOCALAPPDATA"])/"com.miyazaki.mycmux"/f"EBWebView-{args.profile}"):
         if path.exists(): raise RuntimeError(f"profile already exists: {path}")
     exe = args.exe.resolve()

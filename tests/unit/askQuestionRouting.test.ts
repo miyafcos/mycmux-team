@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as humanSent from "../../src/lib/humanSent";
 import { scanAskQuestion } from "../../src/lib/askQuestionScan";
 import {
   findSubmitOption,
@@ -134,6 +135,7 @@ function keyText(sent: Record<string, unknown>[]): AskSentKey[] {
 }
 
 beforeEach(() => {
+  vi.spyOn(humanSent, "noteHumanSent").mockImplementation(() => {}).mockClear();
   useAskQuestionStore.getState().resetForTests();
 });
 
@@ -277,6 +279,17 @@ describe("submitAskQuestionMultiSelect", () => {
     expect(sent.filter((args) => args.text === "3")).toEqual([]);
   });
 
+  it("leaves the review of several questions to the person who answers them", async () => {
+    const bar = (line: string) => line.replace("Modules", "Modules  \u2612 Theme");
+    const start = multiSelectAt("Submit", ["Auth"]).map(bar);
+    expect(scanAskQuestion(start)?.tabs).toHaveLength(2);
+    ingestAskQuestionLines(sessionId, start, 1, 7);
+    const { deps, sent } = scriptedDeps({ reads: [start, start, fixtures.review] });
+    expect(await submitAskQuestionMultiSelect(sessionId, deps)).toMatchObject({ ok: true });
+    expect(keyText(sent)).toEqual([{ kind: "key", key: "enter" }]);
+    expect(useAskQuestionStore.getState().bySession[sessionId].screen?.kind).toBe("review");
+  });
+
   it("does not treat disappearance after Submit Enter as success", async () => {
     const start = multiSelectAt("Submit");
     ingestAskQuestionLines(sessionId, start, 1, 7);
@@ -401,6 +414,7 @@ describe("askQuestion fail-closed", () => {
     const result = kind === "review" ? await submitAskQuestionReview(sessionId, deps)
       : await submitAskQuestionMultiSelect(sessionId, deps);
     expect(result.ok).toBe(true);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(sessionId, undefined);
     expect(sent.map((args) => args.expectedInputRevision)).toEqual(kind === "review" ? [8] : [8, 9]);
   });
 
@@ -453,23 +467,56 @@ describe("askQuestion fail-closed", () => {
     expect(sent).toEqual([]);
   });
 
-  it.each([
-    ["future", 9, 3],
-    ["older", 3, 9],
-  ])("sends nothing when the expected session revision is %s", async (_label, firstRevision, secondRevision) => {
+  it("sends nothing when the session goes back to an earlier state", async () => {
     ingestAskQuestionLines(sessionId, fixtures.single, 1, 7);
     let calls = 0;
     const { deps, sent } = scriptedDeps({
       reads: [fixtures.single],
-      attention: () => {
-        calls += 1;
-        return attention({ sessionRevision: calls === 1 ? firstRevision : secondRevision });
-      },
+      attention: () => attention({ sessionRevision: calls++ === 0 ? 9 : 3 }),
     });
     const result = await submitAskQuestionChoice(sessionId, 2, deps);
     expect(result.keysSent).toEqual([]);
     expect(result.stopReason).toBe("session_revision_mismatch");
     expect(sent).toEqual([]);
+  });
+
+  it("answers when only the state of the session was reported again", async () => {
+    ingestAskQuestionLines(sessionId, fixtures.single, 1, 7);
+    let calls = 0;
+    const { deps, sent } = scriptedDeps({
+      reads: [fixtures.single, []],
+      attention: () => attention({ sessionRevision: calls++ === 0 ? 3 : 9 }),
+    });
+    expect((await submitAskQuestionChoice(sessionId, 2, deps)).ok).toBe(true);
+    expect(sent).toEqual([expect.objectContaining({ text: "2", expectedSessionRevision: 9 })]);
+  });
+
+  it("tries a key again that was refused because the state was reported again", async () => {
+    ingestAskQuestionLines(sessionId, fixtures.single, 1, 7);
+    let revision = 3;
+    const { deps, sent } = scriptedDeps({
+      reads: [fixtures.single, []],
+      attention: () => attention({ sessionRevision: revision }),
+      send: async () => (sent.length < 3 ? { sent: false, reason: "session_revision" } : { sent: true }),
+      onSend: () => { revision += 1; },
+    });
+    const result = await submitAskQuestionChoice(sessionId, 2, deps);
+    expect(result).toEqual({ ok: true, stopReason: null, keysSent: [{ kind: "text", text: "2" }] });
+    expect(sent.map((args) => args.expectedSessionRevision)).toEqual([3, 4, 5]);
+    expect(new Set(sent.map((args) => args.expectedInputRevision)).size).toBe(1);
+  });
+
+  it("does not try a refused key again for another request", async () => {
+    ingestAskQuestionLines(sessionId, fixtures.single, 1, 7);
+    let id = "att-1";
+    const { deps, sent } = scriptedDeps({
+      reads: [fixtures.single],
+      attention: () => attention({ attentionId: id }),
+      send: async () => ({ sent: false, reason: "session_revision" }),
+      onSend: () => { id = "att-2"; },
+    });
+    expect((await submitAskQuestionChoice(sessionId, 2, deps)).ok).toBe(false);
+    expect(sent).toHaveLength(1);
   });
 
   it("sends nothing when the target session disappeared", async () => {
@@ -512,6 +559,7 @@ describe("askQuestion fail-closed", () => {
     });
     const result = await submitAskQuestionChoice(sessionId, 2, deps);
     expect(result.keysSent).toEqual([]);
+    expect(humanSent.noteHumanSent).toHaveBeenCalledExactlyOnceWith(sessionId, undefined);
     expect(result.stopReason).toBe("transport");
     expect(sent).toHaveLength(1);
   });

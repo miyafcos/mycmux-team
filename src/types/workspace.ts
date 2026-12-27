@@ -39,6 +39,8 @@ export interface PaneTab {
   label?: string;
   /** Who set `label`. Legacy readable labels without provenance are protected. */
   labelSource?: "user" | "ai" | "launch";
+  /** The original scripted title survives later command and manual renames. */
+  launchLabel?: string;
   displayName?: string;
   displayNameSource?: "auto";
   /**

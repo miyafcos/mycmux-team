@@ -1,0 +1,3 @@
+{"t":0,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}}
+{"t":5000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:05.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":100.0,"resets_at":1767571800},"secondary":null}}}}
+{"t":6000,"src":"record","made":true,"row":{"timestamp":"2026-01-05T00:00:06.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,"error":{"message":"x","codex_error_info":"usage_limit_exceeded"}}}}

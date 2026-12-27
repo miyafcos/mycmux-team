@@ -1,4 +1,4 @@
-.html-review-draft { flex: 0 1 auto; min-height: 30px; max-height: 46%; overflow: auto; color: var(--cmux-text); background: var(--cmux-surface, #202025); border-bottom: 1px solid var(--cmux-border); font-size: 12px; }
+.html-review-draft { flex: 0 1 auto; min-height: 30px; max-height: 46%; overflow: auto; color: var(--cmux-text); background: var(--cmux-surface, #202025); border-bottom: 1px solid var(--cmux-border); font-size: var(--cmux-text-12); }
 .html-review-draft.is-open { flex: 0 0 256px; height: 256px; }
 .html-review-draft__heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 5px 10px; }
 .html-review-draft button { border: 1px solid var(--cmux-border); border-radius: 5px; background: var(--cmux-bg-solid, #16161b); color: inherit; padding: 5px 8px; cursor: pointer; text-align: left; }

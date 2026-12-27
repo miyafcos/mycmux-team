@@ -1,39 +1,55 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   agentHooksSet, agentHooksStatus,
   type AgentHooksStatus, type HookProvider,
 } from "../../../lib/agentHooksApi";
 import { AGENT_DISPLAY_NAMES } from "../../../lib/agentDisplayKind";
+import { SettingSwitch } from "../SettingControls";
 
 const copy = {
   title: "エージェント連携",
-  lead: "エージェントごとに連携を選べます。連携を入れると、状態を mycmux に知らせる仕組み（hook）が設定ファイルに追加され、作業中か、完了したか、質問があるかを確認できます。claude-codex の設定フォルダがある場合、Claude Code の連携はその設定ファイルにも入り、外すと両方から外れます。",
-  codexTrustHelp: "Codex の入力欄に /hooks と入力し、mycmux の hook を確認して許可してください。許可したら Codex のタブを開き直してください。",
-  grokTrustHelp: "Grok は、フォルダを信頼するまで状態を知らせません。Grok のタブに信頼の確認が出たら、内容を読んで答えてください。",
+  codexTrustHelp: [
+    "Codex の入力欄に /hooks と入力し、",
+    "mycmux に状態を知らせる設定を確認して",
+    "許可してください。",
+    "許可したら Codex のタブを開き直してください。",
+  ],
+  grokTrustHelp: "Grok のタブに出る、フォルダを信頼するかの確認に答えるまで、状態は出ません",
   agents: { claude: AGENT_DISPLAY_NAMES.claude, codex: AGENT_DISPLAY_NAMES.codex, grok: AGENT_DISPLAY_NAMES.grok },
-  agyNote: `${AGENT_DISPLAY_NAMES.antigravity} は連携の対象外です。状態は画面と実行中の処理から推定します。`,
-  labels: { installed: "入っています", disabled: "外しています", unavailable: "使えません", "needs-repair": "直す必要があります" },
+  unavailable: "使えません",
+  trial: "試用版では変えられません",
   reasons: {
-    duplicate: "同じ hook が 2 つ以上あります",
-    missing: "足りない hook があります",
-    "helper-path": "hook の呼び出し先が正しくありません",
-    untrusted: "Codex の側でまだ許可されていません",
-    "unknown-shape": "設定ファイルの形を読み取れないため、書き換えていません",
+    duplicate: "状態を知らせる設定が重なっています",
+    missing: "状態を知らせる設定が足りません",
+    "helper-path": "状態を知らせる設定のつなぎ先が違います",
+    untrusted: "Codex で状態を知らせる設定をまだ許可していません",
+    "unknown-shape": "設定ファイルの形式が分からず、状態を知らせる設定を変えていません",
   },
-  buttons: { enable: "入れる", repair: "直す", disable: "外す", busy: "変更中…", loading: "確認中…", retry: "再確認" },
-  confirmDisable: "{agent} の設定ファイルから mycmux の hook を外します。ほかの hook はそのまま残ります。",
+  buttons: { enable: "入れる", repair: "直す", busy: "変更中…", loading: "確認中…", retry: "再確認" },
+  confirmDisable: (agent: string) => [
+    `${agent} の設定ファイルから、`,
+    "mycmux に状態を知らせる設定を外します。",
+    "ほかの設定はそのまま残ります。",
+  ],
   execute: "外す", cancel: "やめる",
   error: "変更できませんでした。再確認してからもう一度お試しください。",
-  statusError: "状態を確認できませんでした。",
+  statusError: "状態を確認できませんでした。「再確認」を押してください。",
 };
-const buttonStyle: CSSProperties = {
-  padding: "var(--cmux-space-2) var(--cmux-space-4)", fontSize: "var(--cmux-font-size-sm)",
-};
-export function AgentIntegrationsSection() {
+// Keep each phrase together when the status column can fit it.
+function phrases(parts: string[]) {
+  return parts.map(part => <span key={part} style={{ display: "inline-block", maxWidth: "100%" }}>{part}</span>);
+}
+
+export function AgentIntegrationsSection({ children, footer }: {
+  children: (control: (target: string) => ReactNode) => ReactNode;
+  footer?: ReactNode;
+}) {
   const [status, setStatus] = useState<AgentHooksStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<HookProvider | null>(null);
+  const [trial, setTrial] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
   const refresh = async () => {
@@ -53,6 +69,12 @@ export function AgentIntegrationsSection() {
   useEffect(() => {
     mounted.current = true;
     void refresh();
+    void (async () => {
+      try {
+        const profile = await invoke<string | null>("get_test_profile");
+        if (mounted.current) setTrial(typeof profile === "string");
+      } catch { /* The refusal from agentHooksSet still tells a trial apart. */ }
+    })();
     return () => { mounted.current = false; };
   }, []);
   const run = async (provider: HookProvider, enabled: boolean) => {
@@ -64,7 +86,12 @@ export function AgentIntegrationsSection() {
     try {
       const next = await agentHooksSet(provider, enabled);
       if (mounted.current) setStatus(next);
-    } catch {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : error;
+      if (message === copy.trial) {
+        if (mounted.current) setError(message);
+        return;
+      }
       if (mounted.current) setError(copy.error);
       try {
         const next = await agentHooksStatus();
@@ -75,51 +102,50 @@ export function AgentIntegrationsSection() {
       if (mounted.current) setBusy(false);
     }
   };
+  const locked = busy || confirm !== null;
+  const control = (target: string) => {
+    if (target === "claude-codex") return "Claude Code と同じ";
+    if (target === "agy") return "いつも出る";
+    const entry = status?.providers?.find(item => item.provider === target);
+    if (!entry) return "—";
+    // A trial runs on the everyday app's hooks, which this check would call misplaced.
+    if (trial) return copy.trial;
+    const name = copy.agents[entry.provider];
+    const prompt = copy.confirmDisable(name);
+    const reason = entry.state === "needs-repair" ? entry.reason : null;
+    return (
+      <div role="group" aria-label={name} style={{
+        display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6,
+      }}>
+        <SettingSwitch label={`${name} のタブに状態を出す`} checked={entry.enabled} disabled={locked}
+          onChange={enabled => enabled ? void run(entry.provider, true) : setConfirm(entry.provider)} />
+        {entry.state === "unavailable" && <span>{copy.unavailable}</span>}
+        {reason && <span>{copy.reasons[reason]}</span>}
+        {entry.provider === "codex" && reason === "untrusted" && <span>{phrases(copy.codexTrustHelp)}</span>}
+        {entry.provider === "grok" && entry.enabled && <span>{copy.grokTrustHelp}</span>}
+        {((reason && reason !== "untrusted") || (entry.state === "unavailable" && entry.enabled)) && (
+          <button type="button" className="cmux-set-opener" disabled={locked} onClick={() => void run(entry.provider, true)}>
+            {reason ? copy.buttons.repair : copy.buttons.enable}
+          </button>
+        )}
+        {entry.file && <span role="alert">{entry.file} の連携が残っているかを確かめられません。ファイルを直して「再確認」を押してください。</span>}
+        {confirm === entry.provider && <div role="group" aria-label={prompt.join("")}>
+          <div>{phrases(prompt)}</div>
+          <button type="button" className="cmux-set-opener" disabled={busy} onClick={() => void run(entry.provider, false)}>{copy.execute}</button>
+          <button type="button" className="cmux-set-opener" disabled={busy} onClick={() => setConfirm(null)}>{copy.cancel}</button>
+        </div>}
+      </div>
+    );
+  };
   return (
-    <section aria-label={copy.title} aria-busy={busy} style={{
-      display: "grid", gap: "var(--cmux-space-5)", padding: "var(--cmux-space-6)",
-      border: "1px solid var(--cmux-border-hairline)", borderRadius: "var(--cmux-radius-card)",
-      fontSize: "var(--cmux-font-size-sm)", lineHeight: "var(--cmux-line-height-ui)",
-      color: "var(--cmux-text)", overflowWrap: "anywhere",
-    }}>
-      <h3 style={{ margin: 0, fontSize: "var(--cmux-font-size-md)" }}>{copy.title}</h3>
-      <p style={{ margin: 0 }}>{copy.lead}</p>
-      <p style={{ margin: 0 }}>{copy.agyNote}</p>
-      {!status && !error && <div role="status">{copy.buttons.loading}</div>}
-      {status?.providers.map((entry) => (
-        <div key={entry.provider} role="group" aria-label={copy.agents[entry.provider]} style={{
-          display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--cmux-space-4)",
-        }}>
-          <strong>{copy.agents[entry.provider]}</strong>
-          <span>{copy.labels[entry.state]}</span>
-          {entry.state === "needs-repair" && <span>{copy.reasons[entry.reason]}</span>}
-          {entry.file && <span>{entry.file}</span>}
-          {entry.provider === "codex" && entry.state === "needs-repair" && entry.reason === "untrusted" && (
-            <p style={{ flexBasis: "100%", margin: 0 }}>{copy.codexTrustHelp}</p>
-          )}
-          {entry.provider === "grok" && entry.enabled && <p style={{ flexBasis: "100%", margin: 0 }}>{copy.grokTrustHelp}</p>}
-          {entry.state !== "installed" && !(entry.state === "needs-repair" && entry.reason === "untrusted") && (
-            <button style={buttonStyle} disabled={busy || confirm !== null} onClick={() => void run(entry.provider, true)}>
-              {entry.state === "needs-repair" ? copy.buttons.repair : copy.buttons.enable}
-            </button>
-          )}
-          {entry.enabled && (
-            <button style={buttonStyle} disabled={busy || confirm !== null} onClick={() => setConfirm(entry.provider)}>
-              {copy.buttons.disable}
-            </button>
-          )}
-        </div>
-      ))}
-      {confirm && <div role="group" aria-label={copy.confirmDisable.replace("{agent}", copy.agents[confirm])}>
-        <div>{copy.confirmDisable.replace("{agent}", copy.agents[confirm])}</div>
-        <div style={{ display: "flex", gap: "var(--cmux-space-4)" }}>
-          <button style={buttonStyle} disabled={busy} onClick={() => void run(confirm, false)}>{copy.execute}</button>
-          <button style={buttonStyle} disabled={busy} onClick={() => setConfirm(null)}>{copy.cancel}</button>
-        </div>
-      </div>}
-      {busy && status && <div role="status">{copy.buttons.busy}</div>}
-      {error && <div role="alert">{error}</div>}
-      <button style={buttonStyle} disabled={busy || confirm !== null} onClick={() => void refresh()}>{copy.buttons.retry}</button>
+    <section aria-label={copy.title} aria-busy={busy} style={{ overflowWrap: "anywhere" }}>
+      {children(control)}
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end", padding: "8px 12px", gap: 8 }}>
+        {footer && <div style={{ marginRight: "auto", minWidth: 0 }}>{footer}</div>}
+        {busy && <div role="status">{status ? copy.buttons.busy : copy.buttons.loading}</div>}
+        {error && <div role="alert">{error}</div>}
+        <button type="button" className="cmux-set-opener" disabled={locked} onClick={() => void refresh()}>{copy.buttons.retry}</button>
+      </div>
     </section>
   );
 }

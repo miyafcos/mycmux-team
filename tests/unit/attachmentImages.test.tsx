@@ -6,6 +6,7 @@ import type { ArchiveItem, TranscriptDescriptor, TranscriptPage } from "../../sr
 import { thumbnail } from "../../src/lib/attachmentPreviews";
 import type { TranscriptHistoryReader } from "../../src/stores/transcriptHistoryStore";
 import { ArchiveTranscript } from "../../src/components/dashboard/ArchiveTranscript";
+import { ColumnNavigation } from "../../src/components/dashboard/DashboardChatNavigation";
 import { LocalImages, OptimisticContent } from "../../src/components/dashboard/AttachmentImages";
 import { useComposerStore } from "../../src/stores/composerStore";
 
@@ -138,7 +139,12 @@ describe("attachment images", () => {
 
   it.each([true,false])("renders one and two images in the same user rows, tab=%s", async tab => {
     backend(page([item(201), item(202,2)]));
-    await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact tabPresentation={tab} />));
+    await act(async () => root.render(
+      <ColumnNavigation.Provider value={tab ? { header: null } : null}>
+        <ArchiveTranscript descriptor={descriptor} compact />
+      </ColumnNavigation.Provider>
+    ));
+    expect(host.querySelectorAll(".cmux-image-gallery-open")).toHaveLength(tab ? 0 : 1);
     const rows = host.querySelectorAll(".cmux-dashboard-msg.is-user");
     expect([...rows].map(row => row.querySelectorAll("img").length)).toEqual([1,2]);
     expect(host.textContent).not.toMatch(/\[Image #|添付資料/);
@@ -192,19 +198,22 @@ describe("attachment images", () => {
   });
 
   it("loads older gallery entries on scroll and jumps to the exact old user row without replaying history", async () => {
-    backend(page([item(302),item(303)], "older"), {...page([item(301)]),reachedFence:false});
+    // Fill the conversation viewport so only the gallery can request the older page.
+    const notes = Array.from({ length: 8 }, (_, i) => ({ ...item(304 + i, 0), text: `follow-up ${i}` }));
+    backend(page([item(302), item(303), ...notes], "older"), { ...page([item(301)]), reachedFence: false });
+    const reads = () => invoke.mock.calls.filter(([c]) => c === "read_transcript_history_page");
     await act(async () => root.render(<ArchiveTranscript descriptor={descriptor} compact />));
+    expect(reads()).toHaveLength(0);
     await act(async () => button("画像").click());
     const grid = document.querySelector<HTMLElement>(".cmux-image-gallery")!;
     expect(grid.querySelectorAll("img")).toHaveLength(2);
-    const reads = () => invoke.mock.calls.filter(([c]) => c === "read_transcript_history_page");
     expect(reads()).toHaveLength(0);
     await act(async () => button("画像1を拡大", grid).click());
     expect(imageCalls().at(-1)?.[1].itemId).toBe("pic-303-0");
     await key("Escape");
     Object.defineProperties(grid, {scrollHeight:{value:900},clientHeight:{value:400},scrollTop:{value:475}});
     await act(async () => { grid.dispatchEvent(new Event("scroll")); grid.dispatchEvent(new Event("scroll")); });
-    expect(reads()).toHaveLength(1);
+    expect(reads().map(([, args]) => args.request.cursor)).toEqual(["older"]);
     expect(grid.querySelectorAll("img")).toHaveLength(3);
     expect(host.textContent).not.toContain("見本301");
     await act(async () => button("画像3を拡大", grid).click());

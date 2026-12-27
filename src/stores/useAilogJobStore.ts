@@ -14,7 +14,7 @@ import {
   type SummarizeStatus,
   type SummaryRangePreset,
 } from "../lib/ailog";
-import { invalidateAilogCaches, type JobState } from "./ailogStore";
+import { invalidateAilogCaches, useAilogStore, type JobState } from "./ailogStore";
 
 export { jobBackgroundError, jobDisplayError } from "./ailogStore";
 
@@ -40,6 +40,8 @@ type AilogJobState = {
 
 const emptyJob = { status: null, progress: null, statusError: null, actionError: null, dismissedError: null, eventsAvailable: true };
 
+let summaryStatusRequest = 0;
+
 export const useAilogJobStore = create<AilogJobState>((set, get) => ({
   index: { ...emptyJob, autoStarted: false },
   summarize: { ...emptyJob },
@@ -56,8 +58,9 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
   },
   applySummarizeProgress: (progress) => {
     set((state) => ({ summarize: { ...state.summarize, progress } }));
-    if (progress.phase === "done") {
-      invalidateAilogCaches();
+    // Scheduled work can start and finish while this window has no active poll.
+    if (progress.phase === "done" || !get().summarize.status?.running) {
+      void get().refreshSummarizeStatus(useAilogStore.getState().summaryPreset);
     }
   },
   refreshIndexStatus: async () => {
@@ -73,13 +76,23 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
     }
   },
   refreshSummarizeStatus: async (preset) => {
+    const request = ++summaryStatusRequest;
     try {
       const status = await ailogSummarizeStatus({ preset });
-      const wasRunning = get().summarize.status?.running ?? false;
+      if (request !== summaryStatusRequest) return false;
+      const previous = get().summarize.status;
       set((state) => ({ summarize: { ...state.summarize, status, statusError: null } }));
-      if (wasRunning && !status.running) invalidateAilogCaches();
-      return wasRunning && !status.running;
+      if (!status.running && previous && (previous.running || previous.lastFinishedAt !== status.lastFinishedAt)) {
+        invalidateAilogCaches();
+        const panel = useAilogStore.getState();
+        void panel.refreshDetail();
+        // Polling refreshes reports only when it observed a running job.
+        if (!previous.running) void panel.loadUsage({ force: true });
+        return true;
+      }
+      return false;
     } catch (error) {
+      if (request !== summaryStatusRequest) return false;
       set((state) => ({ summarize: { ...state.summarize, statusError: errorMessage(error) } }));
       return false;
     }
@@ -106,7 +119,7 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
     set((state) => ({ summarize: { ...state.summarize, actionError: null, dismissedError: null, progress: null } }));
     try {
       const result = await ailogSummarizeStart(undefined, force, { preset });
-      if (result.alreadyRunning) set((state) => ({ summarize: { ...state.summarize, actionError: "記録の取り込みか要約が進行中です。終わるまでお待ちください。" } }));
+      if (result.alreadyRunning) set((state) => ({ summarize: { ...state.summarize, actionError: "要約が進行中です。終わるまでお待ちください。" } }));
       await get().refreshSummarizeStatus(preset);
     } catch (error) {
       set((state) => ({ summarize: { ...state.summarize, actionError: errorMessage(error) } }));
@@ -119,6 +132,7 @@ export const useAilogJobStore = create<AilogJobState>((set, get) => ({
 }));
 
 export function __resetAilogJobStoreForTests(): void {
+  summaryStatusRequest++;
   useAilogJobStore.setState({
     index: { ...emptyJob, autoStarted: false },
     summarize: { ...emptyJob },

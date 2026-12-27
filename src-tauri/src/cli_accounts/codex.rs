@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, io, path::{Path, PathBuf}};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
@@ -103,8 +103,8 @@ pub fn decode_id_token_claims(jwt: &str) -> Result<CodexClaims, String> {
     })
 }
 
-pub fn read_live_identity(paths: &CodexPaths) -> CliLiveLogin {
-    let blank = || CliLiveLogin {
+fn blank() -> CliLiveLogin {
+    CliLiveLogin {
         provider: CliProvider::Codex,
         present: false,
         email: None,
@@ -113,19 +113,47 @@ pub fn read_live_identity(paths: &CodexPaths) -> CliLiveLogin {
         org_name: None,
         matched_profile_id: None,
         error: None,
-    };
-    if !paths.auth.is_file() {
-        return blank();
     }
-    let text = match fs::read_to_string(&paths.auth) {
-        Ok(value) => value,
+}
+
+fn read_auth(path: &Path) -> io::Result<String> {
+    let text = fs::read_to_string(path);
+    #[cfg(test)]
+    super::between_reads::note(path);
+    text
+}
+
+/// The live login and the copy to save, both from one read: another CLI can sign
+/// in between two reads, and the copy would then hold someone else's tokens.
+pub(super) fn read_live_copy(paths: &CodexPaths) -> (CliLiveLogin, Option<CodexSnapshot>) {
+    if !paths.auth.is_file() {
+        return (blank(), None);
+    }
+    match read_auth(&paths.auth) {
+        Ok(text) => (
+            identity_from_text(&text),
+            Some(CodexSnapshot {
+                version: 1,
+                provider: CliProvider::Codex,
+                captured_at: Utc::now().to_rfc3339(),
+                auth_text: text,
+            }),
+        ),
         Err(_) => {
             let mut login = blank();
             login.error = Some(ERR_CODEX_IDENTITY_UNREADABLE.to_string());
-            return login;
+            (login, None)
         }
-    };
-    let value: Value = match serde_json::from_str(&text) {
+    }
+}
+
+pub fn read_live_identity(paths: &CodexPaths) -> CliLiveLogin {
+    read_live_copy(paths).0
+}
+
+/// Who the text of an auth.json belongs to.
+pub(super) fn identity_from_text(text: &str) -> CliLiveLogin {
+    let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(_) => {
             let mut login = blank();
@@ -167,21 +195,12 @@ pub fn read_live_identity(paths: &CodexPaths) -> CliLiveLogin {
 }
 
 pub fn capture(paths: &CodexPaths) -> Result<(CodexSnapshot, CliLiveLogin), String> {
-    let text =
-        fs::read_to_string(&paths.auth).map_err(|_| ERR_LIVE_LOGIN_UNAVAILABLE.to_string())?;
-    let live = read_live_identity(paths);
+    let (live, copy) = read_live_copy(paths);
+    let copy = copy.ok_or_else(|| ERR_LIVE_LOGIN_UNAVAILABLE.to_string())?;
     if let Some(error) = &live.error {
         return Err(error.clone());
     }
-    Ok((
-        CodexSnapshot {
-            version: 1,
-            provider: CliProvider::Codex,
-            captured_at: Utc::now().to_rfc3339(),
-            auth_text: text,
-        },
-        live,
-    ))
+    Ok((copy, live))
 }
 
 pub fn restore(paths: &CodexPaths, snapshot: &CodexSnapshot) -> Result<(), String> {

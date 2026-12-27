@@ -16,3 +16,13 @@
 - 同リポの `website/static/img/favicon.svg` は `⚕` の文字を置いただけのプレースホルダで、標識のベクタ版ではない
   (mycmux が 2026-09-08 まで描いていたケリュケイオン風の線画はこれを真似たもので、公式の絵ではなかった)
 - 128px を選んだ理由: 実表示は 14〜18px、200% スケールでも 36px 前後なので余裕を見て 128px。可逆 WebP で 7KB
+
+## 会社のアイコン (`AgentIcons.tsx` にパスのまま持つ物・2026-12-25)
+
+ChatGPT・ChatGPT dots・NotebookLM・Claude.ai のアイコンは、lobe-icons (https://github.com/lobehub/lobe-icons・MIT License・Copyright (c) 2023 LobeHub) の SVG の `path` をそのまま写した。標識は各社の商標です。使用許諾の全文は `THIRD_PARTY_NOTICES.md` にあります。
+
+| 画面の名前 | 元のファイル | 加工 |
+|---|---|---|
+| ChatGPT・ChatGPT dots | `openai.svg` | 白い角丸の板に黒で載せ、72% に縮める |
+| NotebookLM | `notebooklm.svg` | 同上 |
+| Claude.ai | `claude-color.svg` | 加工なし (色は #d97757) |

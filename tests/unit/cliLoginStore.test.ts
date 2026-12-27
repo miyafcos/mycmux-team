@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   show: vi.fn(() => Promise.resolve()),
   setFocus: vi.fn(() => Promise.resolve()),
   homeDir: vi.fn(() => Promise.resolve("C:\\Users\\test")),
+  checkGeminiLogin: vi.fn(() => Promise.resolve()),
   listGeminiAccounts: vi.fn((): Promise<unknown> => Promise.resolve(null)),
 }));
 
@@ -24,15 +25,22 @@ vi.mock("../../src/lib/ipc", async (importOriginal) => {
     beginCliLogin: mocks.beginCliLogin,
     cancelCliLogin: mocks.cancelCliLogin,
     killSession: mocks.killSession,
+    getHumanSentRecord: async () => ({ since: 0, sent: {} }),
+    noteHumanSentIds: async () => {},
     listCliAccounts: mocks.listCliAccounts,
     switchCliAccount: mocks.switchCliAccount,
   };
 });
 vi.mock("../../src/lib/geminiAccounts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../src/lib/geminiAccounts")>(),
+  checkGeminiLogin: mocks.checkGeminiLogin,
   listGeminiAccounts: mocks.listGeminiAccounts,
 }));
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false), confirm: mocks.confirmDialog }));
+vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@tauri-apps/api/event")>(),
+  listen: async () => () => {},
+}));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: mocks.homeDir }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({
   show: mocks.show, setFocus: mocks.setFocus,
@@ -63,6 +71,13 @@ import {
 } from "../../src/stores/cliLoginStore";
 import { useGeminiAccountStore } from "../../src/stores/geminiAccountStore";
 import { useUiStore } from "../../src/stores/uiStore";
+import { useComposerStore } from "../../src/stores/composerStore";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
+import { useSessionAttentionStore } from "../../src/stores/sessionAttentionStore";
+import { noteHumanSent } from "../../src/lib/humanSent";
+import { sampleSeat } from "../helpers/sampleSeat";
+import { getClosedPaneCount } from "../../src/stores/closedPaneStore";
+import { resumeLayoutAfterQuitCancel, stopNewLayoutOperations } from "../../src/lib/layoutQuit";
 import { useDashboardViewStore } from "../../src/stores/dashboardViewStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
@@ -171,6 +186,13 @@ it("L12b opens a Codex home login from account management with no existing works
   expect(currentTabs().some(tab => tab.launchEnv?.MYCMUX_CLI_LOGIN_ID === loginId)).toBe(true);
 });
 
+it("does not open a shared agy login when the backend refuses a test profile", async () => {
+  mocks.checkGeminiLogin.mockRejectedValueOnce("Gemini account switching is disabled while a test profile is active");
+  expect(await openGeminiLogin()).toBe(false);
+  expect(loginTab()).toBeFalsy();
+  expect(mocks.pushToast).toHaveBeenCalledWith("試用版では Gemini にログインし直せません。", "error");
+});
+
 it("L12b brings the agy tab in front of the dashboard and workspace setup", async () => {
   useDashboardViewStore.setState({ open: true });
   useUiStore.getState().setWorkspaceSetupVisible(true);
@@ -239,6 +261,18 @@ describe("cliLoginStore.start", () => {
 });
 
 describe("cliLoginStore events", () => {
+  it.each(["claude", "codex", "grok"] as const)("still cleans up a completed %s login without a prompt", async provider => {
+    mocks.beginCliLogin.mockResolvedValueOnce({ ...loginSession, provider });
+    const store = useCliLoginStore.getState();
+    expect(await store.start(provider, "new")).toBe(true);
+    const tab = loginTab()!;
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, provider, true);
+    await store.handleCompleted({ login_id: loginId, profile: { ...profile, provider }, updated_existing: true });
+    expect(mocks.confirmDialog).not.toHaveBeenCalled();
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+    expect(liveSessionIds()).toEqual(new Set([hostSessionId]));
+  });
+
   it("refreshes accounts and usage, closes the tab and frees the provider on completion", async () => {
     await startClaudeLogin();
     const sessionId = loginTab()?.sessionId;
@@ -454,9 +488,9 @@ it("completes a Codex home login while the separate Grok home login and tab stay
 });
 
 describe("Gemini login tab", () => {
-  const accounts = (email: string | null, error: string | null = null) => ({
+  const accounts = (email: string | null, error: string | null = null, present = email !== null) => ({
     profiles: [],
-    live: { present: email !== null, email, matched_profile_id: email && `gemini-${email}`, error },
+    live: { present, email, matched_profile_id: email && `gemini-${email}`, error },
     supported: true,
   });
   const announced = () => mocks.pushToast.mock.calls.filter(([message]) => String(message).startsWith("Gemini に"));
@@ -486,13 +520,245 @@ describe("Gemini login tab", () => {
     await poll();
     expect(mocks.listGeminiAccounts).toHaveBeenCalledTimes(reads);
 
-    (announced()[0][2] as { run: () => void }).run();
+    await announced()[0][2].run();
+    expect(mocks.confirmDialog).not.toHaveBeenCalled();
     expect(liveSessionIds().has(sessionId)).toBe(false);
+  });
+
+  async function signIn() {
+    mocks.listGeminiAccounts.mockResolvedValueOnce(accounts(null)).mockResolvedValue(accounts("a@example.test"));
+    await openGeminiLogin();
+    await poll();
+    const tab = loginTab()!;
+    const action = announced()[0][2];
+    expect(action.label).toBe("タブを閉じる");
+    return { tab, close: action.run as () => Promise<void> };
+  }
+
+  it("asks after someone writes to the login tab even without a live process report", async () => {
+    const { tab, close } = await signIn();
+    noteHumanSent(tab.sessionId);
+    await close();
+    expect(mocks.confirmDialog).toHaveBeenCalledOnce();
+    expect(mocks.killSession).not.toHaveBeenCalled();
+    expect(loginTab()).toEqual(tab);
+
+    mocks.confirmDialog.mockResolvedValueOnce(true);
+    await close();
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+    expect(liveSessionIds().has(tab.sessionId)).toBe(false);
+  });
+
+  it.each([
+    ["a reply", sampleSeat("working")],
+    ["a turn awaiting input", sampleSeat("needs_answer", { turn_active: true })],
+    ["background work", sampleSeat("background")],
+    ["a command left after the reply", sampleSeat("ended", { work: { count: 1, shown: 0, kinds: [] } })],
+  ] as const)("asks before stopping %s even if the last process report still says shell", async (_, seat) => {
+    const { tab, close } = await signIn();
+    const { seatBySession } = useSessionAttentionStore.getState();
+    useSessionAttentionStore.setState({ seatBySession: { ...seatBySession, [tab.sessionId]: seat } });
+    usePaneMetadataStore.getState().setMetadata(tab.sessionId, { processIsShell: true });
+    try {
+      await close();
+      expect(mocks.confirmDialog).toHaveBeenCalledOnce();
+      expect(mocks.killSession).not.toHaveBeenCalled();
+      expect(loginTab()).toEqual(tab);
+    } finally {
+      useSessionAttentionStore.setState({ seatBySession });
+      usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    }
+  });
+
+  it("asks before stopping a live Gemini tab and keeps its draft on cancellation", async () => {
+    const { tab, close } = await signIn();
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, "agy", true);
+    useComposerStore.getState().setDraft(tab.sessionId, "half written");
+    try {
+      await close();
+      expect(mocks.confirmDialog).toHaveBeenCalledExactlyOnceWith(
+        expect.stringMatching(/稼働中[\s\S]*下書き/), expect.objectContaining({ cancelLabel: "キャンセル" }),
+      );
+      expect(loginTab()).toEqual(tab);
+      expect(useComposerStore.getState().draftBySession[tab.sessionId]).toBe("half written");
+      expect(mocks.killSession).not.toHaveBeenCalled();
+    } finally {
+      useComposerStore.getState().clearDraft(tab.sessionId);
+      usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    }
+  });
+
+  it("closes the confirmed login tab in its current workspace once without an undo entry", async () => {
+    const { tab, close } = await signIn();
+    const moved = workspace();
+    moved.id = "destination";
+    moved.panes[0].id = "destination-pane";
+    moved.panes[0].tabs = [{ ...moved.panes[0].tabs[0], id: "sibling", sessionId: "sibling-session" }, tab];
+    moved.panes[0].activeTabId = tab.id;
+    moved.panes[0].sessionId = tab.sessionId;
+    moved.splitColumns = [["destination-pane"]];
+    useWorkspaceListStore.setState({ workspaces: [workspace(), moved] });
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, "agy", true);
+    mocks.confirmDialog.mockResolvedValueOnce(true);
+    const before = getClosedPaneCount();
+    await Promise.all([close(), close()]);
+    expect(mocks.confirmDialog).toHaveBeenCalledOnce();
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+    expect(liveSessionIds()).toEqual(new Set([hostSessionId, "sibling-session"]));
+    expect(getClosedPaneCount()).toBe(before);
+  });
+
+  it("explains why the last login tab cannot close", async () => {
+    const { tab, close } = await signIn();
+    useWorkspaceLayoutStore.getState().removeTabFromPane(workspaceId, paneId, hostTabId);
+    await close();
+    expect(currentTabs()).toEqual([tab]);
+    expect(mocks.killSession).not.toHaveBeenCalled();
+    expect(mocks.pushToast.mock.calls.at(-1)?.[0]).toContain("最後のタブ");
+  });
+
+  it("leaves other tabs alone if the login tab is no longer in this window", async () => {
+    const { tab, close } = await signIn();
+    useWorkspaceLayoutStore.getState().removeTabFromPane(workspaceId, paneId, tab.id);
+    await close();
+    expect(liveSessionIds()).toEqual(new Set([hostSessionId]));
+    expect(mocks.killSession).not.toHaveBeenCalled();
+    expect(mocks.pushToast.mock.calls.at(-1)?.[0]).toContain("ウィンドウ");
+  });
+
+  it("does not suggest a destination when the login tab was already closed", async () => {
+    const { tab, close } = await signIn();
+    const { closePaneOperation } = await import("../../src/lib/paneCloseOperation");
+    const result = await closePaneOperation({ kind: "tab", workspaceId, paneId, tabId: tab.id }, "ui");
+    expect(result.status).toBe("closed");
+    await close();
+    expect(mocks.pushToast).toHaveBeenLastCalledWith("このウィンドウには、ログインのタブがもうありません。", "warning");
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+    expect(liveSessionIds()).toEqual(new Set([hostSessionId]));
+  });
+
+  it("does not stop a replacement that took the tab id while confirming", async () => {
+    const { tab, close } = await signIn();
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, "agy", true);
+    mocks.confirmDialog.mockImplementationOnce(async () => {
+      const changed = workspace();
+      changed.panes[0].tabs.push({ ...tab, sessionId: "replacement" });
+      useWorkspaceListStore.setState({ workspaces: [changed] });
+      return true;
+    });
+    await close();
+    expect(mocks.killSession).not.toHaveBeenCalled();
+    usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    expect(liveSessionIds()).toEqual(new Set([hostSessionId, "replacement"]));
+    expect(mocks.pushToast.mock.calls.at(-1)?.[0]).toContain("ウィンドウ");
+  });
+
+  it("offers the login action again if quitting was in progress", async () => {
+    const { tab, close } = await signIn();
+    await stopNewLayoutOperations();
+    try {
+      await close();
+      expect(mocks.killSession).not.toHaveBeenCalled();
+      expect(loginTab()).toEqual(tab);
+    } finally {
+      resumeLayoutAfterQuitCancel();
+    }
+    const retry = mocks.pushToast.mock.calls.at(-1)!;
+    expect(retry[0]).toContain("終了の準備");
+    expect(retry[2].label).toBe("タブを閉じる");
+    await retry[2].run();
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+  });
+
+  it("offers another try when the only sibling is already closing", async () => {
+    const { tab, close } = await signIn();
+    const { closePaneOperation } = await import("../../src/lib/paneCloseOperation");
+    let cancel!: (answer: boolean) => void;
+    mocks.confirmDialog.mockReturnValueOnce(new Promise<boolean>(resolve => { cancel = resolve; }));
+    useComposerStore.getState().setDraft(hostSessionId, "keep");
+    const other = closePaneOperation({ kind: "tab", workspaceId, paneId, tabId: hostTabId }, "ui");
+    try {
+      await close();
+      expect(mocks.killSession).not.toHaveBeenCalled();
+      expect(loginTab()).toEqual(tab);
+    } finally {
+      cancel(false);
+      await other;
+      useComposerStore.getState().clearDraft(hostSessionId);
+    }
+    const retry = mocks.pushToast.mock.calls.at(-1)!;
+    expect(retry[0]).toContain("閉じている");
+    expect(retry[2].label).toBe("タブを閉じる");
+    await retry[2].run();
+    expect(mocks.killSession).toHaveBeenCalledExactlyOnceWith(tab.sessionId);
+  });
+
+  it("offers another try when a draft appears during trial close confirmation", async () => {
+    const { tab, close } = await signIn();
+    const wire = await import("../../src/lib/agentWireProduct");
+    vi.spyOn(wire, "agentWireTrialBoot").mockReturnValue({ runningEnabled: true, generation: "test" });
+    vi.spyOn(wire, "prepareTrialClose").mockResolvedValue({
+      operation: "login", phase: "confirm", targets: [], trialTabs: [], trialTargets: [],
+    });
+    const cancel = vi.spyOn(wire, "cancelTrialClose").mockResolvedValue(undefined);
+    usePaneMetadataStore.getState().setLiveAgent(tab.sessionId, "agy", true);
+    mocks.confirmDialog.mockImplementationOnce(async () => {
+      useComposerStore.getState().setDraft(tab.sessionId, "new draft");
+      return true;
+    });
+    try {
+      await close();
+      expect(cancel).toHaveBeenCalledWith("login");
+      expect(mocks.killSession).not.toHaveBeenCalled();
+      expect(loginTab()).toEqual(tab);
+      expect(useComposerStore.getState().draftBySession[tab.sessionId]).toBe("new draft");
+      const retry = mocks.pushToast.mock.calls.at(-1)!;
+      expect(retry[0]).toContain("タブの状態が変わったか");
+      expect(retry[0]).toContain("もう一度");
+      expect(retry[2].label).toBe("タブを閉じる");
+    } finally {
+      useComposerStore.getState().clearDraft(tab.sessionId);
+      usePaneMetadataStore.getState().removeMetadata(tab.sessionId);
+    }
+  });
+
+  it("keeps the login tab and shows the standard retry if stopping fails", async () => {
+    const { tab, close } = await signIn();
+    mocks.killSession.mockRejectedValueOnce(new Error("denied"));
+    await close();
+    expect(loginTab()).toEqual(tab);
+    const failure = mocks.pushToast.mock.calls.at(-1)!;
+    expect(failure[0]).toContain("終了できなかった");
+    expect(failure[2].label).toBe("もう一度閉じる");
+  });
+
+  it("waits for a readable baseline and announces only the later account change", async () => {
+    mocks.listGeminiAccounts
+      .mockResolvedValueOnce(accounts(null, "read failed"))
+      .mockResolvedValue(accounts("a@example.test"));
+    await openGeminiLogin();
+    await poll();
+    expect(announced()).toEqual([]);
+
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("b@example.test"));
+    await poll();
+    await poll();
+    expect(announced()).toHaveLength(1);
+    expect(announced()[0][0]).toContain("b@example.test");
+  });
+
+  it("keeps a known account across an unreadable poll", async () => {
+    mocks.listGeminiAccounts.mockResolvedValue(accounts("a@example.test"));
+    await openGeminiLogin();
+    mocks.listGeminiAccounts.mockResolvedValueOnce(accounts(null, "read failed"));
+    await poll();
+    await poll();
+    expect(announced()).toEqual([]);
   });
 
   it.each([
     ["signing out first", accounts(null)],
-    ["an unusable saved sign-in", accounts(null, "cli_account.error.gemini_identity_invalid")],
+    ["an unusable saved sign-in", accounts(null, "cli_account.error.gemini_identity_invalid", true)],
   ])("announces a sign-in that follows %s", async (_name, before) => {
     mocks.listGeminiAccounts.mockResolvedValue(before);
     await openGeminiLogin();

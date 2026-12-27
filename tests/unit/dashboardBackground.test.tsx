@@ -36,12 +36,13 @@ describe("dashboard artwork", () => {
     expect(css).toMatch(/@media\s*\(forced-colors:\s*active\)\s*\{\s*\.cmux-dashboard-view\[data-dashboard-background="true"\]\s*\{\s*background:\s*var\(--cmux-bg-solid\)/);
   });
 
-  it("keeps the main sidebar, divider, workspace and status bar behind the artwork out of view", () => {
+  it("keeps the main sidebar, divider, workspace, stopped conversations and status bar behind the artwork out of view", () => {
     const shell = readFileSync("src/components/layout/AppShell.tsx", "utf8");
     const css = readFileSync("src/components/dashboard/DashboardBackground.css", "utf8");
     expect(shell.match(/<AppBackgroundLayer\b/g)).toHaveLength(1);
     expect(shell).toContain('dashboardOpen && themeBackground.showOnDashboard === true');
-    expect(shell.match(/data-dashboard-underlay=/g)).toHaveLength(4);
+    expect(shell.match(/data-dashboard-underlay=/g)).toHaveLength(5);
+    expect(shell).toMatch(/<div data-dashboard-underlay=\{dashboardWallpaper \|\| undefined\}>\s*<ResumeSessionsPanel \/>/);
     expect(css).toContain("[data-dashboard-underlay], [data-sidebar-resizer], .cmux-grouping-status-bar");
     expect(css).toContain("opacity: 0");
     expect(css).toContain("visibility: hidden");

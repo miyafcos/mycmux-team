@@ -36,7 +36,7 @@ impl Child for FakeChild {
     }
 
     fn process_id(&self) -> Option<u32> {
-        None
+        Some(42)
     }
 
     #[cfg(windows)]
@@ -86,6 +86,46 @@ fn confirmed_exit_does_not_send_a_second_stop_on_drop() {
 #[test]
 fn unmodified_session_drop_stops_the_legacy_child() {
     let (session, probe) = fixture();
+    drop(session);
+    assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn closing_a_polled_exit_never_signals_the_released_pid() {
+    let (session, probe) = fixture();
+    assert_eq!(session.process_id(), Some(42));
+    probe.exited.store(true, Ordering::SeqCst);
+    probe.denied.store(true, Ordering::SeqCst);
+    assert!(session.poll_exited());
+    assert_eq!(session.process_id(), None);
+    session.kill().unwrap();
+    drop(session);
+    assert_eq!(probe.requests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn first_close_checks_for_exit_even_before_the_next_poll() {
+    for eof in [false, true] {
+        let (session, probe) = fixture();
+        if eof {
+            session.exit_state.mark_exited();
+        }
+        probe.exited.store(true, Ordering::SeqCst);
+        probe.denied.store(true, Ordering::SeqCst);
+        session.kill().unwrap();
+        assert_eq!(session.process_id(), None);
+        drop(session);
+        assert_eq!(probe.requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn closing_after_eof_stops_a_live_child_but_drop_skips_it_after_exit() {
+    let (session, probe) = fixture();
+    session.exit_state.mark_exited();
+    session.kill().unwrap();
+    assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
+    probe.exited.store(true, Ordering::SeqCst);
     drop(session);
     assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
 }

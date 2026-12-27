@@ -17,13 +17,14 @@ export const OPERATOR_FOCUS_ACCEPTED_EVENT = "mycmux:web-pane-operator-focus-acc
 export const OPERATOR_FOCUS_WINDOW_EVENT = "mycmux:web-pane-operator-focus-window";
 const OPERATOR_FOCUS_RESULT_EVENT = "mycmux:web-pane-operator-focus-result";
 const OPERATOR_FOCUS_RESULT_TIMEOUT_MS = 3_000;
-export const OCCLUDER_SELECTOR = [
+const overlays = [
   ".cmux-overlay-backdrop",
   ".cmux-popover-panel",
   "[aria-modal='true']",
   "[role='menu']",
-  "[data-cmux-native-webview-occluder]",
 ].join(",");
+export const OCCLUDER_SELECTOR = `${overlays},[data-cmux-native-webview-occluder]`;
+export const WEB_FOCUS_BLOCKERS = `${overlays},[data-cmux-native-webview-occluder]:not([data-pane-hover-focus-ignore='resume']),#tab-sweep-panel`;
 
 type OperatorFocusRequest =
   | { tabId: string; targetTabId: string; requestId: string }
@@ -90,7 +91,7 @@ export function isOperatorFocusBlocked(dragBlocked = usePaneDragStore.getState()
   return useDashboardViewStore.getState().open
     || useUiStore.getState().isKeybindingsOpen
     || dragBlocked || grouping.operation !== null || grouping.transitionDepth > 0
-    || document.querySelector(OCCLUDER_SELECTOR + ",#tab-sweep-panel") !== null;
+    || document.querySelector(WEB_FOCUS_BLOCKERS) !== null;
 }
 
 export async function findOperatorFocusWindow(targetTabId: string): Promise<string | null> {

@@ -1,0 +1,5 @@
+{"t":-43000,"src":"record","row":{"type":"turn_started","turn_number":2,"ts":"2026-01-04T23:59:17.000Z"}}
+{"t":17458,"src":"record","row":{"type":"permission_requested","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:17.458Z"}}
+{"t":22055,"src":"record","row":{"type":"permission_resolved","decision":"allow","wait_ms":4596,"tool_name":"run_terminal_command","ts":"2026-01-05T00:00:22.055Z"}}
+{"t":41325,"src":"record","row":{"type":"tool_completed","outcome":"success","tool_name":"run_terminal_command","ts":"2026-01-05T00:00:41.325Z"}}
+{"t":106913,"src":"record","row":{"type":"turn_ended","outcome":"completed","ts":"2026-01-05T00:01:46.913Z"}}

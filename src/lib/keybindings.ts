@@ -64,9 +64,9 @@ export const KEYBINDING_CATEGORY_LABEL: Record<KeybindingCategory, string> = {
 };
 
 export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
-  { action: "sidebar.toggle", title: "サイドバーの表示切り替え", category: "Global", defaultShortcut: "ctrl+b" },
+  { action: "sidebar.toggle", title: "左の一覧を出す・しまう", category: "Global", defaultShortcut: "ctrl+b" },
   { action: "settings.keybindings", title: "キーボードショートカットを開く", category: "Global", defaultShortcut: "ctrl+," },
-  { action: "crsm.palette", title: "セッションを続きから開く", category: "Global", defaultShortcut: "ctrl+p" },
+  { action: "crsm.palette", title: "前の会話の一覧を開く", category: "Global", defaultShortcut: "ctrl+p" },
   { action: "tab.sweep", title: "タブ掃除を開く", category: "Global", defaultShortcut: "ctrl+shift+k" },
   { action: "dashboard.open", title: "ダッシュボードを開く", category: "Global", defaultShortcut: "ctrl+shift+g" },
   { action: "dashboard.column.prev", title: "ダッシュボードの左の列へ", category: "Global", defaultShortcut: "ctrl+shift+arrowleft" },
@@ -100,9 +100,9 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
   { action: "pane.close", title: "表示中のタブを閉じる", category: "Pane", defaultShortcut: "ctrl+alt+w" },
   { action: "pane.reopen", title: "閉じたタブを開き直す", category: "Pane", defaultShortcut: "ctrl+shift+t" },
   { action: "pane.zoom.toggle", title: "このタブだけ表示・元の表示に戻す", category: "Pane", defaultShortcut: "ctrl+shift+enter" },
-  { action: "pane.tab.next", title: "同じ場所の次のタブ", category: "Pane", defaultShortcut: "ctrl+alt+pagedown" },
-  { action: "pane.tab.prev", title: "同じ場所の前のタブ", category: "Pane", defaultShortcut: "ctrl+alt+pageup" },
-  { action: "pane.attention.next", title: "次の要対応へ", category: "Pane", defaultShortcut: "ctrl+alt+a" },
+  { action: "pane.tab.next", title: "同じ枠の次のタブ", category: "Pane", defaultShortcut: "ctrl+alt+pagedown" },
+  { action: "pane.tab.prev", title: "同じ枠の前のタブ", category: "Pane", defaultShortcut: "ctrl+alt+pageup" },
+  { action: "pane.attention.next", title: "次の要対応のタブへ", category: "Pane", defaultShortcut: "ctrl+alt+a" },
   { action: "pane.tab.pin.toggle", title: "表示中のタブを並びの先頭に固定", category: "Pane", defaultShortcut: "ctrl+alt+p" },
 
   { action: "terminal.search", title: "端末内を検索", category: "Terminal", defaultShortcut: "ctrl+shift+f" },
@@ -153,7 +153,8 @@ function normalizeKey(key: string): string {
 }
 
 export function normalizeShortcut(shortcut: string): string {
-  const rawParts = shortcut
+  // A trailing "+" key must survive splitting on the modifier separator.
+  const rawParts = shortcut.trim().replace(/(^|\+)\+$/, "$1plus")
     .split("+")
     .map((p) => p.trim().toLowerCase())
     .filter(Boolean);
@@ -162,8 +163,9 @@ export function normalizeShortcut(shortcut: string): string {
   let key = "";
 
   for (const part of rawParts) {
-    if (part === "cmd") {
-      mods.add("meta");
+    if (part === "altgraph") continue;
+    if (part === "cmd" || part === "control") {
+      mods.add(part === "cmd" ? "meta" : "ctrl");
       continue;
     }
     if (MOD_ORDER.includes(part)) {
@@ -174,7 +176,7 @@ export function normalizeShortcut(shortcut: string): string {
   }
 
   const orderedMods = MOD_ORDER.filter((m) => mods.has(m));
-  return key ? [...orderedMods, key].join("+") : orderedMods.join("+");
+  return key ? [...orderedMods, key].join("+") : "";
 }
 
 /** `e.code` values that stand for a key our shortcut strings spell by name. */
@@ -197,6 +199,7 @@ const NAMED_EVENT_CODES: Record<string, string> = {
   Home: "home",
   Insert: "insert",
   Minus: "-",
+  NumpadAdd: "plus",
   NumpadEnter: "enter",
   PageDown: "pagedown",
   PageUp: "pageup",
@@ -247,8 +250,7 @@ export function shortcutCandidatesFromKeyboardEvent(
   if (e.shiftKey) mods.push("shift");
   if (e.metaKey) mods.push("meta");
   const key = normalizeKey(e.key);
-  const isModifierOnly = ["control", "alt", "shift", "meta"].includes(key);
-  if (isModifierOnly) return [normalizeShortcut(mods.join("+"))];
+  if (["control", "alt", "altgraph", "shift", "meta"].includes(key)) return [];
 
   const fromKey = normalizeShortcut([...mods, key].join("+"));
   if (!isMac || !e.altKey) return [fromKey];
@@ -258,7 +260,7 @@ export function shortcutCandidatesFromKeyboardEvent(
 }
 
 export function shortcutFromKeyboardEvent(e: KeyboardEvent): string {
-  return shortcutCandidatesFromKeyboardEvent(e)[0]!;
+  return shortcutCandidatesFromKeyboardEvent(e)[0] ?? "";
 }
 
 /**
@@ -314,7 +316,7 @@ export function shortcutMatchesEvent(
   eventShortcut: string,
   isMac: boolean,
 ): boolean {
-  if (!normalized) return false;
+  if (!normalized || !eventShortcut) return false;
   return effectiveShortcut(normalized, isMac) === eventShortcut;
 }
 
@@ -326,6 +328,69 @@ export function eventMatchesShortcut(e: KeyboardEvent, shortcut?: string): boole
 
 export function getActionDefinition(action: KeybindingActionId): KeybindingDefinition {
   return KEYBINDING_DEFINITIONS.find((d) => d.action === action)!;
+}
+
+// Only navigation and opening a surface may interrupt a draft. Check the
+// actual chord too: the user can bind any action to a text editing key.
+const COMPOSER_ACTIONS = new Set<KeybindingActionId>([
+  "sidebar.toggle", "settings.keybindings", "crsm.palette", "tab.sweep", "dashboard.open",
+  "workspace.new.advanced", "workspace.next", "workspace.prev",
+  "workspace.jump.1", "workspace.jump.2", "workspace.jump.3", "workspace.jump.4",
+  "workspace.jump.5", "workspace.jump.6", "workspace.jump.7", "workspace.jump.8", "workspace.jump.9",
+  "pane.focus.left", "pane.focus.right", "pane.focus.up", "pane.focus.down",
+  "pane.tab.next", "pane.tab.prev", "pane.attention.next", "pane.reopen",
+  "terminal.search", "composer.focus",
+]);
+
+export function canRunInComposer(event: KeyboardEvent, action: KeybindingActionId): boolean {
+  if (!COMPOSER_ACTIONS.has(action) || (!event.ctrlKey && !event.metaKey)) return false;
+  if (event.isComposing || event.keyCode === 229 || event.key === "Process") return false;
+  const key = event.key.toLowerCase();
+  if (["enter", "escape", "backspace", "delete", "insert", "home", "end", " "].includes(key)) return false;
+  if (event.altKey) {
+    if (event.metaKey && event.code === "KeyV") return false;
+    return key.length !== 1 || !event.getModifierState("AltGraph");
+  }
+  return !["a", "c", "v", "x", "z", "y", "arrowleft", "arrowright", "arrowup", "arrowdown", "pageup", "pagedown"].includes(key);
+}
+
+const BROWSER_COMMAND_KEYS = new Set([
+  "p", "f", "g", "j", "r", "s", "o", "u", "h", "l", "d", "t", "w", "n",
+  "+", "=", "-", "_", "0", "add", "subtract",
+]);
+
+/**
+ * Stops the browser keys WebView2 brings along (print, find, reload, zoom).
+ *
+ * WKWebView has none of them, and WebKit offers a Command key to the app menu only when the page
+ * lets it through: cancelling one on macOS takes ⌘W, ⌘H, ⌘0 and ⌃⌘F away from the menu
+ * (`src-tauri/src/commands/menu.rs`).
+ */
+export function preventBrowserShortcut(event: KeyboardEvent): void {
+  if (IS_MAC) return;
+  // Forwarded events on window/document must leave the original page alone.
+  if (event.defaultPrevented || event.target === window || event.target === document) return;
+  const key = event.key.toLowerCase();
+  const command = event.ctrlKey;
+  if (key === "f3" || key === "f5" || key === "f7" || key === "f11" || key === "f12"
+    || (event.altKey && !command && ["arrowleft", "arrowright", "home"].includes(key))
+    || (command && !event.altKey && (BROWSER_COMMAND_KEYS.has(key)
+      || event.code === "NumpadAdd" || event.code === "NumpadSubtract"
+      || (event.shiftKey && key === "i")))) {
+    // The transcript handles its own Find before bubbling. Its search box
+    // stops propagation at document capture, as do some dialog editors.
+    if (event.eventPhase === Event.CAPTURING_PHASE && event.target instanceof Element
+      && event.target.closest("[data-terminal-transcript-panel]")
+      && !event.target.closest("[data-transcript-search]")) return;
+    event.preventDefault();
+  }
+}
+
+// All app windows load the bindings, including torn-out windows without
+// AppShell. Embedded documents have their own window and keyboard defaults.
+if (typeof window !== "undefined" && window === window.top && import.meta.env.PROD) {
+  window.addEventListener("keydown", preventBrowserShortcut, true);
+  window.addEventListener("keydown", preventBrowserShortcut);
 }
 
 export function isEditableTarget(target: EventTarget | null): boolean {
@@ -340,12 +405,20 @@ export function isNonTerminalEditor(element: Element | null | undefined): boolea
   return !!element && isEditableTarget(element) && !element.matches(".xterm-helper-textarea");
 }
 
-/** Keys macOS writes as a glyph rather than a word. */
-const MAC_KEY_GLYPHS: Record<string, string> = {
+const KEY_LABELS: Record<string, string> = {
   arrowleft: "←",
   arrowright: "→",
   arrowup: "↑",
   arrowdown: "↓",
+  escape: "Esc",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  plus: "+",
+  space: "Space",
+};
+
+/** Keys macOS writes as a glyph rather than a word. */
+const MAC_KEY_GLYPHS: Record<string, string> = {
   tab: "⇥",
   enter: "↩",
   backspace: "⌫",
@@ -355,14 +428,10 @@ const MAC_KEY_GLYPHS: Record<string, string> = {
   pagedown: "⇟",
   home: "↖",
   end: "↘",
-  space: "Space",
 };
 
 function formatKeyLabel(key: string): string {
-  if (key.startsWith("arrow")) return `Arrow${key.slice(5)}`;
-  if (key === "pageup") return "PageUp";
-  if (key === "pagedown") return "PageDown";
-  if (key === " ") return "Space";
+  if (Object.prototype.hasOwnProperty.call(KEY_LABELS, key)) return KEY_LABELS[key];
   return key.length === 1 ? key.toUpperCase() : key.charAt(0).toUpperCase() + key.slice(1);
 }
 
@@ -419,4 +488,9 @@ export function formatShortcutLabel(shortcut: string): string {
       return formatKeyLabel(p);
     })
     .join("+");
+}
+
+/** "Name (keys)", or just the name for an action that has no key. */
+export function withKey(name: string, label: string): string {
+  return label ? `${name} (${label})` : name;
 }

@@ -36,6 +36,7 @@ vi.mock("../../src/components/layout/tabGrouping", async (importActual) => {
 
 import { tabGroupingStrings } from "../../src/components/dashboard/dashboardStrings";
 import { TabGroupingPanel } from "../../src/components/layout/TabGroupingPanel";
+import { GROUPING_PRESET_STORAGE_KEY } from "../../src/components/layout/tabGrouping";
 import { useLauncherDirsStore } from "../../src/stores/launcherDirsStore";
 const LOCAL_GROUPING_PLAN_TITLE = "今の場所に寄せる";
 import { __resetGroupingPrecomputeForTests } from "../../src/lib/groupingPrecompute";
@@ -148,6 +149,8 @@ async function click(element: HTMLElement): Promise<void> {
 
 beforeEach(() => {
   __resetGroupingPrecomputeForTests();
+  // These tests are about the recommended way; the panel opens on 「種類ごと」.
+  localStorage.setItem(GROUPING_PRESET_STORAGE_KEY, "recommended");
   analysisHarness.calls = 0;
   analysisHarness.release = null;
   analysisHarness.reject = null;

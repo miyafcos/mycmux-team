@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleSocketCommand } from "../../src/components/layout/socketCommands";
 import { evalWebPane } from "../../src/components/workspace/webPaneApi";
+import { usePaneMetadataStore } from "../../src/stores/paneMetadataStore";
 import { useUiStore } from "../../src/stores/uiStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import type { Pane, PaneTab, Workspace } from "../../src/types";
@@ -311,6 +312,14 @@ describe("web socket commands", () => {
     await expect(handleSocketCommand("web.read", { anchorSessionId: "missing" }))
       .rejects.toThrow("web.read found no matching web tab in the target workspace");
     await expect(handleSocketCommand("web.read", { tabId: anchor.id })).rejects.toThrow("web tab not found");
+  });
+
+  it("releases the page title when closing a browser through the API", async () => {
+    const browser = webTab("browser", "browser");
+    useWorkspaceListStore.setState({ workspaces: [workspace("active", [pane("active-pane", [anchor, browser])])] });
+    usePaneMetadataStore.getState().setVolatileMetadata(browser.sessionId, { browserTitle: "資料" });
+    await handleSocketCommand("web.close", { tabId: browser.id });
+    expect(usePaneMetadataStore.getState().volatileMetadata[browser.sessionId]).toBeUndefined();
   });
 
   it("closes only Web tabs and preserves the terminal", async () => {

@@ -1592,7 +1592,7 @@ fn samehome_ailog_counts_mycmux_vscode_once_as_other() {
 }
 
 #[test]
-fn catalog_v3_prices_new_and_appended_sessions_without_repricing_untouched_history() {
+fn catalog_v3_prices_new_and_appended_sessions_and_repairs_untouched_history_in_background() {
     let fixture = Fixture::new();
     let conn = fixture.conn();
     conn.execute("DELETE FROM price WHERE model IN ('gpt-6.2-astra', 'gpt-6.2-sol')", []).unwrap();
@@ -1619,11 +1619,11 @@ fn catalog_v3_prices_new_and_appended_sessions_without_repricing_untouched_histo
         conn.query_row("SELECT value FROM index_state WHERE key=?1", [key], |r| r.get(0))
             .unwrap()
     };
-    let generation = state("price_generation");
+    let generation = state("price_generation").parse::<u64>().unwrap();
     crate::ailog::schema::init(&conn).unwrap();
     crate::ailog::migrate::apply(&conn).unwrap();
     assert_eq!(state("price_catalog_version"), "3");
-    assert_eq!(state("price_generation"), generation);
+    assert_eq!(state("price_generation"), (generation + 1).to_string());
 
     let turns = |id: &str| -> Vec<(String, String, f64)> {
         let mut stmt = conn.prepare(
@@ -1653,6 +1653,9 @@ fn catalog_v3_prices_new_and_appended_sessions_without_repricing_untouched_histo
         assert!((cost - expected).abs() < 1e-12);
     }
     assert_eq!(turns("N42-untouched"), untouched);
+    assert!(crate::ailog::migrate::reprice_batch(&conn).unwrap());
+    assert_eq!(turns("N42-untouched"), new);
+    assert_eq!(turns("N42-active"), active);
 
     // The series query groups by the persisted family; raw groups use model IDs.
     for (group_by, expected) in [
@@ -1662,7 +1665,7 @@ fn catalog_v3_prices_new_and_appended_sessions_without_repricing_untouched_histo
         let options = query::SeriesOptions { group_by: group_by.into(), ..Default::default() };
         let series = query::series(&conn, &all_time(), &Filters::default(), &options, NOW).unwrap();
         let groups = series.buckets.iter().flat_map(|bucket| &bucket.groups).collect::<Vec<_>>();
-        assert!(groups.iter().any(|group| group.group == "gpt-6.2-astra"));
+        assert_eq!(groups.iter().any(|group| group.group == "gpt-6.2-astra"), group_by == "model_raw");
         assert!(groups.iter().any(|group| group.group == expected));
     }
 }

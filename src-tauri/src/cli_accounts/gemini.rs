@@ -84,6 +84,7 @@ pub(crate) fn credential_wanted() -> bool {
 }
 
 pub const ERR_GEMINI_UNSUPPORTED: &str = "cli_account.error.gemini_unsupported";
+pub const ERR_GEMINI_TRIAL: &str = "cli_account.error.gemini_trial";
 pub const ERR_GEMINI_CREDENTIAL_UNREADABLE: &str = "cli_account.error.gemini_credential_unreadable";
 pub const ERR_GEMINI_IDENTITY_INVALID: &str = "cli_account.error.gemini_identity_invalid";
 pub const ERR_GEMINI_SWITCH_ROLLED_BACK: &str = "cli_account.error.gemini_switch_rolled_back";
@@ -286,10 +287,10 @@ pub fn list(base: &Path, store: &dyn CredentialStore) -> Result<GeminiAccounts, 
     Ok(GeminiAccounts { profiles: file.profiles, live, supported: true })
 }
 
-pub fn unsupported() -> GeminiAccounts {
+pub fn unsupported(reason: &str) -> GeminiAccounts {
     GeminiAccounts {
         profiles: Vec::new(),
-        live: GeminiLive { present: false, email: None, matched_profile_id: None, error: Some(ERR_GEMINI_UNSUPPORTED.into()) },
+        live: GeminiLive { present: false, email: None, matched_profile_id: None, error: Some(reason.into()) },
         supported: false,
     }
 }

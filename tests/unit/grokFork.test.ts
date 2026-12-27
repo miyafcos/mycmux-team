@@ -48,6 +48,6 @@ describe("Grok fork tab", () => {
     useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata("pty", { agentKind: "grok", agentSessionId: COPY });
 
     expect(forkTab().commandArgv).toBeUndefined();
-    expect([launch().launchCommand, ...launch().launchArgs]).toEqual(["grok", "--no-alt-screen", "--resume", COPY]);
+    expect([launch().launchCommand, ...launch().launchArgs]).toEqual(["grok", "--no-alt-screen", "--permission-mode", "auto", "--resume", COPY]);
   });
 });

@@ -138,7 +138,11 @@ describe("skills manager stage 1", () => {
     await panel(); const surface = document.querySelector<HTMLElement>(".skills-panel")!;
     await act(async () => surface.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }))); expect(document.activeElement?.getAttribute("aria-label")).toBe(s.search);
     await act(async () => surface.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))); expect(document.querySelector('[role="option"][aria-selected="true"]')?.textContent).toContain("beta");
-    await act(async () => document.querySelector<HTMLInputElement>(`input[aria-label="${s.search}"]`)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const search = document.querySelector<HTMLInputElement>(`input[aria-label="${s.search}"]`)!;
+    // On a Mac the Enter that accepts a conversion comes after its end, marked only by the key code.
+    await act(async () => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })));
+    expect(document.activeElement).toBe(search);
+    await act(async () => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     expect(document.activeElement?.textContent).toBe(s.tabs.content);
     await act(async () => surface.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true }))); expect(mocks.launch).toHaveBeenCalledWith(expect.objectContaining({ id: "beta" }), "claude");
     await act(async () => surface.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true, bubbles: true }))); expect(mocks.launch).toHaveBeenCalledWith(expect.objectContaining({ id: "beta" }), "codex");

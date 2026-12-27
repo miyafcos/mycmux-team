@@ -48,7 +48,7 @@ export function MinimapPaneCell({ cell, workspaceId, selectedTabId, selectedTabI
     <div
       className={`cmux-minimap-pane-grip${cell.chips.length === 0 ? " is-empty" : ""}`}
       data-minimap-pane-grip=""
-      title={cell.chips.length === 0 ? undefined : cell.chips.length > 1 ? "このタブと裏のタブを移動" : "このタブを移動"}
+      title={cell.chips.length === 0 ? undefined : cell.chips.length > 1 ? "この場所のタブをまとめて移動" : "このタブを移動"}
       aria-hidden="true"
     />
     {cell.chips.length === 0 ? <span className="cmux-minimap-pane-empty">空き位置</span> : null}

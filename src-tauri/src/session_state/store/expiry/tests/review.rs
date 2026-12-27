@@ -29,7 +29,7 @@ fn capture(f: &Fixture) -> Arc<Mutex<Vec<super::super::super::super::ProjectedSe
         let inner = weak.upgrade().unwrap();
         assert!(matches!(inner.operation_gate.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
         assert!(matches!(inner.sessions.try_get_mut(&projection.view.session_id), dashmap::try_result::TryResult::Present(_)));
-        let current = inner.sessions.get(&projection.view.session_id).unwrap().projected();
+        let current = inner.sessions.get(&projection.view.session_id).unwrap().projected(0);
         assert_eq!(current.view, projection.view);
         assert_eq!(current.ui_state, projection.ui_state);
         output.lock().unwrap().push(projection.clone());
@@ -73,7 +73,7 @@ fn freshness_ingestion_case(hook: bool, duplicate: bool, clear: bool) {
     let projections = captured.lock().unwrap().clone();
     assert!(projections.iter().all(|p| p.ui_state != UiSessionState::Idle),
         "QX1: an ordinary ingestion published Idle while same-epoch reader output was 1 ms old: {projections:?}");
-    let current = f.store.inner.sessions.get(SESSION).unwrap().projected();
+    let current = f.store.inner.sessions.get(SESSION).unwrap().projected(0);
     assert_eq!(current.ui_state, UiSessionState::Working);
     assert_eq!(current.view.attention.kind, AttentionKind::None);
     drop(current);

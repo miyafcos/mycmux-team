@@ -463,7 +463,7 @@ describe("configuration subscriptions", () => {
     mocks.invoke.mockClear();
     useAiSettingsStore.getState().setAiEnabled(false);
     await flushConfiguration();
-    expect(mocks.invoke).toHaveBeenCalledWith("configure_presend_reading", { enabled: false, provider: "claude" });
+    expect(mocks.invoke).toHaveBeenCalledWith("configure_presend_reading", expect.objectContaining({ enabled: false }));
     mocks.invoke.mockClear();
     expect(await requestPresendReading("off", "tab-a", "draft", "claude", () => true)).toBeNull();
     expect(mocks.invoke.mock.calls.some(([name]) => name === "get_live_events" || name === "run_presend_reading")).toBe(false);

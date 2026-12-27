@@ -60,7 +60,7 @@ function setControlValue(element: HTMLInputElement | HTMLSelectElement, value: s
 
 function agentSelect(index = 0): HTMLSelectElement {
   const selects = Array.from(container.querySelectorAll("select")).filter((select) =>
-    Array.from(select.options).some((option) => option.textContent?.includes("Launch Menu")),
+    Array.from(select.options).some((option) => option.value === "shell"),
   );
   const select = selects[index];
   if (!select) throw new Error(`no agent select at slot ${index}`);
@@ -76,7 +76,7 @@ function modelInput(index = 0): HTMLInputElement {
 
 function effortSelect(index = 0): HTMLSelectElement {
   const selects = Array.from(container.querySelectorAll("select")).filter((select) =>
-    Array.from(select.options).some((option) => option.value === "" && option.textContent === "effort (default)"),
+    Array.from(select.options).some((option) => option.value === "" && option.textContent === "思考量（既定）"),
   );
   const select = selects[index];
   if (!select) throw new Error(`no effort select at slot ${index}`);
@@ -94,12 +94,18 @@ function clickLaunch() {
 }
 
 describe("WorkspaceSetup", () => {
+  it("shows the grid dimensions in Japanese", () => {
+    renderDialog({});
+    const buttons = Array.from(container.querySelectorAll("button"), button => button.textContent);
+    expect(buttons).toEqual(expect.arrayContaining(["1画面", "2列", "2行", "3列×2行"]));
+  });
+
   it("offers the launcher menu, a shell, and every launchable agent", () => {
     renderDialog({});
     const labels = Array.from(agentSelect().options).map((option) => option.textContent);
     expect(labels).toEqual([
-      "> Launch Menu",
-      "$ Shell",
+      "> 起動メニュー",
+      "$ シェル",
       "Claude Code",
       "Codex",
       "claude-codex",
@@ -111,6 +117,52 @@ describe("WorkspaceSetup", () => {
     ]);
     // Web rows need a webview, not a PTY, so the dialog must not offer them.
     expect(labels.some((label) => label?.includes("(Web)"))).toBe(false);
+  });
+
+  it("focuses the name on open and returns to the previous input on Escape after composition", async () => {
+    const onLaunch = vi.fn();
+    const show = (open: boolean): void => root.render(<>
+      <textarea />
+      {open && <WorkspaceSetup onLaunch={onLaunch} onCancel={() => show(false)} />}
+    </>);
+    act(() => show(false));
+    const editor = container.querySelector("textarea")!;
+    editor.focus();
+    act(() => show(true));
+    const name = container.querySelector("input")!;
+    expect(document.activeElement).toBe(name);
+    const escape = (isComposing: boolean) => new KeyboardEvent("keydown", {
+      key: "Escape", isComposing, bubbles: true, cancelable: true,
+    });
+    act(() => { name.dispatchEvent(escape(true)); });
+    expect(document.activeElement).toBe(name);
+    act(() => { name.dispatchEvent(escape(false)); });
+    await Promise.resolve();
+    expect(name.isConnected).toBe(false);
+    expect(document.activeElement).toBe(editor);
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
+
+  it("opens the named workspace from the keyboard", () => {
+    const onLaunch = vi.fn();
+    renderDialog({ onLaunch });
+    const name = container.querySelector("input")!;
+    expect(document.activeElement).toBe(name);
+    setControlValue(name, "資料");
+    act(() => { name.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ name: "資料" }));
+  });
+
+  it.each(["name", "folder"])("does not open the workspace for the Enter that accepts a conversion on a Mac in the %s", field => {
+    const onLaunch = vi.fn();
+    renderDialog({ onLaunch });
+    const input = container.querySelectorAll("input")[field === "name" ? 0 : 1];
+    setControlValue(input, "ひかりスタ");
+    const press = (keyCode: number) => act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode, bubbles: true })); });
+    press(229);
+    expect(onLaunch).not.toHaveBeenCalled();
+    press(13);
+    expect(onLaunch).toHaveBeenCalledOnce();
   });
 
   it("seeds the folder and names the workspace after it", () => {

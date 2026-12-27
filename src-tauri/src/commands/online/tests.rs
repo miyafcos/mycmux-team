@@ -581,7 +581,9 @@
         let copied = joined.agent_kind.transcript_root(home)
             .join(sanitize_project_dir(&joined.resolved_cwd))
             .join(format!("{resumed}.jsonl"));
-        assert_eq!(fs::read_to_string(copied).unwrap(), contents);
+        assert_ne!(resumed, id);
+        assert_eq!(fs::read_to_string(copied).unwrap(), contents.replace(&id, &resumed));
+        assert_eq!(fs::read_to_string(restored.join(&transcript)).unwrap(), contents);
     }
 
     #[test]
@@ -607,7 +609,7 @@
         assert_eq!(first.agent_kind, SavepointAgentKind::ClaudeCodex);
         assert_ne!(first.resume_session_id, second.resume_session_id);
         let resumed = first.resume_session_id.as_deref().unwrap();
-        assert_eq!(first.command_argv, vec!["claude-codex", "--resume", resumed, "--fork-session"]);
+        assert_eq!(first.command_argv, vec!["claude-codex", "--resume", resumed]);
         assert!(SavepointAgentKind::ClaudeCodex.transcript_root(&home).join(sanitize_project_dir(&first.resolved_cwd)).join(format!("{resumed}.jsonl")).is_file());
         assert!(!native_root.exists());
         manifest["claude_session_id"] = serde_json::json!(id);
@@ -654,21 +656,41 @@
         assert_eq!(first_session_id.as_bytes()[14], b'4');
         assert_eq!(
             first.command_argv,
-            vec!["claude", "--resume", first_session_id, "--fork-session"]
+            vec!["claude", "--resume", first_session_id]
         );
         assert_eq!(first.agent_kind, SavepointAgentKind::Claude);
         let transplanted = projects_dir
             .join(sanitize_project_dir(&first.resolved_cwd))
             .join(format!("{first_session_id}.jsonl"));
-        assert_eq!(
-            fs::read_to_string(transplanted).unwrap(),
-            fs::read_to_string(
-                bundle
-                    .join("transcript")
-                    .join("24680000-0000-4000-8000-000000000001.jsonl")
-            )
-            .unwrap()
-        );
+        let original = "24680000-0000-4000-8000-000000000001";
+        let source = fs::read_to_string(bundle.join("transcript").join(format!("{original}.jsonl"))).unwrap();
+        assert!(source.contains(original));
+        assert_ne!(first_session_id, original);
+        assert_eq!(fs::read_to_string(transplanted).unwrap(), source.replace(original, first_session_id));
+    }
+
+    #[test]
+    fn full_join_keeps_the_published_copy_id_through_launch_preparation() {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        let bundle = home.join("bundle");
+        copy_fixture_bundle(&bundle);
+        let config = home.join("savepoint.json");
+        fs::write(&config, serde_json::json!({"local_dir": home}).to_string()).unwrap();
+        let projects = home.join("projects");
+        let joined = join_savepoint_full_from_config(&bundle, &config, home, &projects).unwrap();
+        let id = joined.resume_session_id.as_deref().unwrap();
+        let path = projects.join(sanitize_project_dir(&joined.resolved_cwd)).join(format!("{id}.jsonl"));
+        assert!(path.is_file());
+
+        let (command, args) = joined.command_argv.split_first().unwrap();
+        let mut args = args.to_vec();
+        let runtime = crate::test_profile::runtime_dir_from(home.to_path_buf());
+        let warning = crate::commands::terminal::claude_launch::prepare(
+            &runtime, command, &mut args, &mut std::collections::HashMap::new(), None,
+        ).unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(args, ["--resume", id]);
     }
 
     #[test]
@@ -884,7 +906,7 @@
         let resume_session_id = result.resume_session_id.as_deref().unwrap();
         assert_eq!(
             result.command_argv,
-            vec!["claude", "--resume", resume_session_id, "--fork-session"]
+            vec!["claude", "--resume", resume_session_id]
         );
         assert!(projects_dir
             .join(sanitize_project_dir(&home.to_string_lossy()))

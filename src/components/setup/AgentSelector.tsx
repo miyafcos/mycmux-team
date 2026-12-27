@@ -31,7 +31,7 @@ const controlStyle: CSSProperties = {
   border: "1px solid var(--cmux-border)",
   borderRadius: 4,
   padding: "4px 8px",
-  fontSize: 12,
+  fontSize: "var(--cmux-text-12)",
   fontFamily: "var(--cmux-font-mono)",
   outline: "none",
   boxSizing: "border-box",
@@ -73,7 +73,7 @@ export default function AgentSelector({ visible, slotIndex, value, onChange, onA
     >
       <span
         style={{
-          fontSize: 11,
+          fontSize: "var(--cmux-text-11)",
           color: "var(--cmux-text-tertiary)",
           fontFamily: "var(--cmux-font-mono)",
           width: 20,
@@ -92,8 +92,8 @@ export default function AgentSelector({ visible, slotIndex, value, onChange, onA
           onChange={(event) => onChange({ target: event.target.value })}
           style={{ ...controlStyle, cursor: "pointer" }}
         >
-          <option value={LAUNCHER_MENU_TARGET} style={optionStyle}>&gt; Launch Menu</option>
-          <option value={SHELL_TARGET} style={optionStyle}>$ Shell</option>
+          <option value={LAUNCHER_MENU_TARGET} style={optionStyle}>{setupStrings.launchMenu}</option>
+          <option value={SHELL_TARGET} style={optionStyle}>{setupStrings.shell}</option>
           {LAUNCHABLE_AGENTS.filter((agent) => serviceVisible(agent.target) || agent.target === value.target).map((agent) => (
             <option key={agent.target} value={agent.target} style={optionStyle}>
               {agent.label}
@@ -142,7 +142,7 @@ export default function AgentSelector({ visible, slotIndex, value, onChange, onA
                 aria-label={setupStrings.paneEffortLabel(slotIndex + 1)}
                 style={{ ...controlStyle, flex: 1, minWidth: 0, cursor: "pointer" }}
               >
-                <option value="" style={optionStyle}>effort (default)</option>
+                <option value="" style={optionStyle}>{setupStrings.effortDefault}</option>
                 {savedEffort && <option value={savedEffort} style={optionStyle}>{savedEffort}</option>}
                 {efforts.map((effort) => (
                   <option key={effort} value={effort} style={optionStyle}>

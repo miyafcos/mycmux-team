@@ -31,6 +31,8 @@ const productionRaceMocks = vi.hoisted(() => ({
   windowLabel: "main",
 }));
 
+// Its one-time question is covered by ailogAutoSummaryNotice.test.ts.
+vi.mock("../../src/components/ailog/autoSummaryNotice", () => ({ offerAutoSummary: vi.fn() }));
 vi.mock("../../src/lib/paneCloseConfirmation", () => ({ confirmPaneClose: vi.fn(async () => true) }));
 
 vi.mock("../../src/lib/appConfirmation", () => ({ cancelAppConfirmations: vi.fn(() => false),
@@ -103,6 +105,7 @@ import {
 } from "../../src/stores/groupingRuntimeStore";
 import { useWorkspaceListStore } from "../../src/stores/workspaceListStore";
 import { useThemeStore } from "../../src/stores/themeStore";
+import { createKeybindingStore, useKeybindingStore } from "../../src/stores/keybindingStore";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import {
   __resetPersistenceCoordinatorForTests,
@@ -114,7 +117,7 @@ import {
   requestImmediatePersist,
   subscribePersistentSchemaState,
 } from "../../src/lib/workspacePersistenceCoordinator";
-import { hashCanonical, type Sha256 } from "../../src/lib/persistentLayoutProjection";
+import { hashCanonical, persistentLayoutProjection, type Sha256 } from "../../src/lib/persistentLayoutProjection";
 import { __resetToastStoreForTests, useToastStore } from "../../src/stores/toastStore";
 import type { Workspace } from "../../src/types";
 import { setWindowRole, hasWindowRole, resetWindowContextCacheForTests } from "../../src/lib/windowContext";
@@ -130,6 +133,7 @@ describe("SocketListener production autosave subscriptions", () => {
   let host: HTMLDivElement | null = null;
   let root: Root | null = null;
   const originalWorkspaceState = useWorkspaceListStore.getState();
+  const originalKeybindingState = useKeybindingStore.getState();
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -164,6 +168,7 @@ describe("SocketListener production autosave subscriptions", () => {
     resetWindowContextCacheForTests();
     __resetToastStoreForTests();
     useWorkspaceListStore.setState(originalWorkspaceState, true);
+    useKeybindingStore.setState(originalKeybindingState, true);
     host?.remove();
     root = null;
     host = null;
@@ -194,6 +199,19 @@ describe("SocketListener production autosave subscriptions", () => {
       const saved = productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0];
       expect(saved?.settings.theme_tweaks.background).toMatchObject({ mode: "solid", surfacePolicy: "direct-v2" });
     }, { timeout: 4000 });
+  });
+
+  it("persists 使わない and restores it in a fresh keybinding store", async () => {
+    await mountWithBackground({ enabled: false, colors: {} });
+    await act(async () => useKeybindingStore.getState().setOverride("tab.sweep", ""));
+    const saved = () => productionRaceMocks.savePersistentData.mock.calls.at(-1)?.[0].settings.keybindings;
+    await vi.waitFor(() => expect(saved()).toEqual({ "tab.sweep": "" }), { timeout: 4000 });
+
+    const restored = createKeybindingStore();
+    expect(restored.getState().keybindings["tab.sweep"]).toBe("ctrl+shift+k");
+    restored.getState().hydrateOverrides(JSON.parse(JSON.stringify(saved())));
+    expect(restored.getState().keybindings["tab.sweep"]).toBe("");
+    expect(restored.getState().getActionsForShortcut("ctrl+shift+k")).toEqual([]);
   });
 
   it("keeps a trial out of concurrent autosaves and saves its version and values together on adoption", async () => {
@@ -524,6 +542,102 @@ describe("SocketListener production autosave subscriptions", () => {
     return registration[1]({ event, id: 0, payload });
   }
 
+  it("tracks the text launcher Grok picker once and refreshes PTY identities in both windows", async () => {
+    const source = quitWorkspace("local");
+    const tab = source.panes[0].tabs[0];
+    tab.agentId = "shell-starter";
+    await mountQuitWindow("main", source);
+    const current = () => useWorkspaceListStore.getState().getWorkspace(source.id)!.panes[0].tabs[0];
+    const opened = () => dispatchQuitTestEvent("grok-picker-opened", { session_id: tab.sessionId });
+    act(() => { opened(); });
+    const marked = current();
+    expect(marked.launchEnv).toEqual({ MYCMUX_RESUME: "grok" });
+    act(() => { opened(); });
+    expect(current()).toBe(marked);
+
+    productionRaceMocks.getWindowFragments.mockResolvedValue([{
+      window_label: "peer", workspaces: [{
+        id: "peer", name: "Peer", grid_template_id: "1x1", created_at: 1,
+        panes: [{ pane_id: "peer-pane", agent_id: "grok", active_tab_id: "peer-tab", tabs: [{
+          type: "terminal", agent_id: "grok", tab_id: "peer-tab", session_id: "peer-pty",
+          agent_kind: "grok", launch_env: { MYCMUX_LAUNCH_TARGET: "grok-resume" },
+        }] }],
+      }],
+    }]);
+    const persist = async (revision: number) => {
+      const snapshot = persistentLayoutProjection(useWorkspaceListStore.getState().workspaces);
+      await act(async () => {
+        await requestImmediatePersist({
+          requestId: `picker-${revision}`, revision, signature: "a".repeat(64) as Sha256,
+          snapshot, snapshotDigest: hashCanonical(snapshot),
+        });
+      });
+      return productionRaceMocks.savePersistentData.mock.calls.at(-1)![0].workspaces;
+    };
+    const before = await persist(1);
+    expect(before[0].panes[0].tabs[0]).toMatchObject({ agent_session_id: null, launch_env: { MYCMUX_RESUME: "grok" } });
+    productionRaceMocks.readAgentSessionMappings.mockResolvedValue({
+      [tab.sessionId]: { agent_kind: "grok", session_id: "selected" },
+      "peer-pty": { agent_kind: "grok", session_id: "latest" },
+    });
+    const after = await persist(2);
+    expect(productionRaceMocks.readAgentSessionMappings).toHaveBeenLastCalledWith(
+      expect.arrayContaining([tab.sessionId, "peer-pty"]),
+    );
+    expect(after[0].panes[0].tabs[0]).toMatchObject({ agent_session_id: "selected", launch_env: null });
+    expect(after[1].panes[0].tabs[0]).toMatchObject({ agent_session_id: "latest", launch_env: null });
+    act(() => {
+      useWorkspaceListStore.getState().setPaneAgentSessionFromMetadata(tab.sessionId, {
+        agentKind: "grok", agentSessionId: "selected",
+      });
+      opened();
+    });
+    expect(current().agentSessionId).toBe("selected");
+  });
+
+  it.each(["monitor", "close"])("keeps a text picker closed after the %s observation confirms exit", async path => {
+    const { applyPtyMetadata } = await import("../../src/lib/liveAgentMetadata");
+    const source = quitWorkspace(`grok-exit-${path}`);
+    const tab = source.panes[0].tabs[0];
+    tab.agentId = "shell-starter";
+    await mountQuitWindow("main", source);
+    const shell = { session_id: tab.sessionId, cwd: "/work", process_name: "bash",
+      agent_active: false, live_agent_kind: null };
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      act(() => {
+        dispatchQuitTestEvent("grok-picker-opened", { session_id: tab.sessionId });
+        applyPtyMetadata({ ...shell, agent_active: true, live_agent_kind: "grok" });
+        applyPtyMetadata(shell);
+      });
+      const current = () => useWorkspaceListStore.getState().getWorkspace(source.id)!.panes[0].tabs[0];
+      expect(current().launchEnv?.MYCMUX_RESUME).toBe("grok");
+      productionRaceMocks.readAgentSessionMappings.mockResolvedValue({
+        [tab.sessionId]: { agent_kind: "grok", session_id: "old-request" },
+      });
+      clock.mockReturnValue(start + 8_000);
+      if (path === "close") {
+        const { confirmPaneClose } = await import("../../src/lib/paneCloseConfirmation");
+        productionRaceMocks.getPtyMetadataSnapshot.mockResolvedValue({ [tab.sessionId]: shell });
+        vi.mocked(confirmPaneClose).mockResolvedValueOnce(false);
+        await act(async () => { await productionRaceMocks.closeHandler!({ preventDefault: vi.fn() }); });
+        expect(confirmPaneClose).toHaveBeenCalledOnce();
+      } else {
+        act(() => { applyPtyMetadata(shell); });
+      }
+      await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
+      await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
+      expect(current().launchEnv?.MYCMUX_RESUME).toBeUndefined();
+      const saved = productionRaceMocks.savePersistentData.mock.lastCall![0].workspaces[0].panes[0].tabs[0];
+      expect(saved).toMatchObject({
+        agent_id: "shell-starter", agent_kind: null, agent_session_id: null, launch_env: null,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("0912-010 checks each child's edits without blocking the download and rejects a newer revision", async () => {
     const { putArtifactDraft, getArtifactDraft, discardArtifactDraft } = await import("../../src/stores/artifactDraftStore");
     const { isPreparingLayoutQuit } = await import("../../src/lib/layoutQuit");
@@ -562,6 +676,79 @@ describe("SocketListener production autosave subscriptions", () => {
       expect(document.body.hasAttribute("inert")).toBe(false);
       expect(productionRaceMocks.quitPrepared).toHaveBeenCalledTimes(3);
       expect(getArtifactDraft(key)).toEqual(newer);
+    } finally {
+      await send(3, "cancel");
+      discardArtifactDraft(key);
+    }
+  });
+
+  it("seals the latest tabs of both windows before an update and keeps them usable on return", async () => {
+    const send = (attempt: number, phase: string, approvedAttempt?: number) =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase, approvedAttempt }); });
+    const peer = quitWorkspace("peer");
+    await mountQuitWindow("mycmux-w1", peer);
+    await send(1, "check-update");
+    await send(1, "cancel");
+    productionRaceMocks.publishWindowFragment.mockClear();
+    const pane = peer.panes[0];
+    const added = { ...pane.tabs[0], id: "just-added", sessionId: "just-added-session" };
+    await act(async () => useWorkspaceListStore.setState({
+      workspaces: [{ ...peer, panes: [{ ...pane, tabs: [...pane.tabs, added] }] }],
+    }));
+    await send(2, "apply-update", 1);
+    expect(document.body.hasAttribute("inert")).toBe(true);
+    await send(2, "seal");
+    expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(2, true, true, false, false);
+    await act(async () => useWorkspaceListStore.getState().renameWorkspace(peer.id, "After seal"));
+    const fragment = productionRaceMocks.publishWindowFragment.mock.lastCall![0];
+    expect(fragment.workspaces[0].name).toBe("After seal");
+    expect(fragment.workspaces[0].panes[0].tabs).toContainEqual(expect.objectContaining({ tab_id: added.id }));
+    expect(productionRaceMocks.savePersistentData).not.toHaveBeenCalled();
+    await send(2, "cancel");
+    await act(async () => root?.unmount());
+    __resetWindowCloseStateForTests();
+    productionRaceMocks.getWindowFragments.mockResolvedValue([fragment]);
+    await mountQuitWindow("main", quitWorkspace("main"));
+    try {
+      await send(1, "check-update");
+      await send(1, "cancel");
+      await send(2, "apply-update", 1);
+      await send(2, "seal");
+      await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT, 2); });
+      const [data, , finalSave] = productionRaceMocks.savePersistentData.mock.lastCall!;
+      expect(data.workspaces.map((row: { id: string }) => row.id).sort()).toEqual(["main", "peer"]);
+      expect(data.workspaces.find((row: { id: string }) => row.id === "peer")!.panes[0].tabs)
+        .toContainEqual(expect.objectContaining({ tab_id: added.id }));
+      expect(finalSave).toBe(true);
+      expect(productionRaceMocks.quitSaved).toHaveBeenCalledExactlyOnceWith(2);
+    } finally {
+      await send(2, "cancel");
+    }
+    expect(document.body.hasAttribute("inert")).toBe(false);
+    expect(productionRaceMocks.killSession).not.toHaveBeenCalled();
+  });
+
+  it("checks an update seal against the approved draft, including a later edit", async () => {
+    const { putArtifactDraft, discardArtifactDraft } = await import("../../src/stores/artifactDraftStore");
+    const key = "update-at-seal";
+    const draft = {
+      owner: "doc", sourcePath: "note.md", sourceMtimeMs: 0, content: "changed",
+      dirty: true, revision: 1, editId: Symbol(),
+    };
+    const send = (attempt: number, phase: string, approvedAttempt?: number) =>
+      act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT, { attempt, phase, approvedAttempt }); });
+    await mountQuitWindow("mycmux-w1", quitWorkspace("peer"));
+    try {
+      putArtifactDraft(key, draft);
+      await send(1, "check-update");
+      await send(1, "cancel");
+      for (const attempt of [2, 3]) {
+        await send(attempt, "apply-update", 1);
+        if (attempt === 3) putArtifactDraft(key, { ...draft, revision: 2, editId: Symbol() });
+        await send(attempt, "seal");
+        expect(productionRaceMocks.quitPrepared).toHaveBeenLastCalledWith(attempt, true, true, false, attempt === 3);
+        await send(attempt, "cancel");
+      }
     } finally {
       await send(3, "cancel");
       discardArtifactDraft(key);
@@ -801,6 +988,25 @@ describe("SocketListener production autosave subscriptions", () => {
     expect(productionRaceMocks.publishWindowFragment.mock.lastCall?.[0].workspaces[0].name).toBe("Latest update");
   });
 
+  async function captureQuitSave() {
+    // Exercise the real IPC adapter so the two independent flags reach the right fields.
+    const { savePersistentData } = await vi.importActual<typeof import("../../src/lib/ipc")>("../../src/lib/ipc");
+    const invoke = vi.fn(async (_command: string, _args: unknown) => {});
+    await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    try {
+      await productionRaceMocks.savePersistentData.withImplementation(savePersistentData, async () => {
+        await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const saves = invoke.mock.calls.filter(([command]) => command === "save_persistent_data");
+    expect(saves).toHaveLength(1);
+    expect(productionRaceMocks.quitSaved).toHaveBeenCalledWith(1);
+    return saves[0][1];
+  }
+
   it("L3 fix2 15 sends the changed selection with the persisted workspace snapshot", async () => {
     const initiallySelected = quitWorkspace("initial");
     const userSelected = quitWorkspace("selected");
@@ -810,11 +1016,27 @@ describe("SocketListener production autosave subscriptions", () => {
       list._replaceWorkspaces([initiallySelected, userSelected]);
       list.setActiveWorkspace(userSelected.id);
     });
-    await act(async () => { dispatchQuitTestEvent(QUIT_PREPARE_EVENT); });
-    await act(async () => { dispatchQuitTestEvent(QUIT_SAVE_EVENT); });
-    expect(productionRaceMocks.savePersistentData.mock.lastCall).toEqual([
-      expect.objectContaining({ active_workspace_id: userSelected.id }), true,
-    ]);
+    expect(await captureQuitSave()).toEqual({
+      data: expect.objectContaining({
+        active_workspace_id: userSelected.id,
+        workspaces: expect.arrayContaining([expect.objectContaining({ id: userSelected.id })]),
+      }),
+      selectionChanged: true,
+      finalSave: true,
+    });
+  });
+
+  it("saves a rename at quit without claiming the user changed the selection", async () => {
+    const current = quitWorkspace("current");
+    await mountQuitWindow("main", current);
+    await act(async () => useWorkspaceListStore.getState().renameWorkspace(current.id, "Renamed"));
+    expect(await captureQuitSave()).toEqual({
+      data: expect.objectContaining({
+        active_workspace_id: current.id,
+        workspaces: expect.arrayContaining([expect.objectContaining({ id: current.id, name: "Renamed" })]),
+      }),
+      finalSave: true,
+    });
   });
 
   it("L3 fix2 19 restores the saved order before saving after quit during hydration", async () => {
@@ -1173,6 +1395,25 @@ describe("SocketListener production autosave subscriptions", () => {
         .toEqual(productionRaceMocks.savePersistentData.mock.calls[1][0]);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("invalidates the last save when a new workspace closes before the next autosave", () => {
+    const original = useWorkspaceListStore.getState().workspaces;
+    const onWorkspaceRemoved = vi.fn();
+    const controller = installWorkspacePersistenceAutosaveController({
+      schedule: vi.fn(), markDirty: vi.fn(), onWorkspaceRemoved,
+    });
+    try {
+      useWorkspaceListStore.setState({ workspaces: [...original, {
+        id: "short-lived", name: "Temporary", gridTemplateId: "1x1", status: "running", createdAt: 1, panes: [],
+      }] });
+      expect(onWorkspaceRemoved).not.toHaveBeenCalled();
+      useWorkspaceListStore.setState({ workspaces: original });
+      expect(onWorkspaceRemoved).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.dispose();
+      useWorkspaceListStore.setState({ workspaces: original });
     }
   });
 

@@ -7,9 +7,9 @@
  * launcher already dispatched on, so one map answers both surfaces and the tab
  * keeps the mark its launcher row showed.
  *
- * The vendor label is kept apart from the mark kind on purpose: the ChatGPT
- * preset borrows the Codex mark (same vendor), but a ChatGPT tab must not be
- * badged "Codex".
+ * The kind is the family a preset belongs to (colour, grouping) and the label
+ * is the vendor's: a ChatGPT tab sits with Codex but is not badged "Codex".
+ * Where the family's mark is another product's, `icon` names the one to draw.
  */
 import type { PaneTab } from "../types/workspace";
 import { AGENT_DISPLAY_NAMES, normalizeDisplayAgentKind, resolveDisplayAgentKind, type DisplayAgentKind } from "./agentDisplayKind";
@@ -19,14 +19,17 @@ import { agentKindColor, type AgentKindColor } from "./agentKindColors";
 export type ArtifactMarkKind = "html" | "markdown" | "text" | "pdf" | "word" | "excel" | "powerpoint" | "office";
 export type TabMarkKind = DisplayAgentKind | "gemini" | "notebooklm" | "browser" | ArtifactMarkKind;
 
+export type WebIconKind = "chatgpt" | "claude-web";
+
 export type MarkSource = "live" | "saved" | "preset";
 
 export interface TabMark {
   source: MarkSource;
   /** Saved marks describe a stopped or not yet started PTY. */
   dormant: boolean;
-  /** The `kind` AgentKindIcon dispatches on. */
   kind: TabMarkKind;
+  /** What AgentKindIcon draws instead of `kind`; only some Web tabs carry one. */
+  icon?: WebIconKind;
   /** Vendor name for the badge and the accessible name. */
   label: string;
   color: AgentKindColor;
@@ -36,13 +39,13 @@ export interface TabMark {
  * Keyed by the preset ids `src-tauri/src/commands/webpane.rs` defines;
  * `tests/test_web_preset_mark_contract.py` keeps the two lists level.
  */
-export const WEB_PRESET_MARKS: Record<string, { kind: TabMarkKind; label: string }> = {
+export const WEB_PRESET_MARKS: Record<string, { kind: TabMarkKind; icon?: WebIconKind; label: string }> = {
   browser: { kind: "browser", label: "ブラウザ" },
-  chatgpt: { kind: "codex", label: "ChatGPT" },
-  dots: { kind: "codex", label: "ChatGPT dots" },
+  chatgpt: { kind: "codex", icon: "chatgpt", label: "ChatGPT" },
+  dots: { kind: "codex", icon: "chatgpt", label: "ChatGPT dots" },
   gemini: { kind: "gemini", label: "Gemini" },
   grok: { kind: "grok", label: "Grok" },
-  claude: { kind: "claude", label: "Claude" },
+  claude: { kind: "claude", icon: "claude-web", label: "Claude" },
   notebooklm: { kind: "notebooklm", label: "NotebookLM" },
 };
 
@@ -86,6 +89,20 @@ export type TabMarkInput = Pick<
 
 export function tabMarkSource(tab: TabMarkInput, ptyAlive: boolean): MarkSource {
   return tab.type === "web" || tab.type === "browser" ? "preset" : ptyAlive ? "live" : "saved";
+}
+
+type LiveCli = { liveAgentKind?: string | null; liveAgentSeen?: boolean; ptyAlive?: boolean };
+
+/** A PTY that has not shown a CLI yet. One whose CLI has exited keeps `liveAgentSeen`. */
+export function isCliStarting(live: LiveCli | undefined): boolean {
+  return live?.ptyAlive === true && !live.liveAgentKind && !live.liveAgentSeen;
+}
+
+/** The mark of a tab on screen. While its CLI starts, that is the one it was opened for. */
+export function observedTabMark(tab: TabMarkInput, live: LiveCli | undefined): TabMark | null {
+  if (!isCliStarting(live)) return resolveTabMark(tab, live?.liveAgentKind, live?.ptyAlive === true);
+  const mark = resolveTabMark(tab);
+  return mark && { ...mark, dormant: false };
 }
 
 /** A running PTY uses only live identity, including an explicit null. */

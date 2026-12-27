@@ -36,6 +36,7 @@ import { applyExternalStoreUpdate } from "../../src/stores/syncedPersist";
 import { useWorkspaceLayoutStore } from "../../src/stores/workspaceLayoutStore";
 import CrsmPalette from "../../src/components/CommandPalette/CrsmPalette";
 import AgentSelector from "../../src/components/setup/AgentSelector";
+import { AgentServicesTab } from "../../src/components/settings/tabs/AgentServicesTab";
 import { LauncherTab } from "../../src/components/settings/tabs/LauncherTab";
 import { dirSections } from "../../src/components/workspace/launcherModel";
 import LauncherPane from "../../src/components/workspace/LauncherPane";
@@ -114,7 +115,9 @@ beforeEach(() => {
   });
   useAgentServiceDetectionStore.setState({ detection: { status: "success", installed } });
   mocks.invoke.mockReset();
-  mocks.invoke.mockImplementation(async (command: string) => {
+  mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === "get_window_tab_index") return [];
+    if (command === "session_open_check") return { ...args, status: "ready", account_id: null };
     if (command === "detect_agent_services") return { status: "success", installed };
     if (command === "crsm_list_sessions") {
       return {
@@ -174,7 +177,7 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
       expect.objectContaining({
         agentKind: "codex",
         agentSessionId: "synthetic-codex-session-2",
-        launchEnv: { MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: "synthetic-codex-session-2" },
+        launchEnv: { MYCMUX_LAUNCH_KIND: "list-resume", MYCMUX_RESUME: "codex", MYCMUX_SESSION_ID: "synthetic-codex-session-2" },
       }),
     );
 
@@ -271,10 +274,8 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     latestOnDisk.state.launcherHiddenIds = ["codex", "web-grok"];
     localStorage.setItem("mycmux-settings", JSON.stringify(latestOnDisk));
 
-    const launchGroup = [...host.querySelectorAll("fieldset")].find((fs) =>
-      fs.querySelector("legend")?.textContent?.includes("新規に起動"),
-    )!;
-    expect(launchGroup).toBeDefined();
+    const launchGroup = host.querySelector('[role="group"][aria-label="AI"]')!;
+    expect(launchGroup).not.toBeNull();
     const launchCodexInput = [...launchGroup.querySelectorAll("label")]
       .find((label) => label.textContent?.includes("Codex") && !label.textContent?.includes("claude-codex"))!
       .querySelector<HTMLInputElement>("input")!;
@@ -290,39 +291,35 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     expect(useSettingsStore.getState().launcherHiddenIds).toEqual(["web-grok"]);
   });
 
-  it("S1R-011・015: 統合画面の各チェック群が fieldset/legend で区別され、空フォルダの案内も「ランチャーと再開」を指す", async () => {
+  it("S1R-011・015: 起動メニューと再開の各チェック群が区別され、空フォルダの案内も「起動メニューと再開」を指す", async () => {
     const onOpenCrsmPalette = vi.fn();
     const onClose = vi.fn();
     await render(<LauncherTab onOpenCrsmPalette={onOpenCrsmPalette} onClose={onClose} />);
 
-    const legends = [...host.querySelectorAll("fieldset > legend")].map((el) => el.textContent?.trim());
-    expect(legends).toEqual([
-      "使うサービス（すべての場所）",
-      "新規に起動（起動メニューのみ）",
-      "Web（起動メニューのみ）",
-      "再開する種類の絞り込み",
-    ]);
+    expect(host.querySelector('[aria-label="エージェント連携"]')).toBeNull();
+    expect([...host.querySelectorAll('[role="group"][aria-label]')].map((el) => el.getAttribute("aria-label")))
+      .toEqual(["AI", "Web", "そのほか", "一覧に出す会話"]);
 
     const text = host.textContent ?? "";
-    expect(text).toContain("すべての場所");
-    expect(text).toContain("起動メニュー");
+    expect(text).not.toContain("すべての場所");
+    expect(text).toContain("起動メニューに出す物");
     expect(text).toContain("claude-codex");
     expect(text).not.toContain("Hybrid (Claude+Codex)");
     expect(text).not.toContain("Resume（セッション再開）");
 
-    // 履歴から再開の絞り込みは 4 件のみ (Grok は足さない)
-    const resumeFieldset = [...host.querySelectorAll("fieldset")].find(
-      (fs) => fs.querySelector("legend")?.textContent?.trim() === "再開する種類の絞り込み",
-    )!;
-    expect([...resumeFieldset.querySelectorAll("label")].map((l) => l.textContent?.trim())).toEqual([
+    const kinds = host.querySelector('[role="group"][aria-label="一覧に出す会話"]')!;
+    expect([...kinds.querySelectorAll("label")].map((l) => l.textContent?.trim())).toEqual([
       "Claude Code",
       "Codex",
       "claude-codex",
-      "ユーザー発言のないセッションを隠す",
+      "Grok",
     ]);
+    expect(host.querySelector('[role="switch"][aria-label="自分の発言が無い会話を隠す"]')).not.toBeNull();
+    expect(text).toContain("前の会話を続ける");
+    expect(text).toContain("Ctrl+P でも開く");
 
     const openResumeButton = [...host.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.startsWith("セッションを再開"),
+      (btn) => btn.textContent === "一覧を開く",
     );
     expect(openResumeButton).toBeDefined();
     await act(async () => {
@@ -331,7 +328,7 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     expect(onOpenCrsmPalette).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
 
-    // 空フォルダから設定を開くボタンのツールチップも「設定 → ランチャーと再開 を開く」になっていること
+    // 空フォルダから設定を開くボタンのツールチップも「設定 → 起動メニューと再開 を開く」になっていること
     mocks.dirs.view = {
       ...syntheticDirsView(),
       doc: {
@@ -347,7 +344,7 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
       (btn) => btn.textContent?.includes("設定で登録"),
     );
     expect(emptyDirAction).toBeDefined();
-    expect(emptyDirAction!.title).toBe("設定 → ランチャーと再開 を開く");
+    expect(emptyDirAction!.title).toBe("設定 → 起動メニューと再開 を開く");
   });
 
   it("S1FR-002 / S1F2R-001: 新規起動欄の切り替えは唯一の保存値読み取り直後に別窓の書き込みが確定しても両方の選択を残す", async () => {
@@ -362,9 +359,7 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
 
     await render(<LauncherTab />);
 
-    const launchGroup = [...host.querySelectorAll("fieldset")].find((fs) =>
-      fs.querySelector("legend")?.textContent?.includes("新規に起動"),
-    )!;
+    const launchGroup = host.querySelector('[role="group"][aria-label="AI"]')!;
     const launchCodexInput = [...launchGroup.querySelectorAll("label")]
       .find((label) => label.textContent?.includes("Codex") && !label.textContent?.includes("claude-codex"))!
       .querySelector<HTMLInputElement>("input")!;
@@ -433,7 +428,10 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     await useSettingsStore.persist.rehydrate();
 
     await render(<LauncherTab />);
+    expect(mocks.invoke).not.toHaveBeenCalledWith("detect_agent_services");
+    await render(<AgentServicesTab />);
     await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("detect_agent_services"));
+    await act(async () => host.querySelector<HTMLButtonElement>(".cmux-set-opener")!.click());
     await vi.waitFor(() => expect(host.textContent).toContain("この PC では見つかりません"));
 
     const afterViewOnly = JSON.parse(localStorage.getItem("mycmux-settings")!);
@@ -442,7 +440,7 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     expect(afterViewOnly.state.launcherHiddenIds).toEqual(["codex", "web-grok"]);
   });
 
-  it("S1FR-004: 分類IDとCLI IDが同じ codex の既存データでは、別々に変更できる2つのチェックを出さず単一の共通操作にする", async () => {
+  it("S1FR-004: 分類IDとCLI IDが同じ codex の既存データでは、別々に変更できる2つの切り替えを出さず単一の共通操作にする", async () => {
     mocks.dirs.view = syntheticDirsView();
     useSettingsStore.setState({
       agentServiceVisibility: { codex: true },
@@ -450,46 +448,29 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     });
     await render(<LauncherTab />);
 
-    const launchGroup = [...host.querySelectorAll("fieldset")].find((fs) =>
-      fs.querySelector("legend")?.textContent?.includes("新規に起動"),
-    )!;
-    const launchCodexLabel = [...launchGroup.querySelectorAll("label")].find(
+    const launchCodexLabel = [...host.querySelectorAll('[role="group"][aria-label="AI"] label')].find(
       (label) => label.textContent?.includes("Codex") && !label.textContent?.includes("claude-codex"),
     )!;
     expect(launchCodexLabel.textContent).toContain("フォルダ分類「北斗学院Codex分類」も一緒に表示・非表示になります");
     expect(launchCodexLabel.textContent).not.toContain("同じ ID");
 
-    const codexFolderCard = [...host.querySelectorAll("div")].find(
-      (div) =>
-        div.textContent?.includes("北斗学院Codex分類")
-        && div.textContent?.includes("北斗Codex")
-        && !div.querySelector("fieldset"),
-    )!;
-    expect(codexFolderCard).toBeDefined();
-    expect(codexFolderCard.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
-    expect(codexFolderCard.textContent).toContain("共通");
+    const groupRow = (name: string) => [...host.querySelectorAll(".cmux-set-name")]
+      .find((node) => node.textContent === name)!.closest(".cmux-set-row")!;
+    expect(groupRow("北斗学院Codex分類").querySelectorAll('[role="switch"]')).toHaveLength(0);
+    expect(groupRow("北斗学院Codex分類").textContent).toContain("共通");
 
-    // 非衝突の分類 ("dev") は従来どおり個別の「表示」チェックを持つ
-    const devFolderCard = [...host.querySelectorAll("div")].find(
-      (div) =>
-        div.textContent?.includes("サンプル開発")
-        && !div.textContent?.includes("北斗Codex")
-        && !div.querySelector("fieldset"),
-    )!;
-    expect(devFolderCard.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    // 非衝突の分類 ("dev") は従来どおり個別の切り替えを持つ
+    expect(groupRow("開発").querySelectorAll('[role="switch"]')).toHaveLength(1);
 
-    // S1F2R-013: Codex全体がオフで上の起動行が非表示のときは、分類カード側に単独の「表示」チェックが出て分類だけ表示できる
+    // S1F2R-013: Codex全体がオフで上の起動行が非表示のときは、分類の行に単独の切り替えが出て分類だけ表示できる
     await act(async () => {
       useSettingsStore.getState().setAgentServiceVisible("codex", false);
     });
-    const lowerSharedLabel = [...host.querySelectorAll("label")].find((label) =>
-      label.textContent?.includes("起動メニューの「Codex」と表示設定が共通です"),
-    )!;
-    expect(lowerSharedLabel).toBeDefined();
-    const lowerCheckbox = lowerSharedLabel.querySelector<HTMLInputElement>("input")!;
-    expect(lowerCheckbox.checked).toBe(false);
+    expect(groupRow("北斗学院Codex分類").textContent).toContain("起動メニューの「Codex」と表示設定が共通です");
+    const lowerSwitch = groupRow("北斗学院Codex分類").querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(lowerSwitch.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
-      lowerCheckbox.click();
+      lowerSwitch.click();
     });
     expect(useSettingsStore.getState().launcherHiddenIds).toEqual(["web-grok"]);
     expect(useSettingsStore.getState().agentServiceVisibility.codex).toBe(false);
@@ -524,30 +505,21 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     expect(addSpy).not.toHaveBeenCalled();
     expect(host.textContent).not.toContain(claudeSession.preview);
 
-    // S1FR-012: 統合画面の実ラベルがカタログ定義と完全一致する
-    await render(<LauncherTab />);
+    // S1FR-012: サービス表と起動メニューの実ラベルがカタログ定義と完全一致する
+    await render(<AgentServicesTab />);
     const fieldsets = [...host.querySelectorAll("fieldset")];
-    const globalLabels = [...fieldsets[0].querySelectorAll("label > span > span > span:first-child")].map(
-      (el) => el.textContent?.trim(),
-    );
-    expect(globalLabels).toEqual([
-      "Claude Code",
-      "Codex",
-      "claude-codex",
-      "Grok",
-      "agy",
-      "Hermes",
-      "Oh My Pi",
-      "Cursor",
-    ]);
-    const webLabels = [...fieldsets[2].querySelectorAll("label")].map((el) => el.textContent?.trim());
+    await act(async () => fieldsets[0].querySelector<HTMLButtonElement>(".cmux-set-opener")!.click());
+    const globalLabels = [...fieldsets[0].querySelectorAll("tbody th")].map(el => el.querySelector("div > span:last-child")?.textContent);
+    expect(globalLabels).toEqual(["Claude Code", "Codex", "claude-codex", "Gemini", "Grok", "Hermes", "Oh My Pi", "Cursor"]);
+    await render(<LauncherTab />);
+    const webLabels = [...host.querySelectorAll('[role="group"][aria-label="Web"] label')].map((el) => el.textContent?.trim());
     expect(webLabels).toEqual([
       "ChatGPT",
       "Gemini",
       "Grok",
       "Claude.ai",
       "NotebookLM",
-      "Browser",
+      "ブラウザ",
       "ChatGPT dots",
     ]);
   });
@@ -568,36 +540,34 @@ describe("U-17 / S1R-001・004・005・009・011・015: ランチャーと再開
     useAgentServiceDetectionStore.setState({ detection: { status: "idle" } });
     useSettingsStore.setState({ agentServiceVisibility: { codex: false }, launcherHiddenIds: [] });
 
-    const hermesGlobalInput = () =>
-      [...host.querySelectorAll("fieldset")[0].querySelectorAll("label")]
-        .find((label) => label.textContent?.includes("Hermes"))!
-        .querySelector<HTMLInputElement>("input")!;
-    const hermesStatusText = () =>
-      [...host.querySelectorAll("fieldset")[0].querySelectorAll("label")]
-        .find((label) => label.textContent?.includes("Hermes"))!
-        .querySelector('[role="status"]')!.textContent;
+    const renderSettings = async () => {
+      await render(<><AgentServicesTab /><LauncherTab /></>);
+      await act(async () => host.querySelector<HTMLButtonElement>("fieldset .cmux-set-opener")!.click());
+    };
+    const hermesGlobalInput = () => host.querySelector('[aria-label="Hermes を使う"]')!;
+    const hermesStatusText = () => hermesGlobalInput().closest("tr")!.querySelector('[role="status"]')!.textContent;
     const showsHermesInNewLaunch = () =>
-      [...host.querySelectorAll("fieldset")[1].querySelectorAll("label")].some((label) =>
+      [...host.querySelectorAll('[role="group"][aria-label="AI"] label')].some((label) =>
         label.textContent?.includes("Hermes"),
       );
 
-    await render(<LauncherTab />);
-    await vi.waitFor(() => expect(hermesGlobalInput().checked).toBe(false));
+    await renderSettings();
+    await vi.waitFor(() => expect(hermesGlobalInput().getAttribute("aria-checked")).toBe("false"));
     expect(showsHermesInNewLaunch()).toBe(false);
     const persistedBeforeReopen = localStorage.getItem("mycmux-settings");
 
     await render(<div />);
-    await render(<LauncherTab />);
+    await renderSettings();
     expect(tries).toBe(2);
     expect(hermesStatusText()).toContain("確認中…");
-    expect(hermesGlobalInput().checked).toBe(false);
+    expect(hermesGlobalInput().getAttribute("aria-checked")).toBe("false");
     expect(showsHermesInNewLaunch()).toBe(false);
 
     await act(async () => {
       rejectSecondProbe(new Error("synthetic detection unavailable"));
     });
     expect(hermesStatusText()).toContain("確認できませんでした");
-    expect(hermesGlobalInput().checked).toBe(false);
+    expect(hermesGlobalInput().getAttribute("aria-checked")).toBe("false");
     expect(showsHermesInNewLaunch()).toBe(false);
     expect(localStorage.getItem("mycmux-settings")).toBe(persistedBeforeReopen);
   });

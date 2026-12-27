@@ -56,6 +56,21 @@ def test_readmes_name_every_bundled_skill_and_where_the_card_is():
         assert all(skill in text for skill in NAMES), name
 
 
+@pytest.mark.parametrize("name", [
+    "README.md", "session-dispatch/SKILL.md", "session-dispatch/references/dispatch-guide.md",
+])
+def test_dispatch_guides_explain_restart_and_persistent_stop(name):
+    text = (PACK / name).read_text(encoding="utf-8")
+    section = next(s for s in text.split("\n## ") if "dispatch_guard" in s.splitlines()[0])
+    assert re.search(r"mycmux で [^。]*開くたびに[^。]*`ensure`", section)
+    assert all(agent in section for agent in ("Claude Code", "claude-codex", "Codex", "Grok"))
+    assert re.search(r"MYCMUX_DISPATCH_GUARD=off[^。]*ランチャーからの起動だけ", section)
+    assert "起動前" in section and "送信後" in section
+    assert re.search(r"`stop` だけでは[^。]*再起動", section)
+    assert "~/.claude/dispatch/guard/DISABLED" in section and "DISPATCH_GUARD_DIR" in section
+    assert re.search(r"先に [^。]*DISABLED` を置き、[^。]*`stop`", section)
+
+
 def test_manifest_covers_exact_files_and_cli():
     manifest = json.loads((PACK / "manifest.json").read_text(encoding="utf-8"))
     assert [item["name"] for item in manifest["skills"]] == list(NAMES)

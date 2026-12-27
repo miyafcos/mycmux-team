@@ -1472,8 +1472,12 @@ fn lane_fb2_grok_lock_wait_leaves_other_provider_switches_available() {
                 done_tx.send((provider, result.map(|outcome| outcome.profile.id))).unwrap();
             }
         });
-        let claude_early = done_rx.recv_timeout(Duration::from_millis(900)).ok();
-        let codex_early = claude_early.as_ref().and_then(|_| done_rx.recv_timeout(Duration::from_millis(900)).ok());
+        // The Grok lock stays held until the drop below, so a switch that waits for it never
+        // finishes here. Both answers must arrive before Grok itself gives up after 5 s.
+        let limit = std::time::Instant::now() + Duration::from_secs(4);
+        let early = || done_rx.recv_timeout(limit.saturating_duration_since(std::time::Instant::now())).ok();
+        let claude_early = early();
+        let codex_early = claude_early.as_ref().and_then(|_| early());
         drop(lock);
         let grok = waiting.join().unwrap();
         others.join().unwrap();
@@ -1529,4 +1533,457 @@ fn lane_fb3_grok_credential_shaped_identity_is_never_listed_or_registered() {
     assert_eq!(registration.err().as_deref(), Some(ERR_GROK_IDENTITY_INVALID));
     assert_eq!(registry_after, registry_before);
     assert!(!snapshot::snapshot_dir(base).exists());
+}
+
+fn only_claude_asks_for_an_owner(_: &str) -> Option<TokenOwner> {
+    panic!("only Claude may consult token ownership")
+}
+
+/// An account in use, signed in an hour ago and saved now.
+struct RenewalCase {
+    dir: tempfile::TempDir,
+    cp: ClaudePaths,
+    xp: CodexPaths,
+    gp: grok::GrokPaths,
+    provider: CliProvider,
+    id: String,
+    old: String,
+}
+
+impl RenewalCase {
+    fn new(provider: CliProvider) -> Self {
+        let dir = tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let cp = ClaudePaths { store: claude::CredentialStore::File,
+            credentials: path("claude-credentials.json"), claude_json: path("claude-name.json") };
+        let xp = CodexPaths { auth: path("codex-auth.json") };
+        let gp = grok::GrokPaths { auth: path("grok-auth.json"), lock: path("grok-auth.lock") };
+        let old = if provider == CliProvider::Codex { CODEX.to_string() } else { GROK.replace("2026-08-20", "2099-08-20") };
+        let mut case = Self { dir, cp, xp, gp, provider, id: String::new(), old };
+        fs::write(case.live(), &case.old).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new().write(true).open(case.live()).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(hour_ago)).unwrap();
+        case.id = case.capture(&case.xp, &case.gp);
+        case
+    }
+
+    fn live(&self) -> &Path {
+        if self.provider == CliProvider::Codex { &self.xp.auth } else { &self.gp.auth }
+    }
+
+    fn capture(&self, xp: &CodexPaths, gp: &grok::GrokPaths) -> String {
+        capture_account_with_grok(self.dir.path(), &self.cp, xp, Some(gp), self.provider, None,
+            &only_claude_asks_for_an_owner, UnverifiedPolicy::Refuse).unwrap().id
+    }
+
+    /// Another login of this account, or one of another account.
+    fn login(&self, account: Option<&str>) -> String {
+        let text = match (self.provider, account) {
+            (CliProvider::Codex, Some(account)) => codex_fixture_for_identity(account),
+            _ => self.old.clone(),
+        };
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if self.provider == CliProvider::Codex {
+            value["tokens"]["refresh_token"] = "synthetic-renewed".into();
+        } else {
+            let entry = value.as_object_mut().unwrap().values_mut().next().unwrap();
+            entry["refresh_token"] = "synthetic-renewed".into();
+            if let Some(account) = account { entry["user_id"] = account.into(); }
+        }
+        value.to_string()
+    }
+
+    /// Finishes a login in the app's own folder, away from the file the CLI reads.
+    fn sign_in(&self, text: &str) -> String {
+        let home = self.dir.path().join("staging");
+        fs::create_dir_all(&home).unwrap();
+        let xp = CodexPaths { auth: home.join("codex.json") };
+        let gp = grok::GrokPaths { auth: home.join("grok.json"), lock: home.join("grok.lock") };
+        fs::write(if self.provider == CliProvider::Codex { &xp.auth } else { &gp.auth }, text).unwrap();
+        self.capture(&xp, &gp)
+    }
+
+    fn saved(&self) -> String {
+        self.saved_of(&self.id)
+    }
+
+    fn saved_of(&self, id: &str) -> String {
+        match snapshot::load(self.dir.path(), id).unwrap() {
+            snapshot::StoredSnapshot::Codex(stored) => stored.auth_text,
+            snapshot::StoredSnapshot::Grok(stored) => stored.grok_auth_text,
+            snapshot::StoredSnapshot::Claude(_) => panic!("expected Codex or Grok"),
+        }
+    }
+
+    /// Puts `text` into the saved copy, leaving its row as it was.
+    fn plant(&self, text: &str) {
+        let mut stored = snapshot::load(self.dir.path(), &self.id).unwrap();
+        match &mut stored {
+            snapshot::StoredSnapshot::Codex(stored) => stored.auth_text = text.into(),
+            snapshot::StoredSnapshot::Grok(stored) => stored.grok_auth_text = text.into(),
+            snapshot::StoredSnapshot::Claude(_) => panic!("expected Codex or Grok"),
+        }
+        snapshot::save(self.dir.path(), &self.id, &stored).unwrap();
+    }
+
+    fn date_saved_copy(&self, captured_at: &str) {
+        let mut stored = snapshot::load(self.dir.path(), &self.id).unwrap();
+        match &mut stored {
+            snapshot::StoredSnapshot::Codex(stored) => stored.captured_at = captured_at.into(),
+            snapshot::StoredSnapshot::Grok(stored) => stored.captured_at = captured_at.into(),
+            snapshot::StoredSnapshot::Claude(_) => panic!("expected Codex or Grok"),
+        }
+        snapshot::save(self.dir.path(), &self.id, &stored).unwrap();
+    }
+
+    fn switch(&self, id: &str) -> CliSwitchResult {
+        switch_account_with_grok(self.dir.path(), &self.cp, &self.xp, Some(&self.gp), self.provider, id,
+            &only_claude_asks_for_an_owner).unwrap()
+    }
+
+    fn tick(&self, stamps: &mut live_sync::FileStamps) -> live_sync::SyncOutcome {
+        live_sync::sync_provider_with_grok(self.dir.path(), self.provider, &self.cp, &self.xp, Some(&self.gp),
+            stamps, &only_claude_asks_for_an_owner)
+    }
+}
+
+#[test]
+fn a_renewed_login_of_the_account_in_use_survives_the_next_switch() {
+    for provider in [CliProvider::Codex, CliProvider::Grok] {
+        let c = RenewalCase::new(provider);
+        let renewed = c.login(None);
+        assert_eq!(c.sign_in(&renewed), c.id, "the same account keeps its row");
+        let result = c.switch(&c.id);
+        assert_eq!(fs::read_to_string(c.live()).unwrap(), renewed, "{provider:?}: the CLI gets the new login");
+        assert_eq!(c.saved(), renewed);
+        assert_eq!(result.wrote_back_to.as_deref(), Some(c.id.as_str()));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+
+        // Put off, and another account used first: the new login waits for its turn.
+        let c = RenewalCase::new(provider);
+        c.sign_in(&renewed);
+        let other = c.sign_in(&c.login(Some("other-account")));
+        assert_ne!(other, c.id);
+        c.switch(&other);
+        assert_eq!(c.saved(), renewed, "{provider:?}: leaving the account keeps its new login");
+        c.switch(&c.id);
+        assert_eq!(fs::read_to_string(c.live()).unwrap(), renewed);
+    }
+}
+
+#[test]
+fn a_tick_after_a_restart_leaves_a_renewed_login_waiting() {
+    for provider in [CliProvider::Codex, CliProvider::Grok] {
+        let c = RenewalCase::new(provider);
+        let renewed = c.login(None);
+        c.sign_in(&renewed);
+        let mut stamps = live_sync::FileStamps::new();
+        assert_eq!(c.tick(&mut stamps), live_sync::SyncOutcome::RenewalWaiting);
+        assert_eq!(c.tick(&mut stamps), live_sync::SyncOutcome::Unchanged);
+        assert_eq!(c.saved(), renewed, "{provider:?}");
+        c.switch(&c.id);
+        assert_eq!(c.tick(&mut stamps), live_sync::SyncOutcome::Resynced(c.id.clone()));
+        assert_eq!(c.saved(), renewed, "{provider:?}");
+    }
+}
+
+/// Any token of one of the two accounts.
+fn prefix_owner(token: &str) -> Option<TokenOwner> {
+    match token.split('-').next()? {
+        "p" => Some(synthetic_owner("P")),
+        "x" => Some(synthetic_owner("X")),
+        _ => None,
+    }
+}
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+
+/// Claude's file, with the end of the login and the end of its current token, both from now.
+fn claude_login(token: &str, login_ends: i64, token_ends: i64) -> String {
+    let now = Utc::now().timestamp_millis();
+    let mut value: serde_json::Value = serde_json::from_str(&owner_credentials(token)).unwrap();
+    value["claudeAiOauth"]["refreshTokenExpiresAt"] = (now + login_ends).into();
+    value["claudeAiOauth"]["expiresAt"] = (now + token_ends).into();
+    value.to_string()
+}
+
+/// A login that does not say when it ends.
+fn endless(login: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(login).unwrap();
+    value["claudeAiOauth"].as_object_mut().unwrap().remove("refreshTokenExpiresAt").unwrap();
+    value.to_string()
+}
+
+impl OwnerCase {
+    /// Finishes a login in the app's own folder, away from the files the CLI reads.
+    fn sign_in(&self, identity: &str, login: &str) -> String {
+        let home = self.dir.path().join("staging");
+        fs::create_dir_all(&home).unwrap();
+        let staged = ClaudePaths { store: claude::CredentialStore::File,
+            credentials: home.join("credentials.json"), claude_json: home.join("name.json") };
+        fs::write(&staged.claude_json, CLAUDE_JSON.replace("claude-account-a", identity)).unwrap();
+        fs::write(&staged.credentials, login).unwrap();
+        capture_account(self.dir.path(), &staged, &self.xp, CliProvider::Claude, None, &prefix_owner, UnverifiedPolicy::Refuse).unwrap().id
+    }
+
+    /// P in use with one login, and another one of P finished in the app's own folder.
+    fn renewed(live: &str, saved: &str) -> Self {
+        let c = Self::new();
+        c.live("P", "p-access");
+        fs::write(&c.cp.credentials, live).unwrap();
+        assert_eq!(c.sign_in("P", saved), c.p.id, "the same account keeps its row");
+        c
+    }
+
+    /// The name says P, the tokens are X's, and X signed in again in the app.
+    fn owner_renewed(live: &str, saved: &str) -> Self {
+        let c = Self::new();
+        fs::write(&c.cp.credentials, live).unwrap();
+        assert_eq!(c.sign_in("X", saved), c.x.id, "the same account keeps its row");
+        c
+    }
+}
+
+#[test]
+fn a_renewed_login_of_the_token_owner_survives_the_watcher_and_the_switch() {
+    let renewed = claude_login("x-new", 30 * DAY, 480 * MINUTE);
+    for old in [claude_login("x-old", DAY, MINUTE), claude_login("x-old", -DAY, -DAY)] {
+        let c = OwnerCase::owner_renewed(&old, &renewed);
+        let mut stamps = live_sync::FileStamps::new();
+        assert_eq!(c.tick(&mut stamps, &prefix_owner), live_sync::SyncOutcome::RenewalWaiting);
+        assert_eq!(c.tick(&mut stamps, &prefix_owner), live_sync::SyncOutcome::Unchanged);
+        assert_eq!(c.stored(&c.x.id).credentials_text, renewed);
+
+        let c = OwnerCase::owner_renewed(&old, &renewed);
+        let result = c.switch(&c.x.id, &prefix_owner).unwrap();
+        assert_eq!(fs::read_to_string(&c.cp.credentials).unwrap(), renewed, "the CLI gets the new login");
+        assert_eq!(c.stored(&c.x.id).credentials_text, renewed);
+        assert_eq!(result.wrote_back_to.as_deref(), Some(c.x.id.as_str()));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+
+        // Another account first: the new login waits for its turn.
+        let c = OwnerCase::owner_renewed(&old, &renewed);
+        let result = c.switch(&c.p.id, &prefix_owner).unwrap();
+        assert_eq!(c.stored(&c.x.id).credentials_text, renewed);
+        assert_eq!(result.wrote_back_to.as_deref(), Some(c.x.id.as_str()));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        c.switch(&c.x.id, &prefix_owner).unwrap();
+        assert_eq!(fs::read_to_string(&c.cp.credentials).unwrap(), renewed);
+    }
+}
+
+#[test]
+fn a_renewed_claude_login_of_the_account_in_use_survives_the_watcher_and_the_next_switch() {
+    let renewed = claude_login("p-new", 30 * DAY, 480 * MINUTE);
+    // The login it replaces still works, has run out, has just been refreshed, or does not say when it ends.
+    for old in [claude_login("p-old", DAY, MINUTE), claude_login("p-old", -DAY, -DAY),
+        claude_login("p-old", DAY, 600 * MINUTE), endless(&claude_login("p-old", DAY, MINUTE))] {
+        let c = OwnerCase::renewed(&old, &renewed);
+        let mut stamps = live_sync::FileStamps::new();
+        assert_eq!(c.tick(&mut stamps, &prefix_owner), live_sync::SyncOutcome::RenewalWaiting);
+        assert_eq!(c.tick(&mut stamps, &prefix_owner), live_sync::SyncOutcome::Unchanged);
+        assert_eq!(c.stored(&c.p.id).credentials_text, renewed);
+        let result = c.switch(&c.p.id, &prefix_owner).unwrap();
+        assert_eq!(fs::read_to_string(&c.cp.credentials).unwrap(), renewed, "the CLI gets the new login");
+        assert_eq!(c.stored(&c.p.id).credentials_text, renewed);
+        assert_eq!(result.wrote_back_to.as_deref(), Some(c.p.id.as_str()));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+
+        // Put off, and another account used first: the new login waits for its turn.
+        let c = OwnerCase::renewed(&old, &renewed);
+        c.switch(&c.x.id, &prefix_owner).unwrap();
+        assert_eq!(c.stored(&c.p.id).credentials_text, renewed, "leaving the account keeps its new login");
+        c.switch(&c.p.id, &prefix_owner).unwrap();
+        assert_eq!(fs::read_to_string(&c.cp.credentials).unwrap(), renewed);
+    }
+}
+
+#[test]
+fn a_claude_login_the_cli_refreshed_or_replaced_is_still_filed() {
+    let saved = claude_login("p-saved", 30 * DAY, 60 * MINUTE);
+    let refreshed = claude_login("p-live", 30 * DAY, 480 * MINUTE);
+    for (case, live) in [
+        ("refreshed", refreshed.clone()),
+        // The end is worked out again from the seconds left, so it can come out a little earlier.
+        ("refreshed, ending seconds earlier", claude_login("p-live", 30 * DAY - 5_000, 480 * MINUTE)),
+        ("refreshed, ending later", claude_login("p-live", 31 * DAY, 480 * MINUTE)),
+        ("signed in again in the CLI", claude_login("p-live", 60 * DAY, 480 * MINUTE)),
+        ("no end of the login", endless(&refreshed)),
+    ] {
+        let c = OwnerCase::renewed(&live, &saved);
+        assert_eq!(c.tick(&mut live_sync::FileStamps::new(), &prefix_owner), live_sync::SyncOutcome::Resynced(c.p.id.clone()), "{case}");
+        assert_eq!(c.stored(&c.p.id).credentials_text, live, "{case}");
+        let c = OwnerCase::renewed(&live, &saved);
+        c.switch(&c.x.id, &prefix_owner).unwrap();
+        assert_eq!(c.stored(&c.p.id).credentials_text, live, "{case}");
+    }
+}
+
+/// A Grok login issued to end at `ends`, unlike the one the case starts with.
+fn grok_issued(login: &str, ends: i64) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(login).unwrap();
+    let entry = value.as_object_mut().unwrap().values_mut().next().unwrap();
+    entry["key"] = grok_test_jwt(Some(ends)).into();
+    value.to_string()
+}
+
+/// Lets the keepalive be refused for `login` and leaves its record in `base`.
+fn refuse_grok_login(base: &Path, login: &str, now: i64) {
+    use crate::usage::grok_keepalive::{evaluate_fixture, FixtureOutcome};
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let (origin, posted) = crate::usage::reset_tickets::fake_http_sequence(
+            vec![(400, r#"{"error":"invalid_grant"}"#.into())]).await;
+        let fixture = tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let app = root.join("app-data");
+        fs::create_dir_all(app.join("logs")).unwrap();
+        fs::create_dir(root.join("cli")).unwrap();
+        let paths = grok::GrokPaths { auth: root.join("cli/auth.json"), lock: root.join("cli/auth.json.lock") };
+        fs::write(&paths.auth, login).unwrap();
+        assert_eq!(evaluate_fixture(&root, &app, &paths, &origin, now).await, FixtureOutcome::Rejected);
+        posted.await.unwrap();
+        fs::copy(app.join("grok-keepalive.json"), base.join("grok-keepalive.json")).unwrap();
+    });
+}
+
+#[test]
+fn a_saved_login_known_to_be_bad_does_not_keep_the_live_one_out() {
+    for foreign in [false, true] {
+        let mark = |base: &Path, id: &str| if foreign {
+            record_foreign_token_owner(base, id, &synthetic_owner("X"), "2026-12-27T00:00:00Z".into())
+        } else {
+            record_refresh_rejection(base, id, "2026-12-27T00:00:00Z".into())
+        }.unwrap();
+        let live = claude_login("p-live", DAY, 60 * MINUTE);
+        let c = OwnerCase::renewed(&live, &claude_login("p-new", 30 * DAY, 480 * MINUTE));
+        mark(c.dir.path(), &c.p.id);
+        assert_eq!(c.tick(&mut live_sync::FileStamps::new(), &prefix_owner), live_sync::SyncOutcome::Resynced(c.p.id.clone()));
+        assert_eq!(c.stored(&c.p.id).credentials_text, live);
+        let c = RenewalCase::new(CliProvider::Codex);
+        c.sign_in(&c.login(None));
+        mark(c.dir.path(), &c.id);
+        assert_eq!(c.tick(&mut live_sync::FileStamps::new()), live_sync::SyncOutcome::Resynced(c.id.clone()));
+        assert_eq!(c.saved(), c.old, "Codex foreign={foreign}");
+    }
+    // Grok's refusals are in the keepalive's history, not on the account's row.
+    const ENDS: i64 = 4_102_444_800;
+    for switched in [false, true] {
+        let c = RenewalCase::new(CliProvider::Grok);
+        let refused = grok_issued(&c.login(None), ENDS);
+        c.sign_in(&refused);
+        refuse_grok_login(c.dir.path(), &refused, ENDS - 1_800);
+        if switched {
+            c.switch(&c.id);
+            assert_eq!(fs::read_to_string(c.live()).unwrap(), c.old);
+        } else {
+            assert_eq!(c.tick(&mut live_sync::FileStamps::new()), live_sync::SyncOutcome::Resynced(c.id.clone()));
+        }
+        assert_eq!(c.saved(), c.old, "Grok switched={switched}");
+    }
+}
+
+#[test]
+fn a_login_the_cli_wrote_after_the_capture_is_still_filed() {
+    for provider in [CliProvider::Codex, CliProvider::Grok] {
+        // A copy older than the file, and two dates nothing can be told from.
+        for captured_at in [(Utc::now() - chrono::Duration::hours(2)).to_rfc3339(), "x".into(), "2099-01-01T00:00:00Z".into()] {
+            for switched in [false, true] {
+                let c = RenewalCase::new(provider);
+                c.sign_in(&c.login(None));
+                c.date_saved_copy(&captured_at);
+                if switched {
+                    let result = c.switch(&c.id);
+                    assert!(result.warnings.contains(&WARN_ACTIVE_SNAPSHOT_REFRESHED.to_string()));
+                } else {
+                    assert_eq!(c.tick(&mut live_sync::FileStamps::new()), live_sync::SyncOutcome::Resynced(c.id.clone()));
+                }
+                assert_eq!(c.saved(), c.old, "{provider:?} {captured_at} switched={switched}");
+            }
+        }
+        // Saving the same login again is no renewal, however old its file is.
+        let c = RenewalCase::new(provider);
+        assert_eq!(c.tick(&mut live_sync::FileStamps::new()), live_sync::SyncOutcome::Resynced(c.id.clone()));
+    }
+}
+
+#[test]
+fn a_login_replaced_while_it_is_read_is_filed_only_under_its_own_account() {
+    for provider in [CliProvider::Codex, CliProvider::Grok] {
+        // The watcher: the file is refreshed, then another account signs in while it is read.
+        let c = RenewalCase::new(provider);
+        let (refreshed, another) = (c.login(None), c.login(Some("other-account")));
+        fs::write(c.live(), &refreshed).unwrap();
+        between_reads::sign_in_after_next_read(c.live(), &another);
+        let mut stamps = live_sync::FileStamps::new();
+        assert_eq!(c.tick(&mut stamps), live_sync::SyncOutcome::Resynced(c.id.clone()));
+        assert_eq!(c.saved(), refreshed, "{provider:?}");
+        // The next tick sees the other account and registers it.
+        let live_sync::SyncOutcome::Registered(other) = c.tick(&mut stamps) else { panic!("{provider:?}") };
+        assert_eq!(c.saved_of(&other), another);
+        assert_eq!(c.saved(), refreshed);
+
+        // A switch saves the account in use before it restores the target.
+        let c = RenewalCase::new(provider);
+        let target = c.sign_in(&c.login(Some("target-account")));
+        let (refreshed, another) = (c.login(None), c.login(Some("other-account")));
+        fs::write(c.live(), &refreshed).unwrap();
+        between_reads::sign_in_after_next_read(c.live(), &another);
+        let result = c.switch(&target);
+        assert_eq!(c.saved(), refreshed, "{provider:?}");
+        assert_eq!(result.wrote_back_to.as_deref(), Some(c.id.as_str()));
+        // The login that arrived in between is kept with the replaced files.
+        let file = c.live().file_name().unwrap();
+        assert_eq!(fs::read_to_string(Path::new(&result.backup_dir).join(file)).unwrap(), another);
+
+        // Registering the login in use.
+        let c = RenewalCase::new(provider);
+        let (refreshed, another) = (c.login(None), c.login(Some("other-account")));
+        fs::write(c.live(), &refreshed).unwrap();
+        between_reads::sign_in_after_next_read(c.live(), &another);
+        assert_eq!(c.capture(&c.xp, &c.gp), c.id, "{provider:?}");
+        assert_eq!(c.saved(), refreshed);
+
+        // An unregistered login is replaced by the old one of an account with a renewal waiting.
+        let c = RenewalCase::new(provider);
+        let renewed = c.login(None);
+        c.sign_in(&renewed);
+        let unregistered = c.login(Some("new-account"));
+        fs::write(c.live(), &unregistered).unwrap();
+        between_reads::sign_in_after_next_read(c.live(), &c.old);
+        let live_sync::SyncOutcome::Registered(new) = c.tick(&mut live_sync::FileStamps::new()) else { panic!("{provider:?}") };
+        assert_ne!(new, c.id);
+        assert_eq!(c.saved_of(&new), unregistered);
+        assert_eq!(c.saved(), renewed, "{provider:?}");
+    }
+}
+
+#[test]
+fn a_saved_copy_holding_another_account_is_refused_before_anything_is_written() {
+    for provider in [CliProvider::Codex, CliProvider::Grok] {
+        let c = RenewalCase::new(provider);
+        let other = c.login(Some("other-account"));
+        c.sign_in(&other);
+        c.plant(&other);
+        fs::write(c.live(), &other).unwrap();
+        let registry_before = fs::read(registry::path(c.dir.path())).unwrap();
+        let result = switch_account_with_grok(c.dir.path(), &c.cp, &c.xp, Some(&c.gp), provider, &c.id,
+            &only_claude_asks_for_an_owner);
+        assert_eq!(result.err().as_deref(), Some(ERR_SNAPSHOT_FOREIGN), "{provider:?}");
+        assert_eq!(fs::read_to_string(c.live()).unwrap(), other);
+        assert!(!snapshot::backup_root(c.dir.path()).exists());
+        assert_eq!(fs::read(registry::path(c.dir.path())).unwrap(), registry_before);
+
+        // A copy that does not say whose it is still restores.
+        let nameless = if provider == CliProvider::Codex {
+            r#"{"tokens":{"refresh_token":"synthetic-nameless"}}"#
+        } else {
+            r#"{"entry":{"refresh_token":"synthetic-nameless"}}"#
+        };
+        c.plant(nameless);
+        let result = c.switch(&c.id);
+        assert_eq!(fs::read_to_string(c.live()).unwrap(), nameless, "{provider:?}");
+        assert!(result.warnings.contains(&WARN_RESTORED_IDENTITY_MISMATCH.to_string()));
+    }
 }

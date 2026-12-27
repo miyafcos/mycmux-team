@@ -51,6 +51,7 @@ def _run_cli(tmp_path: Path, argv: list[str]) -> subprocess.CompletedProcess[str
     # CLI under test would talk to the live app socket instead of the fake
     # server behind the tmp_path HOME.
     env.pop("MYCMUX_RUNTIME_DIR", None)
+    env.pop("MYCMUX_COLLAB", None)
     env["HOME"] = str(tmp_path)
     env["USERPROFILE"] = str(tmp_path)
     env["PYTHONUTF8"] = "1"
@@ -105,6 +106,59 @@ def _run_with_replies(
     if errors:
         raise errors[0]
     return result, requests
+
+
+@pytest.mark.parametrize("seconds", [0, 1, 2, 3, 6, 60])
+@pytest.mark.parametrize("args", [{"key": "enter"}, {"text": "wake", "enter": True}])
+def test_socket_deadline_covers_connect_send_and_each_reply_chunk(monkeypatch, seconds, args):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(CLI_SCRIPT.parent))
+    import mycmux_agent_cli as cli
+
+    now = 100.0
+    calls = []
+    reply = iter([b'{"result":', b'123}\n'])
+    deadline = now + seconds
+
+    def step(operation, timeout):
+        nonlocal now
+        assert 0 < timeout <= min(deadline - now, 35)
+        calls.append(operation)
+        now += 1
+
+    class Connection:
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def sendall(self, data):
+            step("send", self.timeout)
+            expected = dict(args)
+            if args.get("text"):
+                expected["replyTimeoutMs"] = (min(seconds, 35) - 1) * 1000
+            assert json.loads(data) == {"cmd": "pane.send_text", "args": expected}
+
+        def recv(self, size):
+            step("recv", self.timeout)
+            return next(reply)
+
+    def connect(address, timeout):
+        step("connect", timeout)
+        return nullcontext(Connection())
+
+    monkeypatch.setattr(cli, "socket", SimpleNamespace(create_connection=connect))
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(cli, "read_port", lambda: 12345)
+    monkeypatch.setattr(cli, "read_token", lambda: None)
+
+    if seconds < 4:
+        with pytest.raises(RuntimeError, match="deadline"):
+            cli.send_request_until("pane.send_text", args, deadline)
+    else:
+        assert cli.send_request_until("pane.send_text", args, deadline) == 123
+    assert "replyTimeoutMs" not in args
+    assert calls == ["connect", "send", "recv", "recv"][:seconds]
 
 
 def test_version_queries_system_version_once(tmp_path: Path) -> None:
@@ -485,7 +539,7 @@ def test_real_cli_status_rejects_invalid_state_schema(tmp_path: Path) -> None:
     assert "invalid session.state_view schema" in result.stderr
 
 
-def test_real_cli_send_without_expectations_preserves_legacy_args(
+def test_real_cli_send_without_expectations_includes_reply_timeout(
     tmp_path: Path,
 ) -> None:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -553,7 +607,7 @@ def test_real_cli_send_without_expectations_preserves_legacy_args(
         raise errors[0]
 
     assert received == [
-        b'{"cmd": "pane.send_text", "args": {"sessionId": "session-a", "text": "yes", "enter": true}}\n'
+        b'{"cmd": "pane.send_text", "args": {"sessionId": "session-a", "text": "yes", "enter": true, "replyTimeoutMs": 35000}}\n'
     ]
     assert result.returncode == 1
     assert json.loads(result.stdout) == {
@@ -655,6 +709,17 @@ def test_real_cli_send_enter_fails_closed_without_confirmation(
     assert result.stderr == ""
 
 
+def test_real_cli_reports_a_queued_message_without_claiming_delivery(tmp_path: Path) -> None:
+    reply = {"ok": False, "confirmed": False, "enterWritten": True, "reason": "submit_unconfirmed",
+             "queued": True, "message": "順番待ちに入りました。今の返事が終わると送られます。"}
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "session-a", "--text", "yes", "--enter",
+    ], [_reply(reply)])
+    assert len(requests) == 1
+    assert result.returncode == 1 and json.loads(result.stdout) == reply
+    assert result.stderr == ""
+
+
 def test_real_cli_warns_when_enter_was_written_but_unconfirmed(tmp_path: Path) -> None:
     result, requests = _run_with_replies(tmp_path, [
         "send", "--session", "session-a", "--text", "yes", "--enter",
@@ -664,6 +729,189 @@ def test_real_cli_warns_when_enter_was_written_but_unconfirmed(tmp_path: Path) -
     assert result.returncode == 1
     assert requests[0]["cmd"] == "pane.send_text"
     assert "Enter written, acceptance not observed; do not resend" in result.stderr
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--text", "hello"], ["--text", "hello", "--enter"], ["--enter"],
+    ["--key", "enter"], ["--key", "ctrl-c"], ["--key", "tab"],
+])
+def test_send_compares_the_requested_conversation_without_requiring_revisions(tmp_path, arguments):
+    refusal = {"sent": False, "reason": "target_changed", "message": "この AI では会話を確かめられません。",
+               "textWritten": False, "enterWritten": False}
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "pty", "--expect-conversation", "child", *arguments,
+    ], [_reply(refusal)])
+    assert result.returncode == 1 and json.loads(result.stdout) == refusal
+    assert requests == [{"cmd": "pane.send_text", "args": {
+        "sessionId": "pty", "expectedAgentSessionId": "child",
+        "text": "hello" if "--text" in arguments else "", "enter": "--enter" in arguments,
+        **({"key": arguments[1]} if "--key" in arguments else {}),
+        **({"replyTimeoutMs": 35_000} if "--text" in arguments and "--enter" in arguments else {}),
+    }}]
+
+
+def test_send_conversation_is_independent_of_file_and_revision_guards(tmp_path):
+    path = tmp_path / "message.txt"
+    path.write_bytes(b"hello")
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "pty", "--text-file", str(path), "--enter",
+        "--expect-epoch", "7", "--expect-revision", "9", "--expect-conversation", "child",
+        "--expect-attention-id", "null", "--expect-input-revision", "4",
+    ], [_reply({"ok": True, "confirmed": True})])
+    assert result.returncode == 0
+    assert requests == [{"cmd": "pane.send_text", "args": {
+        "sessionId": "pty", "expectedAgentSessionId": "child", "text": "hello", "enter": True,
+        "replyTimeoutMs": 35_000,
+        "expectedSessionEpoch": 7, "expectedSessionRevision": 9,
+        "expectedAttentionId": None, "expectedInputRevision": 4,
+    }}]
+
+
+def test_send_conversation_documents_the_limits_in_all_three_guides():
+    for name in ("docs/features/implemented/socket-api-and-automation.md",
+                 "skills/claude/mycmux-bridge/SKILL.md", "skills/claude/session-dispatch/SKILL.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert all(word in text for word in ("--expect-conversation", "target_changed", "/clear", "agy")), name
+
+
+def test_send_file_is_documented_for_the_cli_and_both_skills():
+    for name in ("docs/features/implemented/socket-api-and-automation.md",
+                 "skills/claude/mycmux-bridge/SKILL.md", "skills/claude/session-dispatch/SKILL.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert all(word in text for word in ("--text-file", "--text", "UTF-8", "100,000", "BOM", "LF")), name
+
+
+@pytest.mark.parametrize("name", [
+    "docs/features/implemented/socket-api-and-automation.md",
+    "skills/claude/mycmux-bridge/SKILL.md", "skills/claude/session-dispatch/SKILL.md",
+    "skills/claude/session-dispatch/references/dispatch-guide.md",
+])
+def test_send_file_guides_distinguish_read_and_skill_limits(name):
+    text = (REPO_ROOT / name).read_text(encoding="utf-8")
+    assert "100,000" in text
+    assert any(all(word in line for word in ("--text-file", "20,000", "text_too_long", "maxChars"))
+               for line in text.splitlines())
+
+
+@pytest.mark.parametrize("ending", [[], ["--enter"], ["--key", "enter"]])
+def test_send_file_uses_the_text_wire_format_and_keeps_expectations(tmp_path, ending):
+    path = tmp_path / "指示 書.txt"
+    path.write_bytes(' /続けて\t"引用"\r\n次の行\r最後  \n\r\n'.encode("utf-8-sig"))
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "session-a", "--text-file", str(path), *ending,
+        "--expect-epoch", "7", "--expect-revision", "9",
+        "--expect-attention-id", "null", "--expect-input-revision", "4",
+    ], [_reply({"ok": True, "confirmed": True})])
+    assert result.returncode == 0
+    assert requests == [{"cmd": "pane.send_text", "args": {
+        "sessionId": "session-a", "text": ' /続けて\t"引用"\n次の行\n最後  ',
+        "enter": "--enter" in ending, **({"key": "enter"} if "--key" in ending else {}),
+        **({"replyTimeoutMs": 35_000} if ending else {}),
+        "expectedSessionEpoch": 7, "expectedSessionRevision": 9,
+        "expectedAttentionId": None, "expectedInputRevision": 4,
+    }}]
+
+
+@pytest.mark.parametrize("contents, reason", [
+    (None, "見つかりません"),
+    (b"private\xff", "UTF-8"),
+    (b"", "空"),
+    (b"\xef\xbb\xbf\r\n\r", "空"),
+    (("文" * 100_001).encode(), "100,000"),
+    (("文" * 100_000 + "\nX").encode(), "100,000"),
+], ids=["missing", "bad-utf8", "empty", "only-newlines", "over-limit", "hidden-suffix"])
+def test_send_invalid_file_stops_before_any_request(tmp_path, monkeypatch, capsys, contents, reason):
+    monkeypatch.syspath_prepend(str(CLI_SCRIPT.parent))
+    import mycmux_agent_cli as cli
+
+    path = tmp_path / "input.txt"
+    if contents is not None:
+        path.write_bytes(contents)
+    monkeypatch.setattr(cli, "send_request", lambda *_: pytest.fail("unexpected request"))
+    assert cli.main(["send", "--session", "s", "--text-file", str(path), "--enter"]) == 1
+    error = capsys.readouterr().err
+    assert "--text-file" in error and reason in error and "private" not in error
+
+
+@pytest.mark.parametrize("text", ["", "other"])
+def test_send_refuses_both_sources_before_reading_either(tmp_path, text):
+    result = _run_cli(tmp_path, [
+        "send", "--session", "s", "--text", text, "--text-file", str(tmp_path / "absent"), "--enter",
+    ])
+    assert result.returncode == 2
+    assert "--text-file" in result.stderr and "--text" in result.stderr
+
+
+def test_send_file_read_limit_counts_characters_and_preserves_the_last_one(tmp_path):
+    path = tmp_path / "input.txt"
+    body = "🌙" * 99_999 + "終"
+    path.write_bytes((body + "\r\n").encode("utf-8-sig"))
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "s", "--text-file", str(path),
+    ], [_reply({"sent": True, "unverified": True})])
+    assert result.returncode == 0
+    assert requests == [{"cmd": "pane.send_text", "args": {"sessionId": "s", "text": body, "enter": False}}]
+
+
+@pytest.mark.parametrize("size, breaks", [(99_990, 20), (100_000, 16_385)])
+def test_send_file_read_limit_excludes_all_final_line_breaks(tmp_path, monkeypatch, size, breaks):
+    monkeypatch.syspath_prepend(str(CLI_SCRIPT.parent))
+    import mycmux_agent_cli as cli
+
+    path = tmp_path / "input.txt"
+    body = "文" * size
+    contents = (body + "\r\n" * breaks).encode("utf-8-sig")
+    path.write_bytes(contents)
+    assert cli.read_send_text_file(path) == body
+    path.write_bytes(contents + b" ")
+    with pytest.raises(RuntimeError, match="100,000"):
+        cli.read_send_text_file(path)
+
+
+@pytest.mark.parametrize("extra", ["", "字"])
+def test_send_file_obeys_the_same_reported_limit_as_inline_text(tmp_path, extra, monkeypatch):
+    monkeypatch.syspath_prepend(str(CLI_SCRIPT.parent))
+    import mycmux_agent_cli as cli
+
+    body = "🌙\tあ\n" + "文" * 4_317 + extra
+    path = tmp_path / "input.txt"
+    path.write_bytes((body + "\n").encode())
+    inline = cli.build_parser().parse_args(["send", "--session", "s", "--text", body, "--enter"])
+    cmd, args = cli.request_for(inline)
+    assert len(args["text"]) == 4_321 + len(extra)
+    reply = ({"sent": False, "reason": "text_too_long", "maxChars": 4_321, "textWritten": False}
+             if extra else {"ok": True, "confirmed": True})
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "s", "--text-file", str(path), "--enter",
+    ], [_reply(reply)])
+    assert requests == [{"cmd": cmd, "args": {**args, "replyTimeoutMs": 35_000}}]
+    assert result.returncode == (1 if extra else 0)
+    if extra:
+        refusal = json.loads(result.stdout)
+        assert refusal["maxChars"] == 4_321 and "4,321" in refusal["message"]
+
+
+@pytest.mark.parametrize("limit", [None, 4321])
+def test_real_cli_reports_send_limit_without_retry(tmp_path, limit):
+    text = "a" * 8000
+    refusal = {"sent": False, "reason": "text_too_long", "textWritten": False,
+               "enterWritten": False, "message": "Too long"}
+    if limit is not None:
+        refusal["maxChars"] = limit
+    result, requests = _run_with_replies(tmp_path, [
+        "send", "--session", "session-a", "--text", text, "--enter",
+    ], [_reply(refusal)])
+    assert result.returncode == 1
+    assert requests == [{"cmd": "pane.send_text",
+                         "args": {"sessionId": "session-a", "text": text, "enter": True, "replyTimeoutMs": 35_000}}]
+    response = json.loads(result.stdout)
+    message = response.pop("message").replace(",", "")
+    refusal.pop("message")
+    assert response == refusal
+    if limit is None:
+        assert "7499" in message and "5833" in message and "目安" in message
+    else:
+        assert str(limit) in message and "7499" not in message and "5833" not in message
 
 
 def test_real_cli_send_enter_accepts_only_explicit_confirmation(tmp_path: Path) -> None:

@@ -1111,6 +1111,9 @@ fn claude_codex_sessions_count_once_and_keep_their_total_from_the_archive() {
     assert_eq!(first, (vec![kind.to_string()], 3, 300));
     // The summarizer only picks sessions whose source rows match their kind.
     let all = crate::ailog::ResolvedRange { from: 0, to: i64::MAX };
+    // Three assistant requests alone do not make three human instructions.
+    assert_eq!(crate::ailog::summarize::pending_count(&fixture.conn(), false, all).unwrap(), 0);
+    fixture.conn().execute("UPDATE session SET user_msg_count=3 WHERE session_id='hybrid'", []).unwrap();
     assert_eq!(crate::ailog::summarize::pending_count(&fixture.conn(), false, all).unwrap(), 1);
 
     std::fs::remove_file(live).unwrap();

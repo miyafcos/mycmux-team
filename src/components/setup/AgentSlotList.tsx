@@ -19,7 +19,7 @@ export default function AgentSlotList({ visible, paneCount, specs, onChange, onA
     <div>
       <div
         style={{
-          fontSize: 12,
+          fontSize: "var(--cmux-text-12)",
           color: "var(--cmux-text-tertiary)",
           marginBottom: 8,
           fontFamily: "var(--cmux-font-mono)",

@@ -37,6 +37,18 @@ describe("chunkedWrite surrogate-pair safety", () => {
     __resetToastStoreForTests();
   });
 
+  it("never merges a Claude answer with an edit before or after the question", async () => {
+    const id = "question";
+    chunkedWrite(id, "draft");
+    chunkedWrite(id, "1", true);
+    chunkedWrite(id, "\r", true);
+    chunkedWrite(id, "2");
+    await flushPromises();
+    expect(mockedWriteToSession.mock.calls).toEqual([
+      [id, "draft"], [id, "1", false, true], [id, "\r", false, true], [id, "2"],
+    ]);
+  });
+
   it("keeps a chunk boundary from splitting a surrogate pair", () => {
     // "😀" is U+1F600, encoded as the surrogate pair 0xD83D 0xDE00.
     const emoji = "😀";

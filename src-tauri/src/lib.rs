@@ -129,6 +129,8 @@ mod e2e;
 mod events;
 mod feedback;
 mod history;
+mod human_sent;
+mod closed_tabs;
 mod livebrief;
 mod launcher_dirs;
 mod open_with;
@@ -138,7 +140,9 @@ mod pocket;
 mod pocket_server;
 mod perf_timeline;
 mod pty;
+mod session_list;
 mod session_retention;
+mod resume_state;
 mod session_state;
 mod socket;
 mod status_feed;
@@ -438,6 +442,7 @@ app_commands![
             commands::terminal::get_session_input_revision,
             commands::terminal::write_to_session_guarded,
             commands::terminal::is_session_alive,
+            commands::terminal::is_session_cmd,
             commands::terminal::resize_session,
             commands::terminal::ack_frontend_data,
             commands::terminal::set_frontend_visible,
@@ -450,6 +455,7 @@ app_commands![
             watchdog::kill_session,
             commands::agent_prompts::agent_prompt_try_answer,
             commands::agent_prompts::agent_prompt_is_current_launch,
+            commands::artifact::clicked_file_exists,
             commands::artifact::preview_artifact_uri_for_session_v2,
             commands::inbox::inbox_post,
             commands::inbox::inbox_recent,
@@ -498,6 +504,7 @@ app_commands![
             commands::online_publish::publish_savepoint,
             commands::online_publish::finalize_savepoint,
             commands::shell::get_default_shell,
+            commands::shell::ensure_agent_service_path,
             commands::jev::get_jev_settings,
             commands::jev::save_jev_settings,
             commands::jev::test_jev_connection,
@@ -505,6 +512,10 @@ app_commands![
             agent_titles::agent_session_titles,
             agent_titles::material::auto_name_materials,
             agent_titles::material::auto_name_diagnostics,
+            agent_titles::name_material::tab_name_materials,
+            agent_titles::name_material::tab_name_note_passed,
+            agent_titles::name_store::tab_names_load,
+            agent_titles::name_store::tab_names_save,
             commands::tab_sweep::run_tab_sweep_judge,
             commands::tab_sweep::abort_tab_sweep_judge,
             commands::pane_leftovers::list_pane_leftover_processes,
@@ -518,6 +529,7 @@ app_commands![
             commands::dispatch::dispatch_claim_watchdog,
             commands::session_mapping::read_agent_session_mappings,
             commands::crsm::crsm_list_sessions,
+            commands::crsm::crsm_check_grok_resume,
             commands::crsm::claude_launch_profile,
             commands::crsm::crsm_create_handoff,
             commands::autonomy::autonomy_get_settings,
@@ -533,8 +545,22 @@ app_commands![
             commands::attention::attention_list_cards,
             commands::attention::attention_resolve_card,
             commands::attention::attention_set_tracked,
+            resume_state::resume_sessions,
+            resume_state::resume_action,
+            commands::seat::seat_set_tabs,
+            commands::seat::seat_opened,
+            commands::seat::seat_set_done,
+            commands::seat::seat_dismiss,
+            commands::seat::seat_shown,
             commands::workspace::load_persistent_data,
             commands::workspace::save_persistent_data,
+            db::storage::note_layout_close,
+            db::storage::list_layout_backups,
+            db::storage::read_layout_backup,
+            db::storage::answer_layout_offer,
+            db::storage::layout_restore_turn,
+            commands::workspace::check_layout_conversation,
+            ai::shared_settings::set_shared_settings,
             commands::claude_codex_models::claude_codex_model_choices,
             commands::codex_models::codex_model_choices,
             commands::agy_models::agy_model_choices,
@@ -596,6 +622,9 @@ app_commands![
             commands::pet_gallery::quarantine_pet,
             commands::pet_gallery::restore_pet,
             commands::pet_gallery::list_quarantined_pets,
+            commands::fs::is_local_document_path,
+            commands::fs::local_file_times,
+            commands::fs::local_link_drives,
             commands::fs::resolve_local_path_links,
             commands::fs::reveal_in_explorer,
             commands::fs::reveal_path_in_explorer,
@@ -603,12 +632,15 @@ app_commands![
             commands::fs::open_path_with_default_app,
             commands::window::claim_leader,
             commands::window::settings_writer_window,
+            commands::window::live_window_labels,
+            commands::window::window_input_composition,
             commands::window::release_leader,
             commands::window::reveal_main_window,
             commands::window::focus_window,
             commands::window::open_main_dashboard,
             commands::window::open_child_window,
             commands::window::quit_app,
+            commands::quit::quit_last_trial_window,
             commands::quit::quit_prepared,
             commands::quit::quit_saved,
             settings_flush::note_preference_write,
@@ -622,7 +654,9 @@ app_commands![
             tearout::tearout_synthetic_sample,
             watchdog::report_renderer_heartbeat,
             watchdog::get_available_memory_mib,
+            watchdog::get_awake_ms,
             commands::dashboard_attachment::save_dashboard_attachment,
+            commands::agent_dormancy::get_agent_dormancy_work,
             commands::agent_dormancy::save_agent_dormancy_record,
             commands::agent_dormancy::get_agent_dormancy_record,
             commands::grouping_diagnostics::log_grouping_operation,
@@ -655,6 +689,8 @@ app_commands![
             commands::window_registry::get_window_fragments,
             commands::window_registry::reload_drafts_put,
             commands::window_registry::reload_drafts_load,
+            watchdog::reload_current_window,
+            watchdog::resume_terminal_reconnects,
             commands::window_registry::get_window_tab_index,
             commands::window_registry::get_app_settings,
             commands::window_registry::set_window_close_intent,
@@ -665,6 +701,7 @@ app_commands![
             commands::ailog::ailog_index_start,
             commands::ailog::ailog_index_cancel,
             commands::ailog::ailog_index_status,
+            commands::ailog::ailog_reprice_now,
             commands::ailog::ailog_summarize_start,
             commands::ailog::ailog_summarize_cancel,
             commands::ailog::ailog_summarize_status,
@@ -702,6 +739,7 @@ app_commands![
             commands::cli_accounts::switch_cli_account,
             commands::cli_accounts::remove_cli_account,
             commands::cli_accounts::rename_cli_account,
+            commands::cli_accounts::check_gemini_login,
             commands::cli_accounts::list_gemini_accounts,
             commands::cli_accounts::switch_gemini_account,
             commands::cli_accounts::rename_gemini_account,
@@ -715,6 +753,13 @@ app_commands![
             pocket::get_pocket_entry,
             status_feed::get_session_status_snapshot,
             socket::socket_response,
+            session_list::open_check::session_open_check,
+            human_sent::human_sent_snapshot,
+            human_sent::human_sent_note,
+            human_sent::human_sent_forget,
+            closed_tabs::closed_tabs_list,
+            closed_tabs::closed_tabs_add,
+            closed_tabs::closed_tabs_take,
             // Keep these two before the agent_wire block: tests/test_agent_wire_product.py
             // pins that block as the last ten entries.
             pocket_server::get_pocket_setup,
@@ -786,6 +831,14 @@ pub fn run() {
         }
     };
 
+    #[cfg(windows)]
+    if let Some(profile) = test_profile::name() {
+        if let Err(error) = test_profile::prepare_direct_trial(profile) {
+            crate::diag_warn!("profile", "failed to prepare the trial directories: {:?}", error.kind());
+            return;
+        }
+    }
+
     let (scrollback_startup_cutoff, (agent_wire_trial, agent_wire_runtime)) =
         startup_with_cutoff(std::time::SystemTime::now, || {
             let mut trial = agent_wire::Trial::read_at_startup(test_profile::runtime_dir());
@@ -803,6 +856,8 @@ pub fn run() {
     let grok_keepalive_enabled = usage::grok_keepalive::enabled_for_environment(
         &std::env::vars_os().collect::<Vec<_>>(),
     );
+
+    session_list::codex_state::capture_home();
 
     // Strip ephemeral env vars inherited from the parent shell so they do not
     // leak into spawned PTY child processes (would auto-resume sessions).
@@ -843,6 +898,7 @@ pub fn run() {
     }
 
     let application = agent_wire::advertise_trial(tauri::Builder::default(), &agent_wire_trial)
+        .register_asynchronous_uri_scheme_protocol("asset", commands::artifact::asset::serve)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
@@ -950,6 +1006,20 @@ pub fn run() {
                 manager.upgrade().and_then(|manager| manager.session_observation(id))
             }));
             state.session_state_store.start_quiet_worker();
+            resume_state::start();
+            session_state::seat_worker::start(
+                state.session_state_store.clone(),
+                state.session_manager.clone(),
+                state.metadata_store.clone(),
+                {
+                    use tauri::Emitter;
+                    let app = app_handle.clone();
+                    move |screens| {
+                        let _ = app.emit("mycmux://read-screens", screens);
+                    }
+                },
+            );
+            human_sent::start(&app_handle);
             diag::cpu::start();
             state.livebrief_service.start(app_handle.clone());
             attention::start(app_handle.clone(), state.status_feed.clone(), state.livebrief_service.clone());
@@ -1027,6 +1097,7 @@ pub fn run() {
             socket::start_socket_listener(app_handle.clone());
             // Configure startup window appearance; shutdown belongs to the runtime hook.
             if let Some(main_window) = app.get_webview_window("main") {
+                commands::window::prepare_main_window_frame(&main_window);
                 #[cfg(windows)]
                 watchdog::register_process_failed(main_window.as_ref());
                 #[cfg(target_os = "macos")]
@@ -1066,7 +1137,7 @@ pub fn run() {
             }
 
             #[cfg(debug_assertions)]
-            {
+            if !test_profile::is_active() {
                 if let Some(webview) = app.get_webview_window("main") {
                     webview.open_devtools();
                 }
@@ -1086,6 +1157,7 @@ pub fn run() {
                     commands::window_registry::handle_window_destroyed(window.app_handle(), window.label());
                     tearout::release_idle_after_destroy(window.app_handle(), window.label());
                 }
+                session_state::seat_inputs::seat_inputs().drop_window(window.label());
             }
         })
         .build(tauri::generate_context!())

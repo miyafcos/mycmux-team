@@ -48,7 +48,7 @@ const AGY_ELAPSED = /(?:\.\.\.|\u2026)\s*((?:\d+h\s*)?(?:\d+m\s*)?\d+s)$/;
 const AGY_EVENT = /^[\u25cf\u25cb\u25b8]\s+\S/;
 const CODEX_CHROME = [
   /^\d+\s*(?:Ready|Working|Waiting|Thinking|Starting)?\s*$/,
-  /^\u203a\s/,
+  /^[\u203a\u00bb]\s/,
   /^(?:Context \d+% used|\d+% used|GPT-|gpt-)/,
   /^\u2514 Tip:/,
   /^\u2022 You have \d+ usage limit reset/,
@@ -91,7 +91,7 @@ function codexBody(rows: string[]): string[] {
   // The composer sits between two rules; from the upper one down is draft and hints.
   const rules = rows.flatMap((row, i) => SEPARATOR.test(row.trim()) ? [i] : []);
   const upper = rules[rules.length - 2];
-  let end = upper !== undefined && /^(?:\u203a|! )/.test(rows[upper + 1]?.trim() ?? "") ? upper : rows.length;
+  let end = upper !== undefined && /^(?:[\u203a\u00bb]|! )/.test(rows[upper + 1]?.trim() ?? "") ? upper : rows.length;
   while (end && (!rows[end - 1].trim() || CODEX_CHROME.some((pattern) => pattern.test(rows[end - 1].trim())))) end -= 1;
   return rows.slice(0, end);
 }

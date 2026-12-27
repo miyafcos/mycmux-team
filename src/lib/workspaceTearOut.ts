@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { flushSync } from "react-dom";
 import { openWorkspaceWindow, publishWindowFragment, isSessionAlive, type DetachedPaneOrigin } from "./ipc";
 import { detachedWorkspaceConfig } from "./detachedPane";
+import { getTabDisplayLabel } from "./tabDisplayLabel";
+import { shownName } from "./autoNameOwnership";
 import { windowLabel } from "./windowContext";
 import { focusController } from "./focusController";
 import { recordPerf } from "./perfTimeline";
@@ -104,7 +106,7 @@ export async function performWorkspaceWindowMove(
   let label: string | undefined, prepared = false, removed = false, retrying = false, liveSessions: string[] = [];
   const sendTransfer = options.sendTransfer ?? useComposerStore.getState().startPaneSendTransfer(terminalTransferSessions([config]));
   let transferCommitted = false;
-  const name = workspace.panes.flatMap(pane => pane.tabs).map(tab => tab.label).filter(Boolean).join("\u3001") || workspace.name;
+  const name = workspace.panes.flatMap(pane => pane.tabs).map(tab => getTabDisplayLabel(tab)).join("\u3001") || shownName(workspace.name);
   const location = "\u5143\u306e\u30ef\u30fc\u30af\u30b9\u30da\u30fc\u30b9\u306e\u8868\u793a\u5834\u6240";
   const confirm = async () => {
     if (!removed && !placement.restoreSource) return;

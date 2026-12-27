@@ -263,6 +263,40 @@ def test_the_watcher_close_applies_the_mothership_calling_seat_and_registry_chec
     assert ledger_rows(ledger)[-1]["status"] == "close_failed"
 
 
+def test_watcher_timeout_blocks_manual_assignment_until_the_mark_is_cleared(
+    tmp_path, monkeypatch, capsys, mycmux,
+):
+    replies, calls = mycmux
+    replies[CLOSE] = subprocess.TimeoutExpired(["close-tab"], 8)
+    ledger, _ = watch_case(tmp_path, monkeypatch)
+    assert dispatch_watch.main(["--slug", SLUG]) == 1
+    assert "DONE-VERIFIED-CLOSE-UNKNOWN" in capsys.readouterr().out
+    assert "tab-new" in dispatch_ledger.load_result(ledger).pending_close
+    other = {"slug": "260813-other", "spawn_ts": "2026-08-13T11:00:00"}
+    dispatch_ledger.append_record(ledger, {**other, "ts": other["spawn_ts"], "status": "open"})
+    with pytest.raises(ValueError, match="unknown"):
+        dispatch_ledger.update_record(ledger, **other, tab_session_id="tab-new")
+    dispatch_ledger.update_record(ledger, slug=SLUG, tab_session_id="tab-new", close_unknown_tab="")
+    dispatch_ledger.update_record(ledger, **other, tab_session_id="tab-new")
+    assert any(d.slug == other["slug"] and d.tab_session_id == "tab-new"
+               for d in dispatch_ledger.load_dispatches(ledger))
+    assert calls.count(CLOSE) == 1
+
+
+def test_watcher_cannot_close_a_child_tab_registered_by_a_finished_parent(
+    tmp_path, monkeypatch, capsys, mycmux,
+):
+    _, calls = mycmux
+    ledger, _ = watch_case(tmp_path, monkeypatch, extra_rows=[
+        base_record(slug="260813-parent", ts="2026-08-13T09:00:00", kind="bokan", status="closed"),
+        {"ts": "2026-08-13T10:05:00", "slug": SLUG, "tab_session_id": "tab-new", "kind": "claude"},
+    ])
+    assert dispatch_watch.main(["--slug", SLUG]) == 1
+    assert "DONE-VERIFIED-CLOSE-FAILED" in capsys.readouterr().out
+    assert "mothership" in ledger_rows(ledger)[-1]["close_error"]
+    assert CLOSE not in calls
+
+
 def test_a_close_tab_timeout_is_reported_as_unknown_and_is_not_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, mycmux
 ) -> None:
@@ -658,6 +692,20 @@ def test_sk_r4_06_a_timed_out_request_while_someone_else_closes_the_run_is_close
     rows = ledger_rows(ledger)
     assert any(row.get("event") == "close-tab-pending" and row.get("close_unknown_tab") == "tab-new" for row in rows)
     assert not any(row.get("event") == "close-tab-settled" for row in rows)
+
+
+def test_concurrent_close_with_a_negative_reply_reports_unknown_but_clears_the_mark(
+    tmp_path, monkeypatch, capsys, mycmux,
+):
+    replies, calls = mycmux
+    ledger, _ = watch_case(tmp_path, monkeypatch)
+    replies[CLOSE] = _closed_by_someone_else_during_the_request(ledger, {"closed": False})
+
+    assert dispatch_watch.main(["--slug", SLUG]) == 1
+    assert "DONE-VERIFIED-CLOSE-UNKNOWN" in capsys.readouterr().out
+    assert calls.count(CLOSE) == 1
+    assert any(row.get("event") == "close-tab-settled" for row in ledger_rows(ledger))
+    assert dispatch_ledger.load_result(ledger).pending_close == {}
 
 
 def test_sk_r4_06_a_closed_tab_reply_while_someone_else_closes_the_run_stays_already_closed(

@@ -56,7 +56,7 @@ export default function GridPreview({ template, selected, onClick }: GridPreview
       </svg>
       <span
         style={{
-          fontSize: 10,
+          fontSize: "var(--cmux-text-10)",
           color: selected ? "var(--cmux-accent-text)" : "var(--cmux-text-tertiary)",
           fontFamily: "var(--cmux-font-ui)",
         }}

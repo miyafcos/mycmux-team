@@ -358,7 +358,7 @@ fn archive_original_path(archive_kind_root: &Path, archive_path: &Path, live_roo
     Some(live_root.join(original_relative))
 }
 
-fn mtime_nanos(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -878,6 +878,7 @@ pub async fn run_index(
             )
             .map_err(|err| format!("write index_state: {err}"))?;
             crate::ailog::heavy_aggregate::record_source_mark(&tx)?;
+            crate::ailog::migrate::record_priced_revision(&tx)?;
             // Dropping this transaction rolls back the raw rows, cursors and
             // daily aggregates together, even for cancellation during rollup.
             if held() {
@@ -890,6 +891,7 @@ pub async fn run_index(
             }
             tx.commit()
                 .map_err(|err| format!("commit finalize: {err}"))?;
+            crate::livebrief::AgentTelemetry::indexed_costs_changed();
             crate::ailog::heavy_aggregate::schedule(&db_path);
             Ok((
                 count,
@@ -2997,14 +2999,21 @@ impl IoChars {
 // Derived values
 // ---------------------------------------------------------------------------
 
-/// Recompute everything that depends on the whole session: turn costs, model
-/// mix, rework signals, work tags and the goal key.
-pub fn recompute_session(
+struct SessionPrice {
+    turn_count: i64,
+    total_cost: f64,
+    primary_model: Option<String>,
+    model_count: i64,
+    changed: bool,
+}
+
+fn price_session(
     tx: &Transaction<'_>,
     kind: &str,
     session_id: &str,
     prices: &PriceTable,
-) -> Result<(), String> {
+    repair: bool,
+) -> Result<SessionPrice, String> {
     // --- price every turn ------------------------------------------------
     struct TurnCost {
         seq: i64,
@@ -3018,15 +3027,17 @@ pub fn recompute_session(
         stored_ingest: f64,
         stored_generate: f64,
         chargeable: bool,
+        family: Option<String>,
+        variant: Option<String>,
     }
 
     let mut turns = Vec::new();
     {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, model, input_tokens, output_tokens, \
                  cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, \
-                 cost_usd, ingest_cost_usd, generate_cost_usd, usage_state IN ('canonical','legacy') \
+                 cost_usd, ingest_cost_usd, generate_cost_usd, usage_state IN ('canonical','legacy'), model_family, model_variant \
                  FROM turn WHERE kind = ?1 AND session_id = ?2",
             )
             .map_err(|err| format!("prepare turn scan: {err}"))?;
@@ -3044,6 +3055,8 @@ pub fn recompute_session(
                     stored_ingest: row.get(8)?,
                     stored_generate: row.get(9)?,
                     chargeable: row.get(10)?,
+                    family: row.get(11)?,
+                    variant: row.get(12)?,
                 })
             })
             .map_err(|err| format!("scan turns: {err}"))?;
@@ -3054,8 +3067,26 @@ pub fn recompute_session(
 
     let mut total_cost = 0.0f64;
     let mut per_family: BTreeMap<String, f64> = BTreeMap::new();
-    let mut families: HashSet<String> = HashSet::new();
+    let mut changed = false;
+    let mut update = tx.prepare_cached(
+        "UPDATE turn SET cost_usd = ?3, ingest_cost_usd = ?4, generate_cost_usd = ?5, \
+         model_family = ?7, model_variant = ?8 \
+         WHERE kind = ?1 AND session_id = ?2 AND seq = ?6",
+    ).map_err(|err| format!("prepare turn update: {err}"))?;
     for turn in &turns {
+        let normalized = turn.model.as_deref().map(price::normalize);
+        let rate = turn.model.as_deref().and_then(|model| prices.price_for_input(
+            model, turn.input + turn.cache_read + turn.write_5m + turn.write_1h,
+        ));
+        if repair && rate.is_none() {
+            // A catalog correction cannot supersede a provider amount or
+            // establish a price for a model still absent from the catalog.
+            if turn.chargeable { total_cost += turn.stored_cost; }
+            if let Some(family) = &turn.family {
+                *per_family.entry(family.clone()).or_insert(0.0) += turn.stored_cost;
+            }
+            continue;
+        }
         let split = if kind == KIND_GROK {
             // Grok's provider-reported aggregate is already authoritative. It
             // was stored by apply_chunk; do not replace it with the local
@@ -3073,15 +3104,8 @@ pub fn recompute_session(
                 }
             }
         } else {
-            let price = turn
-                .model
-                .as_deref()
-                .and_then(|model| prices.price_for_input(
-                    model,
-                    turn.input + turn.cache_read + turn.write_5m + turn.write_1h,
-                ));
             price::cost_for_turn(
-                price.as_ref(),
+                rate.as_ref(),
                 turn.input,
                 turn.output,
                 turn.cache_read,
@@ -3092,26 +3116,22 @@ pub fn recompute_session(
         if turn.chargeable { total_cost += split.total(); }
         // Families are derived data. Refresh them while repricing so a newly
         // recognized model is fixed in existing sessions and all rollups too.
-        let normalized = turn.model.as_deref().map(price::normalize);
         if let Some(id) = &normalized {
-            families.insert(id.family.clone());
             *per_family.entry(id.family.clone()).or_insert(0.0) += split.total();
         }
-        tx.execute(
-            "UPDATE turn SET cost_usd = ?3, ingest_cost_usd = ?4, generate_cost_usd = ?5, \
-             model_family = ?7, model_variant = ?8 \
-             WHERE kind = ?1 AND session_id = ?2 AND seq = ?6",
-            params![
-                kind,
-                session_id,
-                split.total(),
-                split.ingest,
-                split.generate,
-                turn.seq,
-                normalized.as_ref().map(|id| &id.family),
-                normalized.as_ref().and_then(|id| id.variant.as_deref()),
-            ],
-        )
+        let family = normalized.as_ref().map(|id| id.family.as_str());
+        let variant = normalized.as_ref().and_then(|id| id.variant.as_deref());
+        if turn.stored_cost == split.total() && turn.stored_ingest == split.ingest
+            && turn.stored_generate == split.generate && turn.family.as_deref() == family
+            && turn.variant.as_deref() == variant
+        {
+            continue;
+        }
+        changed = true;
+        update.execute(params![
+            kind, session_id, split.total(), split.ingest, split.generate,
+            turn.seq, family, variant,
+        ])
         .map_err(|err| format!("update turn cost: {err}"))?;
     }
 
@@ -3123,6 +3143,45 @@ pub fn recompute_session(
                 .then_with(|| b.0.cmp(a.0))
         })
         .map(|(family, _)| family.clone());
+
+    Ok(SessionPrice {
+        turn_count: turns.len() as i64,
+        total_cost,
+        primary_model,
+        model_count: per_family.len() as i64,
+        changed,
+    })
+}
+
+// Repricing must not read tools, files or prompts or rederive unrelated metrics.
+pub(super) fn repair_session_price(
+    tx: &Transaction<'_>, kind: &str, id: &str, prices: &PriceTable,
+) -> Result<(), String> {
+    let price = price_session(tx, kind, id, prices, true)?;
+    if price.turn_count == 0 { return Ok(()); }
+    let mut stmt = tx.prepare_cached(
+        "UPDATE session SET cost_usd=?3, primary_model=?4, model_count=?5
+         WHERE kind=?1 AND session_id=?2 AND
+         (cost_usd IS NOT ?3 OR primary_model IS NOT ?4 OR model_count IS NOT ?5)",
+    ).map_err(|e| e.to_string())?;
+    let changed = stmt.execute(params![kind, id, price.total_cost, price.primary_model, price.model_count])
+        .map_err(|e| e.to_string())?;
+    if price.changed || changed != 0 {
+        rollup::rebuild_session(tx, kind, id)?;
+    }
+    Ok(())
+}
+
+/// Recompute everything that depends on the whole session: turn costs, model
+/// mix, rework signals, work tags and the goal key.
+pub fn recompute_session(
+    tx: &Transaction<'_>,
+    kind: &str,
+    session_id: &str,
+    prices: &PriceTable,
+) -> Result<(), String> {
+    let SessionPrice { turn_count, total_cost, primary_model, model_count, .. } =
+        price_session(tx, kind, session_id, prices, false)?;
 
     // --- tool events -----------------------------------------------------
     let mut tools: Vec<ToolRow> = Vec::new();
@@ -3250,7 +3309,6 @@ pub fn recompute_session(
         )
         .unwrap_or(0);
 
-    let turn_count = turns.len() as i64;
     let score = metrics::rework_score(tool_error_rate, correction_count, churn_files, ends_on_tool);
 
     let tags = metrics::work_tags(&metrics::WorkTagStats {
@@ -3286,7 +3344,7 @@ pub fn recompute_session(
             turn_count,
             total_cost,
             primary_model,
-            families.len() as i64,
+            model_count,
             tags_json,
             goal,
             read_files,
